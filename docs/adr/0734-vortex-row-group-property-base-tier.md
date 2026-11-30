@@ -128,11 +128,19 @@ met; adoption is a later decision.
    key (`Column`-shaped: typed buffer + null bitmap), and the group's zone
    (min, max, null count) taken from the Vortex statistics. When a source is
    attached the same operators run their columnar variants:
-   - **Batched property read.** `node_prop_batch` groups a morsel's ids by
-     row group and decodes each touched (group, key) once into a typed
-     column; no whole column is ever decoded, and decoded groups live in a
-     byte-bounded cache charged to the memory counter (point 9). A point
-     read is the batch of one.
+   - **Batched property read.** `node_prop_batch(ids, key, out)` takes at
+     most one morsel (1024 ids) and overwrites `out[..len]` (`None` =
+     absent). A scan passes ascending ids, but a fetch after an expand
+     passes unsorted ids with duplicates, and the aggregate sink's
+     single-node late materialization passes distinct unsorted ids in
+     1024-id chunks. The variant groups the ids by row group, decodes each
+     touched (group, key) once into a typed column, and scatters the values
+     back to each id's original position in `out`; no whole column is ever
+     decoded, and decoded groups live in a byte-bounded cache charged to the
+     memory counter (point 9). A point read is the batch of one. Late
+     materialization stays: the sink still reads properties only for the
+     nodes that survive, and the columnar partials apply where it folds a
+     whole column group.
    - **Scan.** The chunk constructor (`scan_chunk`) builds its columns
      straight from the decoded group columns instead of one property read
      per node per key; the zone comes from the stats instead of a fold over
@@ -175,7 +183,10 @@ met; adoption is a later decision.
    hash joins and the morsel pipeline move ids, not properties, and are
    unchanged; they reach properties only through the batched read above.
 
-6. **Writes, the delta and checkpoints.** Base chunks are immutable. A
+6. **Writes, the delta and checkpoints.** Base chunks are immutable;
+   writes and deletes in the overlay shadow the base tier for a statement
+   (the per-snapshot serving check the store already answers decides
+   whether the source applies at `ts`). A
    write copy-on-writes the node's full property row into the live tier
    (the compact record then shadows the base row); the delta publication
    feed and `ts` resolution stay. The delta is bounded by a **seal step**

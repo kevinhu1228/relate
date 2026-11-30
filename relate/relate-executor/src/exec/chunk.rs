@@ -49,9 +49,10 @@ pub(crate) struct NullBitmap {
 }
 
 impl NullBitmap {
-    /// The empty bitmap over `len` slots — `pub(super)` for the type
-    /// layer's sibling test module, which builds operator-shaped columns.
-    pub(super) fn new(len: usize) -> Self {
+    /// The empty bitmap over `len` slots — `pub(crate)` for the type
+    /// layer's sibling test module and the column source's group decoder,
+    /// which build operator-shaped columns.
+    pub(crate) fn new(len: usize) -> Self {
         Self {
             words: vec![0; len.div_ceil(u64::BITS as usize)],
             len,
@@ -70,9 +71,9 @@ impl NullBitmap {
         self.words[row / u64::BITS as usize] & (1 << (row % u64::BITS as usize)) != 0
     }
 
-    /// Mark `row`'s slot null — `pub(super)` for the sibling test module,
-    /// see [`NullBitmap::new`].
-    pub(super) fn set(&mut self, row: usize) {
+    /// Mark `row`'s slot null — `pub(crate)` for the sibling test module
+    /// and the column source's group decoder, see [`NullBitmap::new`].
+    pub(crate) fn set(&mut self, row: usize) {
         assert!(
             row < self.len,
             "null bit set for row {row} of {len}",
@@ -122,6 +123,41 @@ impl ColumnZone {
     /// ordered them — `None` is the no-facts zone, never an estimate.
     pub(crate) fn min_max(&self) -> Option<(&Value, &Value)> {
         self.min_max.as_ref().map(|(min, max)| (min, max))
+    }
+
+    /// A zone seeded from the file's own stored statistics (ADR-0734): the
+    /// group's null count and the min/max the writer recorded, instead of a
+    /// fold over the decoded buffer. A statistic is a provable fact like
+    /// the fold's, so the NaN rule still holds — a Float bound that does
+    /// not order against itself voids the bounds. Ahead of its consumer
+    /// outside the `vortex-store` build ([`Column::from_parts_with_zone`] is
+    /// the always-built half).
+    #[cfg_attr(not(feature = "vortex-store"), allow(dead_code))]
+    pub(crate) fn from_stats(
+        null_count: u64,
+        min: Option<Value>,
+        max: Option<Value>,
+    ) -> ColumnZone {
+        let min_max = match (min, max) {
+            (Some(min), Some(max)) if orders_with_self(&min) && orders_with_self(&max) => {
+                Some((min, max))
+            }
+            _ => None,
+        };
+        ColumnZone {
+            null_present: null_count > 0,
+            min_max,
+        }
+    }
+}
+
+/// Whether `value` orders against itself under the engine's comparison
+/// tables: only a NaN Float does not (the zone's stated rule).
+#[cfg_attr(not(feature = "vortex-store"), allow(dead_code))]
+fn orders_with_self(value: &Value) -> bool {
+    match value {
+        Value::Float(float) => !float.is_nan(),
+        _ => true,
     }
 }
 
@@ -179,12 +215,25 @@ impl Column {
     /// column's contract, not something a caller may fabricate around.
     /// `pub(super)` for the sibling test module's operator-shaped columns.
     pub(super) fn from_parts(nulls: NullBitmap, data: ColumnData) -> Column {
+        let zone = zone_of(&nulls, &data);
+        Column::from_parts_with_zone(nulls, data, zone)
+    }
+
+    /// [`Self::from_parts`] with the zone supplied instead of folded — the
+    /// column source seeds a decoded group's zone from the file's own
+    /// statistics (ADR-0734), which the scan's chunk constructor then reads
+    /// instead of folding the buffer it just decoded. Panics on the same
+    /// length disagreement: the buffer-length invariant still holds.
+    pub(crate) fn from_parts_with_zone(
+        nulls: NullBitmap,
+        data: ColumnData,
+        zone: ColumnZone,
+    ) -> Column {
         assert_eq!(
             nulls.len(),
             data.len(),
             "a column's bitmap and buffer agree in length"
         );
-        let zone = zone_of(&nulls, &data);
         Column { nulls, data, zone }
     }
 

@@ -51,6 +51,12 @@ use super::prop_store::{PropFold, PropStore, PublishedRow};
 use super::Graph;
 
 mod build;
+// The row-group column source (ADR-0734 step 30): built over RowGroupTables,
+// charged and read by the loader and the per-group reads (steps 40-50); the
+// tests exercise it meanwhile.
+#[cfg_attr(not(test), allow(dead_code))]
+mod column_source;
+pub(crate) use column_source::ColumnSource;
 mod columns;
 // Unused until the loader and the per-group reads land (ADR-0734 steps 40-50);
 // the tests exercise it meanwhile.
@@ -490,6 +496,32 @@ pub fn attach_vortex_store(graph: &Graph) -> Result<()> {
         ));
     }
     Ok(())
+}
+
+impl Graph {
+    /// Attach the row-group column source (ADR-0734) to this graph. The
+    /// source's retained bytes — its parts' compressed chunks plus its
+    /// decoded cache — are charged to the memory counter, and
+    /// `structure_bytes` folds the same term in, so `recompute_used`
+    /// reproduces the charge. First attach wins; a second call leaves the
+    /// installed source untouched and returns `false`.
+    #[cfg_attr(not(test), allow(dead_code))]
+    #[doc(hidden)]
+    pub(crate) fn attach_column_source(&self, source: Arc<ColumnSource>) -> bool {
+        if self.column_source.set(source).is_err() {
+            return false;
+        }
+        self.charge(self.column_source_structure_bytes() as i64);
+        true
+    }
+
+    /// The attached column source's retained bytes, or zero when none is
+    /// attached — the term [`Graph::structure_bytes`] composes.
+    pub(crate) fn column_source_structure_bytes(&self) -> u64 {
+        self.column_source
+            .get()
+            .map_or(0, |source| source.structure_bytes())
+    }
 }
 
 impl PropStore for VortexStore {

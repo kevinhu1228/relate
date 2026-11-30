@@ -74,6 +74,13 @@ impl Graph {
         // too; it carries the bytes each entry was charged, so the recount
         // and the incremental charge cannot drift.
         n = n.saturating_add(self.constraint_keys_structure_bytes());
+        // ADR-0734 point 9: an attached row-group column source's retained
+        // compressed chunks and bounded decode cache are retained structure
+        // too — the recount oracle must include the charge its attach paid.
+        #[cfg(feature = "vortex-store")]
+        {
+            n = n.saturating_add(self.column_source_structure_bytes());
+        }
         n
     }
 

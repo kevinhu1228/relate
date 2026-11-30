@@ -35,8 +35,9 @@
 //! code behind the gate, and the lab is the harness that measures it.
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering as AtomicOrdering};
-use std::sync::{Arc, OnceLock, RwLock};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
+use arrow::record_batch::RecordBatch;
 use relate_core::{Error, NodeId, Result, Value};
 use relate_ir::BinaryOp;
 use rustc_hash::FxHashMap;
@@ -58,11 +59,13 @@ mod build;
 mod column_source;
 pub(crate) use column_source::ColumnSource;
 mod columns;
-// Unused until the loader and the per-group reads land (ADR-0734 steps 40-50);
-// the tests exercise it meanwhile.
+// Used by the loader's column-batch hook (ADR-0734 step 40) and, until the
+// per-group reads land (steps 50+), by the tests.
 #[cfg_attr(not(test), allow(dead_code))]
 mod row_group;
 mod side;
+
+use row_group::RowGroupTable;
 
 use build::{columnar_table, gather, row_space, seal_table, Gathered};
 use columns::{chunks, projected};
@@ -498,6 +501,47 @@ pub fn attach_vortex_store(graph: &Graph) -> Result<()> {
     Ok(())
 }
 
+/// One row group per this many rows in the loader-sealed parts (ADR-0734
+/// point 1): the parquet writer's own row-group size, so a decoded group is
+/// one shard row group.
+const COLUMN_GROUP_ROWS: usize = 1024;
+
+/// The decoded-group cache's byte budget (ADR-0734 point 9): one bounded
+/// cache over every part, so a read never holds a whole column and the
+/// retained bytes are charged. Sized for a handful of decoded groups; the
+/// read nodes that grow the access pattern revisit it.
+const COLUMN_DECODE_CACHE_BUDGET: u64 = 1 << 23;
+
+/// The loader's staged row-group tables (ADR-0734 point 2): one per node
+/// part, pushed as the restore decodes the part and sealed into the
+/// [`ColumnSource`] at `finish_restore`.
+#[derive(Default)]
+pub(crate) struct PendingColumnParts {
+    tables: Mutex<Vec<RowGroupTable>>,
+}
+
+impl std::fmt::Debug for PendingColumnParts {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PendingColumnParts")
+            .field("tables", &self.tables.lock().unwrap().len())
+            .finish()
+    }
+}
+
+impl PendingColumnParts {
+    fn push(&self, table: RowGroupTable) {
+        self.tables.lock().unwrap().push(table);
+    }
+
+    fn is_empty(&self) -> bool {
+        self.tables.lock().unwrap().is_empty()
+    }
+
+    fn take(&self) -> Vec<RowGroupTable> {
+        std::mem::take(&mut *self.tables.lock().unwrap())
+    }
+}
+
 impl Graph {
     /// Attach the row-group column source (ADR-0734) to this graph. The
     /// source's retained bytes — its parts' compressed chunks plus its
@@ -581,6 +625,76 @@ impl Graph {
         let after = source.cache_bytes();
         self.charge(after as i64 - before as i64);
         result
+    }
+
+    /// The loader's column-batch hook (ADR-0734 point 2): seal one
+    /// parquet-wide node part's decoded Arrow batches into a row-group table
+    /// and stage it. The conversion is `from_arrow_record_batch`; the
+    /// promoted columns never become `Node`/`PropertyMap` values here. The
+    /// staged tables are sealed into the column source at `finish_restore`.
+    pub(crate) fn stage_node_part(&self, batches: Vec<RecordBatch>) -> Result<()> {
+        let schema = batches
+            .first()
+            .ok_or_else(|| Error::storage("the loader handed no column batches for a node part"))?
+            .schema();
+        #[cfg(feature = "test-hooks")]
+        self.imported_column_batches
+            .fetch_add(batches.len() as u64, AtomicOrdering::Relaxed);
+        let table = RowGroupTable::from_arrow_batches(schema.as_ref(), batches, COLUMN_GROUP_ROWS)?;
+        self.column_parts.push(table);
+        Ok(())
+    }
+
+    /// How many Arrow batches the loader's hook has received — the seam that
+    /// proves the promoted columns reached the store as batches.
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn imported_column_batches(&self) -> u64 {
+        self.imported_column_batches.load(AtomicOrdering::Relaxed)
+    }
+
+    /// Seal the staged parts into the column source and attach it
+    /// (ADR-0734 point 2): after the restore's last part, the tables become
+    /// one source — first attach wins, and an empty staging attaches
+    /// nothing (a store without parquet-wide node parts keeps the
+    /// graph-built store).
+    pub(crate) fn attach_pending_column_source(&self) {
+        if self.column_parts.is_empty() {
+            return;
+        }
+        let tables = self.column_parts.take();
+        self.attach_column_source(Arc::new(ColumnSource::new(
+            tables,
+            COLUMN_DECODE_CACHE_BUDGET,
+        )));
+    }
+
+    /// How many parts the attached column source holds — the loader tests'
+    /// seam and a store-info reader; zero when none is attached.
+    #[doc(hidden)]
+    pub fn column_source_parts(&self) -> usize {
+        self.column_source.get().map_or(0, |source| source.parts())
+    }
+
+    /// One attached group's decoded column values (`Value::Null` for an
+    /// absent cell), or `None` when no source is attached or the part does
+    /// not carry the key — the loader tests' read of the sealed table.
+    #[doc(hidden)]
+    pub fn column_source_group_values(
+        &self,
+        part: usize,
+        key: &str,
+        group: usize,
+    ) -> Result<Option<Vec<Value>>> {
+        let Some(source) = self.column_source.get() else {
+            return Ok(None);
+        };
+        let Some(column) = source.column(part, key, group)? else {
+            return Ok(None);
+        };
+        Ok(Some(
+            (0..column.len()).map(|row| column.value_at(row)).collect(),
+        ))
     }
 }
 

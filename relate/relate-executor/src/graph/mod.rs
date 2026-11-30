@@ -333,6 +333,15 @@ pub struct Graph {
     /// counter and counted by `structure_bytes`.
     #[cfg(feature = "vortex-store")]
     column_source: std::sync::OnceLock<Arc<vortex_store::ColumnSource>>,
+    /// The loader's staged row-group tables (ADR-0734 point 2), one per node
+    /// part, sealed into `column_source` at `finish_restore`.
+    #[cfg(feature = "vortex-store")]
+    column_parts: vortex_store::PendingColumnParts,
+    /// How many Arrow batches the loader's column-batch hook received
+    /// (ADR-0734 point 2) — the seam that proves the promoted columns
+    /// reached the store as batches, never as `Node` values.
+    #[cfg(all(feature = "vortex-store", feature = "test-hooks"))]
+    imported_column_batches: AtomicU64,
     next_node_id: AtomicI64,
     next_rel_id: AtomicI64,
     /// Last published commit (ADR-0012 / ADR-0013). Stored after apply (ADR-0018).
@@ -441,6 +450,10 @@ impl Default for Graph {
             attached_store: Default::default(),
             #[cfg(feature = "vortex-store")]
             column_source: std::sync::OnceLock::new(),
+            #[cfg(feature = "vortex-store")]
+            column_parts: Default::default(),
+            #[cfg(all(feature = "vortex-store", feature = "test-hooks"))]
+            imported_column_batches: AtomicU64::new(0),
             next_node_id: AtomicI64::new(0),
             next_rel_id: AtomicI64::new(0),
             published_ts: AtomicU64::new(0),

@@ -203,6 +203,11 @@ impl Graph {
     pub fn finish_restore(&self) {
         self.close_restoring();
         self.rebuild_adj();
+        // ADR-0734 point 2: the loader's staged node parts become the
+        // column source, charged to the memory counter — after the restore
+        // has handed every part over.
+        #[cfg(feature = "vortex-store")]
+        self.attach_pending_column_source();
         // The snapshot already holds every restored row: drop their marks.
         let _ = self.take_checkpoint_dirty();
     }

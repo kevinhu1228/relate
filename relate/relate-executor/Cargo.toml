@@ -14,7 +14,7 @@ repository.workspace = true
 # The runtime opt-in is the `vortex-store` preview row / the
 # `OpenOptions::vortex_store` field; a build without this feature fails
 # the open closed when the opt-in is set.
-vortex-store = ["dep:vortex"]
+vortex-store = ["dep:vortex", "dep:arrow", "relate-engine-api/vortex-store"]
 # Research-only speed-of-light kernels (graph/sol.rs) and their
 # re-exports: quarantined behind this non-default feature (ADR-0476) —
 # off in every bundle and the WASM build, absent from every default
@@ -60,6 +60,11 @@ rustc-hash = { workspace = true }
 # the experiment crate's own (its VFS prototype), never this crate's —
 # no memmap2 here. Optional: the vortex-store feature alone turns it on.
 vortex = { version = "0.95", default-features = false, features = ["files"], optional = true }
+# The Arrow batches the store's loader hook converts with
+# `vortex::arrow::from_arrow_record_batch` (ADR-0734 point 2). Optional: the
+# vortex-store feature alone turns it on, at the same arrow 60 version the
+# Parquet reader writes.
+arrow = { workspace = true, optional = true }
 xxhash-rust = { workspace = true }
 # ADR-0549: the POINT index's R*-tree backend.
 rstar = { workspace = true }

@@ -85,6 +85,14 @@ pub struct StoreTarget {
     /// The resolved codec-specific open-time configuration
     /// ([`CodecOpenConfig`]), spent by the matching codec only.
     pub(crate) codec_config: Option<CodecOpenConfig>,
+    /// ADR-0734 point 2's loader opt-in: when set, the parquet-wide node
+    /// loader hands each part's decoded Arrow batches to the engine's
+    /// column-batch hook beside filling the compact records (the double
+    /// write). Set from the open's resolved vortex-store opt-in, read by
+    /// the Parquet loader only, so a build without the feature leaves it
+    /// inert.
+    #[cfg_attr(not(feature = "vortex-store"), allow(dead_code))]
+    pub(crate) column_import: bool,
 }
 
 /// Message prefix of the [`Error::Storage`] an exclusive destination create
@@ -413,6 +421,7 @@ fn parse_filesystem_uri(
         wal_native: Some(wal),
         codec: SnapshotCodecKind::Parquet,
         codec_config: None,
+        column_import: false,
     };
     target.codec = codec::resolve_codec(&target, requested)?;
     install_config(target, config)
@@ -452,6 +461,7 @@ fn on_vfs(vfs: Arc<dyn Vfs>, codec: SnapshotCodecKind) -> StoreTarget {
         wal_native: None,
         codec,
         codec_config: None,
+        column_import: false,
     }
 }
 
@@ -551,6 +561,16 @@ impl StoreTarget {
         }
         codec::markdown::prepare_legacy_engine_dir_vfs(&*vfs, mode)?;
         install_config(on_vfs(vfs, codec), config)
+    }
+
+    /// Set the Parquet loader's column-import opt-in (ADR-0734 point 2),
+    /// resolved from the open's vortex-store opt-in. Off by default; the
+    /// Parquet loader reads it to decide whether each node part's Arrow
+    /// batches ride the engine's column-batch hook beside the compact
+    /// records. A no-op knob in a build without the feature.
+    #[doc(hidden)]
+    pub fn set_column_import(&mut self, on: bool) {
+        self.column_import = on;
     }
 
     /// In-process WAL (`:memory:`). No timed checkpoint (ADR-0041).

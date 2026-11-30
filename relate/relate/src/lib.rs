@@ -600,6 +600,32 @@ impl Database {
         self.inner.graph.has_attached_prop_store()
     }
 
+    /// How many row-group parts the loader attached (ADR-0734 point 2) —
+    /// the tests' seam for the column-batch import; zero when the store
+    /// was not opted in or no parquet-wide node part loaded. Doc-hidden
+    /// like the seam it asks.
+    #[cfg(feature = "vortex-store")]
+    #[doc(hidden)]
+    pub fn column_source_parts(&self) -> usize {
+        self.inner.graph.column_source_parts()
+    }
+
+    /// One attached part's decoded group column (`Value::Null` for an
+    /// absent cell), or `None` when no source is attached or the part does
+    /// not carry the key — the loader tests' read of the sealed table.
+    #[cfg(feature = "vortex-store")]
+    #[doc(hidden)]
+    pub fn column_source_group_values(
+        &self,
+        part: usize,
+        key: &str,
+        group: usize,
+    ) -> Result<Option<Vec<Value>>> {
+        self.inner
+            .graph
+            .column_source_group_values(part, key, group)
+    }
+
     /// Checkpoint when this handle can write. A read-only or follow handle
     /// succeeds without writing (ADR-0136). [`Self::checkpoint`] still
     /// returns the read-only error.

@@ -12,6 +12,8 @@ mod span;
 mod wide;
 use envelope::invalid;
 pub(crate) use envelope::{preflight, VfsChunkReader};
+#[cfg(feature = "vortex-store")]
+pub(crate) use load::load_node_part;
 pub(crate) use load::{load_nodes, load_rels, Loader, Origin};
 use load::{Decoded, RowLoader};
 use rules::{IdWindow, ShardRules};

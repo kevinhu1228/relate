@@ -115,42 +115,65 @@ met; adoption is a later decision.
    checkpoint (memory, JSON, legacy) builds from the graph as today
    through the same chunk writer.
 
-3. **Reads are per row group, bounded and charged.** A point read decodes
-   only the row group that holds the id, for the requested column. A
-   batched read (a morsel of N ids over X columns) groups ids by row
-   group and decodes each touched group once. Decoded groups live in a
-   byte-bounded cache charged to the memory counter; no whole column is
-   ever decoded or retained. Row-range and row-index scans use Vortex's
-   `with_row_range`/`with_row_indices`.
+3. **One column source, consumed by the existing operators' own
+   primitives — not more store arms.** The executor has no physical plan:
+   operators are chosen at run time by ladders, and every operator reads
+   properties through two primitives, the batched property read
+   (`node_prop_batch`) and the batch filter (`PreparedBytecode::eval_batch`),
+   with `Chunk` (typed `Column`s with null bitmaps and min/max zones) as the
+   columnar batch. The store plugs in at those primitives, once per
+   statement, through one **column source** carried by `ExecGraph` (the
+   per-statement resolution `resolved_store` already performs). The source
+   answers, per row group: its id range, a decoded typed column for a
+   key (`Column`-shaped: typed buffer + null bitmap), and the group's zone
+   (min, max, null count) taken from the Vortex statistics. When a source is
+   attached the same operators run their columnar variants:
+   - **Batched property read.** `node_prop_batch` groups a morsel's ids by
+     row group and decodes each touched (group, key) once into a typed
+     column; no whole column is ever decoded, and decoded groups live in a
+     byte-bounded cache charged to the memory counter (point 9). A point
+     read is the batch of one.
+   - **Scan.** The chunk constructor (`scan_chunk`) builds its columns
+     straight from the decoded group columns instead of one property read
+     per node per key; the zone comes from the stats instead of a fold over
+     the buffer.
+   - **Filter.** `eval_batch` runs the existing `NodeBytecode` over the
+     decoded group columns; before decoding anything it asks the source for
+     the zones of the program's keys and skips the group when a zone-level
+     abstract evaluation of the *same bytecode* proves no row can match
+     (the generalization of the batch chain's `zone_proves_no_match` from a
+     single comparison to the flat program: comparisons, `IN`, `AND`, `OR`,
+     `NOT`; anything else cannot prove emptiness and does not skip).
+   - **Aggregate.** The aggregate sink folds a decoded typed column group by
+     group (`count`, `min`, `max`, `sum`, group counts from dictionary
+     codes) into the accumulators it already has, instead of one `Value`
+     per row; a group the predicate covers entirely on the same column with
+     no label or other per-row filter is folded from its zone without being
+     decoded. Partials stream into the sink's charged state group by group
+     ([ADR-0555](./0555-operators-stream-rows-never-accumulate.md)); no
+     `Vec` of all rows exists. Aggregates over a key decline to the
+     decoded path unless the key is uniformly promoted across the covered
+     parts, or fold the residual values in.
 
-4. **Predicates prune groups, then run the existing evaluator.** The
-   planner's predicate over promoted columns (comparisons, `IN`, `AND`,
-   `OR`) is lowered to a Vortex expression, and Vortex's own stats rewrite
-   derives the zone-map falsification — the engine writes no pruning
-   algebra. Row groups proven empty are skipped; the survivors are
-   evaluated by the existing evaluator
-   ([ADR-0720](./0720-flat-bytecode-node-predicate-evaluator.md)) over the
-   decoded group. A predicate shape the lowering does not cover declines
-   to a full group scan, never to a wrong skip. This is a bounded
-   lowering, not a new evaluator or `PropCmp`/`BatchPred` subset; it
-   ships with the perturbation matrix (inline versus clause `WHERE`,
-   `OR`/`NOT`, mirrored comparisons, two-property predicates, `$param`
-   versus literal) landing on the same operator and the same pruning, and
-   a measured cliff test. If the lowering proves larger than that, it
-   moves to its own decision record and the store lands without pruning.
+   No bespoke rung is added: the ladders, the operators and `NodeBytecode`
+   stay; the variants change where their columns come from and let them skip
+   groups. The `PropStore` equality, fold, grouped-count and filter-range
+   arms (and the dead masked-fold wrappers) are deleted as the variants land;
+   equality seeks run through the existing lazy postings, whose builds
+   stream the source's columns, and the store's sorted side-file is retired.
 
-5. **Aggregates use the column store and stream.** `count`, `min`, `max`
-   (and `sum` where the zone map stores it) over a row group that the
-   predicate fully covers on the same column, with no label or other
-   per-row filter, are answered from its zone map; a label-subset or
-   otherwise partially covered group is decoded and streamed; partially
-   covered groups are evaluated group by group; `grouped_counts` uses the
-   dictionary codes of dictionary-encoded chunks. Aggregates over a key
-   decline unless it is uniformly promoted across the covered parts, or
-   fold the residual values in. Results flow into the
-   existing aggregate ladder one group at a time — a per-group partial
-   folded into the ladder's charged state, never a `Vec` of all rows
-   ([ADR-0555](./0555-operators-stream-rows-never-accumulate.md)'s streaming rule). No new aggregate operator is added.
+4. **Pruning is one zone-level evaluation of the existing program.** The
+   zone check is an abstract interpretation of the flat bytecode over
+   `(min, max, null_present)` per key — "may-be-true" three-valued logic
+   over the same ops the evaluator runs, so inline versus clause `WHERE`,
+   `OR`/`NOT`, mirrored comparisons, two-property predicates and `$param`
+   versus literal land on the same pruning by construction. It ships with
+   the perturbation matrix and a measured cliff test. A key with no zone
+   (residual, mixed type, or no source) is "unknown", never a skip.
+
+5. **Reads of other kinds stay on their operators.** Expand, `ExpandInto`,
+   hash joins and the morsel pipeline move ids, not properties, and are
+   unchanged; they reach properties only through the batched read above.
 
 6. **Writes, the delta and checkpoints.** Base chunks are immutable. A
    write copy-on-writes the node's full property row into the live tier
@@ -178,8 +201,11 @@ met; adoption is a later decision.
    `LiveNode.props` — materialization and export, the checkpoint writer,
    index and statistics builds, constraint keys, vector matrices, the
    mutation and overlay reads, memory accounting, runtime index rechecks —
-   moves, family by family, to one property-read view that merges the
-   store's promoted columns with the residual. Only when the last reader
+   moves, family by family, to the column source's view that merges the
+   store's promoted columns with the residual (the operators' primitives
+   above first; then the builders — index and statistics builds stream
+   the source's columns by row group — then export, the checkpoint writer,
+   mutation and the overlay). Only when the last reader
    has moved does restore stop installing promoted properties in the
    compact records. A first slice proves the premise on one hot promoted
    key end to end (every reader, the restore bypass, memory and open-time
@@ -223,11 +249,27 @@ met; adoption is a later decision.
   resident per touched key, which doubles property memory
   ([ADR-0665](./0665-vortex-columnar-property-store.md) deferred it for
   that reason and the shipped store took it anyway).
-- **Executor fast-path rung for store-served queries.** Not added: reads
-  enter through the existing property-read seam, predicates through
-  `NodeBytecode`, aggregates through the existing ladder; the store only
-  removes row groups and answers from statistics. No bespoke rung is
-  introduced or retired by this decision.
+- **More arms on the `PropStore` seam** (equality, folds, grouped counts,
+  filter-range, masked variants, one per query shape). Rejected: each arm
+  is a bespoke rung that re-implements a predicate or aggregate for the
+  store; the shipped store accumulated five, three of them reachable only
+  behind declared-index ordering rules. They are deleted as the column
+  source lands.
+- **A separate set of storage-specific physical operators** (a Vortex scan,
+  a Vortex aggregate beside the existing ones). Rejected: the executor
+  has no physical-plan layer to switch them in, and a parallel operator set
+  duplicates predicate and aggregate semantics. The variants here are the
+  same operators with a different column origin.
+
+Fast-path gate answers. (a) The existing operators can express every query
+class involved; nothing new is proposed. (b) The change subsumes the
+`PropStore` arms listed above and the per-row property reads in the scan
+chunk constructor, the batched read and the aggregate sink; it adds no
+rung. (c) Predicates stay `NodeBytecode`; the zone check interprets the
+same program. (d) Perturbation and cliff invariants (inline versus clause
+`WHERE`, `OR`/`NOT`, mirrored, two-property, `$param` versus literal,
+reversed direction) are asserted in `PROFILE` plan-shape tests on both the
+store-on and store-off paths.
 
 ## Consequences
 

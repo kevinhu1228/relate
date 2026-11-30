@@ -522,6 +522,66 @@ impl Graph {
             .get()
             .map_or(0, |source| source.structure_bytes())
     }
+
+    /// The group-aware batched property read over an attached column source
+    /// (ADR-0734 point 3). Answers `true` when a source is attached: `out` is
+    /// then scattered from the decoded group columns, the ids the source
+    /// cannot answer falling back to the compact records (`kid`'s). Answers
+    /// `false` — the whole batch left to the caller's store/compact path — when
+    /// no source is attached or a decode failed (the additive preview's
+    /// fallback, exactly the store miss's). Every decode's cache growth is
+    /// charged to the memory counter so `recompute_used` stays the oracle.
+    pub(crate) fn columnar_point_batch(
+        &self,
+        ids: &[NodeId],
+        key: &str,
+        kid: Option<u32>,
+        ts: u64,
+        out: &mut [Option<Value>],
+    ) -> bool {
+        let Some(source) = self.column_source.get() else {
+            return false;
+        };
+        let read = self.with_column_source_charge(source, || source.read_into(ids, key, out));
+        match read {
+            Ok(uncovered) => {
+                if let Some(kid) = kid {
+                    for index in uncovered {
+                        out[index] = self.node_prop_row(ids[index], ts, kid);
+                    }
+                }
+                true
+            }
+            Err(_) => false,
+        }
+    }
+
+    /// The columnar scan's chunk column for a batch (ADR-0734 point 3): `None`
+    /// when no source is attached or it cannot answer the whole batch, so the
+    /// scan builds the column from the compact records; a decode failure is
+    /// the typed storage error it is, never a per-node default. The decode's
+    /// cache growth is charged to the memory counter.
+    pub(crate) fn columnar_scan_column(
+        &self,
+        key: &str,
+        ids: &[NodeId],
+    ) -> Result<Option<crate::exec::chunk::Column>> {
+        let Some(source) = self.column_source.get() else {
+            return Ok(None);
+        };
+        self.with_column_source_charge(source, || source.chunk_column(ids, key))
+    }
+
+    /// Run a read through the column source and charge whatever the decoded
+    /// cache grew (or, on eviction, shrank) — the term `structure_bytes` folds
+    /// in, so an incremental charge never drifts from the recount oracle.
+    fn with_column_source_charge<R>(&self, source: &ColumnSource, run: impl FnOnce() -> R) -> R {
+        let before = source.cache_bytes();
+        let result = run();
+        let after = source.cache_bytes();
+        self.charge(after as i64 - before as i64);
+        result
+    }
 }
 
 impl PropStore for VortexStore {

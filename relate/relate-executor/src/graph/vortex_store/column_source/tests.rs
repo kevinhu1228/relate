@@ -5,10 +5,14 @@
 
 use std::sync::Arc;
 
-use relate_core::Value;
+use relate_core::{NodeId, Value};
+use relate_names::{NamedToken, SmallName, Token};
 
+use crate::exec::batch::{take_batch_engagements, with_batch_disabled};
 use crate::exec::chunk::Column;
+use crate::exec::test_support::{exec_autocommit, try_exec_cypher};
 use crate::graph::Graph;
+use crate::overlay::ExecGraph;
 
 use super::super::row_group::{Cells, GroupZone, InputColumn, PromotedKind, RowGroupTable};
 use super::ColumnSource;
@@ -371,5 +375,281 @@ fn column_source_charge_is_counted_in_structure_bytes() {
         graph.structure_bytes() - before_structure,
         charged,
         "structure_bytes counts the compressed chunks plus the cache"
+    );
+}
+
+// ---- Columnar reads (ADR-0734 point 3) ---------------------------------
+
+/// A plan-shaped token for `key` (resolved by name, as a plan would carry).
+fn named(key: &str) -> NamedToken {
+    (SmallName::from_name(key), Token::Unresolved)
+}
+
+/// One input column of a part from a graph's compact values for `key`,
+/// typed by the first non-null value (the tests use one kind per key).
+fn graph_column(key: &str, values: Vec<Option<Value>>) -> InputColumn {
+    let kind = values.iter().flatten().next().map(|value| match value {
+        Value::Int(_) => 0,
+        Value::String(_) => 1,
+        Value::Bool(_) => 2,
+        Value::Float(_) => 3,
+        _ => 0,
+    });
+    let cells = match kind {
+        Some(1) => Cells::Str(
+            values
+                .into_iter()
+                .map(|cell| match cell {
+                    Some(Value::String(text)) => Some(text.to_string()),
+                    _ => None,
+                })
+                .collect(),
+        ),
+        Some(2) => Cells::Bool(
+            values
+                .into_iter()
+                .map(|cell| match cell {
+                    Some(Value::Bool(flag)) => Some(flag),
+                    _ => None,
+                })
+                .collect(),
+        ),
+        Some(3) => Cells::Float(
+            values
+                .into_iter()
+                .map(|cell| match cell {
+                    Some(Value::Float(float)) => Some(float),
+                    _ => None,
+                })
+                .collect(),
+        ),
+        _ => Cells::Int(
+            values
+                .into_iter()
+                .map(|cell| match cell {
+                    Some(Value::Int(int)) => Some(int),
+                    _ => None,
+                })
+                .collect(),
+        ),
+    };
+    InputColumn {
+        name: key.to_string(),
+        cells,
+    }
+}
+
+/// A column source over `g` for `key`: the live ids split into `parts`
+/// contiguous id windows (each its own part, with the id gaps the graph's
+/// deletes left), every part's column read from the compact records so the
+/// source and the records hold the same values.
+fn source_from_graph(g: &Graph, key: &str, parts: usize, group_rows: usize) -> Arc<ColumnSource> {
+    let ts = g.commit_ts();
+    let ids = g.all_node_ids_at(ts);
+    let mut tables = Vec::new();
+    let mut start = 0;
+    for part in 0..parts {
+        let remaining_parts = parts - part;
+        let end = if remaining_parts == 1 {
+            ids.len()
+        } else {
+            start + (ids.len() - start) / remaining_parts
+        };
+        let slice = &ids[start..end];
+        start = end;
+        let values: Vec<Option<Value>> = slice
+            .iter()
+            .map(|&id| g.node_prop_at(id, ts, key))
+            .collect();
+        let column = graph_column(key, values);
+        tables.push(RowGroupTable::write(slice, &[column], group_rows).expect("write part"));
+    }
+    Arc::new(ColumnSource::new(tables, 1 << 20))
+}
+
+/// `count` deterministic, unsorted ids in `0..modulus`, repeats included — a
+/// fetch-after-expand's id shape, holes (deleted ids) among them.
+fn scattered_ids(count: usize, modulus: i64) -> Vec<NodeId> {
+    let mut state: u64 = 0x9E37_79B9_7F4A_7C15;
+    (0..count)
+        .map(|_| {
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            ((state >> 33) % modulus as u64) as NodeId
+        })
+        .collect()
+}
+
+/// 64 labelled nodes `k = i`, every fifth (past the first) deleted so the
+/// live id space has gaps, a label the queries scan.
+fn gapped_population() -> Graph {
+    let g = Graph::default();
+    let mut create = String::from("CREATE ");
+    for i in 0..64 {
+        if i > 0 {
+            create.push_str(", ");
+        }
+        create.push_str(&format!("(:T {{k: {i}}})"));
+    }
+    exec_autocommit(&g, &create).unwrap();
+    exec_autocommit(&g, "MATCH (t:T) WHERE t.k > 0 AND t.k % 5 = 0 DELETE t").unwrap();
+    g
+}
+
+/// The group-aware batched read answers the compact records for every id,
+/// over random unsorted ids (duplicates and deleted holes among them) drawn
+/// in more than one 1024-id chunk, across two parts with their own id gaps.
+#[test]
+fn columnar_read_batch_matches_the_compact_records_over_two_gapped_parts() {
+    let g = gapped_population();
+    let ts = g.commit_ts();
+    let source = source_from_graph(&g, "k", 2, 4);
+    assert!(g.attach_column_source(Arc::clone(&source)));
+    let view = ExecGraph::read_at(&g, ts);
+    let key = named("k");
+
+    let ids = scattered_ids(2200, 64);
+    let mut compared = 0usize;
+    for chunk in ids.chunks(1024) {
+        let mut out = vec![None; chunk.len()];
+        view.node_prop_batch(chunk, &key, &mut out);
+        for (index, &id) in chunk.iter().enumerate() {
+            assert_eq!(
+                out[index],
+                g.node_prop_at(id, ts, "k"),
+                "id {id} at position {index}"
+            );
+            compared += 1;
+        }
+    }
+    assert!(compared > 1024, "more than one chunk was compared");
+    assert!(
+        source.cache_bytes() > 0,
+        "the read decoded groups through the source"
+    );
+}
+
+/// The scatter is per position, not per value: a string column with unsorted
+/// ids and a repeat answers the compact records at every position.
+#[test]
+fn columnar_read_batch_scatters_an_unsorted_string_column() {
+    let g = Graph::default();
+    let mut create = String::from("CREATE ");
+    for i in 0..12 {
+        if i > 0 {
+            create.push_str(", ");
+        }
+        create.push_str(&format!("(:N {{name: 'n{i}'}})"));
+    }
+    exec_autocommit(&g, &create).unwrap();
+    let ts = g.commit_ts();
+    let source = source_from_graph(&g, "name", 2, 3);
+    assert!(g.attach_column_source(Arc::clone(&source)));
+    let view = ExecGraph::read_at(&g, ts);
+    let key = named("name");
+
+    let ids: Vec<NodeId> = vec![7, 2, 11, 2, 0, 9, 5, 11];
+    let mut out = vec![None; ids.len()];
+    view.node_prop_batch(&ids, &key, &mut out);
+    let want: Vec<Option<Value>> = ids
+        .iter()
+        .map(|&id| g.node_prop_at(id, ts, "name"))
+        .collect();
+    assert_eq!(out, want);
+    assert_eq!(out[1], out[3], "the repeated id answers the same value");
+}
+
+/// An overlay write shadows the base tier for the statement: with a source
+/// holding the committed value, a scratch write's value is what the batched
+/// read answers, and a scratch delete answers absent.
+#[test]
+fn columnar_read_overlay_write_and_delete_shadow_the_source() {
+    let g = Graph::default();
+    exec_autocommit(&g, "CREATE (:T {k: 1}), (:T {k: 2}), (:T {k: 3})").unwrap();
+    let ts = g.commit_ts();
+    let source = source_from_graph(&g, "k", 1, 2);
+    assert!(g.attach_column_source(Arc::clone(&source)));
+    let key = named("k");
+    let id = g.all_node_ids_at(ts)[1];
+
+    // The read view answers the source's committed value.
+    let mut out = vec![None];
+    ExecGraph::read_at(&g, ts).node_prop_batch(&[id], &key, &mut out);
+    assert_eq!(out[0], g.node_prop_at(id, ts, "k"));
+
+    // A write view's scratch shadows the base tier: the written value, then
+    // absent after a delete.
+    let scratch = crate::exec::test_support::write_scratch(&g);
+    let view = ExecGraph::write(&g, &scratch);
+    view.set_property_node(id, "k", Value::Int(99));
+    let mut written = vec![None];
+    view.node_prop_batch(&[id], &key, &mut written);
+    assert_eq!(
+        written[0],
+        Some(Value::Int(99)),
+        "the write shadows the source"
+    );
+    view.delete_node(id, false).unwrap();
+    let mut deleted = vec![None];
+    view.node_prop_batch(&[id], &key, &mut deleted);
+    assert_eq!(deleted[0], None, "the delete shadows the source");
+}
+
+/// The scan's chunk column is built from the decoded groups' statistics, so
+/// its zone bounds the whole touched groups, not the batch's own fold: a
+/// batch of `[2, 4]` (values 20, 40) carries the groups' `10..40`, where a
+/// fold over the batch would say `20..40`.
+#[test]
+fn columnar_read_chunk_column_zone_comes_from_group_stats() {
+    let table = RowGroupTable::write(
+        &[1, 2, 3, 4],
+        &[int_col("k", vec![Some(10), Some(20), Some(30), Some(40)])],
+        2,
+    )
+    .expect("write");
+    let source = ColumnSource::new(vec![table], 1 << 20);
+    let column = source
+        .chunk_column(&[2, 4], "k")
+        .expect("decode")
+        .expect("covered");
+    assert_eq!(values(&column), vec![Value::Int(20), Value::Int(40)]);
+    let (min, max) = column.zone().min_max().expect("stats bounds");
+    assert_eq!(
+        (min, max),
+        (&Value::Int(10), &Value::Int(40)),
+        "the zone is the touched groups' statistics, not the batch's fold"
+    );
+}
+
+/// The batch chain builds the scan chunk from the source's decoded groups and
+/// answers the per-row path's result (the compact records): a differential
+/// over a `WHERE` the chain's scratch column serves, with the source's cache
+/// proving the groups were decoded.
+#[test]
+fn columnar_read_scan_chunk_matches_the_compact_build() {
+    let g = Graph::default();
+    let mut create = String::from("CREATE ");
+    for i in 0..80 {
+        if i > 0 {
+            create.push_str(", ");
+        }
+        create.push_str(&format!("(:T {{k: {i}}})"));
+    }
+    exec_autocommit(&g, &create).unwrap();
+    let source = source_from_graph(&g, "k", 2, 4);
+    assert!(g.attach_column_source(Arc::clone(&source)));
+    let cypher = "MATCH (t:T) WHERE t.k > 20 AND t.k < 60 RETURN count(t)";
+
+    let batched = try_exec_cypher(&g, cypher).unwrap();
+    assert_eq!(take_batch_engagements(), 1, "the batch chain took the scan");
+    let per_row = with_batch_disabled(|| try_exec_cypher(&g, cypher)).unwrap();
+    assert_eq!(
+        batched.rows, per_row.rows,
+        "the columnar scan matches the records"
+    );
+    assert!(
+        source.cache_bytes() > 0,
+        "the scan decoded groups through the source"
     );
 }

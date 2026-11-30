@@ -163,7 +163,7 @@ pub(crate) fn try_scan_filter_batch(
         graph.cancel_tick()?;
         #[cfg(test)]
         batch_scanned(batch.len());
-        let chunk = scan_chunk(graph, &plan, &batch);
+        let chunk = scan_chunk(graph, &plan, &batch)?;
         let survivors = filter_chunk(ctx, &plan, &chunk, &batch)?;
         let kept = chunk.retain_rows(&survivors);
         let bound = kept.select_columns(&[VAR_SLOT]);
@@ -334,31 +334,44 @@ fn compile_pred(expr: &Expr, var: &SmallName, keys: &mut Vec<NamedToken>) -> Opt
 }
 
 /// The scan operator: one chunk over a batch of admitted candidates —
-/// the node binding at [`VAR_SLOT`], one scratch column per key, each
-/// read through the store's canonical property accessor (the same
-/// `node_prop` read the per-row `eval` of `<var>.<key>` makes).
-fn scan_chunk(graph: &ExecGraph<'_>, plan: &BatchPlan<'_>, batch: &[NodeId]) -> Chunk {
+/// the node binding at [`VAR_SLOT`], one scratch column per key. Each
+/// scratch column is built from an attached row-group column source's
+/// decoded groups with the zone from their file statistics when one
+/// answers the whole batch (ADR-0734 point 3), else read per node through
+/// the store's canonical property accessor (the same `node_prop` read the
+/// per-row `eval` of `<var>.<key>` makes). A source decode failure is the
+/// typed storage error it is, never a per-node default.
+fn scan_chunk(graph: &ExecGraph<'_>, plan: &BatchPlan<'_>, batch: &[NodeId]) -> Result<Chunk> {
     let mut binding: Vec<Value> = Vec::with_capacity(batch.len());
-    let mut scratch: Vec<Vec<Value>> = plan
-        .keys
-        .iter()
-        .map(|_| Vec::with_capacity(batch.len()))
-        .collect();
     for &id in batch {
         binding.push(crate::pattern_walk::bind_node_stub(graph, id));
-        for (key, column) in plan.keys.iter().zip(&mut scratch) {
-            column.push(graph.node_prop_resolved(id, key).unwrap_or(Value::Null));
-        }
     }
     let mut names: Vec<String> = Vec::with_capacity(1 + plan.keys.len());
     names.push(plan.var.clone());
-    names.extend(plan.keys.iter().map(|(name, _)| name.to_string()));
     let mut columns: Vec<Column> = Vec::with_capacity(names.len());
     columns.push(Column::from_values(&binding));
-    for column in &scratch {
-        columns.push(Column::from_values(column));
+    for key in &plan.keys {
+        names.push(key.0.to_string());
+        columns.push(scan_column(graph, key, batch)?);
     }
-    Chunk::from_columns(&names, columns)
+    Ok(Chunk::from_columns(&names, columns))
+}
+
+/// One scratch column's construction: the column source's decoded groups
+/// when it answers the whole batch, else the per-node property reads.
+fn scan_column(graph: &ExecGraph<'_>, key: &NamedToken, batch: &[NodeId]) -> Result<Column> {
+    #[cfg(feature = "vortex-store")]
+    if let Some(column) = key
+        .0
+        .with_str(|name| graph.base().columnar_scan_column(name, batch))?
+    {
+        return Ok(column);
+    }
+    let mut values: Vec<Value> = Vec::with_capacity(batch.len());
+    for &id in batch {
+        values.push(graph.node_prop_resolved(id, key).unwrap_or(Value::Null));
+    }
+    Ok(Column::from_values(&values))
 }
 
 /// The filter operator: the chunk's surviving rows, as a selection

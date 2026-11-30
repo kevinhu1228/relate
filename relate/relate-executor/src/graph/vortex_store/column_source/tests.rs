@@ -3,6 +3,7 @@
 //! into `structure_bytes`, and the peak-bytes independence from column
 //! length.
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use relate_core::{NodeId, Value};
@@ -10,8 +11,11 @@ use relate_names::{NamedToken, SmallName, Token};
 
 use crate::exec::batch::{take_batch_engagements, with_batch_disabled};
 use crate::exec::chunk::Column;
-use crate::exec::test_support::{exec_autocommit, try_exec_cypher};
+use crate::exec::test_support::{
+    exec_autocommit, profiled, profiled_params, same_rows, served, try_exec_cypher,
+};
 use crate::graph::Graph;
+use crate::metrics::KernelRung;
 use crate::overlay::ExecGraph;
 
 use super::super::row_group::{Cells, GroupZone, InputColumn, PromotedKind, RowGroupTable};
@@ -444,6 +448,18 @@ fn graph_column(key: &str, values: Vec<Option<Value>>) -> InputColumn {
 /// deletes left), every part's column read from the compact records so the
 /// source and the records hold the same values.
 fn source_from_graph(g: &Graph, key: &str, parts: usize, group_rows: usize) -> Arc<ColumnSource> {
+    source_from_graph_keys(g, &[key], parts, group_rows)
+}
+
+/// [`source_from_graph`] over several keys: every part carries one column per
+/// key, in `keys` order — the multi-key source the two-property zone tests
+/// read.
+fn source_from_graph_keys(
+    g: &Graph,
+    keys: &[&str],
+    parts: usize,
+    group_rows: usize,
+) -> Arc<ColumnSource> {
     let ts = g.commit_ts();
     let ids = g.all_node_ids_at(ts);
     let mut tables = Vec::new();
@@ -457,12 +473,19 @@ fn source_from_graph(g: &Graph, key: &str, parts: usize, group_rows: usize) -> A
         };
         let slice = &ids[start..end];
         start = end;
-        let values: Vec<Option<Value>> = slice
+        let columns: Vec<InputColumn> = keys
             .iter()
-            .map(|&id| g.node_prop_at(id, ts, key))
+            .map(|&key| {
+                graph_column(
+                    key,
+                    slice
+                        .iter()
+                        .map(|&id| g.node_prop_at(id, ts, key))
+                        .collect(),
+                )
+            })
             .collect();
-        let column = graph_column(key, values);
-        tables.push(RowGroupTable::write(slice, &[column], group_rows).expect("write part"));
+        tables.push(RowGroupTable::write(slice, &columns, group_rows).expect("write part"));
     }
     Arc::new(ColumnSource::new(tables, 1 << 20))
 }
@@ -651,5 +674,189 @@ fn columnar_read_scan_chunk_matches_the_compact_build() {
     assert!(
         source.cache_bytes() > 0,
         "the scan decoded groups through the source"
+    );
+}
+
+// ---- Zone pruning (ADR-0734 point 4) -----------------------------------
+
+/// `n` `:S` nodes on the middle of an `:Anchor -R-> :S -R2-> :End` chain:
+/// `k = i` (`None` for a null cell), `j = n - 1 - i` (the mirrored second
+/// key), `id = i`. Ids are creation order, so a sorted `k` slice sits in
+/// ascending id groups. Every predicate below names `b`, the chain's middle
+/// node — always a hop target, never a plan start, so the hop filter (not the
+/// pre-admitting scan segment) runs it.
+fn chain_graph(k: &[Option<i64>]) -> Graph {
+    let g = Graph::default();
+    let n = k.len();
+    let mut create = String::from("CREATE ");
+    for (i, value) in k.iter().enumerate() {
+        if i > 0 {
+            create.push_str(", ");
+        }
+        let j = (n - 1 - i) as i64;
+        match value {
+            Some(v) => create.push_str(&format!("(:S {{id: {i}, k: {v}, j: {j}}})")),
+            None => create.push_str(&format!("(:S {{id: {i}, j: {j}}})")),
+        }
+    }
+    exec_autocommit(&g, &create).unwrap();
+    exec_autocommit(&g, "CREATE (:Anchor), (:End)").unwrap();
+    exec_autocommit(&g, "MATCH (a:Anchor), (s:S) CREATE (a)-[:R]->(s)").unwrap();
+    exec_autocommit(&g, "MATCH (s:S), (c:End) CREATE (s)-[:R2]->(c)").unwrap();
+    g
+}
+
+/// `0..n` as present `k` cells — the clustered (sorted) fixture.
+fn clustered(n: usize) -> Vec<Option<i64>> {
+    (0..n as i64).map(Some).collect()
+}
+
+/// The `MATCH` clause's recorded `(operator, zone skips)` — the rung that
+/// served the clause and the row groups its filter provably skipped. The
+/// `LIMIT` keeps the sink projection off the clause, so the chain kernel (not
+/// the walker) serves it.
+fn operator_and_skips(
+    g: &Graph,
+    cypher: &str,
+    params: &BTreeMap<String, Value>,
+) -> (Option<KernelRung>, u64) {
+    let records = profiled_params(g, cypher, params);
+    let record = served(&records);
+    (record.kernel, record.batch.zone_skips)
+}
+
+/// The perturbation matrix (ADR-0734 point 4): each pair of logically
+/// equivalent predicate spellings — inline property map vs clause `WHERE`,
+/// `OR` vs its `NOT`/`AND` De Morgan twin, `NOT` vs the complementary
+/// comparison, a mirrored comparison, a two-property predicate and its
+/// mirrored twin, and `$param` vs literal — lands on the same operator and the
+/// same groups-skipped count, and each form prunes at least one group.
+#[test]
+fn zone_prune_equivalent_forms_share_the_operator_and_skip_count() {
+    let g = chain_graph(&clustered(400));
+    assert!(g.attach_column_source(source_from_graph_keys(&g, &["k", "j"], 1, 4)));
+    let empty = BTreeMap::new();
+
+    let pairs: &[(&str, &str)] = &[
+        (
+            "MATCH (a:Anchor)-[:R]->(b:S {k: 200})-[:R2]->(c:End) RETURN b.k LIMIT 100000",
+            "MATCH (a:Anchor)-[:R]->(b:S)-[:R2]->(c:End) WHERE b.k = 200 RETURN b.k LIMIT 100000",
+        ),
+        (
+            "MATCH (a:Anchor)-[:R]->(b:S)-[:R2]->(c:End) WHERE b.k < 10 OR b.k > 390 RETURN b.k LIMIT 100000",
+            "MATCH (a:Anchor)-[:R]->(b:S)-[:R2]->(c:End) WHERE NOT (b.k >= 10 AND b.k <= 390) RETURN b.k LIMIT 100000",
+        ),
+        (
+            "MATCH (a:Anchor)-[:R]->(b:S)-[:R2]->(c:End) WHERE NOT (b.k < 390) RETURN b.k LIMIT 100000",
+            "MATCH (a:Anchor)-[:R]->(b:S)-[:R2]->(c:End) WHERE b.k >= 390 RETURN b.k LIMIT 100000",
+        ),
+        (
+            "MATCH (a:Anchor)-[:R]->(b:S)-[:R2]->(c:End) WHERE 200 < b.k RETURN b.k LIMIT 100000",
+            "MATCH (a:Anchor)-[:R]->(b:S)-[:R2]->(c:End) WHERE b.k > 200 RETURN b.k LIMIT 100000",
+        ),
+        (
+            "MATCH (a:Anchor)-[:R]->(b:S)-[:R2]->(c:End) WHERE b.k > b.j RETURN b.k LIMIT 100000",
+            "MATCH (a:Anchor)-[:R]->(b:S)-[:R2]->(c:End) WHERE b.j < b.k RETURN b.k LIMIT 100000",
+        ),
+    ];
+    for (left, right) in pairs {
+        let lhs = operator_and_skips(&g, left, &empty);
+        let rhs = operator_and_skips(&g, right, &empty);
+        assert_eq!(lhs.0, Some(KernelRung::Chain { hops: 2 }), "{left}");
+        assert_eq!(lhs.0, rhs.0, "operator diverges: {left} vs {right}");
+        assert_eq!(lhs.1, rhs.1, "skip count diverges: {left} vs {right}");
+        assert!(lhs.1 > 0, "the form prunes groups: {left}");
+    }
+
+    let mut params = BTreeMap::new();
+    params.insert("x".to_string(), Value::Int(200));
+    let literal = operator_and_skips(
+        &g,
+        "MATCH (a:Anchor)-[:R]->(b:S)-[:R2]->(c:End) WHERE b.k < 200 RETURN b.k LIMIT 100000",
+        &empty,
+    );
+    let param = operator_and_skips(
+        &g,
+        "MATCH (a:Anchor)-[:R]->(b:S)-[:R2]->(c:End) WHERE b.k < $x RETURN b.k LIMIT 100000",
+        &params,
+    );
+    assert_eq!(literal.0, param.0, "operator diverges: literal vs $param");
+    assert_eq!(literal.1, param.1, "skip count diverges: literal vs $param");
+    assert!(literal.1 > 0, "the literal form prunes groups");
+}
+
+/// The differential contract (ADR-0734 point 4): with the column source
+/// attached, the zone-pruned filter answers exactly what the same graph's
+/// compact records answer without a source — on clustered, random and
+/// null-heavy data.
+#[test]
+fn zone_prune_equiv_filtered_results_match_store_off() {
+    let n = 240;
+    let query = "MATCH (a:Anchor)-[:R]->(b:S)-[:R2]->(c:End) \
+                 WHERE b.k > 100 AND b.k < 200 RETURN b.id LIMIT 100000";
+
+    let random: Vec<Option<i64>> = (0..n)
+        .map(|i| {
+            let spread = (i as i64).wrapping_mul(2_654_435_761) % n as i64;
+            Some(spread)
+        })
+        .collect();
+    let null_heavy: Vec<Option<i64>> = (0..n)
+        .map(|i| if i % 3 == 0 { Some(i as i64) } else { None })
+        .collect();
+
+    for (name, k) in [
+        ("clustered", clustered(n)),
+        ("random", random),
+        ("null-heavy", null_heavy),
+    ] {
+        let with_source = chain_graph(&k);
+        assert!(with_source.attach_column_source(source_from_graph_keys(
+            &with_source,
+            &["k", "j"],
+            2,
+            4
+        )));
+        let store_off = chain_graph(&k);
+
+        let pruned = try_exec_cypher(&with_source, query).unwrap();
+        let plain = try_exec_cypher(&store_off, query).unwrap();
+        assert!(
+            same_rows(&pruned, &plain),
+            "{name}: the zone-pruned filter diverges from the store-off answer"
+        );
+
+        let records = profiled(&with_source, query);
+        let record = served(&records);
+        assert_eq!(record.kernel, Some(KernelRung::Chain { hops: 2 }), "{name}");
+        if name == "clustered" {
+            assert!(
+                record.batch.zone_skips > 0,
+                "{name}: the filter skipped at least one group"
+            );
+        }
+    }
+}
+
+/// The measured cliff (ADR-0734 point 4): a sorted range predicate on a
+/// clustered column skips at least 90 percent of the row groups without
+/// decoding them — the group's statistics place every kept value in the first
+/// few groups, so the remaining groups' columns never leave the file.
+#[test]
+fn zone_prune_sorted_range_skips_at_least_ninety_percent_of_groups() {
+    let n = 400usize;
+    let group_rows = 4usize;
+    let g = chain_graph(&clustered(n));
+    assert!(g.attach_column_source(source_from_graph_keys(&g, &["k"], 1, group_rows)));
+
+    let records = profiled(
+        &g,
+        "MATCH (a:Anchor)-[:R]->(b:S)-[:R2]->(c:End) WHERE b.k < 20 RETURN b.k LIMIT 100000",
+    );
+    let skipped = served(&records).batch.zone_skips;
+    let groups = (n / group_rows) as u64;
+    assert!(
+        skipped * 100 >= groups * 90,
+        "skipped {skipped} of {groups} groups — under 90 percent"
     );
 }

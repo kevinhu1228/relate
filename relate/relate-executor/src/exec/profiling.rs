@@ -171,17 +171,20 @@ pub(crate) fn store_reads() -> crate::metrics::StoreReads {
 }
 
 thread_local! {
-    /// The batch filter's zone skips (LABS-645): one per conjunct-batch
-    /// evaluation the chunk's derived zone metadata provably replaced
-    /// with the correct empty survivor set — the skip IS the result, the
-    /// chunk's row walk for that conjunct never ran. Not a store read:
-    /// counted wherever the batch chain runs, PROFILEd or not, and read
-    /// per clause like the store-read mix.
+    /// Zone-map skips (LABS-645, ADR-0734 point 4): one per row walk a zone
+    /// map provably replaced with the correct empty survivor set — a chunk
+    /// column's derived zone in the batch chain, or a row group whose file
+    /// statistics prove no row can match (`PreparedBytecode::eval_batch`).
+    /// The skip IS the result: the skipped rows' cells are never decoded. Not
+    /// a store read: counted wherever the filter runs, PROFILEd or not, and
+    /// read per clause like the store-read mix.
     static ZONE_SKIPS: Cell<u64> = const { Cell::new(0) };
 }
 
-/// Count one zone skip (LABS-645) — the one counting point, the
-/// store-access counters' idiom, never an inline spelling beside it.
+/// Count one zone skip (LABS-645, ADR-0734 point 4) — the one counting
+/// point, the store-access counters' idiom, never an inline spelling beside
+/// it. A batch-chain chunk skip and a column-source row-group skip both land
+/// here, so PROFILE's `zone_skips` counts either without a second counter.
 pub(crate) fn count_zone_skip() {
     ZONE_SKIPS.with(|c| c.set(c.get() + 1));
 }

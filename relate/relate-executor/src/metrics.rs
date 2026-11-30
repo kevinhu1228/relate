@@ -424,10 +424,11 @@ pub struct BatchFacts {
     /// scan-shaped `MATCH` interior executed as batch operators. `false`
     /// is every other clause, and every clause the chain declined.
     pub ran: bool,
-    /// The batch filter's zone skips (LABS-645): how many conjunct-batch
-    /// evaluations the chunk's derived min/max zone metadata provably
-    /// replaced with the correct empty survivor set. `0` on every clause
-    /// the chain declined and every clause that skipped nothing.
+    /// The clause's zone-map skips (LABS-645, ADR-0734 point 4): how many row
+    /// walks a zone map provably replaced with the correct empty survivor set
+    /// — a chunk column's derived min/max in the batch chain, or a row
+    /// group's file statistics in the column-source filter. `0` on every
+    /// clause that ran no such filter and every clause that skipped nothing.
     pub zone_skips: u64,
 }
 

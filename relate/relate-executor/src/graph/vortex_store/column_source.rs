@@ -24,6 +24,15 @@ use super::row_group::{GroupMeta, GroupZone, PromotedKind, RowGroupTable};
 /// One decoded group is cached under its `(part, key, group)`.
 type CacheKey = (usize, String, usize);
 
+/// A batch's ids grouped by the row group that holds them, with the program
+/// keys' zones (ADR-0734 point 4): the positions in the batch and one zone per
+/// key, in the program's key order. `None` in `zones` means the part does not
+/// carry that key — no fact, so the group is never skipped.
+pub(crate) struct GroupZones {
+    pub(crate) indices: Vec<usize>,
+    pub(crate) zones: Vec<Option<ColumnZone>>,
+}
+
 /// The row-group column source: every part's table and one bounded cache of
 /// decoded group columns shared across parts.
 pub(crate) struct ColumnSource {
@@ -130,6 +139,53 @@ impl ColumnSource {
             return Ok(None);
         }
         Ok(table.group_stats(key)?.into_iter().nth(group))
+    }
+
+    /// The batch's ids bucketed by the row group that holds them, with the
+    /// zones of `keys` for each bucket (ADR-0734 point 4): every touched
+    /// group's positions in `ids`, in first-touch order, and one zone per key
+    /// read from the file's statistics — no column data is decoded. An id no
+    /// part holds collects into one trailing bucket with no zones (never
+    /// skipped).
+    pub(super) fn zone_groups(&self, ids: &[NodeId], keys: &[&str]) -> Result<Vec<GroupZones>> {
+        let mut order: Vec<(usize, usize)> = Vec::new();
+        let mut buckets: BTreeMap<(usize, usize), Vec<usize>> = BTreeMap::new();
+        let mut ungrouped: Vec<usize> = Vec::new();
+        for (index, &id) in ids.iter().enumerate() {
+            match self.group_of(id) {
+                Some(group) => {
+                    if !buckets.contains_key(&group) {
+                        order.push(group);
+                    }
+                    buckets.entry(group).or_default().push(index);
+                }
+                None => ungrouped.push(index),
+            }
+        }
+        let mut out = Vec::with_capacity(order.len() + usize::from(!ungrouped.is_empty()));
+        for group in order {
+            let (part, index) = group;
+            let mut zones = Vec::with_capacity(keys.len());
+            for key in keys {
+                zones.push(
+                    self.zone(part, key, index)?
+                        .map(|zone| ColumnZone::from_stats(zone.null_count, zone.min, zone.max)),
+                );
+            }
+            out.push(GroupZones {
+                indices: buckets
+                    .remove(&group)
+                    .expect("a bucket exists for every ordered group"),
+                zones,
+            });
+        }
+        if !ungrouped.is_empty() {
+            out.push(GroupZones {
+                indices: ungrouped,
+                zones: vec![None; keys.len()],
+            });
+        }
+        Ok(out)
     }
 
     /// One group's decoded typed column for `key`, zone seeded from the

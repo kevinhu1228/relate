@@ -115,6 +115,20 @@ fn resolve_vortex_store(opts: &OpenOptions, preview: &PreviewFeatures) -> Result
     Ok(on)
 }
 
+/// ADR-0734 point 8's premise key: `RELATE_VORTEX_PREMISE_KEY`, the one
+/// promoted key a store-on restore leaves to the column source. Read only
+/// when the store is on — the drop is a store-on restore act — and an
+/// empty value leaves the double write. The opt-in's own knob, not a new
+/// public field: the slice is a measurement, not a surface.
+fn resolve_premise_key(vortex_store: bool) -> Option<String> {
+    if !vortex_store {
+        return None;
+    }
+    std::env::var("RELATE_VORTEX_PREMISE_KEY")
+        .ok()
+        .filter(|key| !key.is_empty())
+}
+
 /// ADR-0703's re-attach, the reload's degrade form: the same attach, but
 /// a refusal returns the note the reload prints instead of the error the
 /// open propagates — the open's fail-closed refusal was the opt-in
@@ -140,7 +154,15 @@ pub(crate) fn reattach_resolved_store(graph: &Graph, on: bool) -> Option<String>
 pub(crate) fn attach_resolved_store(graph: &Graph, on: bool) -> Result<()> {
     #[cfg(feature = "vortex-store")]
     if on {
-        relate_executor::attach_vortex_store(graph)?;
+        // ADR-0734: a parquet-wide restore already attached the row-group
+        // column source — the store tier. The graph-built store would seal
+        // a second copy of every promoted column beside it, so it is not
+        // built (ADR-0665's `from_graph` builder is retired for
+        // parquet-wide stores). A checkpoint with no parquet-wide node part
+        // (memory, JSON, legacy) keeps the graph-built store.
+        if !graph.has_column_source() {
+            relate_executor::attach_vortex_store(graph)?;
+        }
     }
     #[cfg(not(feature = "vortex-store"))]
     {
@@ -196,6 +218,12 @@ struct OpenKnobs {
     /// `resolve_vortex_store` and `attach_resolved_store` — so the
     /// carrier itself is unconditional.
     vortex_store: bool,
+    /// ADR-0734 point 8's premise key: the one promoted key a store-on
+    /// restore leaves to the column source. Resolved from
+    /// `RELATE_VORTEX_PREMISE_KEY` only when the store is on; carried to
+    /// the loader (which drops it from the compact records) and the graph
+    /// (which serves it back).
+    premise_key: Option<String>,
 }
 
 impl Database {
@@ -282,8 +310,10 @@ impl Database {
         )?;
         // ADR-0734 point 2: the resolved store opt-in also asks the Parquet
         // loader for the column-batch import, so a parquet-wide restore
-        // fills the row-group tables straight from the shards.
+        // fills the row-group tables straight from the shards. Point 8's
+        // premise key rides the same opt-in.
         store.set_column_import(knobs.vortex_store);
+        store.set_premise_key(knobs.premise_key.clone());
         Self::open_store(store, opts, knobs)
     }
 
@@ -324,6 +354,7 @@ impl Database {
             StoreTarget::from_vfs_with_codec_opening(vfs, codec, mode, knobs.codec_config.clone())?;
         // ADR-0734 point 2: same loader opt-in as `open_with`.
         store.set_column_import(knobs.vortex_store);
+        store.set_premise_key(knobs.premise_key.clone());
         Self::open_store(store, opts, knobs)
     }
 
@@ -355,6 +386,7 @@ impl Database {
         reject_cypherlite_env()?;
         let preview = resolve_preview_features()?;
         let vortex_store = resolve_vortex_store(opts, &preview)?;
+        let premise_key = resolve_premise_key(vortex_store);
         Ok(OpenKnobs {
             csv_policy: Self::load_csv_policy(opts)?,
             logical_graph_size_limit: resolve_memory_limit(opts)?,
@@ -367,6 +399,7 @@ impl Database {
             pattern_engine: resolve_pattern_engine()?,
             snapshot_codec: resolve_snapshot_codec(opts)?,
             codec_config: resolve_codec_config(opts)?,
+            premise_key,
             checkpoint_interval: resolve_checkpoint_interval(opts),
             bulk_batch_limits: resolve_bulk_batch_limits()?,
             wal_payload_limit: resolve_wal_payload_limit(opts)?,
@@ -420,6 +453,7 @@ impl Database {
             token_limits,
             load_threads,
             vortex_store,
+            premise_key,
         } = knobs;
         let (
             ScreenedOpen {
@@ -448,6 +482,15 @@ impl Database {
         // pre-share store-level bundle, so every namespace and session of
         // the store routes alike and a follower keeps it across a reload.
         graph.configure_pattern_engine(pattern_engine);
+        // ADR-0734 point 8: the premise key rides the store opt-in. The
+        // loader already left it to the column source; the graph serves it
+        // back through that source from here on.
+        #[cfg(feature = "vortex-store")]
+        if let Some(key) = &premise_key {
+            graph.configure_premise_key(key);
+        }
+        #[cfg(not(feature = "vortex-store"))]
+        let _ = &premise_key;
         // ADR-0703: the resolved opt-in attaches the store on the
         // quiescent, freshly loaded graph (the store's snapshot
         // semantics). The resolution, the fail-closed refusal and the

@@ -517,7 +517,10 @@ impl Graph {
             .filter(|id| {
                 self.nodes.get(id).is_some_and(|vers| {
                     visible_version(&vers, ts).is_some_and(|ver| {
-                        ver.live.has_labels(&lids) && ver.live.props.get(kid).is_some_and(&pred)
+                        ver.live.has_labels(&lids)
+                            && self
+                                .prop_for_version(*id, &ver, kid)
+                                .is_some_and(|value| pred(&value))
                     })
                 })
             })

@@ -470,11 +470,36 @@ impl Graph {
 
     /// The compact records' own point read — the default arm of
     /// [`PropStore::point`] and the per-statement resolution's fallback
-    /// when the resolved store declines a key.
+    /// when the resolved store declines a key. A restored version whose
+    /// record no longer holds the premise key reads it from the column
+    /// source (ADR-0734 point 8).
     pub(crate) fn node_prop_row(&self, id: NodeId, ts: u64, kid: u32) -> Option<Value> {
-        self.nodes
-            .get(&id)
-            .and_then(|vers| visible_version(&vers, ts).and_then(|v| v.live.prop_by_id(kid)))
+        let vers = self.nodes.get(&id)?;
+        let ver = visible_version(&vers, ts)?;
+        self.prop_for_version(id, &ver, kid)
+    }
+
+    /// One visible version's value for `kid`, serving the premise key from
+    /// the column source when a restored version's compact record no longer
+    /// holds it (ADR-0734 point 8). A version any write created carries its
+    /// full row — a premise-key delete included — so the source is never
+    /// consulted for it; only a version born at
+    /// [`RESTORED_XMIN`](super::restore::RESTORED_XMIN) reads the source.
+    /// The `nodes` guard stays alive across the source read: the source is
+    /// its own lock, never this map's.
+    pub(in crate::graph) fn prop_for_version(
+        &self,
+        id: NodeId,
+        ver: &super::chain::VerRef<'_, crate::store::LiveNode>,
+        kid: u32,
+    ) -> Option<Value> {
+        if let Some(value) = ver.live.prop_by_id(kid) {
+            return Some(value);
+        }
+        if let Some(value) = self.premise_restored_value(id, kid, ver.xmin) {
+            return Some(value);
+        }
+        None
     }
 
     /// The store's `=` / `IN` arm for the executor's equality serves. `cap`

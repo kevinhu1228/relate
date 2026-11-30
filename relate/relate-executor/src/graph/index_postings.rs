@@ -488,6 +488,13 @@ impl Graph {
             }
             if let Some(val) = v.live.props.get(kid) {
                 f(val, PairVersion::at(idx, live_at));
+            } else {
+                // ADR-0734 point 8: a restored version's premise key is the
+                // column source's, so the (label, key) build posts it. A
+                // version any write created carries its own full row.
+                if let Some(val) = self.premise_restored_value(id, kid, v.xmin) {
+                    f(&val, PairVersion::at(idx, live_at));
+                }
             }
         }
     }

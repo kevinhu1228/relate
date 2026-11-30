@@ -615,7 +615,7 @@ fn loader_promoted_columns_reach_the_table_without_nodes() {
 
     // Store on: the loader's column-batch path, then the restore tail.
     let on = Graph::default();
-    load_node_part(&on, bytes.clone(), Origin::Part(0..i64::MAX)).unwrap();
+    load_node_part(&on, bytes.clone(), Origin::Part(0..i64::MAX), None).unwrap();
     on.finish_restore();
     assert_eq!(
         on.imported_column_batches(),
@@ -676,9 +676,64 @@ fn loader_store_on_reassembles_the_part_deterministically() {
     let (_, bytes, _) = promoted_node_part();
     let load = || {
         let graph = Graph::default();
-        load_node_part(&graph, bytes.clone(), Origin::Part(0..i64::MAX)).unwrap();
+        load_node_part(&graph, bytes.clone(), Origin::Part(0..i64::MAX), None).unwrap();
         graph.finish_restore();
         graph.column_source_group_values(0, "name", 0).unwrap()
     };
     assert_eq!(load(), load());
+}
+
+/// ADR-0734 point 8's first slice: a store-on restore with one configured
+/// premise key stops installing that key in the compact records — a part
+/// that promotes it hands it to the column source alone — while every
+/// other promoted column and the residual stay in the double write. With
+/// the graph's premise key configured, the node read serves it back from
+/// the source.
+#[cfg(feature = "vortex-store")]
+#[test]
+fn premise_slice_loader_drops_the_configured_key_from_the_compact_records() {
+    let (off_graph, bytes, ids) = promoted_node_part();
+    let on = Graph::default();
+    load_node_part(&on, bytes.clone(), Origin::Part(0..i64::MAX), Some("age")).unwrap();
+    on.finish_restore();
+
+    for &id in &ids {
+        let compact = on.node_at(id, 1).unwrap().properties;
+        // The premise key is gone from the compact record …
+        assert!(
+            compact.get("age").is_none(),
+            "node {id} keeps the premise key in the compact record"
+        );
+        // … while every other promoted column and the residual remain.
+        let full = off_graph.node_at(id, 1).unwrap().properties;
+        for key in ["score", "ok", "name", "tags"] {
+            assert_eq!(
+                compact.get(key),
+                full.get(key),
+                "node {id} key {key} stays in the compact record"
+            );
+        }
+    }
+
+    // The column source carries the dropped key's values.
+    assert_eq!(
+        on.column_source_group_values(0, "age", 0).unwrap().unwrap(),
+        vec![Value::Int(10), Value::Int(20), Value::Int(30)]
+    );
+
+    // A graph configured with the premise key serves it back through the
+    // source: the node read returns the full row again.
+    on.configure_premise_key("age");
+    for &id in &ids {
+        assert_eq!(
+            on.node_at(id, 1).unwrap().properties,
+            off_graph.node_at(id, 1).unwrap().properties,
+            "node {id} reads its premise key back from the source"
+        );
+        assert_eq!(
+            on.node_prop_at(id, 1, "age"),
+            off_graph.node_prop_at(id, 1, "age"),
+            "node {id} point-reads the premise key from the source"
+        );
+    }
 }

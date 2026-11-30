@@ -64,17 +64,6 @@ impl RecheckWalk<'_, '_> {
     }
 }
 
-/// Whether a candidate resolution consults the attached store: the
-/// ordinary path consults ([`StoreConsult::Consult`]); the equality
-/// serve's per-value fallback rides [`StoreConsult::Bypass`] because its
-/// one whole-list consult already asked and was declined — a typed
-/// policy, not a caller's bare bool.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum StoreConsult {
-    Consult,
-    Bypass,
-}
-
 impl Graph {
     /// Approximate number of nodes carrying `label`: the label-index set
     /// size (ADR-0218). Plan-time estimate only — it is O(1), ignores
@@ -129,30 +118,16 @@ impl Graph {
         ts: u64,
         cap: Option<usize>,
     ) -> Option<Vec<NodeId>> {
-        self.lookup_nodes_at_with(labels, props, ts, cap, StoreConsult::Consult)
-    }
-
-    fn lookup_nodes_at_with(
-        &self,
-        labels: &[String],
-        props: &BTreeMap<String, Value>,
-        ts: u64,
-        cap: Option<usize>,
-        consult: StoreConsult,
-    ) -> Option<Vec<NodeId>> {
         // The label scan's hot shape — one label, no property equality —
         // is the one canonical label scan ([`node_ids_with_label_at`]):
         // the bucket's ids copied once under its guard, each probed for
         // visibility and the interned label id in place. No node is
         // materialized (the profile-hot `node_at` path builds every
-        // candidate's full property map just to check a label). ADR-0665
-        // A/B: the store's label arm does not preempt this — the CI
-        // interleave measured the bitset arm at 1.5-2.2x on the pure
-        // label-scan pattern queries (q8/q30) while helping none.
+        // candidate's full property map just to check a label).
         if labels.len() == 1 && props.is_empty() {
             return Some(self.node_ids_with_label_at(&labels[0], ts));
         }
-        self.node_candidates(labels, props, ts, cap, consult)
+        self.node_candidates(labels, props, ts, cap)
     }
 
     /// The capped `=` / `IN` point seek over one property: the ids whose
@@ -178,43 +153,12 @@ impl Graph {
     ) -> Option<Vec<NodeId>> {
         let probe = |value: &Value| BTreeMap::from([(key.to_string(), value.clone())]);
         // The one route decision the uncapped serve reads
-        // ([`Graph::lookup_range_seek`]). ADR-0665 A/B (measured
-        // warm/cold ordering): behind the declared arm the attached
-        // experimental store's sorted `(key,row)` side-file serves the
-        // capped seek ahead of a COLD lazy pair only — a warm pair's
-        // probe beats the side-file seek, so it keeps the engine arm.
-        // The store is consulted ONCE for the whole list (the `IN` shape
-        // its sorted pass answers in one seek); the fallback loop below
-        // rides a store-free keyed lookup, so a cold-pair decline is not
-        // re-asked per value, and a Scan route the store declined answers
-        // `None` for the CALLER's one scan — the per-value loop would
-        // turn it into one full scan per list member (the regression the
-        // store arm introduced; the pre-store pre-check declined exactly
-        // here).
-        // The one route match answers both questions — whether the store
-        // is consulted for the whole list, and whether a store decline
-        // hands the CALLER the single scan — never a bool beside a
-        // re-test of the same enum.
-        match self.values_equality_route(labels, key, values) {
-            EqualityRoute::Scan => {
-                if let Some(ids) = self.prop_store_equality(labels, key, values, ts, Some(cap)) {
-                    return Some(ids);
-                }
-                // No index route and no store answer: the caller's single
-                // scan is the shape.
-                return None;
-            }
-            // A declared pair always outranks the store (ADR-0614's
-            // declared-then-postings precedence, unchanged).
-            EqualityRoute::Declared => {}
-            EqualityRoute::Postings => {
-                if !self.postings_pair_ready(labels, key) {
-                    if let Some(ids) = self.prop_store_equality(labels, key, values, ts, Some(cap))
-                    {
-                        return Some(ids);
-                    }
-                }
-            }
+        // ([`Graph::lookup_range_seek`]): the scan route does not serve.
+        if matches!(
+            self.values_equality_route(labels, key, values),
+            EqualityRoute::Scan
+        ) {
+            return None;
         }
         let mut found = std::collections::BTreeSet::new();
         for value in values
@@ -223,16 +167,7 @@ impl Graph {
         {
             // `None` is the keyed lookup's decline: propagated, so the
             // serve declines with it.
-            found.extend(self.lookup_nodes_at_with(
-                labels,
-                &probe(value),
-                ts,
-                Some(cap),
-                // Bypass: the whole-list consult above already asked and
-                // the store declined — the per-value fallback builds the
-                // route's own postings answer, never a second consult.
-                StoreConsult::Bypass,
-            )?);
+            found.extend(self.lookup_nodes_upto_at(labels, &probe(value), ts, Some(cap))?);
             if found.len() > cap {
                 break;
             }
@@ -268,7 +203,6 @@ impl Graph {
         props: &BTreeMap<String, Value>,
         ts: u64,
         cap: Option<usize>,
-        consult: StoreConsult,
     ) -> Option<Vec<NodeId>> {
         if labels.is_empty() && props.is_empty() {
             return None;
@@ -306,43 +240,6 @@ impl Graph {
         // the one three-way decision the id seek, the cardinality, this
         // arm, and the overlay's scratch-mode flag all read.
         let route = self.map_equality_route(labels, props);
-        // No declared pair covers the lookup. ADR-0665 A/B (measured
-        // warm/cold ordering): the attached experimental store's sorted
-        // side-file preempts a COLD lazy pair — its build was paid at
-        // attach, the postings' build is paid at first serve — but a WARM
-        // pair's probe beats the side-file seek (the CI interleave measured
-        // the store ahead of warm postings as a regression on repeated
-        // serves), so the engine arm keeps it. The route's decline cases
-        // (a label-less pattern, a value whose identity is narrower than
-        // its `=` class) are `Scan` here — the store arm serves them
-        // unconditionally (exact side-file match), with the full scan
-        // behind it. A declared pair always outranks the store
-        // (ADR-0614's declared-then-postings precedence, unchanged).
-        let store_first = match route {
-            EqualityRoute::Declared => false,
-            EqualityRoute::Scan => true,
-            EqualityRoute::Postings => !self.postings_pair_ready(
-                labels,
-                props
-                    .first_key_value()
-                    .expect("a props-non-empty candidate carries a first key")
-                    .0,
-            ),
-        };
-        if consult == StoreConsult::Consult && store_first && props.len() == 1 {
-            // One-property shapes only (the exact side-file match);
-            // multi-property patterns stay on the index routes, and the
-            // label-only shape never reaches here (the canonical label
-            // route above owns it).
-            let (key, value) = props
-                .first_key_value()
-                .expect("a one-property candidate carries a first key");
-            if let Some(ids) =
-                self.prop_store_equality(labels, key, std::slice::from_ref(value), ts, cap)
-            {
-                return Some(ids);
-            }
-        }
         match route {
             EqualityRoute::Postings => {
                 return Some(self.equality_postings_upto(labels, props, ts, cap));

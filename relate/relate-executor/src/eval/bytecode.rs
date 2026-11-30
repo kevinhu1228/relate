@@ -325,10 +325,8 @@ impl PreparedBytecode<'_> {
     ///
     /// With a column source attached, the batch's row groups whose file
     /// statistics prove no row can match are cleared first, without decoding
-    /// them (`prune_row_groups`, ADR-0734 point 4). If eligible, simple
-    /// single-property comparisons are then fast-pathed via
-    /// `ctx.graph.node_filter_range` (`PropStore::filter_range`). Otherwise,
-    /// the surviving rows' referenced properties are fetched in batch via
+    /// them (`prune_row_groups`, ADR-0734 point 4). Otherwise, the
+    /// surviving rows' referenced properties are fetched in batch via
     /// `ctx.graph.node_prop_batch` into reusable scratch buffers, and the
     /// bytecode is evaluated over the survivors.
     pub(crate) fn eval_batch(
@@ -350,21 +348,6 @@ impl PreparedBytecode<'_> {
         let survivors: Vec<usize> = mask.iter_set(ids.len()).collect();
         if survivors.is_empty() {
             return Ok(());
-        }
-
-        // Fast path: single-property comparison via filter_range
-        if let [Op::LoadProp(k), Op::LoadConst(c), Op::Binary(bin_op)] = self.code.ops.as_slice() {
-            if is_pred_op(*bin_op) {
-                let key = &self.code.keys[*k as usize];
-                let lit = &self.consts[*c as usize];
-                if ctx
-                    .graph
-                    .node_filter_range(ids, key, *bin_op, lit, mask.as_mut_slice())
-                    .is_some()
-                {
-                    return Ok(());
-                }
-            }
         }
 
         // Batch load referenced properties — only the surviving positions, so
@@ -495,12 +478,6 @@ impl SelectionMask {
             "index {i} exceeds BATCH_ROWS ({BATCH_ROWS})"
         );
         self.words[i / 64] &= !(1u64 << (i % 64));
-    }
-
-    /// As mutable slice of words for passing to store primitives.
-    #[inline]
-    pub(crate) fn as_mut_slice(&mut self) -> &mut [u64] {
-        &mut self.words
     }
 
     /// As slice of words.

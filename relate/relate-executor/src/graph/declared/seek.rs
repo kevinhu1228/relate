@@ -113,13 +113,6 @@ impl Graph {
     /// declared postings (ordered, no lazy build) when a declared pair
     /// covers the key; the lazy equality postings when the values pass
     /// the decline predicate; `None` otherwise — the caller scans.
-    /// ADR-0665 A/B (measured warm/cold ordering): a declared pair
-    /// always outranks the attached experimental store; behind the
-    /// declared arm the store's sorted `(key,row)` side-file preempts a
-    /// COLD lazy pair (its build was paid at attach, the postings'
-    /// build is paid at first serve) while a warm pair keeps the
-    /// engine arm — its probe beats the side-file seek. A decline falls
-    /// through to the arm.
     fn eq_serve(
         &self,
         labels: &[String],
@@ -129,15 +122,8 @@ impl Graph {
     ) -> Option<Vec<NodeId>> {
         match self.values_equality_route(labels, key, values) {
             EqualityRoute::Declared => self.lookup_range_values(labels, key, values, ts),
-            EqualityRoute::Postings => {
-                if !self.postings_pair_ready(labels, key) {
-                    if let Some(ids) = self.prop_store_equality(labels, key, values, ts, None) {
-                        return Some(ids);
-                    }
-                }
-                Some(self.equality_postings_values(labels, key, values, ts))
-            }
-            EqualityRoute::Scan => self.prop_store_equality(labels, key, values, ts, None),
+            EqualityRoute::Postings => Some(self.equality_postings_values(labels, key, values, ts)),
+            EqualityRoute::Scan => None,
         }
     }
 

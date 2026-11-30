@@ -52,6 +52,10 @@ use super::Graph;
 
 mod build;
 mod columns;
+// Unused until the loader and the per-group reads land (ADR-0734 steps 40-50);
+// the tests exercise it meanwhile.
+#[cfg_attr(not(test), allow(dead_code))]
+mod row_group;
 mod side;
 
 use build::{columnar_table, gather, row_space, seal_table, Gathered};

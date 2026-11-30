@@ -21,6 +21,17 @@ pub(super) fn projected<R: BlockingRuntime>(
     vfile: &VortexFile,
     name: &str,
 ) -> Result<ArrayRef> {
+    projected_in(rt, vfile, name, None)
+}
+
+/// [`projected`] over an optional row range — the row-group table's one
+/// per-group read (ADR-0734): `None` reads the whole column.
+pub(super) fn projected_in<R: BlockingRuntime>(
+    rt: &R,
+    vfile: &VortexFile,
+    name: &str,
+    rows: Option<std::ops::Range<u64>>,
+) -> Result<ArrayRef> {
     use vortex::array::stream::ArrayStreamExt;
     use vortex::expr::{col, BoundExpression};
     let projection: BoundExpression = col(name)
@@ -33,7 +44,10 @@ pub(super) fn projected<R: BlockingRuntime>(
     // spells (ported for this module's one single-column read).
     let arr = rt
         .block_on(async {
-            let b = vfile.scan()?.with_projection(projection.clone());
+            let mut b = vfile.scan()?.with_projection(projection.clone());
+            if let Some(range) = rows {
+                b = b.with_row_range(range);
+            }
             b.into_array_stream()?.read_all().await
         })
         .map_err(vortex_error)?;

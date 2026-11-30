@@ -57,7 +57,7 @@ mod build;
 // tests exercise it meanwhile.
 #[cfg_attr(not(test), allow(dead_code))]
 mod column_source;
-pub(crate) use column_source::ColumnSource;
+pub(crate) use column_source::{ColumnSource, GroupZones};
 mod columns;
 // Used by the loader's column-batch hook (ADR-0734 step 40) and, until the
 // per-group reads land (steps 50+), by the tests.
@@ -614,6 +614,21 @@ impl Graph {
             return Ok(None);
         };
         self.with_column_source_charge(source, || source.chunk_column(ids, key))
+    }
+
+    /// The batch's row groups with the zones of `keys` over an attached column
+    /// source (ADR-0734 point 4): `None` when no source is attached; else each
+    /// touched group's positions in `ids` and one zone per key, read from the
+    /// file's statistics — no column data is decoded.
+    pub(crate) fn columnar_zone_groups(
+        &self,
+        ids: &[NodeId],
+        keys: &[&str],
+    ) -> Result<Option<Vec<GroupZones>>> {
+        let Some(source) = self.column_source.get() else {
+            return Ok(None);
+        };
+        source.zone_groups(ids, keys).map(Some)
     }
 
     /// Run a read through the column source and charge whatever the decoded

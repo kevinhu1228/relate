@@ -122,11 +122,11 @@ impl ProfileTick<'_> {
     /// accesses, row-materialization bytes, elapsed — to the sink the
     /// tick carries, at the position the statement-level walker keyed.
     /// `batched` (ADR-0468, LABS-359) says the clause ran the batch
-    /// scan/filter/project chain; `zone_skips` (LABS-645) counts the
-    /// conjunct-batch evaluations its zone metadata provably replaced
-    /// with the correct empty survivor set — the delta of the counter
-    /// snapshot the tick took, which only ever increases (the
-    /// store-access subtraction's invariant, never a clamp). `frontier`
+    /// scan/filter/project chain; `zone_skips` (LABS-645, ADR-0734 point 4)
+    /// counts the row walks a zone map provably replaced with the correct
+    /// empty survivor set — the delta of the counter snapshot the tick took,
+    /// which only ever increases (the store-access subtraction's invariant,
+    /// never a clamp). `frontier`
     /// (ADR-0478) carries the frontier family's run counters — the
     /// delta of the counter snapshot the tick took, the same
     /// subtraction's shape.

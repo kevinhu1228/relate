@@ -330,6 +330,26 @@ impl ExecGraph<'_> {
         });
     }
 
+    /// The row groups `ids` touch with the zones of the predicate `keys`
+    /// (ADR-0734 point 4) — the zone counterpart of [`Self::node_prop_batch`].
+    /// `None` when no column source is attached or a write overlay exists (the
+    /// scratch shadows the base tier, so the file's statistics speak for
+    /// nothing); else each touched group's positions in `ids` and one zone per
+    /// key, read from the file's statistics — no column data is decoded.
+    #[cfg(feature = "vortex-store")]
+    pub(crate) fn node_zone_groups(
+        &self,
+        ids: &[NodeId],
+        keys: &[relate_names::NamedToken],
+    ) -> Result<Option<Vec<crate::graph::GroupZones>>> {
+        if self.has_write_overlay() {
+            return Ok(None);
+        }
+        let names: Vec<String> = keys.iter().map(|(name, _)| name.to_string()).collect();
+        let keys: Vec<&str> = names.iter().map(String::as_str).collect();
+        self.base.columnar_zone_groups(ids, &keys)
+    }
+
     /// Vectorized range/comparison filter over `ids` and active bits in `mask`.
     ///
     /// When an uncommitted write overlay is present or the store declines, returns `None`

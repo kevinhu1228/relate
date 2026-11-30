@@ -323,10 +323,14 @@ impl PreparedBytecode<'_> {
     /// Any row that does not satisfy the predicate (or evaluates to null/false under Cypher 3VL)
     /// has its bit cleared in `mask`.
     ///
-    /// If eligible, simple single-property comparisons are fast-pathed via
-    /// `ctx.graph.node_filter_range` (`PropStore::filter_range`). Otherwise, referenced properties
-    /// are fetched in batch via `ctx.graph.node_prop_batch` into reusable scratch buffers, and the
-    /// bytecode is evaluated over surviving candidates.
+    /// With a column source attached, the batch's row groups whose file
+    /// statistics prove no row can match are cleared first, without decoding
+    /// them (`prune_row_groups`, ADR-0734 point 4). If eligible, simple
+    /// single-property comparisons are then fast-pathed via
+    /// `ctx.graph.node_filter_range` (`PropStore::filter_range`). Otherwise,
+    /// the surviving rows' referenced properties are fetched in batch via
+    /// `ctx.graph.node_prop_batch` into reusable scratch buffers, and the
+    /// bytecode is evaluated over the survivors.
     pub(crate) fn eval_batch(
         &mut self,
         ctx: ExecCtx<'_>,
@@ -335,6 +339,16 @@ impl PreparedBytecode<'_> {
     ) -> Result<()> {
         let active = mask.count_ones(ids.len());
         if active == 0 || ids.is_empty() {
+            return Ok(());
+        }
+
+        // Row-group zone pruning (ADR-0734): a group proven empty from its
+        // zones is cleared before any cell is decoded.
+        #[cfg(feature = "vortex-store")]
+        self.prune_row_groups(ctx, ids, mask)?;
+
+        let survivors: Vec<usize> = mask.iter_set(ids.len()).collect();
+        if survivors.is_empty() {
             return Ok(());
         }
 
@@ -353,24 +367,59 @@ impl PreparedBytecode<'_> {
             }
         }
 
-        // Batch load referenced properties
+        // Batch load referenced properties — only the surviving positions, so
+        // a pruned group's cells are never read.
+        let live: Vec<NodeId> = survivors.iter().map(|&index| ids[index]).collect();
         for (k_idx, key) in self.code.keys.iter().enumerate() {
             let buf = &mut self.prop_buffers[k_idx];
-            buf.resize(ids.len(), None);
-            ctx.graph.node_prop_batch(ids, key, buf);
+            buf.clear();
+            buf.resize(live.len(), None);
+            ctx.graph.node_prop_batch(&live, key, buf);
         }
 
-        // Evaluate bytecode program per candidate row
-        let snapshot = *mask;
-        for idx in snapshot.iter_set(ids.len()) {
+        // Evaluate bytecode program per surviving candidate row
+        for (position, &index) in survivors.iter().enumerate() {
             let passed =
                 Self::eval_program(&self.code.ops, &self.consts, &mut self.stack, |k_idx| {
-                    self.prop_buffers[k_idx as usize][idx]
+                    self.prop_buffers[k_idx as usize][position]
                         .clone()
                         .unwrap_or(Value::Null)
                 })?;
             if !passed {
-                mask.clear(idx);
+                mask.clear(index);
+            }
+        }
+        Ok(())
+    }
+
+    /// Clear the batch's row groups whose zones prove no row can match, and
+    /// count each skipped group — the zone skip PROFILE'd as `zone_skips`.
+    /// The source answers per group; a key with no zone (or no source, or a
+    /// live write overlay that shadows the base tier) carries no fact and
+    /// skips nothing. No column data is decoded on this path.
+    #[cfg(feature = "vortex-store")]
+    fn prune_row_groups(
+        &self,
+        ctx: ExecCtx<'_>,
+        ids: &[NodeId],
+        mask: &mut SelectionMask,
+    ) -> Result<()> {
+        let Some(groups) = ctx.graph.node_zone_groups(ids, &self.code.keys)? else {
+            return Ok(());
+        };
+        for group in groups {
+            if !zone::proves_no_match(&self.code, &self.consts, &group.zones) {
+                continue;
+            }
+            let mut cleared = false;
+            for index in group.indices {
+                if mask.is_set(index) {
+                    mask.clear(index);
+                    cleared = true;
+                }
+            }
+            if cleared {
+                crate::exec::count_zone_skip();
             }
         }
         Ok(())
@@ -519,6 +568,9 @@ impl Iterator for SelectionMaskIter {
         Some(idx)
     }
 }
+
+#[cfg(feature = "vortex-store")]
+mod zone;
 
 #[cfg(test)]
 mod tests;

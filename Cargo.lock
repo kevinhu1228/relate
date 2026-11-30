@@ -3225,6 +3225,7 @@ dependencies = [
 name = "relate-engine-api"
 version = "1.4.1"
 dependencies = [
+ "arrow",
  "relate-catalog",
  "relate-core",
  "relate-error",
@@ -3248,6 +3249,7 @@ dependencies = [
 name = "relate-executor"
 version = "1.4.1"
 dependencies = [
+ "arrow",
  "chrono",
  "dashmap",
  "indexmap",

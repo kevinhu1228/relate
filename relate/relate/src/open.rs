@@ -273,13 +273,17 @@ impl Database {
         // The codec-specific configuration rides the parse: the storage
         // layer installs — or refuses — it before the native lease, so
         // a failed open on a fresh path leaves nothing behind.
-        let store = parse_uri_opening_with_config(
+        let mut store = parse_uri_opening_with_config(
             uri,
             opts.wal_dir.clone(),
             knobs.snapshot_codec,
             read_only,
             knobs.codec_config.clone(),
         )?;
+        // ADR-0734 point 2: the resolved store opt-in also asks the Parquet
+        // loader for the column-batch import, so a parquet-wide restore
+        // fills the row-group tables straight from the shards.
+        store.set_column_import(knobs.vortex_store);
         Self::open_store(store, opts, knobs)
     }
 
@@ -316,8 +320,10 @@ impl Database {
             }
         };
         let codec = knobs.snapshot_codec.unwrap_or_default();
-        let store =
+        let mut store =
             StoreTarget::from_vfs_with_codec_opening(vfs, codec, mode, knobs.codec_config.clone())?;
+        // ADR-0734 point 2: same loader opt-in as `open_with`.
+        store.set_column_import(knobs.vortex_store);
         Self::open_store(store, opts, knobs)
     }
 

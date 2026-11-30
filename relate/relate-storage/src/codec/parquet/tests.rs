@@ -558,3 +558,127 @@ fn small_rows_write_a_dictionary_and_a_data_page_per_leaf_per_group() {
         }
     }
 }
+
+/// One parquet-wide node part: three contiguous ids, one column per promoted
+/// type (Bool, Int, Float, Utf8), and a residual list property the wide
+/// writer cannot promote. The graph `g` is the store-off truth the roundtrip
+/// compares against.
+#[cfg(feature = "vortex-store")]
+fn promoted_node_part() -> (Graph, Vec<u8>, Vec<i64>) {
+    use std::collections::BTreeMap;
+    use std::sync::Arc;
+    let g = Graph::default();
+    g.begin_write().unwrap();
+    let mut ids = Vec::new();
+    for (age, score, ok, name) in [
+        (10i64, 1.5f64, true, "a"),
+        (20, 2.5, false, "b"),
+        (30, 3.5, true, "c"),
+    ] {
+        let mut props: BTreeMap<String, Value> = BTreeMap::new();
+        props.insert("age".into(), Value::Int(age));
+        props.insert("score".into(), Value::Float(score));
+        props.insert("ok".into(), Value::Bool(ok));
+        props.insert("name".into(), Value::String(Arc::from(name)));
+        // A list has no flat column shape: it stays in the residual JSON.
+        props.insert("tags".into(), Value::List(Arc::new(vec![Value::Int(age)])));
+        ids.push(g.create_node(vec!["N".into()], props).unwrap());
+    }
+    let ts = commit_ops(&g);
+    let columns = vec![
+        ("age".to_string(), ColumnType::Int),
+        ("ok".to_string(), ColumnType::Bool),
+        ("name".to_string(), ColumnType::Str),
+        ("score".to_string(), ColumnType::Float),
+    ];
+    let (bytes, _) = with_wide_shard_writer(Kind::Node, &columns, file_ceiling(), |writer| {
+        encode_wide_rows(writer, &g, ts, Kind::Node, &ids, &columns)
+    })
+    .unwrap();
+    (g, bytes.into(), ids)
+}
+
+/// ADR-0734 point 2, the double write: a store-on node part fills BOTH the
+/// column-batch hook's row-group table and the compact records. The hook
+/// receives Arrow batches (`import_node_part`), so the promoted columns reach
+/// the table as batches — the type-level proof — and the decoded table answers
+/// the same values the compact records hold. The residual key stays out.
+#[cfg(feature = "vortex-store")]
+#[test]
+fn loader_promoted_columns_reach_the_table_without_nodes() {
+    let (off_graph, bytes, ids) = promoted_node_part();
+    let off = Graph::default();
+    load_part(load_nodes, &off, &bytes).unwrap();
+    // Store off: no column source, no batches, compact records only.
+    assert_eq!(off.column_source_parts(), 0);
+    assert_eq!(off.imported_column_batches(), 0);
+
+    // Store on: the loader's column-batch path, then the restore tail.
+    let on = Graph::default();
+    load_node_part(&on, bytes.clone(), Origin::Part(0..i64::MAX)).unwrap();
+    on.finish_restore();
+    assert_eq!(
+        on.imported_column_batches(),
+        1,
+        "one decoded batch reached the hook"
+    );
+    assert_eq!(on.column_source_parts(), 1, "one row-group table per part");
+
+    // The double write: the compact records answer exactly as the store-off
+    // load. `load_node_part` installs them beside the batches.
+    for &id in &ids {
+        assert_eq!(
+            on.node_at(id, 1).unwrap().properties,
+            off.node_at(id, 1).unwrap().properties,
+            "node {id} compact props"
+        );
+        assert_eq!(
+            on.node_at(id, 1).unwrap().properties,
+            off_graph.node_at(id, 1).unwrap().properties,
+            "node {id} compact props vs the encoded graph"
+        );
+    }
+
+    // The promoted columns reached the table, one per type, from the batches.
+    let group = |key: &str| on.column_source_group_values(0, key, 0).unwrap().unwrap();
+    assert_eq!(
+        group("age"),
+        vec![Value::Int(10), Value::Int(20), Value::Int(30)]
+    );
+    assert_eq!(
+        group("score"),
+        vec![Value::Float(1.5), Value::Float(2.5), Value::Float(3.5)]
+    );
+    assert_eq!(
+        group("ok"),
+        vec![Value::Bool(true), Value::Bool(false), Value::Bool(true)]
+    );
+    assert_eq!(
+        group("name"),
+        vec![
+            Value::String(Arc::from("a")),
+            Value::String(Arc::from("b")),
+            Value::String(Arc::from("c")),
+        ]
+    );
+    // The residual key is not a table column.
+    assert!(on
+        .column_source_group_values(0, "tags", 0)
+        .unwrap()
+        .is_none());
+}
+
+/// A store-on load of the same part twice reports the same promoted values —
+/// the id ranges, group boundaries and decoded columns are deterministic.
+#[cfg(feature = "vortex-store")]
+#[test]
+fn loader_store_on_reassembles_the_part_deterministically() {
+    let (_, bytes, _) = promoted_node_part();
+    let load = || {
+        let graph = Graph::default();
+        load_node_part(&graph, bytes.clone(), Origin::Part(0..i64::MAX)).unwrap();
+        graph.finish_restore();
+        graph.column_source_group_values(0, "name", 0).unwrap()
+    };
+    assert_eq!(load(), load());
+}

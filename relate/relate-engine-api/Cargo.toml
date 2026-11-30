@@ -7,6 +7,13 @@ description = "Shared contracts for swappable query and write engines"
 license.workspace = true
 repository.workspace = true
 
+[features]
+# EXPERIMENTAL, default off (ADR-0703): the Vortex row-group store's
+# column-batch import hook (ADR-0734 point 2). Optional so the Arrow tree
+# rides only a build that opts into the store; the plain contract crate
+# stays Arrow-free.
+vortex-store = ["dep:arrow"]
+
 [dependencies]
 relate-catalog = { workspace = true }
 relate-core = { workspace = true }
@@ -17,3 +24,6 @@ relate-parser = { workspace = true }
 relate-planner = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
+# Arrow-only under the `vortex-store` feature: the column-batch import hook's
+# batch type (ADR-0734 point 2).
+arrow = { workspace = true, optional = true }

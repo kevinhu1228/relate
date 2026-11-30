@@ -208,6 +208,84 @@ pub(crate) fn load_nodes(
     load_batches(graph, bytes, Kind::Node, &origin, wide_node_rows)
 }
 
+/// The store-on node load (ADR-0734 point 2): decode one parquet-wide node
+/// part, fill the compact records (the double write), and hand the part's
+/// promoted columns — the `id` column plus one column per promoted key — to
+/// the engine's column-batch hook as Arrow batches. A store without a
+/// parquet-wide checkpoint never reaches here: only `Origin::Part` comes
+/// here, and the loader only on the column-import opt-in.
+///
+/// The part decodes on the current thread, in file order, so the hook
+/// receives its batches ordered and the engine can seal one row-group table
+/// per part. Every rule the concurrent path keeps still holds: the shard
+/// schema, the ids ascending across batches and inside the part range, and
+/// the ADR-0086 row and decoded envelopes, charged by one [`Decoded`].
+#[cfg(feature = "vortex-store")]
+pub(crate) fn load_node_part(
+    graph: &dyn relate_engine_api::GraphImport,
+    bytes: Vec<u8>,
+    origin: Origin,
+) -> Result<()> {
+    let file = Bytes::from(bytes);
+    let builder = preflight(file.clone())?;
+    let rules = match &origin {
+        Origin::Part(range) => ShardRules::open(&builder, Kind::Node, range.clone())?,
+        // Only a parquet-wide part carries promoted columns to import; a
+        // pre-shard monolith keeps the graph-built store (ADR-0734 point 2),
+        // and the caller never routes one here.
+        Origin::Monolith => {
+            return Err(Error::storage(
+                "column import takes parquet-wide parts, not a monolith",
+            ))
+        }
+    };
+    let decoded = Decoded::new();
+    let columns = rules.columns();
+    let spans = SpanReaders::open(file, builder.metadata(), 1)?;
+    let mut window = rules.restart();
+    let mut batches = Vec::new();
+    for batch in spans.reader(0)? {
+        let batch = batch.map_err(|e| Error::storage(e.to_string()))?;
+        let _lease = relate_core::record_transient_lease(batch.get_array_memory_size() as u64);
+        decoded.batch(batch.num_rows())?;
+        let ids = window.ids(&batch)?;
+        // The double write: the compact records still receive every row,
+        // promoted columns and residual alike.
+        wide_node_rows(graph, &origin, &batch, &ids, &decoded, columns)?;
+        batches.push(promoted_batch(&batch, columns)?);
+    }
+    if !batches.is_empty() {
+        graph.import_node_part(batches)?;
+    }
+    Ok(())
+}
+
+/// Project one decoded node batch to the store's column-batch shape (ADR-0734
+/// point 2): the `id` column first, then one nullable column per promoted key,
+/// renamed from its `p_<key>` shard column to the bare key the store answers
+/// by. Labels and the residual text stay out — they live in the compact
+/// records (ADR-0734 point 7). A promoted key named `id` cannot become a
+/// store column (the store's own id column owns that name), so it stays in the
+/// compact records alone.
+#[cfg(feature = "vortex-store")]
+fn promoted_batch(batch: &RecordBatch, columns: &[(String, ColumnType)]) -> Result<RecordBatch> {
+    use arrow::datatypes::{Field, Schema};
+    use std::sync::Arc;
+    let head = wide::reserved_width(Kind::Node);
+    let mut fields = vec![batch.schema().field(0).clone()];
+    let mut arrays = vec![batch.column(0).clone()];
+    for (j, (key, _)) in columns.iter().enumerate() {
+        if key == "id" {
+            continue;
+        }
+        let field = batch.schema().field(head + j).clone();
+        fields.push(Field::new(key, field.data_type().clone(), true));
+        arrays.push(batch.column(head + j).clone());
+    }
+    RecordBatch::try_new(Arc::new(Schema::new(fields)), arrays)
+        .map_err(|e| Error::storage(e.to_string()))
+}
+
 /// One node batch (ADR-0534): the reserved head, one typed column per
 /// promoted key, and the residual tagged-JSON tail — a monolith the same
 /// walk with no columns. The kind's labels feed the shared row tail;

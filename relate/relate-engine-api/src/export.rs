@@ -72,6 +72,16 @@ pub trait GraphImport: GraphExport + Sync {
     /// every id in the slice is validated here, so a caller does not
     /// repeat it, and an earlier row for an id is replaced by the later one.
     fn load_checkpoint_nodes(&self, nodes: &[Node]) -> Result<()>;
+    /// The Vortex row-group store's column-batch hook (ADR-0734 point 2):
+    /// hand one parquet-wide node part's decoded Arrow batches — the `id`
+    /// column first, then one nullable column per promoted key — to the
+    /// engine, which seals them into one row-group table for that part. The
+    /// promoted columns reach the store straight from Arrow; they are never
+    /// built as `Node`/`PropertyMap` values on this path. The restore's
+    /// compact records are filled separately, so both tiers answer until
+    /// the compact records drop the promoted properties.
+    #[cfg(feature = "vortex-store")]
+    fn import_node_part(&self, batches: Vec<arrow::record_batch::RecordBatch>) -> Result<()>;
     /// Relationship sibling of [`Self::load_checkpoint_nodes`], with the
     /// same id obligation over a row's id and both endpoints.
     fn load_checkpoint_rels(&self, rels: &[Relationship]) -> Result<()>;

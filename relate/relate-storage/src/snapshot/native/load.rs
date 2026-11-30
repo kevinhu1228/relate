@@ -57,9 +57,22 @@ fn load_kind(
         }
         return Ok(());
     }
+    // ADR-0734 point 2: with the loader opt-in on, a node part's decoded
+    // Arrow batches ride the column-batch hook beside the compact records.
+    // Only the parquet-wide parts of a node load take it; relationships and
+    // the pre-shard monolith keep the graph-built store.
+    #[cfg(feature = "vortex-store")]
+    let column_import = kind == Kind::Node && target.column_import;
     for part in kind.parts(manifest) {
         let b = get_parquet(target, &part.path)?;
-        load(graph, b, Origin::Part(part.id_lo..part.id_hi))
+        let origin = Origin::Part(part.id_lo..part.id_hi);
+        #[cfg(feature = "vortex-store")]
+        if column_import {
+            crate::codec::parquet::load_node_part(graph, b, origin)
+                .map_err(|e| storage_context(e, format_args!("manifest part {}", part.path)))?;
+            continue;
+        }
+        load(graph, b, origin)
             .map_err(|e| storage_context(e, format_args!("manifest part {}", part.path)))?;
     }
     Ok(())

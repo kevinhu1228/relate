@@ -6,14 +6,20 @@
 //! module is the table alone — no graph, no memory charge, no dispatch;
 //! the loader, the bounded decode cache and the reads build on it.
 
+use std::collections::BTreeSet;
+
 use relate_core::{Error, Result, Value};
 
+use arrow::datatypes::{DataType as ArrowDataType, Schema as ArrowSchema};
+use arrow::record_batch::RecordBatch;
 use vortex::array::arrays::primitive::PrimitiveArray;
 use vortex::array::arrays::struct_::{Struct, StructArray, StructArrayExt};
 use vortex::array::arrays::varbin::VarBinArray;
 use vortex::array::arrays::BoolArray;
+use vortex::array::iter::ArrayIteratorAdapter;
 use vortex::array::validity::Validity;
-use vortex::array::{IntoArray, MaskFuture, VortexSessionExecute};
+use vortex::array::{ArrayRef, IntoArray, MaskFuture, VortexSessionExecute};
+use vortex::arrow::ArrowSessionExt;
 use vortex::buffer::{Buffer, ByteBuffer};
 use vortex::file::{
     OpenOptionsSessionExt, VortexFile, WriteOptionsSessionExt, WriteStrategyBuilder,
@@ -102,6 +108,20 @@ pub(super) enum PromotedKind {
     Utf8,
 }
 
+impl PromotedKind {
+    /// The promoted kind an Arrow column carries — the loader's Arrow-batch
+    /// column types (ADR-0734 point 2), `None` for any other Arrow type.
+    fn of_arrow(data_type: &ArrowDataType) -> Option<Self> {
+        match data_type {
+            ArrowDataType::Boolean => Some(Self::Bool),
+            ArrowDataType::Int64 => Some(Self::Int),
+            ArrowDataType::Float64 => Some(Self::Float),
+            ArrowDataType::Utf8 => Some(Self::Utf8),
+            _ => None,
+        }
+    }
+}
+
 /// One row group's engine-side metadata: where it sits and which node ids
 /// it spans. Zone statistics (min, max, null count) are Vortex's own and
 /// live in the file.
@@ -169,48 +189,79 @@ impl RowGroupTable {
         let table = StructArray::try_new(names.into(), children, ids.len(), Validity::NonNullable)
             .map_err(vortex_error)?
             .into_array();
-
-        let rt = CurrentThreadRuntime::new();
-        let session = VortexSession::default().with_handle(rt.handle());
-        let strategy = WriteStrategyBuilder::from_session(&session)
-            .with_row_block_size(group_rows)
-            .with_data_block_target_bytes(None)
-            .build();
-        let mut bytes = Vec::new();
-        session
-            .write_options()
-            .with_strategy(strategy)
-            .blocking(&rt)
-            .write(&mut bytes, table.to_array_iterator())
-            .map_err(vortex_error)?;
-        let file_bytes = bytes.len() as u64;
-        let vfile = session
-            .open_options()
-            .open_buffer(ByteBuffer::copy_from(&bytes))
-            .map_err(vortex_error)?;
-        let groups = ids
-            .chunks(group_rows)
-            .enumerate()
-            .map(|(g, chunk)| GroupMeta {
-                first_row: g * group_rows,
-                rows: chunk.len(),
-                id_min: chunk[0],
-                id_max: chunk[chunk.len() - 1],
-            })
-            .collect();
         let kinds = columns
             .iter()
             .map(|column| (column.name.clone(), column.cells.kind()))
             .collect();
-        Ok(Self {
-            session,
-            rt,
-            vfile,
-            groups,
-            columns: kinds,
-            file_bytes,
-            rows: ids.len(),
-        })
+        seal(vec![table], ids, kinds, group_rows)
+    }
+
+    /// Seal one part's decoded Arrow batches (ADR-0734 point 2) into a
+    /// table: `schema` is the batch shape the parquet loader projects — the
+    /// `id` column first, then one nullable column per promoted key, the
+    /// bare key as the field name. Each batch is converted with the Vortex
+    /// Arrow bridge's `from_arrow_record_batch`; the promoted columns never
+    /// pass through `Node` or `PropertyMap`. The part's ids are checked
+    /// strictly ascending across the batches, and its groups are the id
+    /// runs of `group_rows` rows, so a node id locates its group as on the
+    /// graph-built path.
+    pub(super) fn from_arrow_batches(
+        schema: &ArrowSchema,
+        batches: Vec<RecordBatch>,
+        group_rows: usize,
+    ) -> Result<Self> {
+        let fields = schema.fields();
+        let id_field = fields
+            .first()
+            .ok_or_else(|| vortex_error("a column part needs an id column"))?;
+        if id_field.name() != ID_COLUMN || id_field.data_type() != &ArrowDataType::Int64 {
+            return Err(vortex_error(
+                "a column part's first column is not the int64 id column",
+            ));
+        }
+        let mut kinds = Vec::with_capacity(fields.len() - 1);
+        let mut seen = BTreeSet::new();
+        for field in &fields[1..] {
+            let kind = PromotedKind::of_arrow(field.data_type()).ok_or_else(|| {
+                vortex_error(format!(
+                    "promoted column {:?} is not a promoted Arrow type",
+                    field.name()
+                ))
+            })?;
+            if field.name() == ID_COLUMN || !seen.insert(field.name().as_str()) {
+                return Err(vortex_error(format!(
+                    "column name {:?} is the id column or repeats",
+                    field.name()
+                )));
+            }
+            kinds.push((field.name().to_string(), kind));
+        }
+        // The session's runtime outlives the conversion — a handle whose
+        // runtime is dropped cannot be used (the spike's panic).
+        let rt = CurrentThreadRuntime::new();
+        let session = VortexSession::default().with_handle(rt.handle());
+        let arrow = session.arrow();
+        let mut arrays: Vec<ArrayRef> = Vec::with_capacity(batches.len());
+        let mut ids: Vec<i64> = Vec::new();
+        for batch in batches {
+            if batch.schema().as_ref() != schema {
+                return Err(vortex_error(
+                    "a column part's batches disagree on their schema",
+                ));
+            }
+            let column = batch
+                .column(0)
+                .as_any()
+                .downcast_ref::<arrow::array::Int64Array>()
+                .ok_or_else(|| vortex_error("a column part's id column is not int64"))?;
+            ids.extend(column.values().iter().copied());
+            arrays.push(
+                arrow
+                    .from_arrow_record_batch(batch, schema)
+                    .map_err(vortex_error)?,
+            );
+        }
+        seal(arrays, &ids, kinds, group_rows)
     }
 
     pub(super) fn rows(&self) -> usize {
@@ -309,6 +360,71 @@ impl RowGroupTable {
             })
             .collect()
     }
+}
+
+/// Seal `arrays` — the part's rows in `ids` order, split across the decoded
+/// batches — into one table of `group_rows`-row groups with `columns`' kinds.
+/// `write` (the graph-built path) and `from_arrow_batches` (the loader's
+/// path) share this one writer, so both produce the same chunked file the
+/// per-group reads expect.
+fn seal(
+    arrays: Vec<ArrayRef>,
+    ids: &[i64],
+    columns: Vec<(String, PromotedKind)>,
+    group_rows: usize,
+) -> Result<RowGroupTable> {
+    if group_rows == 0 {
+        return Err(vortex_error("a row group needs at least one row"));
+    }
+    if ids.windows(2).any(|pair| pair[0] >= pair[1]) {
+        return Err(vortex_error("part ids are not strictly ascending"));
+    }
+    let rows: usize = arrays.iter().map(|array| array.len()).sum();
+    if arrays.is_empty() || rows != ids.len() {
+        return Err(vortex_error(format!(
+            "a part's batches hold {rows} rows for {} ids",
+            ids.len()
+        )));
+    }
+    let dtype = arrays[0].dtype().clone();
+    let rt = CurrentThreadRuntime::new();
+    let session = VortexSession::default().with_handle(rt.handle());
+    let strategy = WriteStrategyBuilder::from_session(&session)
+        .with_row_block_size(group_rows)
+        .with_data_block_target_bytes(None)
+        .build();
+    let mut bytes = Vec::new();
+    let iter = ArrayIteratorAdapter::new(dtype, arrays.into_iter().map(Ok));
+    session
+        .write_options()
+        .with_strategy(strategy)
+        .blocking(&rt)
+        .write(&mut bytes, iter)
+        .map_err(vortex_error)?;
+    let file_bytes = bytes.len() as u64;
+    let vfile = session
+        .open_options()
+        .open_buffer(ByteBuffer::copy_from(&bytes))
+        .map_err(vortex_error)?;
+    let groups = ids
+        .chunks(group_rows)
+        .enumerate()
+        .map(|(g, chunk)| GroupMeta {
+            first_row: g * group_rows,
+            rows: chunk.len(),
+            id_min: chunk[0],
+            id_max: chunk[chunk.len() - 1],
+        })
+        .collect();
+    Ok(RowGroupTable {
+        session,
+        rt,
+        vfile,
+        groups,
+        columns,
+        file_bytes,
+        rows: ids.len(),
+    })
 }
 
 /// A decoded scalar as an engine value: `None` is the absent cell.

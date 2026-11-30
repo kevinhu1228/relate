@@ -100,6 +100,10 @@ impl GraphImport for Graph {
     fn load_checkpoint_nodes(&self, nodes: &[Node]) -> Result<()> {
         Graph::load_checkpoint_nodes(self, nodes)
     }
+    #[cfg(feature = "vortex-store")]
+    fn import_node_part(&self, batches: Vec<arrow::record_batch::RecordBatch>) -> Result<()> {
+        Graph::stage_node_part(self, batches)
+    }
     fn load_checkpoint_rels(&self, rels: &[Relationship]) -> Result<()> {
         Graph::load_checkpoint_rels(self, rels)
     }

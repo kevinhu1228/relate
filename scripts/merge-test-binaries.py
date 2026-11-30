@@ -106,6 +106,10 @@ KEEP_ALWAYS = {
         "per open and other tests in the shared binary set it) — a reason no "
         "text scan can see, the preview-Once rule in "
         "docs/testing/test-binaries.md",
+        "vortex_rowgroup_loader": "the same preview-Once reason: its store-off "
+        "oracle is a second open in the same process, so a sibling that sets "
+        "RELATE_PREVIEW with the store on would silently make both sides "
+        "store-on — a reason no text scan can see",
     },
 }
 

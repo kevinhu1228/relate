@@ -88,6 +88,10 @@ pub(crate) mod match_chain;
 pub(crate) mod match_clause;
 pub(crate) mod match_consumer;
 pub(crate) mod match_folds;
+// ADR-0734 point 3 ("Aggregate"): the columnar fold over a column source's
+// decoded row groups, for the scan-shaped single node.
+#[cfg(feature = "vortex-store")]
+pub(crate) mod columnar_agg;
 pub(crate) mod morsel_agg;
 mod morsel_agg_types;
 pub(crate) mod morsel_pipeline;

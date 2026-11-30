@@ -691,6 +691,19 @@ impl Graph {
         self.column_source.get().map_or(0, |source| source.parts())
     }
 
+    /// Whether every part of the attached cell source carries every one of
+    /// `keys` as a promoted column — the aggregate fold's "uniformly
+    /// promoted across the covered parts" test (ADR-0734 point 3): a key
+    /// residual in one part declines the decoded path, so the fold answers
+    /// what the compact records hold rather than a partial column. `false`
+    /// when no source is attached.
+    pub(crate) fn columnar_uniform_keys(&self, keys: &[&str]) -> bool {
+        let Some(source) = self.column_source.get() else {
+            return false;
+        };
+        (0..source.parts()).all(|part| keys.iter().all(|key| source.carries(part, key).is_some()))
+    }
+
     /// One attached group's decoded column values (`Value::Null` for an
     /// absent cell), or `None` when no source is attached or the part does
     /// not carry the key — the loader tests' read of the sealed table.

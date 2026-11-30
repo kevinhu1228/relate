@@ -677,6 +677,8 @@ mod virtual_nodes;
 mod writes;
 
 pub(crate) use materialize::MaterializeCache;
+#[cfg(test)]
+pub(crate) use reads::take_prop_reads;
 pub(crate) use reads::ScanNode;
 pub(crate) use redo_log::ValidatedCatalog;
 pub(crate) use virtual_nodes::{lookup_virtual_node, register_virtual_node};

@@ -430,6 +430,12 @@ fn any_rel_bound(patterns: &[PathPattern], rows: &[Row]) -> bool {
 
 /// Composable morsel aggregate fold entry point.
 pub(crate) fn try_fold_morsel_agg(ctx: &FoldCtx<'_>) -> Result<Option<FoldedReturn>> {
+    // The columnar fold takes the scan-shaped single node over an attached
+    // column source before the chain compile (a 0-hop pattern is no chain).
+    #[cfg(feature = "vortex-store")]
+    if let Some(folded) = super::columnar_agg::try_fold(ctx)? {
+        return Ok(Some(folded));
+    }
     let (graph, rows, params) = (ctx.graph, ctx.rows, ctx.params);
     let (patterns, where_clause, suffix) = (ctx.patterns, ctx.where_clause, ctx.tail);
 

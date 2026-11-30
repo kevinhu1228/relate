@@ -391,7 +391,7 @@ fn named(key: &str) -> NamedToken {
 
 /// One input column of a part from a graph's compact values for `key`,
 /// typed by the first non-null value (the tests use one kind per key).
-fn graph_column(key: &str, values: Vec<Option<Value>>) -> InputColumn {
+pub(super) fn graph_column(key: &str, values: Vec<Option<Value>>) -> InputColumn {
     let kind = values.iter().flatten().next().map(|value| match value {
         Value::Int(_) => 0,
         Value::String(_) => 1,
@@ -447,7 +447,12 @@ fn graph_column(key: &str, values: Vec<Option<Value>>) -> InputColumn {
 /// contiguous id windows (each its own part, with the id gaps the graph's
 /// deletes left), every part's column read from the compact records so the
 /// source and the records hold the same values.
-fn source_from_graph(g: &Graph, key: &str, parts: usize, group_rows: usize) -> Arc<ColumnSource> {
+pub(super) fn source_from_graph(
+    g: &Graph,
+    key: &str,
+    parts: usize,
+    group_rows: usize,
+) -> Arc<ColumnSource> {
     source_from_graph_keys(g, &[key], parts, group_rows)
 }
 

@@ -10,6 +10,26 @@ use relate_names::Token;
 
 use super::ExecGraph;
 
+// The test-side property-read tally: how many property slots the statement
+// read through the point and batch accessors. The columnar aggregate's
+// late-materialization differential compares it store-on against store-off
+// (ADR-0734 point 3).
+#[cfg(test)]
+thread_local! {
+    static PROP_READS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// Take (and clear) the property-read tally.
+#[cfg(test)]
+pub(crate) fn take_prop_reads() -> u64 {
+    PROP_READS.with(|reads| reads.replace(0))
+}
+
+#[cfg(test)]
+fn note_prop_reads(count: usize) {
+    PROP_READS.with(|reads| reads.set(reads.get() + count as u64));
+}
+
 /// One candidate node as the scan-predicate check reads it: the write
 /// scratch's materialized copy (string-keyed), or the snapshot's live
 /// record (interned ids). The two arms carry the same facts — labels and
@@ -213,6 +233,8 @@ impl ExecGraph<'_> {
     }
 
     pub fn node_prop(&self, id: NodeId, key: &str) -> Option<Value> {
+        #[cfg(test)]
+        note_prop_reads(1);
         self.node_prologue(id, |n| n.properties.get(key).cloned())
             .resolve(None, || self.base.node_prop_at(id, self.snapshot_ts(), key))
     }
@@ -259,6 +281,8 @@ impl ExecGraph<'_> {
         (name, token): &relate_names::NamedToken,
     ) -> Option<Value> {
         name.with_str(|text| {
+            #[cfg(test)]
+            note_prop_reads(1);
             self.node_prologue(id, |n| n.properties.get(text).cloned())
                 .resolve(None, || {
                     self.prop_key_id_resolved(text, *token)
@@ -301,6 +325,8 @@ impl ExecGraph<'_> {
             out.len(),
             "ids and out lengths must match for node_prop_batch"
         );
+        #[cfg(test)]
+        note_prop_reads(ids.len());
         name.with_str(|text| {
             if self.has_write_overlay() {
                 for (i, &id) in ids.iter().enumerate() {

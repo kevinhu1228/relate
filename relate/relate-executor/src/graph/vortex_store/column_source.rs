@@ -31,6 +31,9 @@ type CacheKey = (usize, String, usize);
 pub(crate) struct GroupZones {
     pub(crate) indices: Vec<usize>,
     pub(crate) zones: Vec<Option<ColumnZone>>,
+    /// The group's row count as the part records it — the count a zone fold
+    /// answers with when the batch's indices cover the whole group.
+    pub(crate) rows: usize,
 }
 
 /// The row-group column source: every part's table and one bounded cache of
@@ -172,15 +175,21 @@ impl ColumnSource {
                         .map(|zone| ColumnZone::from_stats(zone.null_count, zone.min, zone.max)),
                 );
             }
+            let rows = self
+                .groups(part)
+                .and_then(|groups| groups.get(index))
+                .map_or(0, |meta| meta.rows);
             out.push(GroupZones {
                 indices: buckets
                     .remove(&group)
                     .expect("a bucket exists for every ordered group"),
                 zones,
+                rows,
             });
         }
         if !ungrouped.is_empty() {
             out.push(GroupZones {
+                rows: ungrouped.len(),
                 indices: ungrouped,
                 zones: vec![None; keys.len()],
             });
@@ -488,5 +497,7 @@ fn column_bytes(column: &Column) -> u64 {
     bytes.saturating_add(data)
 }
 
+#[cfg(test)]
+mod columnar_agg_tests;
 #[cfg(test)]
 mod tests;

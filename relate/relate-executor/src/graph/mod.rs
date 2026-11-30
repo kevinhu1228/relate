@@ -328,6 +328,11 @@ pub struct Graph {
     /// write-lifecycle hooks — the bundle lives beside its contract in
     /// [`prop_store`](super::prop_store).
     attached_store: prop_store::AttachedStore,
+    /// The attached row-group column source (ADR-0734): its retained
+    /// compressed chunks and bounded decode cache are charged to the memory
+    /// counter and counted by `structure_bytes`.
+    #[cfg(feature = "vortex-store")]
+    column_source: std::sync::OnceLock<Arc<vortex_store::ColumnSource>>,
     next_node_id: AtomicI64,
     next_rel_id: AtomicI64,
     /// Last published commit (ADR-0012 / ADR-0013). Stored after apply (ADR-0018).
@@ -434,6 +439,8 @@ impl Default for Graph {
             namespace: Namespace::Neo4j,
             services: Arc::new(StoreServices::default()),
             attached_store: Default::default(),
+            #[cfg(feature = "vortex-store")]
+            column_source: std::sync::OnceLock::new(),
             next_node_id: AtomicI64::new(0),
             next_rel_id: AtomicI64::new(0),
             published_ts: AtomicU64::new(0),

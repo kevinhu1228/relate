@@ -266,3 +266,13 @@ ADR-0537's rkyv flag shape), the `OpenOptions::vortex_store` field, the
 store adapter moving from the experiment crate into the feature-gated
 product crates. The engine seam this ADR defines is unchanged — the
 gate only changes who attaches the store, never what it answers.
+
+## Later references
+
+[ADR-0734](./0734-vortex-row-group-property-base-tier.md) redirects the
+experiment's product shape: the store becomes the base tier for promoted
+node properties, loaded from the parquet-wide checkpoint shards into
+row-group chunks, and replaces the compact records instead of shadowing
+them. It retires the whole-column decoded cache and the `from_graph`
+builder for parquet-wide stores, and makes the ADR-0042 memory charge
+this ADR states a gate.

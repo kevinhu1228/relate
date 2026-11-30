@@ -287,6 +287,18 @@ impl Column {
         encode_column(&refs)
     }
 
+    /// [`Self::from_values`] with the zone supplied instead of folded — the
+    /// columnar scan's chunk constructor seeds the zone from the row groups'
+    /// file statistics (ADR-0734), so the buffer is encoded without the
+    /// per-column min/max fold. The buffer-length invariant holds as in
+    /// [`Self::from_parts_with_zone`].
+    #[cfg_attr(not(feature = "vortex-store"), allow(dead_code))]
+    pub(crate) fn from_values_with_zone(values: &[Value], zone: ColumnZone) -> Column {
+        let refs: Vec<&Value> = values.iter().collect();
+        let (nulls, data) = encode_parts(&refs);
+        Column::from_parts_with_zone(nulls, data, zone)
+    }
+
     /// The column restricted to the kept rows (the filter operator's
     /// compaction half): each buffer keeps `keep`'s entries in its order,
     /// and the null bitmap moves with them. The zone is re-derived over
@@ -549,6 +561,15 @@ fn zone_of(nulls: &NullBitmap, data: &ColumnData) -> ColumnZone {
 /// The one encoder every column construction reads: [`Chunk::from_rows`]
 /// and the scan operator's [`Column::from_values`] alike.
 pub(crate) fn encode_column(values: &[&Value]) -> Column {
+    let (nulls, data) = encode_parts(values);
+    Column::from_parts(nulls, data)
+}
+
+/// The encoder's parts before a zone is supplied: the typed buffer (or the
+/// fallback) and the null bitmap. Shared by [`encode_column`] (zone folded)
+/// and [`Column::from_values_with_zone`] (zone from group statistics), so
+/// the value→buffer mapping is spelled once whichever zone wins.
+fn encode_parts(values: &[&Value]) -> (NullBitmap, ColumnData) {
     let mut nulls = NullBitmap::new(values.len());
     let data = match classify(values) {
         Some(kind) => {
@@ -583,7 +604,7 @@ pub(crate) fn encode_column(values: &[&Value]) -> Column {
                 .collect(),
         ),
     };
-    Column::from_parts(nulls, data)
+    (nulls, data)
 }
 
 /// A column-major batch of rows (ADR-0468): one [`Column`] per name, all

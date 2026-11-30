@@ -195,3 +195,26 @@ fn a_group_read_out_of_range_is_a_typed_error() {
     assert!(table.read_group("age", 3).is_err());
     assert!(table.read_group("nope", 0).is_err());
 }
+
+/// A column source whose decoded value does not fit its metadata's claimed
+/// kind is a broken column: the columnar scan's chunk constructor surfaces
+/// the typed storage error, never a fall-through to a null default.
+#[test]
+fn columnar_read_decode_failure_is_a_typed_storage_error() {
+    let mut table = RowGroupTable::write(
+        &[1, 2, 3, 4],
+        &[InputColumn {
+            name: "k".into(),
+            cells: Cells::Int(vec![Some(1), Some(2), Some(3), Some(4)]),
+        }],
+        2,
+    )
+    .expect("write");
+    // The metadata lies: it claims a Utf8 column while the file holds Ints.
+    table.columns = vec![("k".to_string(), PromotedKind::Utf8)];
+    let source = super::super::ColumnSource::new(vec![table], 1 << 20);
+    let error = source
+        .chunk_column(&[1, 2, 3, 4], "k")
+        .expect_err("a broken column is a typed storage error");
+    assert!(error.to_string().contains("broken column"), "got {error}");
+}

@@ -292,6 +292,23 @@ impl RowGroupTable {
         });
         Ok(found.ok().map(|row| (group, row)))
     }
+
+    /// One group's ascending node ids, decoded once — the batched read locates
+    /// each requested id's row inside its group by a binary search of this
+    /// list (ADR-0734 point 3), so it reads it once per touched group rather
+    /// than once per id.
+    pub(super) fn group_ids(&self, group: usize) -> Result<Vec<i64>> {
+        self.read_group(ID_COLUMN, group)?
+            .into_iter()
+            .map(|cell| match cell {
+                Some(Value::Int(id)) => Ok(id),
+                None => Err(vortex_error(format!("row group {group} has a null id"))),
+                Some(other) => Err(vortex_error(format!(
+                    "row group {group} has a non-integer id {other:?}"
+                ))),
+            })
+            .collect()
+    }
 }
 
 /// A decoded scalar as an engine value: `None` is the absent cell.

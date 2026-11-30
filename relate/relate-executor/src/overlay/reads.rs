@@ -286,7 +286,10 @@ impl ExecGraph<'_> {
     ///
     /// If an uncommitted write overlay exists, reads fall back directly through
     /// scratch and MVCC row records to ensure uncommitted updates are never bypassed.
-    /// Otherwise dispatches to the resolved attached store when available and carried.
+    /// Otherwise dispatches to the attached row-group column source when one
+    /// serves (ADR-0734 point 3: the ids grouped by row group, each touched
+    /// group decoded once, values scattered back to their positions), and to
+    /// the resolved attached store when available and carried.
     pub(crate) fn node_prop_batch(
         &self,
         ids: &[NodeId],
@@ -305,7 +308,15 @@ impl ExecGraph<'_> {
                 }
                 return;
             }
-            if let Some(kid) = self.prop_key_id_resolved(text, *token) {
+            let kid = self.prop_key_id_resolved(text, *token);
+            #[cfg(feature = "vortex-store")]
+            if self
+                .base
+                .columnar_point_batch(ids, text, kid, self.snapshot_ts(), out)
+            {
+                return;
+            }
+            if let Some(kid) = kid {
                 self.base.point_batch_through(
                     self.resolved_store().map(|store| store.as_ref()),
                     self.snapshot_ts(),

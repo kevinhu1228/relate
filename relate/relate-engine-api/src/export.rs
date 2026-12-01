@@ -76,12 +76,17 @@ pub trait GraphImport: GraphExport + Sync {
     /// hand one parquet-wide node part's decoded Arrow batches — the `id`
     /// column first, then one nullable column per promoted key — to the
     /// engine, which seals them into one row-group table for that part. The
-    /// promoted columns reach the store straight from Arrow; they are never
-    /// built as `Node`/`PropertyMap` values on this path. The restore's
-    /// compact records are filled separately, so both tiers answer until
-    /// the compact records drop the promoted properties.
+    /// batches are pulled one at a time as the loader decodes them, so the
+    /// loader holds one batch, never the part. The promoted columns reach the
+    /// store straight from Arrow; they are never built as
+    /// `Node`/`PropertyMap` values on this path. The restore's compact
+    /// records are filled separately, so both tiers answer until the compact
+    /// records drop the promoted properties.
     #[cfg(feature = "vortex-store")]
-    fn import_node_part(&self, batches: Vec<arrow::record_batch::RecordBatch>) -> Result<()>;
+    fn import_node_part(
+        &self,
+        batches: &mut dyn Iterator<Item = Result<arrow::record_batch::RecordBatch>>,
+    ) -> Result<()>;
     /// Relationship sibling of [`Self::load_checkpoint_nodes`], with the
     /// same id obligation over a row's id and both endpoints.
     fn load_checkpoint_rels(&self, rels: &[Relationship]) -> Result<()>;

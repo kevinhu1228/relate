@@ -496,18 +496,39 @@ impl Graph {
 
     /// The loader's column-batch hook (ADR-0734 point 2): seal one
     /// parquet-wide node part's decoded Arrow batches into a row-group table
-    /// and stage it. The conversion is `from_arrow_record_batch`; the
-    /// promoted columns never become `Node`/`PropertyMap` values here. The
-    /// staged tables are sealed into the column source at `finish_restore`.
-    pub(crate) fn stage_node_part(&self, batches: Vec<RecordBatch>) -> Result<()> {
-        let schema = batches
-            .first()
-            .ok_or_else(|| Error::storage("the loader handed no column batches for a node part"))?
-            .schema();
+    /// and stage it. The batches are pulled from `batches` one at a time as
+    /// the loader decodes them, so the part is never held whole beside the
+    /// table; the conversion is `from_arrow_record_batch`, and the promoted
+    /// columns never become `Node`/`PropertyMap` values here. The staged
+    /// tables are sealed into the column source at `finish_restore`.
+    pub(crate) fn stage_node_part(
+        &self,
+        batches: &mut dyn Iterator<Item = Result<RecordBatch>>,
+    ) -> Result<()> {
+        let Some(first) = batches.next() else {
+            return Err(Error::storage(
+                "the loader handed no column batches for a node part",
+            ));
+        };
+        let first = first?;
+        let schema = first.schema();
         #[cfg(feature = "test-hooks")]
         self.imported_column_batches
-            .fetch_add(batches.len() as u64, AtomicOrdering::Relaxed);
-        let table = RowGroupTable::from_arrow_batches(schema.as_ref(), batches, COLUMN_GROUP_ROWS)?;
+            .fetch_add(1, AtomicOrdering::Relaxed);
+        #[cfg(feature = "test-hooks")]
+        let mut counted = batches.inspect(|_| {
+            self.imported_column_batches
+                .fetch_add(1, AtomicOrdering::Relaxed);
+        });
+        #[cfg(feature = "test-hooks")]
+        let rest: &mut dyn Iterator<Item = Result<RecordBatch>> = &mut counted;
+        #[cfg(not(feature = "test-hooks"))]
+        let rest = batches;
+        let table = RowGroupTable::from_arrow_batches(
+            schema.as_ref(),
+            std::iter::once(Ok(first)).chain(rest),
+            COLUMN_GROUP_ROWS,
+        )?;
         self.column_parts.push(table);
         Ok(())
     }

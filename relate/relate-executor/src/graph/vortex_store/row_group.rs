@@ -445,7 +445,9 @@ fn scalar_value(scalar: &Scalar) -> Result<Option<Value>> {
 
 /// One row group's zone: the min/max the writer recorded over the group's
 /// non-null values (`None` for an all-null group or a kind with no bound),
-/// and the group's null count.
+/// and the group's null count. A string bound is the writer's
+/// `bounded_min`/`bounded_max` truncation (64 bytes) — a bound on the
+/// values, not a value, and indistinguishable from an exact one.
 #[derive(Clone, Debug, PartialEq)]
 pub(super) struct GroupZone {
     pub(super) min: Option<Value>,
@@ -465,8 +467,9 @@ fn group_stats<R: BlockingRuntime>(
 ) -> Result<Vec<GroupZone>> {
     use vortex::array::arrays::chunked::{Chunked, ChunkedArrayExt};
 
-    // A zone scalar as an engine value; a bounded string bound
-    // (`{bound, unknown}`) is its tuple's first element.
+    // A zone scalar as an engine value; a bounded string bound is the
+    // writer's truncation bound (a plain `bounded_min`, a `{bound, unknown}`
+    // tuple for `bounded_max` whose first element is the bound).
     fn value_of(value: &ScalarValue) -> Result<Option<Value>> {
         Ok(match value {
             ScalarValue::Bool(flag) => Some(Value::Bool(*flag)),

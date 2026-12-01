@@ -225,6 +225,7 @@ pub(crate) fn load_node_part(
     graph: &dyn relate_engine_api::GraphImport,
     bytes: Vec<u8>,
     origin: Origin,
+    premise_key: Option<&str>,
 ) -> Result<()> {
     let file = Bytes::from(bytes);
     let builder = preflight(file.clone())?;
@@ -250,8 +251,10 @@ pub(crate) fn load_node_part(
         decoded.batch(batch.num_rows())?;
         let ids = window.ids(&batch)?;
         // The double write: the compact records still receive every row,
-        // promoted columns and residual alike.
-        wide_node_rows(graph, &origin, &batch, &ids, &decoded, columns)?;
+        // promoted columns and residual alike — except ADR-0734 point 8's
+        // one configured premise key, which a part that promotes it hands
+        // to the column source alone.
+        wide_node_rows_impl(graph, &origin, &batch, &ids, &decoded, columns, premise_key)?;
         batches.push(promoted_batch(&batch, columns)?);
     }
     if !batches.is_empty() {
@@ -299,6 +302,29 @@ pub(super) fn wide_node_rows(
     decoded: &Decoded,
     columns: &[(String, ColumnType)],
 ) -> Result<()> {
+    wide_node_rows_impl(graph, origin, batch, ids, decoded, columns, None)
+}
+
+/// [`wide_node_rows`] with ADR-0734 point 8's premise key: a part that
+/// promotes `drop_key` installs the row without it (the column source holds
+/// it), so a store-on restore stops duplicating that one key in the compact
+/// records. Every other column and the residual stay as the double write.
+fn wide_node_rows_impl(
+    graph: &dyn relate_engine_api::GraphImport,
+    origin: &Origin,
+    batch: &RecordBatch,
+    ids: &Int64Array,
+    decoded: &Decoded,
+    columns: &[(String, ColumnType)],
+    drop_key: Option<&str>,
+) -> Result<()> {
+    // Only a key the part promotes as a store column can be dropped: a
+    // residual key is not in the column source, and a promoted key named
+    // `id` never becomes one (the store's own id column owns that name), so
+    // the compact record must keep it.
+    let drop_key = drop_key
+        .filter(|key| *key != "id")
+        .filter(|key| columns.iter().any(|(name, _)| name == key));
     let head = wide::reserved_width(Kind::Node);
     if batch.num_columns() != head + columns.len() + 1 {
         return Err(Error::storage("node shard: wide column layout"));
@@ -349,7 +375,12 @@ pub(super) fn wide_node_rows(
             values: &values,
             props: &props,
         };
-        let (properties, row_bytes) = row.properties(Kind::Node, decoded, row_bytes)?;
+        let (mut properties, row_bytes) = row.properties(Kind::Node, decoded, row_bytes)?;
+        // ADR-0734 point 8: the configured premise key is the column
+        // source's, not the compact record's (when this part promotes it).
+        if let Some(key) = drop_key {
+            properties.remove(key);
+        }
         let node = Node {
             id: ids.value(i),
             labels: std::sync::Arc::new(row_labels),

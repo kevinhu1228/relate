@@ -339,6 +339,11 @@ pub struct Graph {
     /// part, sealed into `column_source` at `finish_restore`.
     #[cfg(feature = "vortex-store")]
     column_parts: vortex_store::PendingColumnParts,
+    /// ADR-0734 point 8's first slice: the one promoted key a store-on
+    /// restore leaves to the column source, so every reader serves it from
+    /// there. Empty = no premise key (store off, or the double write).
+    #[cfg(feature = "vortex-store")]
+    premise_key: std::sync::OnceLock<vortex_store::PremiseKey>,
     /// How many Arrow batches the loader's column-batch hook received
     /// (ADR-0734 point 2) — the seam that proves the promoted columns
     /// reached the store as batches, never as `Node` values.
@@ -442,6 +447,43 @@ pub struct Graph {
     used_bytes: AtomicU64,
 }
 
+/// Without the `vortex-store` feature the premise key never exists: no
+/// column source can attach, so the readers' premise hooks are no-ops. The
+/// stubs keep the call sites free of `cfg` and their bindings free of
+/// `unused_mut` (a no-op cannot mutate through `&mut`).
+#[cfg(not(feature = "vortex-store"))]
+impl Graph {
+    pub(crate) fn premise_restored_value(
+        &self,
+        _id: NodeId,
+        _kid: u32,
+        _xmin: u64,
+    ) -> Option<Value> {
+        None
+    }
+
+    pub(crate) fn merge_premise_node(&self, _id: NodeId, _xmin: u64, node: Node) -> Node {
+        node
+    }
+
+    pub(crate) fn push_premise_key(
+        &self,
+        _id: NodeId,
+        _xmin: u64,
+        keys: Vec<String>,
+    ) -> Vec<String> {
+        keys
+    }
+
+    pub(crate) fn merge_premise_live(
+        &self,
+        _id: NodeId,
+        live: crate::store::LiveNode,
+    ) -> crate::store::LiveNode {
+        live
+    }
+}
+
 impl Default for Graph {
     fn default() -> Self {
         let interner = Interner::default();
@@ -454,6 +496,8 @@ impl Default for Graph {
             column_source: std::sync::OnceLock::new(),
             #[cfg(feature = "vortex-store")]
             column_parts: Default::default(),
+            #[cfg(feature = "vortex-store")]
+            premise_key: std::sync::OnceLock::new(),
             #[cfg(all(feature = "vortex-store", feature = "test-hooks"))]
             imported_column_batches: AtomicU64::new(0),
             next_node_id: AtomicI64::new(0),
@@ -715,9 +759,13 @@ impl Graph {
     }
 
     pub fn node_at(&self, id: NodeId, ts: u64) -> Option<Node> {
-        self.nodes
-            .get(&id)
-            .and_then(|vers| visible_version(&vers, ts).map(|v| v.live.to_node(id, &self.interner)))
+        let vers = self.nodes.get(&id)?;
+        let ver = visible_version(&vers, ts)?;
+        let node = ver.live.to_node(id, &self.interner);
+        // ADR-0734 point 8: a restored version's materialized row merges
+        // the premise key the loader left to the column source, so `to_node`
+        // / export / the checkpoint writer see the full row.
+        Some(self.merge_premise_node(id, ver.xmin, node))
     }
 
     /// Label-only view of a node — no property-map materialization (ADR-0033).
@@ -782,12 +830,15 @@ impl Graph {
     }
 
     pub fn node_prop_keys_at(&self, id: NodeId, ts: u64) -> Vec<String> {
-        self.nodes
-            .get(&id)
-            .and_then(|vers| {
-                visible_version(&vers, ts).map(|v| v.live.props.keys_as_strings(&self.interner))
-            })
-            .unwrap_or_default()
+        let Some(vers) = self.nodes.get(&id) else {
+            return Vec::new();
+        };
+        let Some(ver) = visible_version(&vers, ts) else {
+            return Vec::new();
+        };
+        // ADR-0734 point 8: a restored row's key set includes the premise
+        // key the column source holds.
+        self.push_premise_key(id, ver.xmin, ver.live.props.keys_as_strings(&self.interner))
     }
 
     pub fn rel_prop_keys_at(&self, id: RelId, ts: u64) -> Vec<String> {

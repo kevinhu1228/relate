@@ -217,6 +217,15 @@ pub struct VortexStore {
     columns: FxHashMap<u32, Column>,
 }
 
+/// ADR-0734 point 8's premise key: the one promoted key the column source
+/// holds to the exclusion of the compact records, kept as its interned id
+/// (the readers compare ids) and its wire name (the source is keyed by it).
+#[derive(Debug)]
+pub(crate) struct PremiseKey {
+    kid: u32,
+    name: Arc<str>,
+}
+
 impl std::fmt::Debug for VortexStore {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("VortexStore")
@@ -547,6 +556,118 @@ impl Graph {
         (0..source.parts()).all(|part| keys.iter().all(|key| source.carries(part, key).is_some()))
     }
 
+    /// Whether a column source is attached — the parquet-wide store's one
+    /// store tier. When one is, its restart installs no graph-built
+    /// [`VortexStore`]: the source is the store.
+    #[doc(hidden)]
+    pub fn has_column_source(&self) -> bool {
+        self.column_source.get().is_some()
+    }
+
+    /// Configure ADR-0734 point 8's premise key: the one promoted key a
+    /// store-on restore leaves to the column source. Interns the name (the
+    /// loader dropped it from every row, so nothing else would) and serves
+    /// every reader's premise read from the source from here on. First call
+    /// wins; a graph without the feature or without a source is unchanged.
+    #[doc(hidden)]
+    pub fn configure_premise_key(&self, key: &str) {
+        let kid = self.interner.intern(key);
+        let name = self.interner.get(kid);
+        let _ = self.premise_key.set(PremiseKey { kid, name });
+    }
+
+    /// A point read of the premise key from the column source, charged to
+    /// the memory counter so the decode cache never drifts from the
+    /// recount oracle. `None` when no premise key is configured, `kid` is
+    /// not it, no source is attached, or the source does not hold `id`.
+    pub(crate) fn premise_point(&self, id: NodeId, kid: u32) -> Option<Value> {
+        let premise = self.premise_key.get()?;
+        if premise.kid != kid {
+            return None;
+        }
+        let source = self.column_source.get()?;
+        let mut out = [None];
+        let read = self
+            .with_column_source_charge(source, || source.read_into(&[id], &premise.name, &mut out));
+        read.ok().and_then(|_| out[0].clone())
+    }
+
+    /// [`Self::premise_point`] for one restored version: the premise key of
+    /// a version born at [`RESTORED_XMIN`](crate::graph::restore::RESTORED_XMIN)
+    /// is the column source's; a version any write created carries its full
+    /// row in the compact records, a delete included, so it never reads the
+    /// source (a deleted premise key must not resurrect).
+    pub(crate) fn premise_restored_value(&self, id: NodeId, kid: u32, xmin: u64) -> Option<Value> {
+        if xmin != super::restore::RESTORED_XMIN {
+            return None;
+        }
+        self.premise_point(id, kid)
+    }
+
+    /// Merge the premise key from the source into a materialized node read
+    /// of a restored version — the `to_node`/export/checkpoint-writer path.
+    pub(crate) fn merge_premise_node(
+        &self,
+        id: NodeId,
+        xmin: u64,
+        mut node: relate_core::Node,
+    ) -> relate_core::Node {
+        let Some(premise) = self.premise_key.get() else {
+            return node;
+        };
+        if xmin != super::restore::RESTORED_XMIN
+            || node.properties.contains_key(premise.name.as_ref())
+        {
+            return node;
+        }
+        if let Some(value) = self.premise_point(id, premise.kid) {
+            std::sync::Arc::make_mut(&mut node.properties).insert(premise.name.to_string(), value);
+        }
+        node
+    }
+
+    /// Push the premise key onto a restored row's key set when the column
+    /// source holds a value for it — the `keys(n)` / property-iteration path.
+    pub(crate) fn push_premise_key(
+        &self,
+        id: NodeId,
+        xmin: u64,
+        mut keys: Vec<String>,
+    ) -> Vec<String> {
+        let Some(premise) = self.premise_key.get() else {
+            return keys;
+        };
+        if xmin != super::restore::RESTORED_XMIN {
+            return keys;
+        }
+        if self.premise_point(id, premise.kid).is_some() {
+            keys.push(premise.name.to_string());
+        }
+        keys
+    }
+
+    /// Merge the premise key from the source into a copy-on-write live
+    /// record (ADR-0734 point 6): a write copies the node's full row into
+    /// the live tier, so the written record shadows the base row for every
+    /// key — a later `SET n.premise = null` must remove the value, not
+    /// leave the loader-dropped absence for the source to fill again.
+    pub(crate) fn merge_premise_live(
+        &self,
+        id: NodeId,
+        mut live: crate::store::LiveNode,
+    ) -> crate::store::LiveNode {
+        let Some(premise) = self.premise_key.get() else {
+            return live;
+        };
+        if live.props.get(premise.kid).is_some() {
+            return live;
+        }
+        if let Some(value) = self.premise_point(id, premise.kid) {
+            live.props.set(premise.kid, value);
+        }
+        live
+    }
+
     /// One attached group's decoded column values (`Value::Null` for an
     /// absent cell), or `None` when no source is attached or the part does
     /// not carry the key — the loader tests' read of the sealed table.
@@ -708,5 +829,7 @@ fn vortex_error(error: impl std::fmt::Display) -> Error {
     Error::storage(format!("vortex store: {error}"))
 }
 
+#[cfg(test)]
+mod premise_tests;
 #[cfg(test)]
 mod tests;

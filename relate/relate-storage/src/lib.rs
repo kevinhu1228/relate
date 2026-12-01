@@ -93,6 +93,14 @@ pub struct StoreTarget {
     /// inert.
     #[cfg_attr(not(feature = "vortex-store"), allow(dead_code))]
     pub(crate) column_import: bool,
+    /// ADR-0734 point 8's first slice: the one promoted key a store-on
+    /// restore stops installing into the compact records — the column
+    /// source holds it instead. Set from the open's resolved premise key,
+    /// read by the Parquet loader only (a key the part does not promote
+    /// stays in the compact records: the source cannot carry it). Inert
+    /// without the feature.
+    #[cfg_attr(not(feature = "vortex-store"), allow(dead_code))]
+    pub(crate) premise_key: Option<String>,
 }
 
 /// Message prefix of the [`Error::Storage`] an exclusive destination create
@@ -422,6 +430,7 @@ fn parse_filesystem_uri(
         codec: SnapshotCodecKind::Parquet,
         codec_config: None,
         column_import: false,
+        premise_key: None,
     };
     target.codec = codec::resolve_codec(&target, requested)?;
     install_config(target, config)
@@ -462,6 +471,7 @@ fn on_vfs(vfs: Arc<dyn Vfs>, codec: SnapshotCodecKind) -> StoreTarget {
         codec,
         codec_config: None,
         column_import: false,
+        premise_key: None,
     }
 }
 
@@ -571,6 +581,16 @@ impl StoreTarget {
     #[doc(hidden)]
     pub fn set_column_import(&mut self, on: bool) {
         self.column_import = on;
+    }
+
+    /// Set the one promoted key a store-on restore stops installing into
+    /// the compact records (ADR-0734 point 8's first slice). Off by
+    /// default; the Parquet loader reads it to skip that key for a part
+    /// that promotes it, because the column source carries it. A no-op
+    /// knob in a build without the feature.
+    #[doc(hidden)]
+    pub fn set_premise_key(&mut self, key: Option<String>) {
+        self.premise_key = key;
     }
 
     /// In-process WAL (`:memory:`). No timed checkpoint (ADR-0041).

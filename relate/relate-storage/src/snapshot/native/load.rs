@@ -68,7 +68,7 @@ fn load_kind(
         let origin = Origin::Part(part.id_lo..part.id_hi);
         #[cfg(feature = "vortex-store")]
         if column_import {
-            crate::codec::parquet::load_node_part(graph, b, origin)
+            crate::codec::parquet::load_node_part(graph, b, origin, target.premise_key.as_deref())
                 .map_err(|e| storage_context(e, format_args!("manifest part {}", part.path)))?;
             continue;
         }

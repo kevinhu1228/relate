@@ -279,26 +279,6 @@ fn fold_values(
 ) -> Result<Option<Row>> {
     let base = ctx.graph.base();
     let mut row = Row::new();
-    // ADR-0665 A/B (measured ordering): behind the declared postings, the
-    // attached store's columnar fold — pre-built at attach, one pass over
-    // the column — serves the shape no declared pair covers; its decline
-    // falls to the postings path, which declines for the same missing
-    // pair, and the scan answers.
-    let labels = [label.to_string()];
-    if !base.range_serves_key(&labels, key) {
-        let wants: Vec<PropFold> = folds.iter().map(|item| item.fold).collect();
-        // The seam's alignment contract: the answer holds one entry per
-        // ask. A store answering a different length is broken — decline
-        // this arm to the postings path below, never a partial row.
-        // The seam's acceptance protocol validated the answer (aligned,
-        // one entry per ask) — a decline is the whole arm's.
-        if let Some(values) = base.prop_store_folds(&labels, key, &wants, ts) {
-            for (item, value) in folds.iter().zip(values) {
-                row.insert(item.name.clone(), value);
-            }
-            return Ok(Some(row));
-        }
-    }
     for item in folds {
         let value = match item.fold {
             PropFold::Min => base.range_extremum_at(label, key, Extremum::Min, ts),
@@ -340,31 +320,14 @@ fn group_values(
     let mut retained = graph.retain_bytes(0)?;
     let mut groups = CountedGroups::new();
     let names = projection_names(items);
-    // ADR-0665 A/B (measured ordering): behind the declared postings, the
-    // attached store's columnar distinct counts — one pass over the
-    // column, the counts landing through the same charged table — serve
-    // the shape no declared pair covers; a decline falls to the postings
-    // walk, which declines for the same missing pair.
     let base = graph.base();
-    let labels = [label.to_string()];
-    let mut served = false;
-    if !base.range_serves_key(&labels, key) {
-        if let Some(pairs) = base.prop_store_grouped_counts(&labels, key, ts) {
-            for (value, count) in pairs {
-                groups.add_one(graph, &mut retained, &value, count)?;
-            }
-            served = true;
-        }
-    }
-    if !served {
-        let walk = base.for_each_posted_value_at(label, key, ts, |value| {
-            groups.add_one(graph, &mut retained, value, 1)
-        });
-        // The walk's decline is the shape's decline; its error propagates.
-        let Some(()) = walk? else {
-            return Ok(None);
-        };
-    }
+    let walk = base.for_each_posted_value_at(label, key, ts, |value| {
+        groups.add_one(graph, &mut retained, value, 1)
+    });
+    // The walk's decline is the shape's decline; its error propagates.
+    let Some(()) = walk? else {
+        return Ok(None);
+    };
     // The nodes holding no value: the label's exact live count less the
     // counted ones, read in the same exactness window.
     // The walk's one decline protocol: a null group that cannot be read

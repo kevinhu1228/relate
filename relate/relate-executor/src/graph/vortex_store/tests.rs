@@ -1,6 +1,6 @@
 //! Differential tests for the Vortex store against the graph it was built
-//! from: the sorted `(key,row)` side-file against the compact records' point
-//! reads, and the seam's point read against the same rows.
+//! from: the seam's point and point-batch reads answer as the compact
+//! records do, and the store's admission bounds hold.
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -83,60 +83,8 @@ fn prop(row: &Row, key: &str) -> Val {
         .unwrap_or(Val::Null)
 }
 
-fn sorted(mut ids: Vec<NodeId>) -> Vec<NodeId> {
-    ids.sort_unstable();
-    ids
-}
-
 fn store_of(seeded: &Seeded) -> VortexStore {
     VortexStore::from_graph(&seeded.graph, seeded.graph.commit_ts()).unwrap()
-}
-
-/// The compact records' answer for `(key, value)`: every id whose public
-/// point read equals the value.
-fn recorded(seeded: &Seeded, key: &str, value: &Value) -> Vec<NodeId> {
-    let ts = seeded.graph.commit_ts();
-    let mut ids: Vec<NodeId> = seeded
-        .ids
-        .iter()
-        .copied()
-        .filter(|id| seeded.graph.node_prop_at(*id, ts, key).as_ref() == Some(value))
-        .collect();
-    ids.sort_unstable();
-    ids
-}
-
-/// The sorted `(key,row)` side-file answers exactly what the compact
-/// records' point reads answer for the same `(key, value)` on the same graph.
-#[test]
-fn side_file_matches_the_compact_records() {
-    let seeded = seed();
-    let store = store_of(&seeded);
-    let kx = seeded.graph.interned_id("x").unwrap();
-    let kn = seeded.graph.interned_id("name").unwrap();
-
-    for value in [1i64, 2, 3, 4] {
-        assert_eq!(
-            sorted(store.seek(kx, &Val::Int(value))),
-            recorded(&seeded, "x", &Value::Int(value)),
-            "x = {value}"
-        );
-    }
-    for value in ["a", "b", "z"] {
-        assert_eq!(
-            sorted(store.seek(kn, &Val::Str(value.into()))),
-            recorded(&seeded, "name", &Value::String(Arc::from(value))),
-            "name = {value}"
-        );
-    }
-
-    // The batched key check is the union of the same single-value answers.
-    let mut want: Vec<NodeId> = recorded(&seeded, "x", &Value::Int(1))
-        .into_iter()
-        .chain(recorded(&seeded, "x", &Value::Int(3)))
-        .collect();
-    want.sort_unstable();
-    assert_eq!(sorted(store.member(kx, &[Val::Int(1), Val::Int(3)])), want);
 }
 
 /// Point reads decode ints and strings the same way, whichever chunk the
@@ -320,137 +268,4 @@ fn point_batch_matches_scalar_point_reads() {
     // Node 1 deleted
     assert_eq!(out_x_new[1], None);
     assert_eq!(out_name_new[1], None);
-}
-
-#[test]
-fn filter_range_clears_non_matching_bits() {
-    let seeded = seed();
-    let store = store_of(&seeded);
-    let ts = seeded.graph.commit_ts();
-    let kx = seeded.graph.interned_id("x").unwrap();
-    let kn = seeded.graph.interned_id("name").unwrap();
-
-    // Sample data:
-    // id 0: x=1, name="a"
-    // id 1: x=2, name="b"
-    // id 2: x=2, name="b"
-    // id 3: x=3, no name
-    // id 4: x=1, name="a"
-    // id 5: x=2, no name
-
-    // Test 1: x == 2 -> expected ids: 1, 2, 5
-    let mut mask = [0b111111u64];
-    let res = store.filter_range(ts, &seeded.ids, kx, BinaryOp::Eq, &Value::Int(2), &mut mask);
-    assert_eq!(res, Some(()));
-    assert_eq!(mask[0], (1 << 1) | (1 << 2) | (1 << 5));
-
-    // Test 2: x > 1 -> expected ids: 1, 2, 3, 5
-    let mut mask = [0b111111u64];
-    let res = store.filter_range(ts, &seeded.ids, kx, BinaryOp::Gt, &Value::Int(1), &mut mask);
-    assert_eq!(res, Some(()));
-    assert_eq!(mask[0], (1 << 1) | (1 << 2) | (1 << 3) | (1 << 5));
-
-    // Test 3: x <= 1 -> expected ids: 0, 4
-    let mut mask = [0b111111u64];
-    let res = store.filter_range(
-        ts,
-        &seeded.ids,
-        kx,
-        BinaryOp::Lte,
-        &Value::Int(1),
-        &mut mask,
-    );
-    assert_eq!(res, Some(()));
-    assert_eq!(mask[0], (1 << 0) | (1 << 4));
-
-    // Test 4: name == "a" -> expected ids: 0, 4
-    let mut mask = [0b111111u64];
-    let res = store.filter_range(
-        ts,
-        &seeded.ids,
-        kn,
-        BinaryOp::Eq,
-        &Value::String(Arc::from("a")),
-        &mut mask,
-    );
-    assert_eq!(res, Some(()));
-    assert_eq!(mask[0], (1 << 0) | (1 << 4));
-
-    // Test 5: name != "a" -> expected ids: 1, 2 (missing name at 3 and 5 are null, which drop!)
-    let mut mask = [0b111111u64];
-    let res = store.filter_range(
-        ts,
-        &seeded.ids,
-        kn,
-        BinaryOp::Neq,
-        &Value::String(Arc::from("a")),
-        &mut mask,
-    );
-    assert_eq!(res, Some(()));
-    assert_eq!(mask[0], (1 << 1) | (1 << 2));
-
-    // Test 6: null literal clears all active bits
-    let mut mask = [0b111111u64];
-    let res = store.filter_range(ts, &seeded.ids, kx, BinaryOp::Eq, &Value::Null, &mut mask);
-    assert_eq!(res, Some(()));
-    assert_eq!(mask[0], 0);
-}
-
-#[test]
-fn folds_masked_computes_exact_extrema_and_count() {
-    let seeded = seed();
-    let store = store_of(&seeded);
-    let ts = seeded.graph.commit_ts();
-    let kx = seeded.graph.interned_id("x").unwrap();
-
-    // Select ids 0 (x=1), 1 (x=2), 3 (x=3) -> mask bits 0, 1, 3 set
-    let mask = [(1 << 0) | (1 << 1) | (1 << 3)];
-    let wants = [PropFold::Count, PropFold::Min, PropFold::Max];
-    let folds = store
-        .folds_masked(ts, &seeded.ids, &mask, kx, &wants)
-        .unwrap();
-
-    assert_eq!(folds, vec![Value::Int(3), Value::Int(1), Value::Int(3)]);
-
-    // Select only id 1 (x=2) and 2 (x=2)
-    let mask2 = [(1 << 1) | (1 << 2)];
-    let folds2 = store
-        .folds_masked(ts, &seeded.ids, &mask2, kx, &wants)
-        .unwrap();
-    assert_eq!(folds2, vec![Value::Int(2), Value::Int(2), Value::Int(2)]);
-}
-
-#[test]
-fn grouped_counts_masked_computes_exact_groups() {
-    let seeded = seed();
-    let store = store_of(&seeded);
-    let ts = seeded.graph.commit_ts();
-    let kx = seeded.graph.interned_id("x").unwrap();
-
-    // Select all ids: x=1 (2 times), x=2 (3 times), x=3 (1 time)
-    let mask = [0b111111u64];
-    let mut groups = store
-        .grouped_counts_masked(ts, &seeded.ids, &mask, kx)
-        .unwrap();
-    groups.sort_by_key(|(val, _)| match val {
-        Value::Int(i) => *i,
-        _ => 0,
-    });
-
-    assert_eq!(
-        groups,
-        vec![(Value::Int(1), 2), (Value::Int(2), 3), (Value::Int(3), 1),]
-    );
-
-    // Select subset: ids 0 (x=1) and 1 (x=2)
-    let mask_sub = [(1 << 0) | (1 << 1)];
-    let mut groups_sub = store
-        .grouped_counts_masked(ts, &seeded.ids, &mask_sub, kx)
-        .unwrap();
-    groups_sub.sort_by_key(|(val, _)| match val {
-        Value::Int(i) => *i,
-        _ => 0,
-    });
-
-    assert_eq!(groups_sub, vec![(Value::Int(1), 1), (Value::Int(2), 1)]);
 }

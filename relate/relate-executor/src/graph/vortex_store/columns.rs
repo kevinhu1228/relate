@@ -1,7 +1,6 @@
-//! The generic Vortex array plumbing the store's arms share: the one
+//! The generic Vortex array plumbing the store's point reads share: the one
 //! single-column projected read and the field/chunk decomposition of its
-//! result — ported from the lab seam with the store (ADR-0665). The
-//! sorted side-file's own machinery lives in `side.rs`.
+//! result — ported from the lab seam with the store (ADR-0665).
 
 use relate_core::{Error, Result};
 

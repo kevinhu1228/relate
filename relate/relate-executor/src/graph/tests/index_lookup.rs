@@ -1,6 +1,5 @@
-//! The equality seek's route contract: the store arm's regression home
-//! (a Scan route declines to the caller's one scan, never a scan per
-//! list member) and its siblings as they land.
+//! The equality seek's route contract: a Scan route declines to the
+//! caller's one scan, never a scan per list member.
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -12,12 +11,10 @@ use super::super::Graph;
 
 #[test]
 fn a_scan_route_in_list_seek_declines_to_the_callers_one_scan() {
-    // The store arm's regression, pinned: a label-less `IN`-list seek
-    // over a key no index covers (the Scan route) must decline (`None`)
-    // so the caller scans ONCE — the per-value fallback loop would turn
-    // it into one full scan per list member, and the pre-store pre-check
-    // declined exactly here. No store is attached (the default build's
-    // every path); the store arm's consult returns `None` first.
+    // Pinned: a label-less `IN`-list seek over a key no index covers (the
+    // Scan route) must decline (`None`) so the caller scans ONCE — the
+    // per-value fallback loop would turn it into one full scan per list
+    // member.
     let g = Graph::default();
     g.begin_write().unwrap();
     let ops: Vec<_> = (0..3)

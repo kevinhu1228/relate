@@ -48,6 +48,54 @@ fn the_typed_field_attaches_the_store_and_answers_unchanged() {
     assert_eq!(folds.rows[0][2], Value::Int(2));
 }
 
+/// ADR-0734 point 3: the store carries no equality arm, so a promoted-key
+/// equality seek is served by the existing lazy postings. The answer — the
+/// ids and the PROFILE operator — is the store-off open's own, proving the
+/// deletion changed no result.
+#[test]
+fn retire_equality_seek_on_a_promoted_key_serves_the_index_route() {
+    /// Every operator name of the plan, pre-order.
+    fn operators(node: &relate::PlanNode, out: &mut Vec<String>) {
+        out.push(node.operator.clone());
+        for child in &node.children {
+            operators(child, out);
+        }
+    }
+
+    let statement = "PROFILE MATCH (p:Person {name: 'ann'}) RETURN id(p) AS id, p.age AS age";
+    let run = |options: OpenOptions| {
+        let db = Database::open_with(":memory:", options).unwrap();
+        let mut conn = db.connect().unwrap();
+        conn.query("CREATE (:Person {name: 'ann', age: 30}), (:Person {name: 'bob', age: 40})")
+            .unwrap();
+        let result = conn.query(statement).unwrap();
+        let tree = result.plan_root().expect("PROFILE stamps the plan");
+        let mut names = Vec::new();
+        operators(tree, &mut names);
+        (result.rows, names)
+    };
+
+    let (off_rows, off_operators) = run(OpenOptions::default());
+    let (on_rows, on_operators) = run(OpenOptions {
+        vortex_store: true,
+        ..Default::default()
+    });
+
+    assert_eq!(on_rows.len(), 1, "one `ann` matches");
+    assert_eq!(
+        on_rows, off_rows,
+        "the promoted-key seek serves the same ids"
+    );
+    assert_eq!(
+        on_operators, off_operators,
+        "the promoted-key seek reports the same PROFILE operators"
+    );
+    assert!(
+        on_operators.iter().any(|op| op == "NodeByLabelScan"),
+        "the equality seek runs on the label route: {on_operators:?}"
+    );
+}
+
 #[test]
 fn an_unopted_open_in_the_same_process_stays_default() {
     // The negative control: no field, no row — the compact records answer,

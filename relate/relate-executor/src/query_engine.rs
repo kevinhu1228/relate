@@ -224,7 +224,10 @@ impl GraphImport for InMemoryQueryEngine {
         Graph::load_checkpoint_nodes(&self.graph, nodes)
     }
     #[cfg(feature = "vortex-store")]
-    fn import_node_part(&self, batches: Vec<arrow::record_batch::RecordBatch>) -> Result<()> {
+    fn import_node_part(
+        &self,
+        batches: &mut dyn Iterator<Item = Result<arrow::record_batch::RecordBatch>>,
+    ) -> Result<()> {
         Graph::stage_node_part(&self.graph, batches)
     }
     fn load_checkpoint_rels(&self, rels: &[relate_core::Relationship]) -> Result<()> {

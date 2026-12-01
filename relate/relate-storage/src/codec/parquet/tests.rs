@@ -737,3 +737,109 @@ fn premise_slice_loader_drops_the_configured_key_from_the_compact_records() {
         );
     }
 }
+
+/// A parquet-wide node part of `rows` rows under one promoted `Int` key
+/// `age` (equal to the id): ids 0..rows ascending, empty labels, no residual
+/// properties. The writer caps a row group at [`ROW_GROUP_CAP`] rows, so the
+/// part holds exactly `rows / ROW_GROUP_CAP` row groups.
+#[cfg(feature = "vortex-store")]
+fn streaming_node_part(rows: usize) -> Vec<u8> {
+    use std::collections::BTreeMap;
+    let columns = vec![("age".to_string(), ColumnType::Int)];
+    let nodes: Vec<relate_core::Node> = (0..rows as i64)
+        .map(|id| relate_core::Node {
+            id,
+            labels: Arc::new(Vec::new()),
+            properties: relate_core::PropertyMap::share(BTreeMap::from([(
+                "age".to_string(),
+                Value::Int(id),
+            )])),
+        })
+        .collect();
+    let batch = super::wide::node_wide_batch(&columns, &nodes).unwrap();
+    let (bytes, _) = with_wide_shard_writer(Kind::Node, &columns, file_ceiling(), |writer| {
+        writer.write_rows(&batch)
+    })
+    .unwrap();
+    bytes.into()
+}
+
+/// One decoded batch's Arrow bytes of `bytes`'s part — the row-group bound
+/// the streaming import is held to.
+#[cfg(feature = "vortex-store")]
+fn one_batch_bytes(bytes: &[u8]) -> u64 {
+    ParquetRecordBatchReaderBuilder::try_new(Bytes::copy_from_slice(bytes))
+        .unwrap()
+        .with_batch_size(DECODE_BATCH_ROWS)
+        .build()
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .get_array_memory_size() as u64
+}
+
+/// Load `bytes` through the store-on column import under a one-thread load
+/// scope, returning the graph and the open's transient peak.
+#[cfg(feature = "vortex-store")]
+fn streamed_load(bytes: &[u8]) -> (Graph, u64) {
+    let tracker = Arc::new(relate_core::OpenTransientTracker::new());
+    let threads = relate_core::resolve_load_threads(Some(1)).unwrap();
+    let graph = Graph::default();
+    relate_core::with_load_scope(threads, Arc::clone(&tracker), || {
+        load_node_part(&graph, bytes.to_vec(), Origin::Part(0..i64::MAX), None).unwrap();
+        graph.finish_restore();
+    });
+    (graph, tracker.peak_bytes())
+}
+
+/// ADR-0734 point 2, the streaming import: the loader hands every decoded
+/// batch to the hook as it decodes it, so the transient peak it retains is a
+/// few row groups whatever the part's size — and the imported table holds
+/// exactly the values the non-streamed load holds.
+#[cfg(feature = "vortex-store")]
+#[test]
+fn loader_stream_retains_a_few_row_groups_whatever_the_part_size() {
+    let groups = 50;
+    let bytes = streaming_node_part(groups * ROW_GROUP_CAP);
+    let batch_bytes = one_batch_bytes(&bytes);
+
+    let (streamed, peak) = streamed_load(&bytes);
+    assert_eq!(
+        streamed.imported_column_batches(),
+        groups as u64,
+        "one hook batch per decoded batch"
+    );
+    assert!(peak > 0, "the import leased nothing");
+    assert!(
+        peak <= 4 * batch_bytes,
+        "peak {peak} bytes over {groups} row groups, one batch is {batch_bytes}"
+    );
+
+    // Twice the part, the same few-row-group bound: the peak does not grow
+    // with the part size.
+    let doubled = streaming_node_part(2 * groups * ROW_GROUP_CAP);
+    let (_, doubled_peak) = streamed_load(&doubled);
+    assert!(
+        doubled_peak <= 4 * batch_bytes,
+        "peak {doubled_peak} bytes over {} row groups, one batch is {batch_bytes}",
+        2 * groups
+    );
+
+    // The imported data equals the non-streamed result: every row group
+    // decodes to the values the store-off load installs.
+    let off = Graph::default();
+    load_part(load_nodes, &off, &bytes).unwrap();
+    assert_eq!(streamed.column_source_parts(), 1, "one table per part");
+    for group in 0..groups {
+        let decoded = streamed
+            .column_source_group_values(0, "age", group)
+            .unwrap()
+            .expect("the part carries age");
+        let expected: Vec<Value> = (group as i64 * ROW_GROUP_CAP as i64
+            ..(group as i64 + 1) * ROW_GROUP_CAP as i64)
+            .map(|id| off.node_at(id, 1).unwrap().properties["age"].clone())
+            .collect();
+        assert_eq!(decoded, expected, "row group {group}");
+    }
+}

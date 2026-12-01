@@ -199,15 +199,16 @@ impl RowGroupTable {
     /// Seal one part's decoded Arrow batches (ADR-0734 point 2) into a
     /// table: `schema` is the batch shape the parquet loader projects — the
     /// `id` column first, then one nullable column per promoted key, the
-    /// bare key as the field name. Each batch is converted with the Vortex
-    /// Arrow bridge's `from_arrow_record_batch`; the promoted columns never
-    /// pass through `Node` or `PropertyMap`. The part's ids are checked
+    /// bare key as the field name. The batches are pulled from `batches` one
+    /// at a time as the loader decodes them, and each is converted with the
+    /// Vortex Arrow bridge's `from_arrow_record_batch`; the promoted columns
+    /// never pass through `Node` or `PropertyMap`. The part's ids are checked
     /// strictly ascending across the batches, and its groups are the id
     /// runs of `group_rows` rows, so a node id locates its group as on the
     /// graph-built path.
     pub(super) fn from_arrow_batches(
         schema: &ArrowSchema,
-        batches: Vec<RecordBatch>,
+        batches: impl Iterator<Item = Result<RecordBatch>>,
         group_rows: usize,
     ) -> Result<Self> {
         let fields = schema.fields();
@@ -241,9 +242,10 @@ impl RowGroupTable {
         let rt = CurrentThreadRuntime::new();
         let session = VortexSession::default().with_handle(rt.handle());
         let arrow = session.arrow();
-        let mut arrays: Vec<ArrayRef> = Vec::with_capacity(batches.len());
+        let mut arrays: Vec<ArrayRef> = Vec::new();
         let mut ids: Vec<i64> = Vec::new();
         for batch in batches {
+            let batch = batch?;
             if batch.schema().as_ref() != schema {
                 return Err(vortex_error(
                     "a column part's batches disagree on their schema",

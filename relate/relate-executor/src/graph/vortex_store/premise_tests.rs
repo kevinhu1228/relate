@@ -58,7 +58,7 @@ fn restored_population() -> (Graph, Vec<i64>) {
     let ids: Vec<i64> = (0..values.len() as i64).collect();
     let cells: Vec<Option<i64>> = values.iter().map(|v| Some(*v)).collect();
     let table = RowGroupTable::write(&ids, &[int_col(PREMISE, cells)], 1024).expect("write part");
-    let source = Arc::new(ColumnSource::new(vec![table], 1 << 20));
+    let source = Arc::new(ColumnSource::new(vec![table], 1 << 20, g.commit_ts()));
     assert!(
         g.attach_column_source(source),
         "a source is already attached"

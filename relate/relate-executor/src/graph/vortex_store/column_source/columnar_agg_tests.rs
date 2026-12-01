@@ -248,7 +248,7 @@ fn columnar_agg_mixed_part_residual_matches_store_off() {
     )
     .expect("first part");
     let residual = RowGroupTable::write(&ids[mid..], &[], 4).expect("residual part");
-    let source = Arc::new(ColumnSource::new(vec![first, residual], 1 << 20));
+    let source = Arc::new(ColumnSource::new(vec![first, residual], 1 << 20, ts));
     assert!(g.attach_column_source(Arc::clone(&source)));
     let query = "MATCH (n) RETURN sum(n.k) AS s, count(n.k) AS c";
 

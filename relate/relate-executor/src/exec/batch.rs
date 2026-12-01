@@ -361,10 +361,11 @@ fn scan_chunk(graph: &ExecGraph<'_>, plan: &BatchPlan<'_>, batch: &[NodeId]) -> 
 /// when it answers the whole batch, else the per-node property reads.
 fn scan_column(graph: &ExecGraph<'_>, key: &NamedToken, batch: &[NodeId]) -> Result<Column> {
     #[cfg(feature = "vortex-store")]
-    if let Some(column) = key
-        .0
-        .with_str(|name| graph.base().columnar_scan_column(name, batch))?
-    {
+    if let Some(column) = key.0.with_str(|name| {
+        graph
+            .base()
+            .columnar_scan_column(name, batch, graph.snapshot_ts())
+    })? {
         return Ok(column);
     }
     let mut values: Vec<Value> = Vec::with_capacity(batch.len());

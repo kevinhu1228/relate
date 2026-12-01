@@ -458,8 +458,8 @@ pub(super) fn source_from_graph(
 
 /// [`source_from_graph`] over several keys: every part carries one column per
 /// key, in `keys` order — the multi-key source the two-property zone tests
-/// read.
-fn source_from_graph_keys(
+/// and the grouped fold's key-plus-aggregate tests read.
+pub(super) fn source_from_graph_keys(
     g: &Graph,
     keys: &[&str],
     parts: usize,

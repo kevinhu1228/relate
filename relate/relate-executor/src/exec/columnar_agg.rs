@@ -7,7 +7,9 @@
 //! - skips it when the predicate's zone evaluation proves no row matches,
 //! - folds it from its zone without decoding a column, when the predicate is
 //!   answered by the zone of the same column and no label or other per-row
-//!   filter remains (count, min and max read the zone; a sum declines), or
+//!   filter remains (count always reads the zone; min and max only over an
+//!   exact numeric bound — a string zone's bounds are truncation bounds and
+//!   decline; a sum declines), or
 //! - decodes the group's columns, admits its rows under the node's label and
 //!   predicate program, and folds the survivors — a label-subset group is
 //!   decoded and streamed this way.
@@ -289,7 +291,9 @@ pub(crate) fn try_fold(ctx: &FoldCtx<'_>) -> Result<Option<FoldedReturn>> {
             if let Some(zf) = &zone_fold {
                 if bucket.rows == ids.len() {
                     if let Some(zone) = bucket.zones.get(zf.zone_index).and_then(Option::as_ref) {
-                        if zone_entails(zf.op, &zf.bound, zone) {
+                        if zone_bounds_are_values(&agg_specs, zone)
+                            && zone_entails(zf.op, &zf.bound, zone)
+                        {
                             if let Store::Ungrouped(accs) = &mut store {
                                 fold_zone(accs, &agg_specs, ids.len(), zone, graph, &mut retained)?;
                                 continue;
@@ -473,6 +477,26 @@ fn zone_entails(op: BinaryOp, bound: &Value, zone: &ColumnZone) -> bool {
         ),
         _ => false,
     }
+}
+
+/// Whether the zone's bounds are the group's values, so a min or max may
+/// fold them: a string zone's bounds are the writer's `bounded_min`/
+/// `bounded_max` truncation (64 bytes, a lower and an upper bound), not the
+/// values and indistinguishable from exact ones, so a min or max over a
+/// string key declines and the group is decoded. A count reads only the
+/// predicate, never the bound, so it still folds.
+fn zone_bounds_are_values(agg_specs: &[AggSpec], zone: &ColumnZone) -> bool {
+    let folds_extreme = agg_specs.iter().any(|spec| {
+        matches!(
+            spec,
+            AggSpec::MinNodeProp { .. } | AggSpec::MaxNodeProp { .. }
+        )
+    });
+    !folds_extreme
+        || !matches!(
+            zone.min_max(),
+            Some((Value::String(_), _)) | Some((_, Value::String(_)))
+        )
 }
 
 /// Fold one zone-entailed group into the ungrouped accumulators without

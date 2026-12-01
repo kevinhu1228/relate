@@ -11,7 +11,7 @@ use crate::graph::Graph;
 use crate::overlay::take_prop_reads;
 
 use super::super::row_group::RowGroupTable;
-use super::tests::{graph_column, source_from_graph};
+use super::tests::{graph_column, source_from_graph, source_from_graph_keys};
 use super::ColumnSource;
 
 /// A label-less population `{k: i}` — the no-label shape the zone fold
@@ -119,6 +119,79 @@ fn columnar_agg_zone_fold_decodes_no_group() {
         source.cache_bytes(),
         0,
         "an entailed group folds from its zone without decoding a column"
+    );
+}
+
+/// A string zone's bounds are the writer's `bounded_min`/`bounded_max`
+/// truncation (64 bytes), so a min/max fold must not answer from them: the
+/// entailed group is decoded, and min and max over values longer than 64
+/// bytes are the store-off values.
+#[test]
+fn string_zone_fold_truncated_bounds_match_store_off() {
+    let create = {
+        let mut create = String::from("CREATE ");
+        for i in 0..16 {
+            if i > 0 {
+                create.push_str(", ");
+            }
+            create.push_str(&format!("({{s: 's{i:02}-{}'}})", "x".repeat(96)));
+        }
+        create
+    };
+    let g = Graph::default();
+    exec_autocommit(&g, &create).unwrap();
+    let source = source_from_graph(&g, "s", 2, 4);
+    assert!(g.attach_column_source(Arc::clone(&source)));
+    // Every group's truncated max bound is below `zzzz`, so the predicate
+    // entails and only a bound-exactness check keeps the fold off the zone.
+    let query = "MATCH (n) WHERE n.s < 'zzzz' RETURN min(n.s) AS mi, max(n.s) AS ma";
+
+    let rows = try_exec_cypher(&g, query).unwrap();
+    let off = Graph::default();
+    exec_autocommit(&off, &create).unwrap();
+    let plain = try_exec_cypher(&off, query).unwrap();
+    assert!(
+        same_rows(&rows, &plain),
+        "string min and max answer the store-off values, never a truncated bound"
+    );
+    assert!(
+        source.cache_bytes() > 0,
+        "a string zone declines the min/max fold and the group is decoded"
+    );
+}
+
+/// Group-wise min and max over the same long strings: the grouping key needs
+/// the per-row values, so the fold decodes every group and answers the
+/// store-off values.
+#[test]
+fn string_zone_fold_groupwise_min_max_match_store_off() {
+    let create = {
+        let mut create = String::from("CREATE ");
+        for i in 0..16 {
+            if i > 0 {
+                create.push_str(", ");
+            }
+            create.push_str(&format!(
+                "({{grp: {}, s: 's{i:02}-{}'}})",
+                i % 4,
+                "y".repeat(96)
+            ));
+        }
+        create
+    };
+    let g = Graph::default();
+    exec_autocommit(&g, &create).unwrap();
+    let source = source_from_graph_keys(&g, &["grp", "s"], 2, 4);
+    assert!(g.attach_column_source(source));
+    let query = "MATCH (n) RETURN n.grp AS grp, min(n.s) AS mi, max(n.s) AS ma";
+
+    let rows = try_exec_cypher(&g, query).unwrap();
+    let off = Graph::default();
+    exec_autocommit(&off, &create).unwrap();
+    let plain = try_exec_cypher(&off, query).unwrap();
+    assert!(
+        same_rows(&rows, &plain),
+        "group-wise string min and max answer the store-off values"
     );
 }
 

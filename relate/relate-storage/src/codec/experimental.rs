@@ -166,8 +166,8 @@ pub(crate) fn publication_failure(error: Error, rollback: Result<()>) -> Error {
 }
 
 /// The staged-object publication swap — the one policy every fixed-name
-/// payload object publishes through (the rkyv archive, the Vortex codec's
-/// payload manifest): the caller has already written the new bytes to
+/// payload object publishes through (the rkyv archive): the caller has
+/// already written the new bytes to
 /// `staging`; this moves the live object aside to `backup` by rename and
 /// the staging object into the live name, so the live name never holds a
 /// half-written payload and the previous payload stays recoverable at
@@ -198,8 +198,8 @@ pub(crate) fn swap_object_in(
 }
 
 /// The staged-payload publication protocol — the one sequence every
-/// fixed-name payload object publishes through (the rkyv archive, the
-/// Vortex codec's payload manifest): the caller holds the new payload's
+/// fixed-name payload object publishes through (the rkyv archive): the
+/// caller holds the new payload's
 /// bytes; this stages them, captures the previous envelope, swaps the
 /// staged object into the live name (the previous live aside to
 /// `backup`), and publishes the envelope — rolling BOTH back when the

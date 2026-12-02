@@ -33,8 +33,8 @@ pub(crate) enum Classification<T> {
 
 /// Snapshot manifest `format_version` facts — codec-neutral (every codec
 /// that writes a `manifest.json` gates on them). Compiled unconditionally:
-/// the Vortex codec's storage half always writes and reads a manifest
-/// (ADR-0665), with or without the Parquet codec (ADR-0105).
+/// the JSON codec always writes and reads a manifest, with or without the
+/// Parquet codec (ADR-0105).
 pub(crate) mod manifest {
     use super::Classification;
     use crate::codec::SnapshotCodecKind;

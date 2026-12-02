@@ -1,8 +1,6 @@
 // `parquet_codec` & `rkyv_codec`: the snapshot codecs compiled in
 // (ADR-0105). `arrow`/`parquet` are optional and never build on wasm32; the
-// rkyv codec is native-only for the same reason. The Vortex codec's storage
-// half compiles unconditionally: its shard serialization arrives from the
-// experiment crate at runtime, so it needs no cfg (ADR-0677).
+// rkyv codec is native-only for the same reason.
 fn main() {
     println!("cargo::rerun-if-changed=build.rs");
     let wasm = std::env::var("CARGO_CFG_TARGET_ARCH").is_ok_and(|arch| arch == "wasm32");

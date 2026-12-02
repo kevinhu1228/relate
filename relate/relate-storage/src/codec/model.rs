@@ -2,8 +2,8 @@
 //! codecs.
 //!
 //! Each codec still writes its own bytes (ADR-0050): JSON a full `graph.json`,
-//! Vortex row shards, Parquet id-window shards. These structs are only the
-//! in-memory field lists and wire rows the codecs share before encoding.
+//! Parquet id-window shards. These structs are only the in-memory field lists
+//! and wire rows the codecs share before encoding.
 
 use relate_catalog::{ConstraintDef, IndexDef};
 use relate_core::{Node, Relationship, Result};
@@ -221,10 +221,9 @@ impl SnapshotRows {
     }
 }
 
-/// One serialized node row: the JSON codec writes them inside `graph.json`,
-/// the Vortex codec as one encoded row per shard line. The field names are
-/// the durable `graph.json` spelling, and both codecs encode and decode
-/// through [`NodeRow::encode`] / [`NodeRow::decode`].
+/// One serialized node row: the JSON codec writes them inside `graph.json`.
+/// The field names are the durable `graph.json` spelling, and the codec
+/// encodes and decodes through [`NodeRow::encode`] / [`NodeRow::decode`].
 #[derive(Serialize, Deserialize)]
 pub(crate) struct NodeRow {
     id: i64,

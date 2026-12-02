@@ -1,10 +1,10 @@
-//! The measurement harnesses' one counting allocator (the pokec groups and
-//! the Vortex lab's kernels).
+//! The measurement harnesses' one counting allocator (the pokec groups).
 //!
 //! The type is not declared `#[global_allocator]` here: the latency suite is
 //! the one binary that must not pay a per-allocation atomic, so only the
-//! measuring binaries (`pokec_profile`, `relate-vortex-lab`,
-//! `relate-vortex-ab`) install it. All of them read these same counters.
+//! measuring binary (`pokec_profile`) installs it, reading these counters.
+//! The Vortex store-on/off A/B measurement is the CLI harness
+//! `scripts/vortex-ab.sh`.
 
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};

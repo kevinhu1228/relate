@@ -34,7 +34,7 @@ pub struct GraphOptions {
     pub download: bool,
     /// An experimental property-store attach hook (ADR-0665), run once after
     /// the graph is loaded. `None` runs the default store; the Vortex A/B
-    /// driver in `testing/relate-vortex-lab` passes its own attach.
+    /// measurement is the CLI harness `scripts/vortex-ab.sh`.
     pub attach: Option<crate::AttachHook>,
 }
 

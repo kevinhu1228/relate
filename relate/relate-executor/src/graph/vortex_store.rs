@@ -422,11 +422,14 @@ impl Graph {
     /// The group-aware batched property read over an attached column source
     /// (ADR-0734 point 3). Answers `true` when a source is attached: `out` is
     /// then scattered from the decoded group columns, the ids the source
-    /// cannot answer falling back to the compact records (`kid`'s). Answers
-    /// `false` — the whole batch left to the caller's store/compact path — when
-    /// no source is attached or a decode failed (the additive preview's
-    /// fallback, exactly the store miss's). Every decode's cache growth is
-    /// charged to the memory counter so `recompute_used` stays the oracle.
+    /// cannot answer falling back to the compact records (`kid`'s). An id a
+    /// commit wrote or deleted since attach, and every id of a read below the
+    /// source's base snapshot, is cleared and handed to that fallback (point
+    /// 5) — the base columns no longer speak for them. Answers `false` — the
+    /// whole batch left to the caller's store/compact path — when no source is
+    /// attached or a decode failed (the additive preview's fallback, exactly
+    /// the store miss's). Every decode's cache growth is charged to the memory
+    /// counter so `recompute_used` stays the oracle.
     pub(crate) fn columnar_point_batch(
         &self,
         ids: &[NodeId],
@@ -440,7 +443,12 @@ impl Graph {
         };
         let read = self.with_column_source_charge(source, || source.read_into(ids, key, out));
         match read {
-            Ok(uncovered) => {
+            Ok(mut uncovered) => {
+                let unserved = source.unserved(ts, ids);
+                for &index in &unserved {
+                    out[index] = None;
+                }
+                uncovered.extend(unserved);
                 if let Some(kid) = kid {
                     for index in uncovered {
                         out[index] = self.node_prop_row(ids[index], ts, kid);
@@ -452,35 +460,62 @@ impl Graph {
         }
     }
 
+    /// Whether the attached column source may answer every id at `ts` — the
+    /// scan column's and the aggregate fold's whole-batch serving check
+    /// (ADR-0734 point 6). `true` when no source is attached: there is
+    /// nothing to gate.
+    pub(crate) fn columnar_serves_batch(&self, ts: u64, ids: &[NodeId]) -> bool {
+        self.column_source
+            .get()
+            .is_none_or(|source| source.serves_batch(ts, ids))
+    }
+
     /// The columnar scan's chunk column for a batch (ADR-0734 point 3): `None`
-    /// when no source is attached or it cannot answer the whole batch, so the
-    /// scan builds the column from the compact records; a decode failure is
-    /// the typed storage error it is, never a per-node default. The decode's
-    /// cache growth is charged to the memory counter.
+    /// when no source is attached, it cannot answer the whole batch, or the
+    /// batch holds an id changed since attach (point 6), so the scan builds
+    /// the column from the compact records; a decode failure is the typed
+    /// storage error it is, never a per-node default. The decode's cache
+    /// growth is charged to the memory counter.
     pub(crate) fn columnar_scan_column(
         &self,
         key: &str,
         ids: &[NodeId],
+        ts: u64,
     ) -> Result<Option<crate::exec::chunk::Column>> {
         let Some(source) = self.column_source.get() else {
             return Ok(None);
         };
+        if !source.serves_batch(ts, ids) {
+            return Ok(None);
+        }
         self.with_column_source_charge(source, || source.chunk_column(ids, key))
     }
 
     /// The batch's row groups with the zones of `keys` over an attached column
     /// source (ADR-0734 point 4): `None` when no source is attached; else each
     /// touched group's positions in `ids` and one zone per key, read from the
-    /// file's statistics — no column data is decoded.
+    /// file's statistics — no column data is decoded. A group holding an id
+    /// changed since attach (point 6), or every group of a read below the base
+    /// snapshot, carries no zone: a stale statistic must never skip or fold it.
     pub(crate) fn columnar_zone_groups(
         &self,
         ids: &[NodeId],
         keys: &[&str],
+        ts: u64,
     ) -> Result<Option<Vec<GroupZones>>> {
         let Some(source) = self.column_source.get() else {
             return Ok(None);
         };
-        source.zone_groups(ids, keys).map(Some)
+        let mut groups = source.zone_groups(ids, keys)?;
+        if !source.serves_batch(ts, ids) {
+            for group in &mut groups {
+                let bucket: Vec<NodeId> = group.indices.iter().map(|&index| ids[index]).collect();
+                if !source.serves_batch(ts, &bucket) {
+                    group.zones.fill(None);
+                }
+            }
+        }
+        Ok(Some(groups))
     }
 
     /// Run a read through the column source and charge whatever the decoded
@@ -554,6 +589,7 @@ impl Graph {
         self.attach_column_source(Arc::new(ColumnSource::new(
             tables,
             COLUMN_DECODE_CACHE_BUDGET,
+            self.commit_ts(),
         )));
     }
 

@@ -10,10 +10,17 @@
 //! the operator variants (ADR-0734 points 3 and 8) build on it. Its retained
 //! bytes — the sealed files' compressed chunks plus the decoded cache — are
 //! what `Graph::structure_bytes` counts once a source is attached (point 9).
+//!
+//! The source answers only for ids unchanged since attach (point 6): it is
+//! stamped with its base timestamp, and every commit feeds it the ids it
+//! wrote or deleted. A serving check (`serves_batch`, `unserved`) gates each
+//! columnar path, so such an id comes from the compact or live tier and its
+//! row group is never zone-skipped or zone-folded.
 
 use std::cmp::Ordering;
-use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
-use std::sync::{Arc, Mutex};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
+use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
+use std::sync::{Arc, Mutex, RwLock};
 
 use relate_core::{Error, NodeId, Result, Value};
 
@@ -36,11 +43,25 @@ pub(crate) struct GroupZones {
     pub(crate) rows: usize,
 }
 
-/// The row-group column source: every part's table and one bounded cache of
-/// decoded group columns shared across parts.
+/// The row-group column source: every part's table, the serving gate the
+/// commit feed stamps, and one bounded cache of decoded group columns shared
+/// across parts.
 pub(crate) struct ColumnSource {
     tables: Vec<RowGroupTable>,
     budget: u64,
+    /// The base snapshot this source answers FROM — the checkpoint's commit
+    /// timestamp at attach (ADR-0734 point 6). A read below it predates the
+    /// source's rows, so the source declines.
+    base_ts: u64,
+    /// The ids a commit wrote or deleted since attach. Such an id answers
+    /// from the compact or live tier, never from the base columns, and a row
+    /// group holding one is never zone-skipped or zone-folded. Appended once
+    /// per commit inside the publication close, before the commit timestamp
+    /// becomes visible; an aborted write never reaches it.
+    dirty: RwLock<Arc<HashSet<NodeId>>>,
+    /// Whether any commit has marked an id: the one fact the read fast paths
+    /// load while the set is empty, so an unchanged store pays no lock.
+    dirty_present: AtomicBool,
     cache: Mutex<GroupCache>,
 }
 
@@ -106,14 +127,74 @@ impl GroupCache {
 
 impl ColumnSource {
     /// A source over `tables` (one per part, any order) with a decoded-group
-    /// cache of at most `budget` bytes. The cache is empty until a read
-    /// decodes a group.
-    pub(super) fn new(tables: Vec<RowGroupTable>, budget: u64) -> ColumnSource {
+    /// cache of at most `budget` bytes, answering from the snapshot stamped
+    /// `base_ts`. The cache is empty and no id is dirty until a read decodes
+    /// a group and a commit marks one.
+    pub(super) fn new(tables: Vec<RowGroupTable>, budget: u64, base_ts: u64) -> ColumnSource {
         ColumnSource {
             tables,
             budget,
+            base_ts,
+            dirty: RwLock::new(Arc::new(HashSet::new())),
+            dirty_present: AtomicBool::new(false),
             cache: Mutex::new(GroupCache::default()),
         }
+    }
+
+    /// Feed the ids a commit wrote or deleted since attach — the publication
+    /// close's serving-gate update (ADR-0734 point 6): the commit's rows
+    /// arrive after their versions are visible in the compact records, and
+    /// before the new commit timestamp becomes visible to readers, so a
+    /// reader that resolves the new timestamp finds the ids already marked.
+    /// An aborted write never reaches here.
+    pub(crate) fn commit_dirty(&self, ids: &[NodeId]) {
+        if ids.is_empty() {
+            return;
+        }
+        let mut guard = self.dirty.write().unwrap();
+        Arc::make_mut(&mut *guard).extend(ids.iter().copied());
+        self.dirty_present.store(true, AtomicOrdering::Release);
+    }
+
+    /// The commit-dirty ids, if any commit changed a row since attach — one
+    /// relaxed-path load while none has, else one read lock and one `Arc`
+    /// clone (the read never locks twice).
+    fn dirty(&self) -> Option<Arc<HashSet<NodeId>>> {
+        if !self.dirty_present.load(AtomicOrdering::Acquire) {
+            return None;
+        }
+        Some(self.dirty.read().unwrap().clone())
+    }
+
+    /// Whether the source may answer every id at `ts` — the scan column's and
+    /// the aggregate fold's whole-batch serving check: a read below the base
+    /// snapshot, or any id a commit changed since attach, declines the batch.
+    pub(super) fn serves_batch(&self, ts: u64, ids: &[NodeId]) -> bool {
+        if ts < self.base_ts {
+            return false;
+        }
+        let Some(dirty) = self.dirty() else {
+            return true;
+        };
+        !ids.iter().any(|id| dirty.contains(id))
+    }
+
+    /// The positions in `ids` the source may no longer answer at `ts` — a
+    /// read below the base snapshot declines every position; otherwise the
+    /// ids a commit changed since attach. The batched read hands exactly
+    /// these to the compact or live tier.
+    pub(super) fn unserved(&self, ts: u64, ids: &[NodeId]) -> Vec<usize> {
+        if ts < self.base_ts {
+            return (0..ids.len()).collect();
+        }
+        let Some(dirty) = self.dirty() else {
+            return Vec::new();
+        };
+        ids.iter()
+            .enumerate()
+            .filter(|&(_, id)| dirty.contains(id))
+            .map(|(index, _)| index)
+            .collect()
     }
 
     /// How many parts the source holds.
@@ -499,5 +580,7 @@ fn column_bytes(column: &Column) -> u64 {
 
 #[cfg(test)]
 mod columnar_agg_tests;
+#[cfg(test)]
+mod serving_gate_tests;
 #[cfg(test)]
 mod tests;

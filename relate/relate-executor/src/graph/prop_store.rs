@@ -187,11 +187,12 @@ impl PropStore for Graph {
 pub(crate) struct AttachedStore {
     /// The installed store; empty until [`Self::attach`] publishes one.
     cell: OnceLock<Arc<dyn PropStore>>,
-    /// Rows a write window marked for the store's publication feed
-    /// (ADR-0665 versioning step 1) — taken and handed to the store at
-    /// the commit's publication close, cleared on abort. Beside the
-    /// checkpoint's own dirty sets, not part of them: the checkpoint's
-    /// take-and-clear must never starve the feed.
+    /// Rows a write window marked for the attached tiers' publication feed
+    /// (ADR-0665 versioning step 1, ADR-0734 point 6) — taken and handed to
+    /// the store's delta overlay and the column source's serving gate at the
+    /// commit's publication close, cleared on abort. Beside the checkpoint's
+    /// own dirty sets, not part of them: the checkpoint's take-and-clear must
+    /// never starve the feed.
     pending: std::sync::Mutex<std::collections::HashSet<NodeId>>,
 }
 
@@ -209,13 +210,11 @@ impl AttachedStore {
         self.cell.get()
     }
 
-    /// Mark `id` for the publication feed — gated on a store being
-    /// attached, so the default write path pays one acquire load, not a
-    /// second mutex for a set nobody drains.
-    pub(crate) fn mark_dirty(&self, id: NodeId) {
-        if self.cell.get().is_some() {
-            self.pending.lock().unwrap().insert(id);
-        }
+    /// Mark `id` for the publication feed. The caller decides whether any
+    /// attached tier consumes it, so the default write path pays no second
+    /// mutex for a set nobody drains.
+    pub(crate) fn mark_pending(&self, id: NodeId) {
+        self.pending.lock().unwrap().insert(id);
     }
 
     /// The write window's marked rows, taken: the commit's publication
@@ -311,26 +310,30 @@ impl Graph {
         None
     }
 
-    /// Hand the attached store the rows this commit changed — the
-    /// delta-overlay feed (ADR-0665's versioning step 1). Runs inside the
-    /// publication close, after `commit_ts` advanced and before the write
-    /// window ends: every pending row's committed state materializes once
-    /// (labels by id, properties by id from the compact record), the
-    /// tombstone for a row the commit removed. A store with a delta
-    /// overlay appends these as its versioned entries; the round-1/3
-    /// single-snapshot stores ignore them with an empty arm. Aborted
-    /// writes never reach here — `abort_write` clears the pending set
-    /// without publishing.
-    pub(in crate::graph) fn publish_to_prop_store(&self, ts: u64) {
+    /// Hand every attached tier the rows this commit changed — the
+    /// delta-overlay feed (ADR-0665's versioning step 1) and the column
+    /// source's serving gate (ADR-0734 point 6). Runs inside the publication
+    /// close, after the commit's versions are visible in the compact records
+    /// and before the commit timestamp becomes visible to readers. The
+    /// column source receives the changed ids themselves; the store receives
+    /// each pending row's committed state, materialized once (labels by id,
+    /// properties by id from the compact record), the tombstone for a row the
+    /// commit removed. Aborted writes never reach here — `abort_write` clears
+    /// the pending set without publishing.
+    pub(in crate::graph) fn publish_commit(&self, ts: u64) {
         let ids = self.attached_store.take_pending();
-        let Some(store) = self.attached_prop_store() else {
-            // Nothing is attached: the pending set drained above, so a
-            // later attach never receives a stale backlog.
-            return;
-        };
         if ids.is_empty() {
+            // The pending set drained above, so a later attach never
+            // receives a stale backlog.
             return;
         }
+        #[cfg(feature = "vortex-store")]
+        if let Some(source) = self.column_source.get() {
+            source.commit_dirty(&ids);
+        }
+        let Some(store) = self.attached_prop_store() else {
+            return;
+        };
         let mut rows = Vec::with_capacity(ids.len());
         for id in ids {
             let vers = self.nodes.get(&id);

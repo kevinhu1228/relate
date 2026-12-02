@@ -262,6 +262,15 @@ pub(crate) fn try_fold(ctx: &FoldCtx<'_>) -> Result<Option<FoldedReturn>> {
     };
 
     let candidates = node_candidates(graph, node, &Row::new(), params, &conjuncts)?;
+    // A candidate a commit changed since the source attached (ADR-0734 point
+    // 6) is no longer answerable from the base columns: the whole fold
+    // declines and the ordinary aggregate answers from the compact records.
+    if !graph
+        .base()
+        .columnar_serves_batch(graph.snapshot_ts(), &candidates)
+    {
+        return Ok(None);
+    }
     let mut retained = graph.retain_bytes(0)?;
     let mut store = if key_specs.is_empty() {
         Store::Ungrouped(agg_specs.iter().map(AggAccum::new).collect())
@@ -323,8 +332,11 @@ pub(crate) fn try_fold(ctx: &FoldCtx<'_>) -> Result<Option<FoldedReturn>> {
                 let slot = match decoded_slot.get(&name) {
                     Some(&slot) => slot,
                     None => {
-                        let Some(column) =
-                            graph.base().columnar_scan_column(&name, &survivor_ids)?
+                        let Some(column) = graph.base().columnar_scan_column(
+                            &name,
+                            &survivor_ids,
+                            graph.snapshot_ts(),
+                        )?
                         else {
                             return Ok(None);
                         };
@@ -594,7 +606,10 @@ fn key_codes(
             }
             KeySpec::NodeProp(_, token) => {
                 let name = token.0.to_string();
-                let column = graph.base().columnar_scan_column(&name, survivor_ids)?;
+                let column =
+                    graph
+                        .base()
+                        .columnar_scan_column(&name, survivor_ids, graph.snapshot_ts())?;
                 let Some(column) = column else {
                     return Err(Error::storage(
                         "the column source declined a uniformly promoted grouping key",

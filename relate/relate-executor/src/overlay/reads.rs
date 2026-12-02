@@ -373,7 +373,8 @@ impl ExecGraph<'_> {
         }
         let names: Vec<String> = keys.iter().map(|(name, _)| name.to_string()).collect();
         let keys: Vec<&str> = names.iter().map(String::as_str).collect();
-        self.base.columnar_zone_groups(ids, &keys)
+        self.base
+            .columnar_zone_groups(ids, &keys, self.snapshot_ts())
     }
 
     /// [`Self::node_prop_resolved`] for a relationship.

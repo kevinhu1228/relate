@@ -212,7 +212,7 @@ fn columnar_read_decode_failure_is_a_typed_storage_error() {
     .expect("write");
     // The metadata lies: it claims a Utf8 column while the file holds Ints.
     table.columns = vec![("k".to_string(), PromotedKind::Utf8)];
-    let source = super::super::ColumnSource::new(vec![table], 1 << 20);
+    let source = super::super::ColumnSource::new(vec![table], 1 << 20, 0);
     let error = source
         .chunk_column(&[1, 2, 3, 4], "k")
         .expect_err("a broken column is a typed storage error");

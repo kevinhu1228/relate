@@ -144,7 +144,7 @@ fn int_part(rows: usize, group_rows: usize) -> RowGroupTable {
 /// One decoded Int group's retained bytes — the budget that holds exactly
 /// one group, so eviction is exercised on every further read.
 fn one_group_bytes() -> u64 {
-    let probe = ColumnSource::new(vec![int_part(8, 4)], u64::MAX);
+    let probe = ColumnSource::new(vec![int_part(8, 4)], u64::MAX, 0);
     let _ = probe.column(0, "v", 0).expect("decode").expect("carried");
     let bytes = probe.cache_bytes();
     assert!(bytes > 0, "the probe decoded a group into the cache");
@@ -153,7 +153,7 @@ fn one_group_bytes() -> u64 {
 
 #[test]
 fn column_source_serves_group_ranges_columns_and_zones() {
-    let source = ColumnSource::new(vec![sample_table()], 1 << 20);
+    let source = ColumnSource::new(vec![sample_table()], 1 << 20, 0);
     assert_eq!(source.parts(), 1);
 
     let groups = source.groups(0).expect("part 0");
@@ -264,7 +264,7 @@ fn column_source_carries_are_per_part() {
     let residual_table =
         RowGroupTable::write(&[20, 21], &[int_col("y", vec![Some(1), Some(2)])], 2).expect("write");
 
-    let source = ColumnSource::new(vec![int_table, float_table, residual_table], 1 << 20);
+    let source = ColumnSource::new(vec![int_table, float_table, residual_table], 1 << 20, 0);
 
     assert_eq!(source.carries(0, "x"), Some(PromotedKind::Int));
     assert_eq!(source.carries(1, "x"), Some(PromotedKind::Float));
@@ -295,7 +295,7 @@ fn column_source_carries_are_per_part() {
 #[test]
 fn column_source_cache_never_exceeds_its_budget() {
     let budget = one_group_bytes();
-    let source = ColumnSource::new(vec![int_part(64, 4)], budget);
+    let source = ColumnSource::new(vec![int_part(64, 4)], budget, 0);
     let groups = source.groups(0).expect("part 0").len();
     assert_eq!(groups, 16);
     for group in 0..groups {
@@ -317,7 +317,7 @@ fn column_source_cache_never_exceeds_its_budget() {
 fn column_source_peak_decoded_bytes_are_independent_of_column_length() {
     let budget = one_group_bytes();
 
-    let short = ColumnSource::new(vec![int_part(8, 4)], budget);
+    let short = ColumnSource::new(vec![int_part(8, 4)], budget, 0);
     for group in 0..short.groups(0).expect("part 0").len() {
         let _ = short
             .column(0, "v", group)
@@ -325,7 +325,7 @@ fn column_source_peak_decoded_bytes_are_independent_of_column_length() {
             .expect("carried");
     }
 
-    let long = ColumnSource::new(vec![int_part(4096, 4)], budget);
+    let long = ColumnSource::new(vec![int_part(4096, 4)], budget, 0);
     let groups = long.groups(0).expect("part 0").len();
     assert_eq!(groups, 1024);
     for group in 0..groups {
@@ -353,7 +353,7 @@ fn column_source_charge_is_counted_in_structure_bytes() {
     .expect("write");
     let compressed = table.file_bytes();
     assert!(compressed > 0);
-    let source = Arc::new(ColumnSource::new(vec![table], 1 << 20));
+    let source = Arc::new(ColumnSource::new(vec![table], 1 << 20, 0));
     let _ = source.column(0, "v", 0).expect("decode").expect("carried");
     let cache = source.cache_bytes();
     assert!(cache > 0, "the read decoded a group into the cache");
@@ -492,7 +492,7 @@ pub(super) fn source_from_graph_keys(
             .collect();
         tables.push(RowGroupTable::write(slice, &columns, group_rows).expect("write part"));
     }
-    Arc::new(ColumnSource::new(tables, 1 << 20))
+    Arc::new(ColumnSource::new(tables, 1 << 20, ts))
 }
 
 /// `count` deterministic, unsorted ids in `0..modulus`, repeats included — a
@@ -636,7 +636,7 @@ fn columnar_read_chunk_column_zone_comes_from_group_stats() {
         2,
     )
     .expect("write");
-    let source = ColumnSource::new(vec![table], 1 << 20);
+    let source = ColumnSource::new(vec![table], 1 << 20, 0);
     let column = source
         .chunk_column(&[2, 4], "k")
         .expect("decode")
@@ -690,7 +690,7 @@ fn columnar_read_scan_chunk_matches_the_compact_build() {
 /// ascending id groups. Every predicate below names `b`, the chain's middle
 /// node — always a hop target, never a plan start, so the hop filter (not the
 /// pre-admitting scan segment) runs it.
-fn chain_graph(k: &[Option<i64>]) -> Graph {
+pub(super) fn chain_graph(k: &[Option<i64>]) -> Graph {
     let g = Graph::default();
     let n = k.len();
     let mut create = String::from("CREATE ");
@@ -712,7 +712,7 @@ fn chain_graph(k: &[Option<i64>]) -> Graph {
 }
 
 /// `0..n` as present `k` cells — the clustered (sorted) fixture.
-fn clustered(n: usize) -> Vec<Option<i64>> {
+pub(super) fn clustered(n: usize) -> Vec<Option<i64>> {
     (0..n as i64).map(Some).collect()
 }
 

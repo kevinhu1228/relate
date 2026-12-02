@@ -644,11 +644,27 @@ impl Graph {
 
     fn mark_node_dirty(&self, id: NodeId) {
         self.dirty_nodes.lock().unwrap().insert(id);
-        // The attached store's publication feed (ADR-0665 versioning
-        // step 1): the same choke point the checkpoint dirty set reads.
-        // One acquire load when nothing is attached — the default path
-        // never pays the second mutex for a set nobody drains.
-        self.attached_store.mark_dirty(id);
+        // The attached tiers' publication feed (ADR-0665 versioning step 1,
+        // ADR-0734 point 6): the same choke point the checkpoint dirty set
+        // reads. One acquire load when no tier is attached — the default
+        // path never pays the second mutex for a set nobody drains.
+        if self.publication_feed_armed() {
+            self.attached_store.mark_pending(id);
+        }
+    }
+
+    /// Whether any attached tier consumes the publication feed — the
+    /// graph-built store's delta overlay or the restored column source's
+    /// serving gate.
+    fn publication_feed_armed(&self) -> bool {
+        if self.attached_store.get().is_some() {
+            return true;
+        }
+        #[cfg(feature = "vortex-store")]
+        if self.column_source.get().is_some() {
+            return true;
+        }
+        false
     }
 
     fn mark_rel_dirty(&self, id: RelId) {
@@ -708,22 +724,21 @@ impl Graph {
         std::mem::take(&mut *self.pending_redo.lock().unwrap())
     }
 
-    /// The write window's one close: publish `commit_ts`, feed the
-    /// attached store the rows this commit changed, then the shared
-    /// window end — a graph that took a write is live, whatever shape its
-    /// version chains hold.
+    /// The write window's one close: feed the attached tiers the rows this
+    /// commit changed, publish `commit_ts`, then the shared window end — a
+    /// graph that took a write is live, whatever shape its version chains
+    /// hold.
     fn end_write(&self, commit_ts: u64) {
-        // ADR-0665's feed ordering: the store's delta holds the
-        // publication's rows BEFORE a reader can resolve ts = commit_ts.
-        // Storing published_ts first opened a window where a reader
-        // resolved the new ts and the store — whose delta was still
-        // empty — answered point reads from its pre-commit columns
-        // beside the compact records' committed rows: a torn row. The
-        // feed's materialization reads the write window's own rows at
-        // the passed ts, never published_ts, so this order is the one
-        // both halves agree on; a reader at an older ts ignores the
-        // newer delta version, exactly as before.
-        self.publish_to_prop_store(commit_ts);
+        // ADR-0665's feed ordering: the attached tiers hold the
+        // publication BEFORE a reader can resolve ts = commit_ts. Storing
+        // published_ts first opened a window where a reader resolved the
+        // new ts and the store — whose delta was still empty — answered
+        // point reads from its pre-commit columns beside the compact
+        // records' committed rows: a torn row. The feed reads the write
+        // window's own rows at the passed ts, never published_ts, so this
+        // order is the one both halves agree on; a reader at an older ts
+        // ignores the newer delta version, exactly as before.
+        self.publish_commit(commit_ts);
         self.set_commit_ts(commit_ts);
         self.close_window();
         self.close_restoring();

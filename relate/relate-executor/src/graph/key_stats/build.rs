@@ -103,6 +103,30 @@ impl Graph {
         debug_assert_ne!(label, self.indexes.star_label_id, "the star is unsupported");
         let ids = self.pair_candidate_ids(label);
         let mut scan = LabelScan::new();
+        // The source's promoted columns, per part, are the values a store-on
+        // restore keeps out of the compact records (ADR-0734 point 8): they
+        // are read row group by row group here, and the compact walk below
+        // skips a promoted key for a row the source answered, so no value is
+        // observed twice.
+        let promoted = self.source_promoted_keys();
+        let candidates: std::collections::HashSet<_> = ids.iter().copied().collect();
+        let covered = if promoted.is_empty() {
+            None
+        } else {
+            self.stream_covered_rows(Some(&candidates), Some(label), |group, row, _| {
+                group.for_each(row, |key, value| {
+                    if let Some(kid) = self.interner.get_id(key) {
+                        scan.observe(kid, value);
+                    }
+                });
+            })
+        };
+        if covered.is_none() {
+            // A declined stream may have visited some groups before the
+            // failure: the compact walk answers every row, so its partial
+            // observations are dropped rather than counted twice.
+            scan = LabelScan::new();
+        }
         for chunk in ids.chunks(CHUNK_NODES) {
             for &id in chunk {
                 let Some(chain) = self.nodes.get(&id) else {
@@ -116,7 +140,19 @@ impl Graph {
                     continue;
                 }
                 scan.rows += 1;
+                // Skip a promoted key only for a row the completed stream
+                // answered: a declined stream leaves the compact copies to
+                // the walk rather than dropping them.
+                let streamed = match &covered {
+                    Some(covered) if covered.contains(&id) => {
+                        self.source_part_of(id).and_then(|part| promoted.get(part))
+                    }
+                    _ => None,
+                };
                 for (key, value) in live.props.iter() {
+                    if streamed.is_some_and(|kids| kids.contains(&key)) {
+                        continue;
+                    }
                     scan.observe(key, value);
                 }
             }

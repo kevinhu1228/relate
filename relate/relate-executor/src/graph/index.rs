@@ -763,14 +763,15 @@ impl Graph {
         let matches = sample
             .iter()
             .filter(|id| {
-                // The raw version's one-slot `CompactProps::get`, not
-                // `node_at`: the sample must not materialize a property
-                // map per node (the profile-hot `to_map` path, ADR-0033),
-                // and the visible version's probe stays inside the one
-                // `nodes` guard it borrows.
+                // The raw version's one-slot probe, not `node_at`: the sample
+                // must not materialize a property map per node (the
+                // profile-hot `to_map` path, ADR-0033), and the visible
+                // version's read stays inside the one `nodes` guard it
+                // borrows. `prop_for_version` serves a restored version's
+                // premise key from the column source (ADR-0734 point 8).
                 self.nodes.get(id).is_some_and(|vers| {
                     visible_version(&vers, ts).is_some_and(|ver| {
-                        ver.live.props.get(kid).is_some_and(|value| {
+                        self.prop_for_version(**id, &ver, kid).is_some_and(|value| {
                             value.as_string().is_some_and(|s| s.contains(needle))
                         })
                     })

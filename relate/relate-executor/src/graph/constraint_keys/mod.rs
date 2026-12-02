@@ -176,15 +176,33 @@ impl KeySpec {
     /// does not carry the label or any component is missing/null/NaN. A
     /// null never equals under `unique` (several nulls coexist), a NaN
     /// never equals itself, and a missing `key` property is the
-    /// required-property check, not uniqueness.
-    fn live_node_tuple(&self, node: &LiveNode) -> Option<KeyTuple> {
+    /// required-property check, not uniqueness. A restored version's premise
+    /// key (`xmin == RESTORED_XMIN`) comes from the column source (ADR-0734
+    /// point 8), so a constraint on that key sees the value the compact
+    /// record no longer holds; a write's after-image passes `None`, since it
+    /// carries its full row.
+    fn live_node_tuple(
+        &self,
+        graph: &Graph,
+        id: NodeId,
+        xmin: Option<u64>,
+        node: &LiveNode,
+    ) -> Option<KeyTuple> {
         let SpecSide::Node { label_id } = self.side else {
             return None;
         };
         if !node.labels.contains(&label_id) {
             return None;
         }
-        Self::tuple_of(self.property_ids.iter().map(|&kid| node.props.get(kid)))
+        let mut values: Vec<Option<Value>> = Vec::with_capacity(self.property_ids.len());
+        for &kid in self.property_ids.iter() {
+            let value = match node.props.get(kid) {
+                Some(value) => value.clone(),
+                None => graph.promoted_restored_value(id, kid, xmin?)?,
+            };
+            values.push(Some(value));
+        }
+        Self::tuple_of(values.iter().map(Option::as_ref))
     }
 
     /// The tuple a live relationship carries for this constraint — the
@@ -604,14 +622,49 @@ impl Graph {
                 .get(&spec.label_id())
                 .map(|set| set.iter().copied().collect())
                 .unwrap_or_default();
+            // A promoted key's backfill streams the column source's rows
+            // instead of the compact copies (ADR-0734 point 8); the rows the
+            // source does not cover keep the compact walk below.
+            let names: Vec<String> = spec
+                .property_ids
+                .iter()
+                .map(|&kid| String::from(&*self.interner.get(kid)))
+                .collect();
+            let refs: Vec<&str> = names.iter().map(String::as_str).collect();
+            let mut covered: HashSet<NodeId> = HashSet::new();
+            if self.columnar_uniform_keys(&refs) {
+                let candidates: HashSet<NodeId> = ids.iter().copied().collect();
+                let streamed = self.stream_covered_rows(
+                    Some(&candidates),
+                    Some(spec.label_id()),
+                    |group, row, id| {
+                        let values: Vec<Option<Value>> =
+                            refs.iter().map(|name| group.value(row, name)).collect();
+                        let Some(tuple) = KeySpec::tuple_of(values.iter().map(Option::as_ref))
+                        else {
+                            return;
+                        };
+                        holders.entry(tuple).or_default().push(EntityId::Node(id));
+                    },
+                );
+                match streamed {
+                    Some(answered) => covered = answered,
+                    // A declined stream's partial entries are dropped; the
+                    // compact walk answers every row.
+                    None => holders.clear(),
+                }
+            }
             for id in ids {
+                if covered.contains(&id) {
+                    continue;
+                }
                 let Some(vers) = self.nodes.get(&id) else {
                     continue;
                 };
                 let Some(live) = super::live_version(&vers) else {
                     continue;
                 };
-                if let Some(tuple) = spec.live_node_tuple(live.live) {
+                if let Some(tuple) = spec.live_node_tuple(self, id, Some(live.xmin), live.live) {
                     holders.entry(tuple).or_default().push(EntityId::Node(id));
                 }
             }

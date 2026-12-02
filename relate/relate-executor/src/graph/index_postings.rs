@@ -124,6 +124,9 @@ impl Graph {
     /// guard while it holds its shard. The `relate` tests
     /// `uniqueness_probes_in_a_transaction_complete_beside_concurrent_commits`
     /// and its relationship twin drive both sides at once.
+    // The four closures are the pair engine's contract (candidates, feed,
+    // distinct, streamed build), each optional by pair kind.
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn with_pair<R>(
         &self,
         pairs: &CoreMap<(u32, u32), PropPairIndex>,
@@ -138,11 +141,19 @@ impl Graph {
         // built: the node pairs answer from the key statistics, the
         // relationship pairs have none.
         distinct: impl FnOnce() -> Option<u64>,
+        // The column source's streamed build (ADR-0734 point 8): `Some`
+        // when the source carries the key uniformly, so the build posts its
+        // row-group values instead of walking the compact records. The
+        // relationship pairs have no source and answer `None`.
+        streamed: impl FnOnce() -> Option<PropPairIndex>,
         read: impl FnOnce(&PropPairIndex) -> R,
     ) -> R {
         let mut st = pairs.entry(pair).or_default();
         if !st.built {
-            feed_build(candidates(), &mut st, &feed, distinct());
+            match streamed() {
+                Some(built) => *st = built,
+                None => feed_build(candidates(), &mut st, &feed, distinct()),
+            }
             st.built = true;
             st.postings.shrink_to_fit();
         }
@@ -227,8 +238,46 @@ impl Graph {
             // marked.
             |id, st| self.post_pair_node(st, id, lid, kid),
             || self.published_distinct(lid, kid),
+            || self.build_pair_streamed(lid, kid),
             read,
         )
+    }
+
+    /// Build `(label, key)`'s postings from the column source's streamed
+    /// column when the source carries `key` uniformly across its parts
+    /// (ADR-0734 point 8): each row group's ids and decoded values post for
+    /// the restored version that carries the label, so a promoted key's
+    /// build never touches the compact record's copy, and the decoded group
+    /// is dropped before the next one. The candidates the source no longer
+    /// covers — an id a commit wrote since attach, or a row it does not
+    /// hold — take the compact walk, which posts every version. `None` when
+    /// no source carries the key, so the caller builds from the compact
+    /// records alone.
+    pub(super) fn build_pair_streamed<St: DrainState>(&self, lid: u32, kid: u32) -> Option<St> {
+        let key = self.interner.get(kid);
+        if !self.columnar_uniform_keys(&[key.as_ref()]) {
+            return None;
+        }
+        let candidates: HashSet<NodeId> = self.pair_candidate_ids(lid).into_iter().collect();
+        if candidates.is_empty() {
+            return None;
+        }
+        let label = (lid != self.indexes.star_label_id).then_some(lid);
+        let mut st = St::default();
+        let covered = self.stream_covered_rows(Some(&candidates), label, |group, row, id| {
+            let value = group.value(row, key.as_ref());
+            match value.as_ref() {
+                Some(value) => st.insert(id, value),
+                None => st.remove_node(id),
+            }
+            st.reconcile_live(id, value.as_ref());
+        })?;
+        let mut rest: Vec<NodeId> = candidates.difference(&covered).copied().collect();
+        rest.sort_unstable();
+        for id in rest {
+            self.post_pair_node(&mut st, id, lid, kid);
+        }
+        Some(st)
     }
 
     /// The guard preamble `equality_postings` and `equality_postings_len`

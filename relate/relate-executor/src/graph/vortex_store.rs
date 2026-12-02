@@ -20,7 +20,7 @@ use std::sync::{Arc, Mutex};
 use arrow::record_batch::RecordBatch;
 use relate_core::{Error, NodeId, Result, Value};
 
-use super::Graph;
+use super::{Graph, StreamedGroup};
 
 // The row-group column source (ADR-0734 step 30): built over RowGroupTables,
 // charged and read by the loader and the per-group reads (steps 40-50).
@@ -350,6 +350,50 @@ impl Graph {
         self.column_source.get().is_some()
     }
 
+    /// Stream the attached source's row groups, each group's promoted
+    /// columns decoded for it (ADR-0734 point 8's builder view). `false`
+    /// without a source or on a decode failure — the compact records then
+    /// answer the builder, the double write's fallback.
+    pub(crate) fn stream_source_rows(&self, visit: &mut impl FnMut(&StreamedGroup<'_>)) -> bool {
+        let Some(source) = self.column_source.get() else {
+            return false;
+        };
+        source.stream_rows(visit).is_ok()
+    }
+
+    /// Whether the attached source holds `id`'s row and still serves it at
+    /// `ts` — the covered row a streamed builder skips in its compact
+    /// fallback.
+    pub(crate) fn source_covers_node(&self, ts: u64, id: NodeId) -> bool {
+        self.column_source
+            .get()
+            .is_some_and(|source| source.covers(ts, id))
+    }
+
+    /// The attached source's promoted keys per part, as interned ids — the
+    /// keys a streamed row group answers, so a builder skips their compact
+    /// copies and never observes one value twice.
+    pub(crate) fn source_promoted_keys(&self) -> Vec<std::collections::HashSet<u32>> {
+        let Some(source) = self.column_source.get() else {
+            return Vec::new();
+        };
+        (0..source.parts())
+            .map(|part| {
+                source
+                    .column_names(part)
+                    .filter_map(|name| self.interner.get_id(name))
+                    .collect()
+            })
+            .collect()
+    }
+
+    /// The part holding `id`'s row group, when the source holds the id.
+    pub(crate) fn source_part_of(&self, id: NodeId) -> Option<usize> {
+        self.column_source
+            .get()
+            .and_then(|source| source.part_of(id))
+    }
+
     /// A restored value for one property key, read through the attached
     /// column source and charged to the memory counter. `None` when the key
     /// is not promoted, no source is attached, or the source holds no value
@@ -480,6 +524,8 @@ fn vortex_error(error: impl std::fmt::Display) -> Error {
 
 #[cfg(test)]
 mod premise_tests;
+#[cfg(test)]
+mod reader_tests;
 #[cfg(test)]
 mod readers_tests;
 #[cfg(test)]

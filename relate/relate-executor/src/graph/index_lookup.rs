@@ -41,10 +41,16 @@ impl RecheckWalk<'_, '_> {
     /// One examined candidate — the shared body; `Break` at the cap.
     pub(in crate::graph) fn visit(&mut self, id: NodeId) -> ControlFlow<()> {
         self.examined += 1;
-        let hit = self
-            .graph
-            .node_at(id, self.spec.ts)
-            .is_some_and(|n| Graph::node_matches(&n, self.spec.labels, self.spec.props));
+        // The raw version's labels and values, never `node_at`: a store-on
+        // re-check must not materialize a node's property map per candidate,
+        // and `prop_for_version` serves a restored version's premise key from
+        // the column source (ADR-0734 point 8).
+        let hit = self.graph.nodes.get(&id).is_some_and(|vers| {
+            visible_version(&vers, self.spec.ts).is_some_and(|ver| {
+                self.graph
+                    .matches_version(id, &ver, self.spec.labels, self.spec.props)
+            })
+        });
         if hit {
             self.matched.push(id);
         }
@@ -343,6 +349,34 @@ impl Graph {
             && props
                 .iter()
                 .all(|(k, v)| n.properties.get(k).is_some_and(|have| have.eq_non_null(v)))
+    }
+
+    /// [`Self::node_matches`] over a visible version, without materializing a
+    /// node: the interned labels plus every sought value read through
+    /// [`Self::prop_for_version`], so a restored version's premise key comes
+    /// from the column source (ADR-0734 point 8). A label or key the interner
+    /// never saw matches nothing — the fail-closed rule
+    /// [`Self::intern_labels`] states.
+    pub(in crate::graph) fn matches_version(
+        &self,
+        id: NodeId,
+        ver: &super::chain::VerRef<'_, crate::store::LiveNode>,
+        labels: &[String],
+        props: &BTreeMap<String, Value>,
+    ) -> bool {
+        let Some(lids) = self.intern_labels(labels) else {
+            return false;
+        };
+        if !ver.live.has_labels(&lids) {
+            return false;
+        }
+        props.iter().all(|(key, value)| {
+            let Some(kid) = self.interner.get_id(key) else {
+                return false;
+            };
+            self.prop_for_version(id, ver, kid)
+                .is_some_and(|have| have.eq_non_null(value))
+        })
     }
 
     /// Begin one equality re-check walk over `spec` — the shared

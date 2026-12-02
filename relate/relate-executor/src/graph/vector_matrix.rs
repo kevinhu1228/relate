@@ -292,7 +292,9 @@ impl Graph {
         }
     }
 
-    /// The carrier's contribution at snapshot `ts`.
+    /// The carrier's contribution at snapshot `ts`. A restored version's
+    /// premise key comes from the column source (ADR-0734 point 8), so a
+    /// vector index on that key packs the value the compact record dropped.
     fn pack_node(&self, id: NodeId, lid: u32, kid: u32, ts: u64, dim: usize) -> Packed {
         let Some(versions) = self.nodes.get(&id) else {
             return Packed::Skip;
@@ -304,8 +306,8 @@ impl Graph {
         if !live.labels.contains(&lid) {
             return Packed::Skip;
         }
-        match live.props.get(kid) {
-            Some(value) => pack_value(value, dim),
+        match self.prop_for_version(id, &version, kid) {
+            Some(value) => pack_value(&value, dim),
             None => Packed::Skip,
         }
     }

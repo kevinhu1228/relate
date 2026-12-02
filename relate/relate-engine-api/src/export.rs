@@ -76,12 +76,13 @@ pub trait GraphImport: GraphExport + Sync {
     /// hand one parquet-wide node part's decoded Arrow batches — the `id`
     /// column first, then one nullable column per promoted key — to the
     /// engine, which seals them into one row-group table for that part. The
-    /// batches are pulled one at a time as the loader decodes them, so the
-    /// loader holds one batch, never the part. The promoted columns reach the
-    /// store straight from Arrow; they are never built as
-    /// `Node`/`PropertyMap` values on this path. The restore's compact
-    /// records are filled separately, so both tiers answer until the compact
-    /// records drop the promoted properties.
+    /// batches are pulled in file order as the loader decodes the part's row
+    /// groups on the load pool, so the loader retains one wave of them,
+    /// never the whole part. The promoted columns reach the store straight
+    /// from Arrow; they are never built as `Node`/`PropertyMap` values on
+    /// this path. The restore's compact records are filled separately, so
+    /// both tiers answer until the compact records drop the promoted
+    /// properties.
     #[cfg(feature = "vortex-store")]
     fn import_node_part(
         &self,

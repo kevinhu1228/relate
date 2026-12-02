@@ -10,7 +10,7 @@ use crate::exec::test_support::{exec_autocommit, same_rows, try_exec_cypher};
 use crate::graph::Graph;
 use crate::overlay::take_prop_reads;
 
-use super::super::row_group::RowGroupTable;
+use super::super::test_table::table;
 use super::tests::{graph_column, source_from_graph, source_from_graph_keys};
 use super::ColumnSource;
 
@@ -235,9 +235,9 @@ fn columnar_agg_mixed_part_residual_matches_store_off() {
     let ts = g.commit_ts();
     let ids = g.all_node_ids_at(ts);
     let mid = ids.len() / 2;
-    let first = RowGroupTable::write(
+    let first = table(
         &ids[..mid],
-        &[graph_column(
+        vec![graph_column(
             "k",
             ids[..mid]
                 .iter()
@@ -245,9 +245,8 @@ fn columnar_agg_mixed_part_residual_matches_store_off() {
                 .collect(),
         )],
         4,
-    )
-    .expect("first part");
-    let residual = RowGroupTable::write(&ids[mid..], &[], 4).expect("residual part");
+    );
+    let residual = table(&ids[mid..], Vec::new(), 4);
     let source = Arc::new(ColumnSource::new(vec![first, residual], 1 << 20, ts));
     assert!(g.attach_column_source(Arc::clone(&source)));
     let query = "MATCH (n) RETURN sum(n.k) AS s, count(n.k) AS c";

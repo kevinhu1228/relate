@@ -587,16 +587,16 @@ impl Database {
     }
 
     /// ADR-0703: whether an experimental Vortex store is attached to this
-    /// graph. ADR-0734 retires the graph-built store, so an open attaches
-    /// none; the row-group column source is the store tier and is reported
-    /// by [`Self::column_source_parts`]. The CLI's store-info note is the
-    /// reader; doc-hidden like the seam it asks.
+    /// graph — ADR-0734's row-group column source (the one store tier a
+    /// parquet-wide restore attaches) or ADR-0665's retired graph-built
+    /// store. The CLI's store-info note and the serve banner are the
+    /// readers; doc-hidden like the seam it asks.
     #[doc(hidden)]
     pub fn vortex_store_attached(&self) -> bool {
-        // The executor's predicate is compiled unconditionally (the
-        // attach cell exists in every build) and answers false wherever
-        // nothing attached — no second feature-gated path for one
-        // boolean.
+        #[cfg(feature = "vortex-store")]
+        if self.inner.graph.has_column_source() {
+            return true;
+        }
         self.inner.graph.has_attached_prop_store()
     }
 

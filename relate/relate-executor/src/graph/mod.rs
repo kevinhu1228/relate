@@ -82,6 +82,11 @@ use pin::PIN_CLAIMING;
 use pin::{PIN_FREE, PIN_SLOTS};
 #[cfg(feature = "vortex-store")]
 pub(crate) use vortex_store::GroupZones;
+// The loader's row-group size, overridden by a dependent crate's tests
+// (`test-hooks`) that need many small groups.
+#[cfg(all(feature = "vortex-store", feature = "test-hooks"))]
+#[doc(hidden)]
+pub use vortex_store::with_column_group_rows;
 mod rebuild;
 mod redo_preflight;
 mod rel_postings;

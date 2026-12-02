@@ -58,7 +58,22 @@ impl PromotedKind {
             _ => None,
         }
     }
+
+    /// The Arrow type a rebuilt column of this kind is sealed as — the
+    /// inverse of [`Self::of_arrow`], for the seal's rewrite.
+    fn arrow_type(self) -> ArrowDataType {
+        match self {
+            Self::Bool => ArrowDataType::Boolean,
+            Self::Int => ArrowDataType::Int64,
+            Self::Float => ArrowDataType::Float64,
+            Self::Utf8 => ArrowDataType::Utf8,
+        }
+    }
 }
+
+/// One row's committed state in a part the seal rewrites (ADR-0734 point 6):
+/// its promoted cells in the part's column order, or the row is gone.
+pub(super) type RowPatch = Option<Vec<Option<Value>>>;
 
 /// One row group's engine-side metadata: where it sits and which node ids
 /// it spans. Zone statistics (min, max, null count) are Vortex's own and
@@ -81,6 +96,9 @@ pub(super) struct RowGroupTable {
     /// order — the per-part `carries` answer, carried beside the file
     /// because a residual key has no column to ask the schema about.
     columns: Vec<(String, PromotedKind)>,
+    /// The part's row-group size `G`: a sealed rewrite keeps the same group
+    /// boundaries for every group that still has rows.
+    group_rows: usize,
     /// The sealed file's own length: the retained compressed chunks the
     /// column source charges to the memory counter (ADR-0734 point 9).
     file_bytes: u64,
@@ -95,8 +113,8 @@ impl RowGroupTable {
     /// Vortex Arrow bridge's `from_arrow_record_batch`; the promoted columns
     /// never pass through `Node` or `PropertyMap`. The part's ids are checked
     /// strictly ascending across the batches, and its groups are the id
-    /// runs of `group_rows` rows, so a node id locates its group as on the
-    /// graph-built path.
+    /// runs of `group_rows` rows, so a node id locates its part and group by
+    /// the group id ranges.
     pub(super) fn from_arrow_batches(
         schema: &ArrowSchema,
         batches: impl Iterator<Item = Result<RecordBatch>>,
@@ -155,6 +173,90 @@ impl RowGroupTable {
             );
         }
         seal(arrays, &ids, kinds, group_rows)
+    }
+
+    /// Rewrite this part with the seal's committed delta rows folded in
+    /// (ADR-0734 point 6): each patched row's promoted cells are replaced by
+    /// its committed values, a row patched gone is dropped, and every other
+    /// row is carried through from this table — the part's own file, never
+    /// the graph. The rewritten table keeps the original group size, and
+    /// `None` means no row survived. A cell that does not fit its column's
+    /// promoted type is a typed storage error, never a coercion.
+    pub(super) fn rewrite(
+        &self,
+        patches: &std::collections::HashMap<relate_core::NodeId, RowPatch>,
+    ) -> Result<Option<RowGroupTable>> {
+        let fields = self.arrow_schema()?;
+        let mut batches = Vec::new();
+        for (group, meta) in self.groups.iter().enumerate() {
+            let ids = self.group_ids(group)?;
+            let mut columns = Vec::with_capacity(self.columns.len());
+            for (name, _) in &self.columns {
+                columns.push(self.read_group(name, group)?);
+            }
+            let mut kept: Vec<usize> = Vec::with_capacity(meta.rows);
+            for (row, id) in ids.iter().enumerate() {
+                match patches.get(id) {
+                    Some(None) => continue,
+                    Some(Some(cells)) => {
+                        if cells.len() != columns.len() {
+                            return Err(vortex_error(format!(
+                                "row {id} carries {} cells for a {}-column part",
+                                cells.len(),
+                                columns.len()
+                            )));
+                        }
+                        for (column, cell) in columns.iter_mut().zip(cells) {
+                            column[row] = cell.clone();
+                        }
+                    }
+                    None => {}
+                }
+                kept.push(row);
+            }
+            if kept.is_empty() {
+                continue;
+            }
+            let kept_ids: Vec<i64> = kept.iter().map(|&row| ids[row]).collect();
+            let mut arrays: Vec<arrow::array::ArrayRef> = vec![std::sync::Arc::new(
+                arrow::array::Int64Array::from(kept_ids),
+            )];
+            for ((_, kind), cells) in self.columns.iter().zip(&columns) {
+                arrays.push(typed_array(
+                    *kind,
+                    kept.iter().map(|&row| cells[row].clone()),
+                )?);
+            }
+            batches.push(
+                RecordBatch::try_new(std::sync::Arc::new(fields.clone()), arrays)
+                    .map_err(|error| vortex_error(error.to_string()))?,
+            );
+        }
+        if batches.is_empty() {
+            return Ok(None);
+        }
+        RowGroupTable::from_arrow_batches(
+            fields.as_ref(),
+            batches.into_iter().map(Ok),
+            self.group_rows,
+        )
+        .map(Some)
+    }
+
+    /// This table's Arrow schema: the `id` column, then one nullable column
+    /// per promoted key in write order — the shape a rewrite seals.
+    fn arrow_schema(&self) -> Result<ArrowSchema> {
+        use arrow::datatypes::Field;
+        let mut fields = vec![Field::new(ID_COLUMN, ArrowDataType::Int64, false)];
+        for (name, kind) in &self.columns {
+            fields.push(Field::new(name, kind.arrow_type(), true));
+        }
+        Ok(ArrowSchema::new(fields))
+    }
+
+    /// The promoted columns' names and kinds, in write order.
+    pub(super) fn columns(&self) -> &[(String, PromotedKind)] {
+        &self.columns
     }
 
     pub(super) fn groups(&self) -> &[GroupMeta] {
@@ -297,7 +399,65 @@ fn seal(
         vfile,
         groups,
         columns,
+        group_rows,
         file_bytes,
+    })
+}
+
+/// One column's rebuilt Arrow array for a rewrite: the kept rows' committed
+/// cells, typed by the part's promoted kind. A cell of another value kind is
+/// a broken column — the typed storage error, never a silent null.
+fn typed_array(
+    kind: PromotedKind,
+    cells: impl Iterator<Item = Option<Value>>,
+) -> Result<arrow::array::ArrayRef> {
+    use arrow::array::{BooleanArray, Float64Array, Int64Array, StringArray};
+    fn wrong(kind: &str, value: &Value) -> Error {
+        Error::storage(format!(
+            "a sealed {kind} column holds {value:?} — a broken column"
+        ))
+    }
+    Ok(match kind {
+        PromotedKind::Int => {
+            let cells = cells
+                .map(|cell| match cell {
+                    Some(Value::Int(value)) => Ok(Some(value)),
+                    None => Ok(None),
+                    Some(other) => Err(wrong("Int", &other)),
+                })
+                .collect::<Result<Vec<_>>>()?;
+            std::sync::Arc::new(Int64Array::from(cells))
+        }
+        PromotedKind::Float => {
+            let cells = cells
+                .map(|cell| match cell {
+                    Some(Value::Float(value)) => Ok(Some(value)),
+                    None => Ok(None),
+                    Some(other) => Err(wrong("Float", &other)),
+                })
+                .collect::<Result<Vec<_>>>()?;
+            std::sync::Arc::new(Float64Array::from(cells))
+        }
+        PromotedKind::Bool => {
+            let cells = cells
+                .map(|cell| match cell {
+                    Some(Value::Bool(value)) => Ok(Some(value)),
+                    None => Ok(None),
+                    Some(other) => Err(wrong("Bool", &other)),
+                })
+                .collect::<Result<Vec<_>>>()?;
+            std::sync::Arc::new(BooleanArray::from(cells))
+        }
+        PromotedKind::Utf8 => {
+            let cells = cells
+                .map(|cell| match cell {
+                    Some(Value::String(value)) => Ok(Some(value.to_string())),
+                    None => Ok(None),
+                    Some(other) => Err(wrong("Utf8", &other)),
+                })
+                .collect::<Result<Vec<_>>>()?;
+            std::sync::Arc::new(StringArray::from_iter(cells.iter().map(Option::as_deref)))
+        }
     })
 }
 

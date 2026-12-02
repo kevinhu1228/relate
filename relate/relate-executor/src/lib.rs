@@ -145,6 +145,11 @@ pub use graph::take_vector_matrix_serves;
 #[cfg(all(feature = "vortex-store", feature = "test-hooks"))]
 #[doc(hidden)]
 pub use graph::with_column_group_rows;
+// The seal's fault injection, used by a dependent crate's crash-consistency
+// tests (`test-hooks`).
+#[cfg(all(feature = "vortex-store", feature = "test-hooks"))]
+#[doc(hidden)]
+pub use graph::with_seal_fault_after;
 // The adjacency side the `test-hooks` sealed-chunk count takes — the storage
 // open tests' wiring surface across the crate boundary.
 #[cfg(feature = "test-hooks")]

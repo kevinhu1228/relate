@@ -91,6 +91,11 @@ pub(crate) use vortex_store::GroupZones;
 #[cfg(all(feature = "vortex-store", feature = "test-hooks"))]
 #[doc(hidden)]
 pub use vortex_store::with_column_group_rows;
+// The seal's fault injection, used by a dependent crate's crash-consistency
+// tests (`test-hooks`).
+#[cfg(all(feature = "vortex-store", feature = "test-hooks"))]
+#[doc(hidden)]
+pub use vortex_store::with_seal_fault_after;
 mod rebuild;
 mod redo_preflight;
 mod rel_postings;

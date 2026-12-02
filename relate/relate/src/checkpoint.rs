@@ -463,7 +463,24 @@ fn pin_dump_and_recycle(shared: &Shared, trigger: Trigger) -> Result<()> {
         // trigger's one classification, handed to the shard writer.
         checkpoint_at_image(&shared.store, &cut, trigger.rewrite())?;
     }
-    recycle_and_gc(shared, lsn)
+    recycle_and_gc(shared, lsn)?;
+    // ADR-0734 point 6: a dumping checkpoint seals the column source's
+    // committed delta rows into rewritten base chunks — after the dump
+    // published and the version GC dropped the superseded versions, so the
+    // rows a snapshot still pins are the only ones left in the delta. A
+    // seal failure is not a durability failure: the dump is published and
+    // the unsealed rows simply stay in the delta for the next checkpoint,
+    // so it is reported where a human sees it, never fenced.
+    #[cfg(feature = "vortex-store")]
+    if dumping {
+        if let Err(error) = shared.graph.seal_column_delta(snapshot_ts) {
+            eprintln!(
+                "relate: column source seal failed (trigger: {}): {error}",
+                trigger.label()
+            );
+        }
+    }
+    Ok(())
 }
 
 /// The no-op checkpoint verdict (ADR-0646's skip, the one home): the WAL

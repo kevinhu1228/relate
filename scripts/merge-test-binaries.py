@@ -110,6 +110,10 @@ KEEP_ALWAYS = {
         "oracle is a second open in the same process, so a sibling that sets "
         "RELATE_PREVIEW with the store on would silently make both sides "
         "store-on — a reason no text scan can see",
+        "vortex_store_parity": "the same preview-Once reason again: every "
+        "store-off oracle is a second open in the same process, so a sibling "
+        "that sets RELATE_PREVIEW with the store on would silently make both "
+        "sides store-on — a reason no text scan can see",
     },
 }
 

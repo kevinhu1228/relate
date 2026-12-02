@@ -125,7 +125,7 @@ fn digest(graph: &Graph) -> String {
 
 #[test]
 fn vortex_roundtrip_at_scale_matches_the_default_codec() {
-    relate_vortex_lab::engine::install_codec();
+    relate_storage::install_vortex_shard_codec();
     let batches = ops();
     // The default codec's answers from the identical op stream.
     let parquet = memory_store_with_codec(SnapshotCodecKind::Parquet).unwrap();

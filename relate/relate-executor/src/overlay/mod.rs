@@ -677,7 +677,9 @@ mod virtual_nodes;
 mod writes;
 
 pub(crate) use materialize::MaterializeCache;
-#[cfg(test)]
+// The tally's only reader is the column-source fold test, which lives
+// behind the gate; without the feature the seam has no consumer.
+#[cfg(all(test, feature = "vortex-store"))]
 pub(crate) use reads::take_prop_reads;
 pub(crate) use reads::ScanNode;
 pub(crate) use redo_log::ValidatedCatalog;

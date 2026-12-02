@@ -69,6 +69,10 @@ fn assert_roundtrip(open: impl Fn(OpenOptions) -> Database) {
 
     let db = open(store_on());
     assert_eq!(db.column_source_parts(), 1, "one parquet-wide node part");
+    assert!(
+        !db.vortex_store_attached(),
+        "the column source is the one store tier — no graph-built store attaches"
+    );
     let on = nodes(&db);
     assert_eq!(on, off, "every node property equals its store-off value");
 }
@@ -105,6 +109,10 @@ fn loader_wal_replay_keeps_store_and_compact_records_agreeing() {
     }
     let db = Database::open_vfs(Arc::clone(&vfs), store_on()).unwrap();
     assert_eq!(db.column_source_parts(), 1, "the checkpointed node part");
+    assert!(
+        !db.vortex_store_attached(),
+        "the source serves, the graph-built store does not attach"
+    );
 
     // The source's first group holds the three checkpointed rows (ids 0..3);
     // its decoded ages must equal the checked-pointed compact records'.

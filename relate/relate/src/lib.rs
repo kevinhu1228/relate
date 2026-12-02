@@ -586,11 +586,11 @@ impl Database {
         &self.inner.graph
     }
 
-    /// ADR-0703: whether this open attached the experimental Vortex
-    /// property store — the opt-in resolved at open (the typed field or
-    /// the `vortex-store` preview row), served only by a feature build.
-    /// The CLI's store-info note is the reader; doc-hidden like the seam
-    /// it asks.
+    /// ADR-0703: whether an experimental Vortex store is attached to this
+    /// graph. ADR-0734 retires the graph-built store, so an open attaches
+    /// none; the row-group column source is the store tier and is reported
+    /// by [`Self::column_source_parts`]. The CLI's store-info note is the
+    /// reader; doc-hidden like the seam it asks.
     #[doc(hidden)]
     pub fn vortex_store_attached(&self) -> bool {
         // The executor's predicate is compiled unconditionally (the

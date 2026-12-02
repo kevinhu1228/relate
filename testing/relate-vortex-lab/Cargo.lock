@@ -2522,6 +2522,7 @@ dependencies = [
 name = "relate-engine-api"
 version = "1.4.1"
 dependencies = [
+ "arrow",
  "relate-catalog",
  "relate-core",
  "relate-error",
@@ -2545,6 +2546,7 @@ dependencies = [
 name = "relate-executor"
 version = "1.4.1"
 dependencies = [
+ "arrow",
  "chrono",
  "dashmap",
  "indexmap",
@@ -2598,42 +2600,12 @@ dependencies = [
 ]
 
 [[package]]
-name = "relate-graph-examples"
-version = "1.4.1"
-dependencies = [
- "relate",
- "relate-load",
- "relate-model",
- "relate-splitter",
- "relate-test-support",
- "serde_json",
- "sha2",
- "ureq",
-]
-
-[[package]]
 name = "relate-ir"
 version = "1.4.1"
 dependencies = [
  "relate-core",
  "relate-names",
  "relate-parser",
-]
-
-[[package]]
-name = "relate-load"
-version = "1.4.1"
-dependencies = [
- "base64",
- "relate",
- "relate-core",
- "relate-formatter",
- "relate-model",
- "relate-parser",
- "relate-splitter",
- "serde_json",
- "thiserror",
- "ureq",
 ]
 
 [[package]]
@@ -2770,15 +2742,11 @@ dependencies = [
 name = "relate-vortex-lab"
 version = "1.2.1"
 dependencies = [
- "clap",
  "csv",
  "memmap2",
- "relate",
  "relate-core",
- "relate-datasets",
  "relate-engine-api",
  "relate-executor",
- "relate-graph-examples",
  "relate-query-latency",
  "relate-storage",
  "relate-test-support",

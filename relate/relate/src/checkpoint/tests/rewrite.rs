@@ -105,3 +105,104 @@ fn automatic_checkpoint_rewrites_only_the_dirty_shard() {
     let r = c.query("MATCH (n) RETURN n.n AS n ORDER BY n.n").unwrap();
     assert_eq!(r.rows, vec![vec![Value::Int(2)], vec![Value::Int(3)]]);
 }
+
+/// The store-on checkpoint rewrites only the parts a dirty id seeds
+/// (ADR-0734 point 6): the written part's chunks are rebuilt from the
+/// part's own file with the sealed delta row folded in, and the clean
+/// neighbour is republished byte for byte. Both arms reopen to the
+/// committed data.
+#[cfg(feature = "vortex-store")]
+#[test]
+fn checkpoint_rewrite_store_on_rewrites_only_the_dirty_part() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().to_str().unwrap().to_string();
+    let store_on = || crate::OpenOptions {
+        vortex_store: true,
+        ..crate::test_opts::writable()
+    };
+    {
+        let db = Database::open_with(&path, store_on()).unwrap();
+        let mut c = db.connect().unwrap();
+        c.query("CREATE (:Low {n: 1})").unwrap();
+        c.query("CREATE (:Low {n: 2})").unwrap();
+        // A second id window, as above: ids 0 and 1 in one part, these rows
+        // in the next.
+        db.shared()
+            .next_node_id
+            .store(300_000, std::sync::atomic::Ordering::Relaxed);
+        c.query("CREATE (:High {n: 3})").unwrap();
+        c.query("CREATE (:High {n: 4})").unwrap();
+        timed_checkpoint(&db.shared());
+    }
+    // The store-on reopen restores the two parquet-wide parts into the
+    // column source.
+    let db = Database::open_with(&path, store_on()).unwrap();
+    assert_eq!(db.column_source_parts(), 2, "one table per restored part");
+    let before = node_parts(dir.path());
+    assert_eq!(before.len(), 2, "{before:?}");
+    let dirty = before
+        .iter()
+        .find(|part| part.id_lo == 0)
+        .expect("the low window")
+        .clone();
+    let clean = before
+        .iter()
+        .find(|part| part.id_lo > 0)
+        .expect("the high window")
+        .clone();
+    let clean_bytes = std::fs::read(dir.path().join(&clean.path)).unwrap();
+
+    db.connect()
+        .unwrap()
+        .query("MATCH (n:Low) WHERE n.n = 1 SET n.n = 3")
+        .unwrap();
+    timed_checkpoint(&db.shared());
+    assert_eq!(
+        db.column_source_delta_rows(),
+        0,
+        "the checkpoint's seal folded the write"
+    );
+    // The rewritten part's group holds the written cell beside the clean
+    // row's value, which only the part's own file carries.
+    assert_eq!(
+        db.column_source_group_values(0, "n", 0).unwrap().unwrap(),
+        vec![Value::Int(3), Value::Int(2)]
+    );
+
+    // Only the dirty window was rewritten; the clean part is the same
+    // object, byte for byte.
+    let after = node_parts(dir.path());
+    assert_eq!(after.len(), 2, "{after:?}");
+    assert!(
+        after.iter().any(|part| part.path == clean.path),
+        "the clean part is republished, got {after:?}"
+    );
+    assert!(
+        !after.iter().any(|part| part.path == dirty.path),
+        "the dirty part is rewritten, got {after:?}"
+    );
+    assert_eq!(
+        std::fs::read(dir.path().join(&clean.path)).unwrap(),
+        clean_bytes,
+        "the clean part's file is untouched"
+    );
+    db.leak_without_checkpoint();
+
+    let read = "MATCH (n) RETURN id(n) AS id, n.n AS n ORDER BY id(n)";
+    let want = vec![
+        vec![Value::Int(0), Value::Int(3)],
+        vec![Value::Int(1), Value::Int(2)],
+        vec![Value::Int(300_000), Value::Int(3)],
+        vec![Value::Int(300_001), Value::Int(4)],
+    ];
+    let on = Database::open_with(&path, store_on()).unwrap();
+    assert_eq!(on.connect().unwrap().query(read).unwrap().rows, want);
+    drop(on);
+    let off = Database::open_with(&path, crate::test_opts::writable()).unwrap();
+    assert_eq!(
+        off.column_source_parts(),
+        0,
+        "the store-off arm attaches no source"
+    );
+    assert_eq!(off.connect().unwrap().query(read).unwrap().rows, want);
+}

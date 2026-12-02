@@ -72,6 +72,10 @@ mod prop_read;
 mod prop_store;
 pub use prop_store::{PropFold, PropStore, PublishedRow};
 mod query_stats;
+// The builders' view of one column-source row group (ADR-0734 point 8):
+// ungated so every builder names it, answered by the gated source.
+mod streamed;
+pub(crate) use streamed::StreamedGroup;
 #[cfg(feature = "vortex-store")]
 mod vortex_store;
 pub use pin::SnapshotPin;
@@ -479,6 +483,26 @@ impl Graph {
         live: crate::store::LiveNode,
     ) -> crate::store::LiveNode {
         live
+    }
+
+    pub(crate) fn stream_source_rows(&self, _visit: &mut impl FnMut(&StreamedGroup<'_>)) -> bool {
+        false
+    }
+
+    pub(crate) fn columnar_uniform_keys(&self, _keys: &[&str]) -> bool {
+        false
+    }
+
+    pub(crate) fn source_covers_node(&self, _ts: u64, _id: NodeId) -> bool {
+        false
+    }
+
+    pub(crate) fn source_promoted_keys(&self) -> Vec<std::collections::HashSet<u32>> {
+        Vec::new()
+    }
+
+    pub(crate) fn source_part_of(&self, _id: NodeId) -> Option<usize> {
+        None
     }
 }
 

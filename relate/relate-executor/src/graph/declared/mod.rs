@@ -220,7 +220,9 @@ impl Graph {
     }
 
     /// Build one pair from every version of every node in the label index
-    /// (a superset; the seek re-checks the snapshot, ADR-0018).
+    /// (a superset; the seek re-checks the snapshot, ADR-0018). A promoted
+    /// key's build streams the column source's rows instead of walking the
+    /// compact copies (ADR-0734 point 8).
     fn materialize_pair<St: DrainState>(
         &self,
         pairs: &CoreMap<(u32, u32), St>,
@@ -228,10 +230,16 @@ impl Graph {
         property: &str,
     ) {
         let (lid, kid) = self.intern_pair(label, property);
-        let mut st = St::default();
-        for id in self.pair_candidate_ids(lid) {
-            self.post_pair_node(&mut st, id, lid, kid);
-        }
+        let mut st = match self.build_pair_streamed::<St>(lid, kid) {
+            Some(built) => built,
+            None => {
+                let mut st = St::default();
+                for id in self.pair_candidate_ids(lid) {
+                    self.post_pair_node(&mut st, id, lid, kid);
+                }
+                st
+            }
+        };
         // Sealed before publish: a concurrent seek either sees the fully
         // built pair or none of it.
         st.seal();

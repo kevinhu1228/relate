@@ -188,6 +188,40 @@ impl Graph {
                 }
             }
         });
+        // The column source's promoted cells a restored record no longer
+        // holds (ADR-0734 point 8), streamed row group by row group: each
+        // group's values are counted once for the restored version that still
+        // carries the row, and a key the compact record kept is not counted
+        // twice. No group is retained beyond its visit.
+        let mut source_props = 0u64;
+        let mut source_strings = 0u64;
+        let _ = self.stream_source_rows(&mut |group| {
+            for (row, &id) in group.ids().iter().enumerate() {
+                let Some(vers) = self.nodes.get(&id) else {
+                    continue;
+                };
+                let Some(ver) = vers
+                    .iter()
+                    .find(|v| v.xmin == super::restore::RESTORED_XMIN)
+                else {
+                    continue;
+                };
+                group.for_each(row, |key, value| {
+                    let Some(kid) = self.interner.get_id(key) else {
+                        return;
+                    };
+                    if ver.live.props.get(kid).is_some() {
+                        return;
+                    }
+                    source_props += 1;
+                    if let Value::String(s) = value {
+                        source_strings += s.len() as u64;
+                    }
+                });
+            }
+        });
+        c.node_props += source_props;
+        c.node_string_bytes += source_strings;
 
         // Relationships.
         let ids = self.rels.slot_counts();

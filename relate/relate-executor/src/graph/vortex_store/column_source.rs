@@ -27,6 +27,7 @@ use std::sync::{Arc, Mutex, RwLock};
 use relate_core::{Error, NodeId, Result, Value};
 
 use crate::exec::chunk::{Column, ColumnData, ColumnZone, NullBitmap};
+use crate::graph::StreamedGroup;
 
 use super::row_group::{GroupMeta, GroupZone, PromotedKind, RowGroupTable};
 
@@ -116,12 +117,27 @@ impl<K: Eq + std::hash::Hash, V> MetaCache<K, V> {
 thread_local! {
     static ZONE_DECODES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     static GROUP_ID_DECODES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    /// One streamed group's transient bytes (its ids and decoded columns),
+    /// high-water marked: the streaming build test reads it to show the
+    /// builder holds one group whatever the row-group count.
+    static STREAM_PEAK: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
 /// Take (and clear) the zone-table decode tally.
 #[cfg(test)]
 pub(super) fn take_zone_decodes() -> u64 {
     ZONE_DECODES.with(|decodes| decodes.replace(0))
+}
+
+/// Take (and clear) the streamed-group transient-bytes high-water mark.
+#[cfg(test)]
+pub(super) fn take_stream_peak() -> u64 {
+    STREAM_PEAK.with(|peak| peak.replace(0))
+}
+
+#[cfg(test)]
+fn note_stream_peak(bytes: u64) {
+    STREAM_PEAK.with(|peak| peak.set(peak.get().max(bytes)));
 }
 
 /// Take (and clear) the group id column decode tally.
@@ -285,9 +301,72 @@ impl ColumnSource {
         self.tables.len()
     }
 
+    /// The part's promoted column names, in the part's write order.
+    pub(super) fn column_names(&self, part: usize) -> impl Iterator<Item = &str> {
+        self.tables
+            .get(part)
+            .into_iter()
+            .flat_map(|table| table.column_names())
+    }
+
+    /// The part holding `id`'s row group — the id's part for a source-wide
+    /// key-promotion question.
+    pub(super) fn part_of(&self, id: NodeId) -> Option<usize> {
+        self.group_of(id).map(|(part, _)| part)
+    }
+
+    /// Whether the source holds `id`'s row and still serves it at `ts` — the
+    /// covered row a streamed builder skips in its compact fallback. A row a
+    /// commit wrote or deleted since attach, and every row of a read below
+    /// the base snapshot, is not covered. A gap inside a group's id lane is
+    /// covered here; the compact row lookup settles whether the node exists.
+    pub(super) fn covers(&self, ts: u64, id: NodeId) -> bool {
+        self.group_of(id).is_some() && self.serves_batch(ts, std::slice::from_ref(&id))
+    }
+
     /// One part's row groups — each group's id range and row count.
     pub(super) fn groups(&self, part: usize) -> Option<&[GroupMeta]> {
         self.tables.get(part).map(RowGroupTable::groups)
+    }
+
+    /// Stream every part's row groups (ADR-0734 point 8's builder view):
+    /// each group's ascending ids beside its promoted columns, decoded for
+    /// the group alone and dropped after the visit. No group enters the
+    /// cache, so a whole-population builder holds one group at a time
+    /// whatever the row-group count.
+    pub(super) fn stream_rows(&self, visit: &mut impl FnMut(&StreamedGroup<'_>)) -> Result<()> {
+        for part in 0..self.tables.len() {
+            let names: Vec<String> = self.column_names(part).map(str::to_owned).collect();
+            let groups = self.groups(part).map_or(0, |groups| groups.len());
+            for group in 0..groups {
+                let ids = self.part(part)?.group_ids(group)?;
+                let mut columns = Vec::with_capacity(names.len());
+                for name in &names {
+                    if let Some(column) = self.decode_group(part, name, group)? {
+                        columns.push((name.clone(), column));
+                    }
+                }
+                #[cfg(test)]
+                note_stream_peak(stream_bytes(&ids, &columns));
+                visit(&StreamedGroup::new(&ids, &columns));
+            }
+        }
+        Ok(())
+    }
+
+    /// Decode one group's column transiently — the streaming counterpart of
+    /// [`Self::column`], which never enters the bounded cache.
+    fn decode_group(&self, part: usize, key: &str, group: usize) -> Result<Option<Column>> {
+        let Some(kind) = self.carries(part, key) else {
+            return Ok(None);
+        };
+        let values = self.part(part)?.read_group(key, group)?;
+        let Some(zone) = self.zone(part, key, group)? else {
+            return Err(Error::storage(format!(
+                "row group {group} of {key:?} has no zone in part {part}"
+            )));
+        };
+        Ok(Some(build_column(kind, &values, &zone)?))
     }
 
     /// The type `key` is promoted as in `part`, or `None` when the key is
@@ -747,9 +826,20 @@ fn column_bytes(column: &Column) -> u64 {
     bytes.saturating_add(data)
 }
 
+/// One streamed group's transient heap: its id vector plus its decoded
+/// columns. The streaming build test's high-water mark is counted in these.
+#[cfg(test)]
+fn stream_bytes(ids: &[i64], columns: &[(String, Column)]) -> u64 {
+    let ids_bytes = (ids.len() as u64).saturating_mul(std::mem::size_of::<i64>() as u64);
+    columns.iter().fold(ids_bytes, |bytes, (_, column)| {
+        bytes.saturating_add(column_bytes(column))
+    })
+}
+
 #[cfg(test)]
 mod columnar_agg_tests;
 #[cfg(test)]
 mod serving_gate_tests;
+// The source's test helpers are shared with the sibling reader suite.
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;

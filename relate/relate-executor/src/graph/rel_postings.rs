@@ -100,6 +100,9 @@ impl Graph {
             },
             // Relationship keys have no statistics (ADR-0696).
             || None,
+            // The column source holds node properties alone: relationships
+            // keep the compact walk.
+            || None,
             read,
         )
     }

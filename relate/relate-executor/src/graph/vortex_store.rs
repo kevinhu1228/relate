@@ -195,7 +195,8 @@ impl Graph {
         let Some(source) = self.column_source.get() else {
             return Ok(None);
         };
-        let mut groups = source.zone_groups(ids, keys)?;
+        let mut groups =
+            self.with_column_source_charge(source, || source.zone_groups(ids, keys))?;
         if !source.serves_batch(ts, ids) {
             for group in &mut groups {
                 let bucket: Vec<NodeId> = group.indices.iter().map(|&index| ids[index]).collect();
@@ -207,13 +208,13 @@ impl Graph {
         Ok(Some(groups))
     }
 
-    /// Run a read through the column source and charge whatever the decoded
-    /// cache grew (or, on eviction, shrank) — the term `structure_bytes` folds
+    /// Run a read through the column source and charge whatever its decoded
+    /// caches grew (or, on eviction, shrank) — the term `structure_bytes` folds
     /// in, so an incremental charge never drifts from the recount oracle.
     fn with_column_source_charge<R>(&self, source: &ColumnSource, run: impl FnOnce() -> R) -> R {
-        let before = source.cache_bytes();
+        let before = source.decoded_bytes();
         let result = run();
-        let after = source.cache_bytes();
+        let after = source.decoded_bytes();
         self.charge(after as i64 - before as i64);
         result
     }

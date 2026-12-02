@@ -166,6 +166,12 @@ impl RowGroupTable {
         self.file_bytes
     }
 
+    /// The names of this part's promoted columns, in write order — the keys
+    /// of which this part carries a column.
+    pub(super) fn column_names(&self) -> impl Iterator<Item = &str> {
+        self.columns.iter().map(|(name, _)| name.as_str())
+    }
+
     /// The type `key` is promoted as in this part, or `None` when the key is
     /// residual here (it may still be a typed column in another part).
     pub(super) fn column_kind(&self, key: &str) -> Option<PromotedKind> {

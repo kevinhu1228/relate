@@ -1,11 +1,13 @@
-//! ADR-0734 point 8's first slice, reader by reader: one promoted premise
-//! key a store-on restore leaves to the column source, and every reader of
-//! `LiveNode.props` serving it from there — the point read, `to_node` /
-//! export, the checkpoint writer's materialization, the equality/label index
-//! build and recheck, mutation copy-on-write, the write overlay, and memory
+//! ADR-0734 point 8, reader by reader: a promoted key a store-on restore
+//! leaves to the column source, and every reader of `LiveNode.props`
+//! serving it from there — the point read, `to_node` / export, the
+//! checkpoint writer's materialization, the equality/label index build and
+//! recheck, mutation copy-on-write, the write overlay, and memory
 //! accounting. The graph here is a restored shape: `load_checkpoint_nodes`
-//! installs the compact skeleton WITHOUT the premise key (as the store-on
-//! loader does), and the attached column source holds it.
+//! installs the compact skeleton WITHOUT the promoted key (as the store-on
+//! loader does), and the attached column source holds it. Every promoted
+//! key the source carries is served the same way; `readers_tests` proves it
+//! for several keys at once.
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -56,7 +58,6 @@ fn restored_population() -> (Graph, Vec<i64>) {
         g.attach_column_source(source),
         "a source is already attached"
     );
-    g.configure_premise_key(PREMISE);
     (g, values)
 }
 

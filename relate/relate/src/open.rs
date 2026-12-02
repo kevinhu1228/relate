@@ -166,8 +166,9 @@ struct OpenKnobs {
     /// ADR-0734 point 8's premise key: the one promoted key a store-on
     /// restore leaves to the column source. Resolved from
     /// `RELATE_VORTEX_PREMISE_KEY` only when the store is on; carried to
-    /// the loader (which drops it from the compact records) and the graph
-    /// (which serves it back).
+    /// the loader, which drops it from the compact records. The graph reads
+    /// every promoted key back from the source it attached; it needs no
+    /// configured key.
     premise_key: Option<String>,
 }
 
@@ -430,13 +431,9 @@ impl Database {
         // the store routes alike and a follower keeps it across a reload.
         graph.configure_pattern_engine(pattern_engine);
         // ADR-0734 point 8: the premise key rides the store opt-in. The
-        // loader already left it to the column source; the graph serves it
-        // back through that source from here on.
-        #[cfg(feature = "vortex-store")]
-        if let Some(key) = &premise_key {
-            graph.configure_premise_key(key);
-        }
-        #[cfg(not(feature = "vortex-store"))]
+        // loader left it to the column source, and the graph serves every
+        // promoted key back through that source — the source names them, so
+        // nothing here configures a key.
         let _ = &premise_key;
         // ADR-0120 §2/§4: the loaded document is the store's ontology
         // state. It drives the WAL segment magic explicitly (over the

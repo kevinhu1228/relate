@@ -322,20 +322,23 @@ fn column_source_charge_is_counted_in_structure_bytes() {
     let before_structure = graph.structure_bytes();
     assert!(graph.attach_column_source(Arc::clone(&source)));
     assert_eq!(
-        graph.used_bytes() - before_used,
+        graph.structure_bytes() - before_structure,
         charged,
-        "attach charges the source"
+        "structure_bytes counts the compressed chunks plus the cache"
+    );
+    // The rest of the charge is the promoted key name attach interns: no
+    // property row carries a key the loader dropped from the compact record.
+    let interned = graph.used_bytes() - before_used - charged;
+    assert!(interned > 0, "attach interns the promoted key names");
+    assert!(
+        graph.interned_id("v").is_some(),
+        "the promoted key name resolves"
     );
     graph.recompute_used();
     assert_eq!(
         graph.used_bytes() - before_used,
-        charged,
+        charged + interned,
         "the recount oracle reproduces the charge"
-    );
-    assert_eq!(
-        graph.structure_bytes() - before_structure,
-        charged,
-        "structure_bytes counts the compressed chunks plus the cache"
     );
 }
 

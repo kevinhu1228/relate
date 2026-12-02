@@ -129,52 +129,6 @@ fn resolve_premise_key(vortex_store: bool) -> Option<String> {
         .filter(|key| !key.is_empty())
 }
 
-/// ADR-0703's re-attach, the reload's degrade form: the same attach, but
-/// a refusal returns the note the reload prints instead of the error the
-/// open propagates — the open's fail-closed refusal was the opt-in
-/// moment; continuity is the reload's own job, and the next reload
-/// retries the attach.
-pub(crate) fn reattach_resolved_store(graph: &Graph, on: bool) -> Option<String> {
-    attach_resolved_store(graph, on).err().map(|error| {
-        format!(
-            "the experimental Vortex property store could not re-attach \
-                 after a reload ({error}); queries continue on the compact records"
-        )
-    })
-}
-
-/// ADR-0703's resolved opt-in attaches the experimental store to a
-/// freshly loaded graph — the open's own and every follower reload — so
-/// the generic reload never spells the feature. The feature fork lives
-/// here alone; the preflight's fail-closed refusal means a non-feature
-/// build never reaches a call with the opt-in on. The two callers hold
-/// the one stated policy for a refusal: the open propagates it (the
-/// opt-in moment fails closed), the follower's reload prints
-/// [`reattach_resolved_store`]'s note and continues.
-pub(crate) fn attach_resolved_store(graph: &Graph, on: bool) -> Result<()> {
-    #[cfg(feature = "vortex-store")]
-    if on {
-        // ADR-0734: a parquet-wide restore already attached the row-group
-        // column source — the store tier. The graph-built store would seal
-        // a second copy of every promoted column beside it, so it is not
-        // built (ADR-0665's `from_graph` builder is retired for
-        // parquet-wide stores). A checkpoint with no parquet-wide node part
-        // (memory, JSON, legacy) keeps the graph-built store.
-        if !graph.has_column_source() {
-            relate_executor::attach_vortex_store(graph)?;
-        }
-    }
-    #[cfg(not(feature = "vortex-store"))]
-    {
-        // The loud refusal is `resolve_vortex_store`'s (the preflight);
-        // this arm is unreachable with the opt-in on — stated, not
-        // assumed, so the pair can never disagree silently.
-        debug_assert!(!on);
-        let _ = (graph, on);
-    }
-    Ok(())
-}
-
 /// The preflight-resolved open knobs, in one named carrier: the validated
 /// LOAD CSV policy, the memory limit, the traversal-depth admission limit
 /// (LABS-610), the commit durability policy (ADR-0470), the store's
@@ -212,11 +166,10 @@ struct OpenKnobs {
     token_limits: token_budget::TokenLimits,
     load_threads: LoadThreads,
     /// ADR-0703's resolved vortex-store opt-in: the typed field or the
-    /// preview row. Resolved here, before the parse leases anything, and
-    /// carried to the attach sites (the open's own graph and a follower's
-    /// reload). The feature fork lives in the two named steps —
-    /// `resolve_vortex_store` and `attach_resolved_store` — so the
-    /// carrier itself is unconditional.
+    /// preview row. Resolved here, before the parse leases anything; the
+    /// loader's column-batch import and ADR-0734 point 8's premise key
+    /// ride it (the column source is the one store tier — ADR-0665's
+    /// graph-built store is retired, so nothing attaches at open).
     vortex_store: bool,
     /// ADR-0734 point 8's premise key: the one promoted key a store-on
     /// restore leaves to the column source. Resolved from
@@ -452,7 +405,9 @@ impl Database {
             wal_payload_limit,
             token_limits,
             load_threads,
-            vortex_store,
+            // Spent before this point: it asked the loader for the
+            // column-batch import, which attached the store tier.
+            vortex_store: _,
             premise_key,
         } = knobs;
         let (
@@ -491,13 +446,6 @@ impl Database {
         }
         #[cfg(not(feature = "vortex-store"))]
         let _ = &premise_key;
-        // ADR-0703: the resolved opt-in attaches the store on the
-        // quiescent, freshly loaded graph (the store's snapshot
-        // semantics). The resolution, the fail-closed refusal and the
-        // codec install all happened in the preflight, before the store
-        // existed; the knob reaches a follower's reload the same way
-        // (a reload builds a fresh graph and re-attaches there).
-        attach_resolved_store(&graph, vortex_store)?;
         // ADR-0120 §2/§4: the loaded document is the store's ontology
         // state. It drives the WAL segment magic explicitly (over the
         // scanned active segment's default); no document keeps today's
@@ -517,7 +465,6 @@ impl Database {
             logical_graph_size_limit,
             max_traversal_depth,
             safe_mode: opts.safe_mode,
-            vortex_store,
             budget,
             bulk_batch_threshold,
             bulk_batch_budget,

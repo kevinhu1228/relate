@@ -82,8 +82,6 @@ use pin::PIN_CLAIMING;
 use pin::{PIN_FREE, PIN_SLOTS};
 #[cfg(feature = "vortex-store")]
 pub(crate) use vortex_store::GroupZones;
-#[cfg(feature = "vortex-store")]
-pub use vortex_store::{attach_vortex_store, VortexStore};
 mod rebuild;
 mod redo_preflight;
 mod rel_postings;

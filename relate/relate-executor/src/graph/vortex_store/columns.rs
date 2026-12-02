@@ -1,6 +1,6 @@
-//! The generic Vortex array plumbing the store's point reads share: the one
+//! The generic Vortex array plumbing the row-group reads share: the one
 //! single-column projected read and the field/chunk decomposition of its
-//! result — ported from the lab seam with the store (ADR-0665).
+//! result.
 
 use relate_core::{Error, Result};
 
@@ -10,21 +10,11 @@ use vortex::array::ArrayRef;
 use vortex::file::VortexFile;
 use vortex::io::runtime::BlockingRuntime;
 
-/// The module's one single-column read: bind the projection, optimize it,
-/// scan the file for exactly that column (the lab store's `projected`,
-/// ported with the store). A failure is a typed storage error — the
-/// caller either propagates it or declines the read to the compact
-/// records; nothing here panics on the user read path.
-pub(super) fn projected<R: BlockingRuntime>(
-    rt: &R,
-    vfile: &VortexFile,
-    name: &str,
-) -> Result<ArrayRef> {
-    projected_in(rt, vfile, name, None)
-}
-
-/// [`projected`] over an optional row range — the row-group table's one
-/// per-group read (ADR-0734): `None` reads the whole column.
+/// The module's one single-column read over an optional row range — the
+/// row-group table's per-group read (ADR-0734): `None` reads the whole
+/// column. A failure is a typed storage error — the caller either
+/// propagates it or declines the read; nothing here panics on the user
+/// read path.
 pub(super) fn projected_in<R: BlockingRuntime>(
     rt: &R,
     vfile: &VortexFile,

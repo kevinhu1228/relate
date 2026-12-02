@@ -70,7 +70,7 @@ fn roundtrip(store: &StoreTarget) -> (Vec<(i64, i64)>, u64) {
 
 #[test]
 fn roundtrip_matches_on_native_and_memory_vfs() {
-    relate_vortex_lab::engine::install_codec();
+    relate_storage::install_vortex_shard_codec();
 
     let memory = memory_store_with_codec(SnapshotCodecKind::Vortex).unwrap();
     let (memory_answers, checkpoint_lsn) = roundtrip(&memory);
@@ -119,7 +119,7 @@ fn a_new_checkpoint_never_writes_a_live_shard_name() {
     // a crash between the shard writes and the manifest swap harmless is
     // argued where it is enforced (the codec's `write_shards` /
     // `retire_orphaned_shards` docs), not observable from here.
-    relate_vortex_lab::engine::install_codec();
+    relate_storage::install_vortex_shard_codec();
 
     let memory = memory_store_with_codec(SnapshotCodecKind::Vortex).unwrap();
     let objects = || memory.vfs().list_dir("").unwrap();

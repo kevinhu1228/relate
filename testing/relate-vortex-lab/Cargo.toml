@@ -36,31 +36,19 @@ vortex = { version = "0.95", default-features = false, features = ["files", "mem
 # needs one Mmap construction on our side of the VFS seam.
 csv = "1"
 memmap2 = "0.9.11"
-# The A/B driver's `run` subcommand flags: the CLI crate the query-latency
-# suite (a path dependency here) already carries, so no new crate enters the
-# tree; only the derive feature is declared beside it.
-clap = { version = "4", features = ["derive"] }
 
-# The engine and harness the lab drives (ADR-0665): the property-store seam
-# and its live graph, the storage codec's shard registry, the query suite and
-# the pokec groups. `research` carries `Database::sol_graph`; `vortex-store`
-# carries the store (executor) and the codec (storage) the lab measures
-# (ADR-0703). Path deps point outward into the workspace; nothing in the
-# workspace names this crate.
-relate = { path = "../../relate/relate", features = ["research"] }
+# The kernel suite and the codec roundtrip tests: the live graph, the
+# storage codec's shard registry and the query-latency allocator.
+# `vortex-store` carries the codec (storage, ADR-0703). Path deps point
+# outward into the workspace; nothing in the workspace names this crate.
 relate-core = { path = "../../relate/relate-core" }
 relate-engine-api = { path = "../../relate/relate-engine-api" }
 relate-executor = { path = "../../relate/relate-executor", features = ["vortex-store"] }
 relate-storage = { path = "../../relate/relate-storage", features = ["vortex-store"] }
 relate-query-latency = { path = "../relate-query-latency" }
-# The stress drivers: the sandbox differential suite (graph-examples) and the
-# read-only loadtests (datasets), both driven with the store attached through
-# the same ADR-0665 hook the query suite carries.
-relate-datasets = { path = "../relate-datasets" }
-relate-graph-examples = { path = "../relate-graph-examples" }
 # The workspace's one seeded PRNG (`rng::Rng`), so the kernels' streams match
 # relate-test-support's instead of the lab re-deriving them.
-relate-test-support = { path = "../relate-test-support", features = ["attach"] }
+relate-test-support = { path = "../relate-test-support" }
 
 [dev-dependencies]
 tempfile = "3"

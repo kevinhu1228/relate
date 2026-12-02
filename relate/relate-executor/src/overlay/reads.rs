@@ -19,8 +19,9 @@ thread_local! {
     static PROP_READS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
-/// Take (and clear) the property-read tally.
-#[cfg(test)]
+/// Take (and clear) the property-read tally — read only by the
+/// `vortex-store`-gated fold test.
+#[cfg(all(test, feature = "vortex-store"))]
 pub(crate) fn take_prop_reads() -> u64 {
     PROP_READS.with(|reads| reads.replace(0))
 }

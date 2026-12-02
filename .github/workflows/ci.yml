@@ -1046,6 +1046,51 @@ jobs:
         if: always() && runner.os == 'Linux'
         run: scripts/report-disk.sh
 
+  # ADR-0734: the row-group column source is the store tier behind the
+  # `vortex-store` feature, and the feature is default-off in every bundle,
+  # so its suites compile and run nowhere else in CI. The removed
+  # `.github/workflows/vortex-lab.yml` ran them behind `continue-on-error`
+  # (report-only); this is their required lane — no `continue-on-error`, a
+  # red check fails the PR. Targets are scoped per command: `relate`'s
+  # tests/ is one binary per file, and linking every integration target in
+  # debug exhausts a runner's disk.
+  vortex-store:
+    name: Vortex store suites
+    needs: [changes]
+    if: needs.changes.outputs.full_ci == 'true' && needs.changes.outputs.code == 'true'
+    runs-on: ubuntu-latest
+    # Checkout plus the sccache release download through the API.
+    permissions:
+      contents: read
+    env:
+      # The repo pin (rust-toolchain.toml `channel = "1.99.1"`), named
+      # explicitly so the suites never resolve a toolchain from the image.
+      RUSTUP_TOOLCHAIN: "1.99.1"
+      # Job-local target dir: the vortex-store resolution is a different
+      # artifact set from every dev-v2 lane's, so this lane keeps its own.
+      CARGO_TARGET_DIR: ${{ github.workspace }}/target/vortex-store
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+
+      - uses: ./.github/actions/setup-rust-ci
+        with:
+          # Plain per-lane key: a feature-only artifact set under its own
+          # target dir, not the dev-v2 shared target.
+          cache-workspace-crates: "true"
+
+      - name: Executor columnar suites
+        run: cargo test -p relate-executor --features vortex-store --lib
+
+      - name: Storage loader suites
+        run: cargo test -p relate-storage --features parquet,vortex-store --lib
+
+      - name: Loader and open-wiring integration tests
+        run: cargo test -p relate --features parquet,vortex-store --test vortex_rowgroup_loader --test vortex_store_open
+
+      - name: Disk headroom (telemetry)
+        if: always() && runner.os == 'Linux'
+        run: scripts/report-disk.sh
+
   # ADR-0259 Consequences: the ADR-0257 limit / limit+1 engine-path tests
   # must run in a release lane, not only in the debug `test` matrix — the
   # 64 MiB query-worker's margin over the 500 nesting cap is calibrated

@@ -182,6 +182,13 @@ impl ExecGraph<'_> {
         self.base.label_count(label)
     }
 
+    /// Whether the attached column source carries `key` (ADR-0734 point 8):
+    /// a store-on restore leaves promoted keys out of the compact records, so
+    /// a read of the raw live record cannot answer them.
+    pub(crate) fn promotes_property(&self, key: &str) -> bool {
+        self.base.promotes_property(key)
+    }
+
     /// Existence check without materializing the relationship.
     pub fn rel_exists(&self, id: RelId) -> bool {
         self.rel_prologue(id, |_| true)

@@ -222,6 +222,12 @@ impl InlinePred {
         // this statement's own `IN TRANSACTIONS` batch commits
         // (ADR-0210), and the gate must then read the real value, not
         // silently answer null for every candidate.
+        // ADR-0734 point 8: a promoted key's value lives in the column
+        // source, not the live record the gate reads, so the gate declines
+        // it; the generic path resolves it through the source.
+        if key.with_str(|text| graph.promotes_property(text)) {
+            return None;
+        }
         let kid = key.with_str(|text| graph.prop_key_id_resolved(text, key_id));
         Some(match ctor {
             None => Self::Prop {

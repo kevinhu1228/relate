@@ -1,10 +1,10 @@
-//! ADR-0734 point 2's loader, end to end: a parquet-wide restore with the
-//! vortex-store opt-in fills the row-group column source straight from the
-//! shards while still filling the compact records (the double write), so a
-//! store-on reopen answers every node property exactly as a store-off reopen
-//! — on the Native and the Memory VFS — and a WAL replay after the checkpoint
-//! keeps the store and the compact records agreeing. The load runs on the
-//! load pool with the same table at any worker count, and the attached
+//! ADR-0734 points 2 and 8's loader, end to end: a parquet-wide restore with
+//! the vortex-store opt-in fills the row-group column source straight from
+//! the shards and installs the compact records with the residual keys alone,
+//! so a store-on reopen answers every node property exactly as a store-off
+//! reopen — on the Native and the Memory VFS — and a WAL replay after the
+//! checkpoint keeps the store and the compact records agreeing. The load runs
+//! on the load pool with the same table at any worker count, and the attached
 //! column source is the store tier `vortex_store_attached` reports.
 //!
 //! A file of its own: the negative control (a store-off open in the same
@@ -117,7 +117,8 @@ fn loader_wal_replay_keeps_store_and_compact_records_agreeing() {
     );
 
     // The source's first group holds the three checkpointed rows (ids 0..3);
-    // its decoded ages must equal the checked-pointed compact records'.
+    // their ages live in the source alone (the compact records keep the
+    // residual keys), so the decoded column is the rows' only copy.
     let source_ages = db
         .column_source_group_values(0, "age", 0)
         .unwrap()

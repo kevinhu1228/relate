@@ -489,6 +489,10 @@ impl Graph {
         false
     }
 
+    pub(crate) fn promotes_property(&self, _key: &str) -> bool {
+        false
+    }
+
     pub(crate) fn columnar_uniform_keys(&self, _keys: &[&str]) -> bool {
         false
     }

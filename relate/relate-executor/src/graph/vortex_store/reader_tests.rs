@@ -20,7 +20,7 @@ use crate::group_key::GroupKey;
 use crate::redo::RedoOp;
 
 use super::column_source::take_stream_peak;
-use super::test_table::{ints, table};
+use super::test_table::{ints, store_off as off_fixture, store_on as on_fixture, table};
 use super::ColumnSource;
 
 /// The premise key the store-on compact records drop.
@@ -39,43 +39,18 @@ fn props(i: i64) -> BTreeMap<String, Value> {
     ])
 }
 
-/// The store-off graph: every row carries every key in its compact record.
+/// The store-off arm of this population, its indexes built for the readers.
 fn store_off(rows: i64) -> Graph {
-    let graph = Graph::default();
-    graph.begin_write().unwrap();
-    for i in 0..rows {
-        graph.create_node(vec!["Item".into()], props(i)).unwrap();
-    }
-    graph.commit_write();
+    let graph = off_fixture(rows, props);
     graph.rebuild_indexes();
     graph
 }
 
-/// The store-on graph: the same rows restored as the loader hands them over
-/// — the compact records hold every key but `k`, and one attached column
-/// source carries `k` for the same ids, `group_rows` rows per group.
+/// The store-on arm: the same rows restored, the compact records holding
+/// every key but the promoted `k`, which the attached source carries.
 fn store_on(rows: i64, group_rows: usize) -> Graph {
-    let graph = Graph::default();
-    graph.set_commit_ts(16);
-    let nodes: Vec<Node> = (0..rows)
-        .map(|i| {
-            let mut properties = props(i);
-            properties.remove(PREMISE);
-            Node {
-                id: i,
-                labels: Arc::new(vec!["Item".to_string()]),
-                properties: PropertyMap::share(PropertyMap::from(properties)),
-            }
-        })
-        .collect();
-    graph.load_checkpoint_nodes(&nodes).unwrap();
-    graph.finish_restore();
-    let ts = graph.commit_ts();
-    let ids = graph.all_node_ids_at(ts);
     let cells: Vec<Option<i64>> = (0..rows).map(|i| Some(i % 16)).collect();
-    let part = table(&ids, vec![(PREMISE, ints(cells))], group_rows);
-    let source = Arc::new(ColumnSource::new(vec![part], 1 << 20, ts));
-    assert!(graph.attach_column_source(source), "a source is attached");
+    let graph = on_fixture(rows, group_rows, props, vec![(PREMISE, ints(cells))], true);
     graph.rebuild_indexes();
     graph
 }

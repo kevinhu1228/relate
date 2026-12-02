@@ -14,8 +14,7 @@ use relate_core::{Node, PropertyMap, Value};
 use crate::graph::Graph;
 use crate::redo::RedoOp;
 
-use super::test_table::{ints, table};
-use super::ColumnSource;
+use super::test_table::{ints, store_off as off_fixture, store_on as on_fixture};
 
 /// The promoted key the store-on compact records drop — the ab checkpoint's
 /// shape: one promoted `Int` key beside the residual.
@@ -28,47 +27,27 @@ fn props(i: i64) -> BTreeMap<String, Value> {
     ])
 }
 
-/// The store-off graph: every row carries the promoted key in its compact
-/// record.
+/// The store-off arm of this population, its indexes built.
 fn store_off(rows: i64) -> Graph {
-    let graph = Graph::default();
-    graph.begin_write().unwrap();
-    for i in 0..rows {
-        graph.create_node(vec!["Item".into()], props(i)).unwrap();
-    }
-    graph.commit_write();
+    let graph = off_fixture(rows, props);
+    graph.rebuild_indexes();
     graph
 }
 
-/// The store-on graph: the same rows restored, `promoted_in_record` choosing
-/// whether the compact records still carry `k` beside the residual `other` —
-/// the drop shape the loader installs, or the double write it replaced. The
-/// attached source carries `k` either way, so the two graphs' store charges
-/// are identical.
-fn store_on(rows: i64, group_rows: usize, promoted_in_record: bool) -> Graph {
-    let graph = Graph::default();
-    graph.set_commit_ts(4);
-    let nodes: Vec<Node> = (0..rows)
-        .map(|i| {
-            let mut properties = props(i);
-            if !promoted_in_record {
-                properties.remove(PROMOTED);
-            }
-            Node {
-                id: i,
-                labels: Arc::new(vec!["Item".to_string()]),
-                properties: PropertyMap::share(PropertyMap::from(properties)),
-            }
-        })
-        .collect();
-    graph.load_checkpoint_nodes(&nodes).unwrap();
-    graph.finish_restore();
-    let ts = graph.commit_ts();
-    let ids = graph.all_node_ids_at(ts);
+/// The store-on arm: the same rows restored, `drop_promoted` choosing whether
+/// the compact records leave `k` to the attached source (the loader's drop)
+/// or still carry it beside it (the double write the drop replaced). The
+/// source carries `k` either way, so the two graphs' store charges are
+/// identical.
+fn store_on(rows: i64, group_rows: usize, drop_promoted: bool) -> Graph {
     let cells: Vec<Option<i64>> = (0..rows).map(|i| Some(i % 16)).collect();
-    let part = table(&ids, vec![(PROMOTED, ints(cells))], group_rows);
-    let source = Arc::new(ColumnSource::new(vec![part], 1 << 20, ts));
-    assert!(graph.attach_column_source(source), "a source is attached");
+    let graph = on_fixture(
+        rows,
+        group_rows,
+        props,
+        vec![(PROMOTED, ints(cells))],
+        drop_promoted,
+    );
     graph.rebuild_indexes();
     graph
 }
@@ -98,8 +77,8 @@ fn reader_account_recount_counts_the_store_charge_once() {
     let rows = 4096;
     // The drop shape the loader installs, and the double write it replaced:
     // same rows, same source, only the compact record's promoted cell differs.
-    let on = store_on(rows, 256, false);
-    let double = store_on(rows, 256, true);
+    let on = store_on(rows, 256, true);
+    let double = store_on(rows, 256, false);
     on.recompute_used();
     let double_used = double.accounted_bytes();
 
@@ -156,7 +135,7 @@ fn reader_account_recount_counts_the_store_charge_once() {
 fn reader_account_limit_refusals_match_store_off() {
     let rows = 4096;
     let off = store_off(rows);
-    let on = store_on(rows, 256, false);
+    let on = store_on(rows, 256, true);
     let ops = set_promoted(3);
     let off_growth = off.estimate_redo_delta(&ops).refusable();
     let on_growth = on.estimate_redo_delta(&ops).refusable();

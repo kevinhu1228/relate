@@ -194,18 +194,15 @@ impl KeySpec {
         if !node.labels.contains(&label_id) {
             return None;
         }
-        let mut keys = Vec::with_capacity(self.property_ids.len());
+        let mut values: Vec<Option<Value>> = Vec::with_capacity(self.property_ids.len());
         for &kid in self.property_ids.iter() {
             let value = match node.props.get(kid) {
                 Some(value) => value.clone(),
                 None => graph.promoted_restored_value(id, kid, xmin?)?,
             };
-            if value.is_null() {
-                return None;
-            }
-            keys.push(GroupKey::for_property_index(&value)?);
+            values.push(Some(value));
         }
-        Some(keys.into_boxed_slice())
+        Self::tuple_of(values.iter().map(Option::as_ref))
     }
 
     /// The tuple a live relationship carries for this constraint — the
@@ -246,24 +243,6 @@ impl KeySpec {
         }
         Some(keys.into_boxed_slice())
     }
-}
-
-/// [`KeySpec::tuple_of`] over owned values in the constraint's declared
-/// order — the streamed backfill's shape, where a row group's cells arrive
-/// as values rather than borrows. The rule is the same one: a missing, null
-/// or NaN component yields no tuple.
-fn tuple_of_values(values: &[Value]) -> Option<KeyTuple> {
-    if values.is_empty() {
-        return None;
-    }
-    let mut keys = Vec::with_capacity(values.len());
-    for value in values {
-        if value.is_null() {
-            return None;
-        }
-        keys.push(GroupKey::for_property_index(value)?);
-    }
-    Some(keys.into_boxed_slice())
 }
 
 /// One constraint's entries. `charged` records the bytes each entry was
@@ -659,15 +638,10 @@ impl Graph {
                     Some(&candidates),
                     Some(spec.label_id()),
                     |group, row, id| {
-                        let mut values = Vec::with_capacity(refs.len());
-                        for name in &refs {
-                            let Some(value) = group.value(row, name) else {
-                                values.clear();
-                                break;
-                            };
-                            values.push(value);
-                        }
-                        let Some(tuple) = tuple_of_values(&values) else {
+                        let values: Vec<Option<Value>> =
+                            refs.iter().map(|name| group.value(row, name)).collect();
+                        let Some(tuple) = KeySpec::tuple_of(values.iter().map(Option::as_ref))
+                        else {
                             return;
                         };
                         holders.entry(tuple).or_default().push(EntityId::Node(id));

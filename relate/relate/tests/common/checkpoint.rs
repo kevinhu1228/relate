@@ -70,7 +70,7 @@ pub fn assert_checkpoint_format(
         // The experimental codecs' image is the same plain codec manifest
         // (format marker plus theater); the ontology rides the payload
         // manifest, never the image.
-        relate_storage::SnapshotCodecKind::Rkyv | relate_storage::SnapshotCodecKind::Vortex => {
+        relate_storage::SnapshotCodecKind::Rkyv => {
             assert_eq!(image["format_version"], if held { 4 } else { 3 });
             assert_eq!(image["has_ontology"], held);
             assert_ontology(None, ExpectedOntology::Absent);

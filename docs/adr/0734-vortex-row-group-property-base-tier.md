@@ -306,3 +306,5 @@ store-on and store-off paths.
   band, the per-statement `(id, key)` memo ADR-0665 names is the
   fallback); whether `sum` earns a zone-map column; the ordering of the
   reader migrations after the first slice.
+- The experimental Vortex snapshot codec and its lab crate were removed:
+  the store is experimental, and this base tier replaced them.

@@ -17,12 +17,12 @@ tags:
 
 ADR-0665's columnar property store reached answer parity and a measured
 memory/evidence story behind an executor seam (`PropStore`) that the
-experiment harness attaches by hand. The store's durable half (the shard
-codec) installs through a process-wide registry so the storage crate
-compiles without the Vortex dependency (ADR-0677). Nothing user-facing
-exists: an embedding, a CLI run, or a Python session cannot ask for the
-store, and every measurement so far drove it through the experiment
-crate's own binary.
+experiment harness attached by hand. Its durable half (the shard codec,
+since removed) installed through a process-wide registry so the storage
+crate compiled without the Vortex dependency (ADR-0677). Nothing
+user-facing existed: an embedding, a CLI run, or a Python session could
+not ask for the store, and every measurement so far drove it through the
+experiment crate's own binary (also since removed).
 
 The wiring decision is only the gate: how a user opts in, which builds
 can serve the opt-in, and what a build that cannot do about it. The
@@ -38,10 +38,9 @@ the same name:
 
 1. **The build gate** — `vortex-store` is a default-off cargo feature on
    `relate-cli` (forwarding to the `relate` crate, which forwards to the
-   executor's store adapter and the storage crate's shard codec; the
-   optional `vortex` dependency rides the feature, ADR-0677's registry
-   seam unchanged). No bundle (`full`, `agent`, `minimal`, `serve`)
-   turns it on: an experimental store does not ship in a default build.
+   executor's store adapter; the optional `vortex` dependency rides the
+   feature). No bundle (`full`, `agent`, `minimal`, `serve`) turns it on:
+   an experimental store does not ship in a default build.
 
 2. **The runtime opt-in** — one fact, three spellings, one resolution:
    the typed `OpenOptions::vortex_store: bool` field, the
@@ -60,11 +59,11 @@ the same name:
    feature fails the open (exit 1 for the CLI) with the error naming the
    feature to enable, exactly the rkyv/parquet shape; the `--help` lists
    the flag only in feature builds (a flag whose feature is off is an
-   unknown flag). The attach admits the graph's shape before it builds
+   unknown flag). The attach admitted the graph's shape before it built
    the store — a client-inflated node-id space and a crafted
-   distinct-key-per-node shape each fail the open with a typed storage
+   distinct-key-per-node shape each failed the open with a typed storage
    error rather than reserving attacker-sized tables — and the
-   follower's reload degrades to the compact records on such a refusal
+   follower's reload degraded to the compact records on such a refusal
    (continuity; the open's refusal was the opt-in moment). Setting the
    row on a feature build turns the store on for **every** open in that
    process — `RELATE_PREVIEW` is read once and is process-global, which
@@ -83,11 +82,12 @@ change.
 
 ## Consequences
 
-- The experiment crate stops owning the store: the engine adapter moves
+- The experiment crate stopped owning the store: the engine adapter moved
   behind the executor's feature and the shard encode/decode behind
-  storage's, each feature-gated; the crate keeps the kernels and the
-  A/B harness, which now build against the product feature instead of
-  their own attachment glue.
+  storage's, each feature-gated; the crate kept the kernels and the
+  A/B harness, which built against the product feature instead of their
+  own attachment glue. The lab crate and the storage shard codec have
+  since been removed.
 - The A/B measurement discipline (ADR-0665's interleaved, shared-store
   shape) is unchanged — the flag only changes who attaches, not what
   the store answers.

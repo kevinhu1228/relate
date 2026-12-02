@@ -41,7 +41,8 @@ decoded on demand, and the property paths the query engine exercises
 group-bys) get faster or at least neutral, at lower memory?
 
 Round-1 lab measurements (Vortex 0.93, LDBC SF0.1 + synthetic shapes,
-allocation-counted; the lab and its results travel with the experiment):
+allocation-counted; the lab has since been removed, its results kept with
+the experiment):
 
 - **Size**: property tables compress to 32–54% of raw value bytes
   (Comment 41.6%, Post 32.1%, Forum 53.7%). The win concentrates in
@@ -66,13 +67,14 @@ allocation-counted; the lab and its results travel with the experiment):
 
 ## Decision (proposed — an experiment, not an adoption)
 
-Evaluate the Vortex-backed store as an **experimental snapshot codec
-option** in the shape of the existing optional codecs
-([ADR-0105](./0105-optional-parquet-codec.md)), following
+Evaluate the Vortex-backed store as an **experimental property-store
+tier**, following
 [ADR-0534](./0534-wide-column-parquet-shards.md)'s precedent — column
-files inside a codec, not a new flag — and **loading through the existing
-VFS** ([ADR-0072](./0072-virtual-filesystem.md)) only: no new I/O
-mechanism is introduced together with the new store. The store's shape:
+files, not a new flag — and **loading through the existing VFS**
+([ADR-0072](./0072-virtual-filesystem.md)) only: no new I/O mechanism is
+introduced together with the new store. (The experimental snapshot-codec
+route this ADR first proposed was removed; ADR-0734 carries the surviving
+base-tier shape.) The store's shape:
 
 1. **Node-major table, row index == node id.** The executor's existing
    node-id binding is the row handle; no second handle type.
@@ -106,7 +108,7 @@ mechanism is introduced together with the new store. The store's shape:
    batched key check; a limit-shaped exists terminal), so landing upstream
    implementations is a delegation change, not a redesign.
 6. **The seam is a `PropStore` trait** (prototyped and A/B'd in the
-   experiment's lab): point, morsel batch, bulk expansion with the whole
+   experiment): point, morsel batch, bulk expansion with the whole
    predicate pushed plus the engine's cap semantics (stop at cap+1,
    mirroring `lookup_nodes_upto_at`), sorted-key seek, aggregation,
    top-k/limit, presence — behind it, the row-oriented compact-record
@@ -145,10 +147,11 @@ seam findings):
 - **VFS** ([ADR-0072](./0072-virtual-filesystem.md)): fits unchanged — a
   Vortex store reads its bytes through `Vfs`/`VfsFile`; the trait is
   byte-copy, so zero-copy decode is out of scope for the experiment.
-- **Codec seam** ([ADR-0050](./0050-snapshot-codecs.md)): fits — a new
-  codec kind is an additive `SnapshotCodecKind` + `CodecOps` + evidence
+- **Codec seam** ([ADR-0050](./0050-snapshot-codecs.md)): fit — a new
+  codec kind was an additive `SnapshotCodecKind` + `CodecOps` + evidence
   row; the Parquet codec already publishes immutable per-column files with
-  add-column-at-checkpoint. Two extensions if the experiment graduates:
+  add-column-at-checkpoint. (That experimental codec has since been
+  removed; ADR-0734.) Two extensions if the experiment graduates:
   `dump` currently sees the graph only as materialized rows, and
   dirtiness is exported as ids only — per-key dirty statistics are the
   input per-column compaction needs.
@@ -231,10 +234,10 @@ seam findings):
 - Experimental-only: feature-gated, off by default, no user-facing
   behavior change until the engine-side A/B on the query-latency suite
   decides adoption.
-- The lab requires a newer Rust toolchain than the repo pin
-  (Vortex 0.93 needs 1.95; the pin is 1.88). The experiment is lab-gated
-  accordingly; merging any engine-side code requires either an MSRV
-  decision or pinning an older Vortex — recorded here as the known
+- The lab required a newer Rust toolchain than the repo pin
+  (Vortex 0.93 needed 1.95; the pin was 1.88). The experiment was
+  lab-gated accordingly; merging any engine-side code required either an
+  MSRV decision or pinning an older Vortex — recorded here as the known
   blocker, not silently worked around.
 - The property-read trait is engine work independent of Vortex: it lands
   or dies on its own review, and any other backing store can implement it.
@@ -251,11 +254,12 @@ question this ADR leaves open: the store charges logical
 Parquet/object-store-buffer precedent, and a retained decode cache is
 charged at its live retained bytes.
 
-[ADR-0677](./0677-vortex-publish-closure.md) fixes this experiment's
-dependency layout: the vortex-typed store and codec move out of the
-published crates into the workspace-excluded `testing/relate-vortex-lab`,
-leaving a `PropStore` trait and a shard-codec registry as the only seams.
-The experiment itself (the adopt/drop question) is unchanged.
+[ADR-0677](./0677-vortex-publish-closure.md) fixed this experiment's
+dependency layout: the vortex-typed store and codec moved out of the
+published crates into a workspace-excluded lab crate, leaving a
+`PropStore` trait and a shard-codec registry as the only seams. The lab
+and the shard-codec registry have since been removed (ADR-0734); the
+experiment itself (the adopt/drop question) is unchanged.
 
 ## Later references
 
@@ -263,9 +267,9 @@ The experiment itself (the adopt/drop question) is unchanged.
 opt-in: the `vortex-store` cargo feature (default-off, following
 ADR-0537's rkyv flag shape), the `OpenOptions::vortex_store` field, the
 `RELATE_PREVIEW=vortex-store` registry row and the CLI flag, with the
-store adapter moving from the experiment crate into the feature-gated
+store adapter moved from the experiment crate into the feature-gated
 product crates. The engine seam this ADR defines is unchanged — the
-gate only changes who attaches the store, never what it answers.
+gate only changed who attaches the store, never what it answers.
 
 ## Later references
 

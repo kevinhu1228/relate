@@ -232,40 +232,15 @@ not, and `relate-load` enables it only for its own tests (a
 dev-dependency). A consumer outside the workspace that depends on
 `relate` directly gets the crate defaults, so Parquet stays on.
 
-## Experimental: Vortex snapshot format and property-store seams (ADR-0665, ADR-0677)
+## Experimental: the Vortex property store (ADR-0665, ADR-0703, ADR-0734)
 
-The Vortex experiment's kernels and A/B harness live outside the publish
-closure, in the never-published, workspace-excluded
-`testing/relate-vortex-lab` (its own lock; nothing in the workspace names
-it). The product crates carry the store adapter and the shard codec
-itself behind the default-off `vortex-store` cargo feature (ADR-0703) —
-`relate_executor`'s doc-hidden `vortex_store` module and
-`relate_storage::install_vortex_shard_codec` — plus the seams they plug
-into; the store items stay doc-hidden, an evaluation seam rather than a
-public API.
-
-### The `vortex` snapshot format
-
-`SnapshotCodecKind::Vortex` stores node and relationship rows in row-range
-Vortex shards:
-
-- `manifest.json` — the shared envelope (`codec: vortex`, checkpoint LSN,
-  commit ts, catalog wire, format marker, ontology flag).
-- `graph.vortex.json` — the payload manifest: value encoding, next node/rel
-  ids, the optional ontology document, and the shard lists.
-- `nodes-<n>.vortex` / `rels-<n>.vortex` — one shard per 4096-row window,
-  each a single-column UTF-8 Vortex file whose rows are the shared
-  node/relationship row encodings (the JSON codec's row model). Shards are
-  immutable; a checkpoint publishes a new set and retires the shards no
-  shard list names.
-
-The payload manifest is the format's evidence: a directory holding
-`graph.vortex.json` resolves to `Vortex` with no codec requested, and the
-payload's value-encoding marker and ontology flag are cross-checked against
-the envelope. Decoding needs the shard codec: a `vortex-store` feature
-build installs it at open when the store opt-in resolves (ADR-0703), and a
-build that does not install it cannot decode a Vortex payload — the open
-fails closed rather than falling back to another codec.
+The Vortex property store is a measurement project behind the default-off
+`vortex-store` cargo feature (ADR-0703). Promoted node-property columns
+load from the parquet-wide checkpoint parts into row-group chunks and
+replace the compact records (ADR-0734). The store items stay doc-hidden,
+an evaluation seam rather than a public API. Its A/B measurement is the
+CLI harness `scripts/vortex-ab.sh`
+([Vortex A/B](../../testing/vortex-ab.md)).
 
 ### The `vortex_store` open option (ADR-0703)
 
@@ -273,8 +248,9 @@ The one runtime opt-in, resolved once at `Database::open`: the typed
 `OpenOptions::vortex_store` field (one open), the
 `RELATE_PREVIEW=vortex-store` registry row (every open in the process),
 and the CLI's `--vortex-store` flag (which sets the field for its one
-open). The store attaches on the quiescent, freshly-loaded graph; answers,
-the Cypher dialect and the durable checkpoint format are unchanged. An
+open). The store loads from the parquet-wide checkpoint parts at open;
+answers, the Cypher dialect and the durable checkpoint format are
+unchanged. An
 attached open says so — the CLI's query path prints a stderr note and
 `serve` adds a banner line, the rkyv codec's loud-experimental shape.
 Both directions fail closed: a build without the `vortex-store` feature
@@ -298,7 +274,7 @@ fn main() -> relate::Result<()> {
         ":memory:",
         OpenOptions { vortex_store: true, ..Default::default() },
     )?;
-    // Point reads and the equality/aggregate lookups route to the store;
+    // Batched property reads and filters are answered from the store;
     // answers are unchanged.
     let _ = db;
     Ok(())
@@ -309,18 +285,10 @@ fn main() -> relate::Result<()> {
 
 | Item | Contract |
 | --- | --- |
-| `relate_executor::PropStore` (doc-hidden) | The property-read seam: `point(ts, id, kid)`; the required gates `carries(kid)` / `serves_at(ts)` (no permissive default — a store that forgot one would misanswer) and the required publication feed `on_publication(ts, rows)`; the equality shape `equality(labels, kid, values, cap)` and the aggregate shapes `folds(labels, kid, wants)` / `grouped_counts(labels, kid)` (each defaulting to `None`, leaving the shape to the index route, the postings path and the scan). |
-| `Graph::attach_prop_store(Arc<dyn PropStore>)` (doc-hidden) | Install an experimental store in the graph's shared cell. First attach wins; the graph must be quiescent. Point reads and `=`/`IN` lookups then route to it (the label scan stays on the canonical route — the measured ordering); with none attached the compact records and index routes answer unchanged. |
+| `relate_executor::PropStore` (doc-hidden) | The property-read seam: `point(ts, id, kid)` and its batched `point_batch`; the required gates `carries(kid)` / `serves_at(ts)` (no permissive default — a store that forgot one would misanswer) and the required publication feed `on_publication(ts, rows)`. |
+| `Graph::attach_prop_store(Arc<dyn PropStore>)` (doc-hidden) | Install an experimental store in the graph's shared cell. First attach wins; the graph must be quiescent. Point reads then consult it; with none attached the compact records answer unchanged. |
 | `Graph::interned_id(&str) -> Option<u32>` (doc-hidden) | The interned id of a property or label name, so an out-of-crate store maps its name-keyed lookups at the seam. |
-| `relate_storage::install_shard_codec(encode, decode)` (doc-hidden) | Register a codec's shard byte serialization. First install wins; `SnapshotCodecKind::is_compiled` reports the registry, and an uninstalled codec fails closed. |
-| `relate_storage::install_vortex_shard_codec()` (doc-hidden, `vortex-store` feature) | Install the Vortex shard codec into the registry. A `vortex-store` feature open calls it before the attach, so the store's checkpoints write in its format from the first one. |
-| `relate_executor::attach_vortex_store(&Graph) -> Result<()>` (doc-hidden, `vortex-store` feature) | Build the experimental store from the freshly-loaded graph and attach it at the seam — the open's one call. The graph must be quiescent. |
-
-The experiment crate's `relate-vortex-ab` binary runs the query-latency
-suite or the pokec groups with the store attached through
-`relate_query_latency::suite::GraphOptions::attach` — an
-`Option<fn(&Database) -> Result<(), String>>` hook the suite runs once after
-the graph loads. The published query-latency binaries leave it `None`.
+| `relate_engine_api::GraphImport::import_node_part` (doc-hidden, `vortex-store` feature) | The column-batch import hook: hands one parquet-wide node part's Arrow batches (id plus promoted columns) to the engine (ADR-0734 point 2). |
 
 The pre-push gate's publish-closure check is `scripts/check-package.sh`
 (`cargo package --no-verify` for `relate-executor` and `relate-storage`).

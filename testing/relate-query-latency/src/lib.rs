@@ -57,8 +57,8 @@ use relate::{Database, OpenOptions, Value};
 pub type Result<T> = std::result::Result<T, String>;
 
 /// The experimental property-store attach hook (ADR-0665): run once after
-/// the graph loads. `None` runs the default store; the Vortex A/B driver in
-/// `testing/relate-vortex-lab` passes its own attach.
+/// the graph loads. `None` runs the default store; the Vortex A/B
+/// measurement is the CLI harness `scripts/vortex-ab.sh`.
 pub type AttachHook = fn(&Database) -> Result<()>;
 
 /// The suite's working directory, the root of everything it writes (data

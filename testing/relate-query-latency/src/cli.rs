@@ -1,7 +1,6 @@
-//! The pokec profiling harness's clap surface: the flags shared by the
-//! `pokec_profile` bin and the Vortex A/B driver's `pokec` subcommand. The
-//! library entry ([`crate::pokec::run_groups`]) takes the typed
-//! [`crate::pokec::Options`] these flags resolve to.
+//! The pokec profiling harness's clap surface: the flags of the
+//! `pokec_profile` bin. The library entry ([`crate::pokec::run_groups`])
+//! takes the typed [`crate::pokec::Options`] these flags resolve to.
 
 use std::path::PathBuf;
 

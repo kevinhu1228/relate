@@ -94,11 +94,7 @@ pub(crate) fn open_store_scoped(
 
 /// ADR-0703's opt-in, resolved at the fail-before-lease boundary: the
 /// typed field or the preview row. A feature-less build fails closed
-/// here, leaving no directory or WAL behind; a feature build installs
-/// the shard codec HERE, before the parse's codec availability check
-/// reads the registry — a Vortex snapshot store found on disk or
-/// requested by name must meet the installed codec, never the
-/// not-compiled refusal.
+/// here, leaving no directory or WAL behind.
 fn resolve_vortex_store(opts: &OpenOptions, preview: &PreviewFeatures) -> Result<bool> {
     let on = opts.vortex_store || preview.enabled(relate_core::PreviewFeature::VortexStore);
     #[cfg(not(feature = "vortex-store"))]
@@ -107,10 +103,6 @@ fn resolve_vortex_store(opts: &OpenOptions, preview: &PreviewFeatures) -> Result
             "vortex property store is not compiled into this build \
              (enable the \"vortex-store\" cargo feature)",
         ));
-    }
-    #[cfg(feature = "vortex-store")]
-    if on {
-        relate_storage::install_vortex_shard_codec();
     }
     Ok(on)
 }

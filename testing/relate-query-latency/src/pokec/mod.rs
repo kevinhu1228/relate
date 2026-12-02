@@ -9,9 +9,9 @@
 //! cross-check for a perf edit.
 //!
 //! [`run_groups`] is the typed entry: the caller resolves its flags (the
-//! `pokec_profile` bin and the Vortex A/B driver's `pokec` subcommand both
-//! parse [`crate::cli::PokecArgs`]) into [`Options`]. The usage text lives
-//! with the binary; the flag table is in `docs/datasets.md`.
+//! `pokec_profile` bin parses [`crate::cli::PokecArgs`]) into [`Options`].
+//! The usage text lives with the binary; the flag table is in
+//! `docs/datasets.md`.
 
 mod groups;
 #[cfg(test)]

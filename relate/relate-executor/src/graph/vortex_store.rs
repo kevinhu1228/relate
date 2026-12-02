@@ -350,10 +350,19 @@ impl Graph {
         self.column_source.get().is_some()
     }
 
+    /// Whether the attached column source carries `key` — the keys a
+    /// store-on restore leaves out of the compact records (ADR-0734 point
+    /// 8), so a read of the raw live record cannot answer them.
+    pub(crate) fn promotes_property(&self, key: &str) -> bool {
+        self.column_source
+            .get()
+            .is_some_and(|source| source.holds_key(key))
+    }
+
     /// Stream the attached source's row groups, each group's promoted
     /// columns decoded for it (ADR-0734 point 8's builder view). `false`
-    /// without a source or on a decode failure — the compact records then
-    /// answer the builder, the double write's fallback.
+    /// without a source or on a decode failure — a builder then answers from
+    /// the compact records alone.
     pub(crate) fn stream_source_rows(&self, visit: &mut impl FnMut(&StreamedGroup<'_>)) -> bool {
         let Some(source) = self.column_source.get() else {
             return false;
@@ -523,6 +532,8 @@ fn vortex_error(error: impl std::fmt::Display) -> Error {
 }
 
 #[cfg(test)]
+mod account_tests;
+#[cfg(test)]
 mod premise_tests;
 #[cfg(test)]
 mod reader_tests;
@@ -532,3 +543,5 @@ mod readers_tests;
 mod test_table;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod write_tests;

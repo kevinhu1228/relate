@@ -598,11 +598,12 @@ fn promoted_node_part() -> (Graph, Vec<u8>, Vec<i64>) {
     (g, bytes.into(), ids)
 }
 
-/// ADR-0734 point 2, the double write: a store-on node part fills BOTH the
-/// column-batch hook's row-group table and the compact records. The hook
-/// receives Arrow batches (`import_node_part`), so the promoted columns reach
-/// the table as batches — the type-level proof — and the decoded table answers
-/// the same values the compact records hold. The residual key stays out.
+/// ADR-0734 points 2 and 8: a store-on node part fills the column-batch
+/// hook's row-group table and installs the compact records with its residual
+/// keys alone. The hook receives Arrow batches (`import_node_part`), so the
+/// promoted columns reach the table as batches — the type-level proof — and
+/// the graph serves them back through the attached source. The residual key
+/// stays out of the table.
 #[cfg(feature = "vortex-store")]
 #[test]
 fn loader_promoted_columns_reach_the_table_without_nodes() {
@@ -615,7 +616,7 @@ fn loader_promoted_columns_reach_the_table_without_nodes() {
 
     // Store on: the loader's column-batch path, then the restore tail.
     let on = Graph::default();
-    load_node_part(&on, bytes.clone(), Origin::Part(0..i64::MAX), None).unwrap();
+    load_node_part(&on, bytes.clone(), Origin::Part(0..i64::MAX)).unwrap();
     on.finish_restore();
     assert_eq!(
         on.imported_column_batches(),
@@ -624,8 +625,8 @@ fn loader_promoted_columns_reach_the_table_without_nodes() {
     );
     assert_eq!(on.column_source_parts(), 1, "one row-group table per part");
 
-    // The double write: the compact records answer exactly as the store-off
-    // load. `load_node_part` installs them beside the batches.
+    // A node read merges the residual compact record with the source's
+    // promoted columns, so it answers exactly as the store-off load.
     for &id in &ids {
         assert_eq!(
             on.node_at(id, 1).unwrap().properties,
@@ -676,45 +677,42 @@ fn loader_store_on_reassembles_the_part_deterministically() {
     let (_, bytes, _) = promoted_node_part();
     let load = || {
         let graph = Graph::default();
-        load_node_part(&graph, bytes.clone(), Origin::Part(0..i64::MAX), None).unwrap();
+        load_node_part(&graph, bytes.clone(), Origin::Part(0..i64::MAX)).unwrap();
         graph.finish_restore();
         graph.column_source_group_values(0, "name", 0).unwrap()
     };
     assert_eq!(load(), load());
 }
 
-/// ADR-0734 point 8's first slice: a store-on restore with one configured
-/// premise key stops installing that key in the compact records — a part
-/// that promotes it hands it to the column source alone — while every
-/// other promoted column and the residual stay in the double write. Once
-/// the restore tail attaches the source, the graph serves the key back.
+/// ADR-0734 point 8's drop: a store-on restore stops installing a part's
+/// promoted keys in the compact records — they belong to the column source
+/// alone — and the residual keys stay. Once the restore tail attaches the
+/// source, the graph serves every promoted key back through it.
 #[cfg(feature = "vortex-store")]
 #[test]
-fn premise_slice_loader_drops_the_configured_key_from_the_compact_records() {
+fn loader_drops_every_promoted_key_from_the_compact_records() {
     let (off_graph, bytes, ids) = promoted_node_part();
     let on = Graph::default();
-    load_node_part(&on, bytes.clone(), Origin::Part(0..i64::MAX), Some("age")).unwrap();
+    load_node_part(&on, bytes.clone(), Origin::Part(0..i64::MAX)).unwrap();
     // Before the restore tail attaches the source, the compact records are
-    // the only tier, and they lack the dropped key.
+    // the only tier, and they carry the residual key alone.
     for &id in &ids {
         let compact = on.node_at(id, 1).unwrap().properties;
-        assert!(
-            compact.get("age").is_none(),
-            "node {id} keeps the premise key in the compact record"
-        );
-        // Every other promoted column and the residual remain.
-        let full = off_graph.node_at(id, 1).unwrap().properties;
-        for key in ["score", "ok", "name", "tags"] {
-            assert_eq!(
-                compact.get(key),
-                full.get(key),
-                "node {id} key {key} stays in the compact record"
+        for promoted in ["age", "ok", "name", "score"] {
+            assert!(
+                compact.get(promoted).is_none(),
+                "node {id} keeps the promoted key {promoted} in the compact record"
             );
         }
+        assert_eq!(
+            compact.get("tags"),
+            off_graph.node_at(id, 1).unwrap().properties.get("tags"),
+            "node {id} keeps its residual key"
+        );
     }
     on.finish_restore();
 
-    // The column source carries the dropped key's values.
+    // The column source carries every promoted key's values.
     assert_eq!(
         on.column_source_group_values(0, "age", 0).unwrap().unwrap(),
         vec![Value::Int(10), Value::Int(20), Value::Int(30)]
@@ -726,13 +724,15 @@ fn premise_slice_loader_drops_the_configured_key_from_the_compact_records() {
         assert_eq!(
             on.node_at(id, 1).unwrap().properties,
             off_graph.node_at(id, 1).unwrap().properties,
-            "node {id} reads its premise key back from the source"
+            "node {id} reads its promoted keys back from the source"
         );
-        assert_eq!(
-            on.node_prop_at(id, 1, "age"),
-            off_graph.node_prop_at(id, 1, "age"),
-            "node {id} point-reads the premise key from the source"
-        );
+        for key in ["age", "score", "ok", "name"] {
+            assert_eq!(
+                on.node_prop_at(id, 1, key),
+                off_graph.node_prop_at(id, 1, key),
+                "node {id} point-reads {key} from the source"
+            );
+        }
     }
 }
 
@@ -748,14 +748,14 @@ fn reader_export_dump_and_reopen_roundtrip_store_on_matches_store_off() {
     // Store-off truth: the plain loader reads the compact records alone.
     let off = Graph::default();
     load_part(load_nodes, &off, &bytes).unwrap();
-    // Store-on: the loader drops the premise key into the column source.
+    // Store-on: the loader drops the promoted keys into the column source.
     let on = Graph::default();
-    load_node_part(&on, bytes.clone(), Origin::Part(0..i64::MAX), Some("age")).unwrap();
+    load_node_part(&on, bytes.clone(), Origin::Part(0..i64::MAX)).unwrap();
     on.finish_restore();
     assert!(on.has_column_source(), "the part attached a column source");
 
     // The encoder derives the part's columns from `node_at`, so the dropped
-    // key is promoted again — it reads the source, not the compact record.
+    // keys are promoted again — they read the source, not the compact record.
     let columns = part_columns(Kind::Node, &on, 1, &ids, &[]);
     let keys: Vec<&str> = columns.iter().map(|(key, _)| key.as_str()).collect();
     assert_eq!(keys, ["age", "name", "ok", "score"]);
@@ -768,13 +768,7 @@ fn reader_export_dump_and_reopen_roundtrip_store_on_matches_store_off() {
     let reopened_off = Graph::default();
     load_part(load_nodes, &reopened_off, &dumped).unwrap();
     let reopened_on = Graph::default();
-    load_node_part(
-        &reopened_on,
-        dumped.to_vec(),
-        Origin::Part(0..i64::MAX),
-        None,
-    )
-    .unwrap();
+    load_node_part(&reopened_on, dumped.to_vec(), Origin::Part(0..i64::MAX)).unwrap();
     reopened_on.finish_restore();
 
     for &id in &ids {
@@ -856,7 +850,7 @@ fn streamed_load(bytes: &[u8]) -> (Graph, u64) {
     let threads = relate_core::resolve_load_threads(Some(1)).unwrap();
     let graph = Graph::default();
     relate_core::with_load_scope(threads, Arc::clone(&tracker), || {
-        load_node_part(&graph, bytes.to_vec(), Origin::Part(0..i64::MAX), None).unwrap();
+        load_node_part(&graph, bytes.to_vec(), Origin::Part(0..i64::MAX)).unwrap();
         graph.finish_restore();
     });
     (graph, tracker.peak_bytes())

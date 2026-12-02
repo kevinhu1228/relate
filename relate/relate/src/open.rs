@@ -107,20 +107,6 @@ fn resolve_vortex_store(opts: &OpenOptions, preview: &PreviewFeatures) -> Result
     Ok(on)
 }
 
-/// ADR-0734 point 8's premise key: `RELATE_VORTEX_PREMISE_KEY`, the one
-/// promoted key a store-on restore leaves to the column source. Read only
-/// when the store is on — the drop is a store-on restore act — and an
-/// empty value leaves the double write. The opt-in's own knob, not a new
-/// public field: the slice is a measurement, not a surface.
-fn resolve_premise_key(vortex_store: bool) -> Option<String> {
-    if !vortex_store {
-        return None;
-    }
-    std::env::var("RELATE_VORTEX_PREMISE_KEY")
-        .ok()
-        .filter(|key| !key.is_empty())
-}
-
 /// The preflight-resolved open knobs, in one named carrier: the validated
 /// LOAD CSV policy, the memory limit, the traversal-depth admission limit
 /// (LABS-610), the commit durability policy (ADR-0470), the store's
@@ -159,17 +145,11 @@ struct OpenKnobs {
     load_threads: LoadThreads,
     /// ADR-0703's resolved vortex-store opt-in: the typed field or the
     /// preview row. Resolved here, before the parse leases anything; the
-    /// loader's column-batch import and ADR-0734 point 8's premise key
-    /// ride it (the column source is the one store tier — ADR-0665's
-    /// graph-built store is retired, so nothing attaches at open).
+    /// loader's column-batch import rides it — a store-on restore leaves a
+    /// part's promoted keys to the column source (ADR-0734 point 8), the
+    /// one store tier (ADR-0665's graph-built store is retired, so nothing
+    /// attaches at open).
     vortex_store: bool,
-    /// ADR-0734 point 8's premise key: the one promoted key a store-on
-    /// restore leaves to the column source. Resolved from
-    /// `RELATE_VORTEX_PREMISE_KEY` only when the store is on; carried to
-    /// the loader, which drops it from the compact records. The graph reads
-    /// every promoted key back from the source it attached; it needs no
-    /// configured key.
-    premise_key: Option<String>,
 }
 
 impl Database {
@@ -256,10 +236,9 @@ impl Database {
         )?;
         // ADR-0734 point 2: the resolved store opt-in also asks the Parquet
         // loader for the column-batch import, so a parquet-wide restore
-        // fills the row-group tables straight from the shards. Point 8's
-        // premise key rides the same opt-in.
+        // fills the row-group tables straight from the shards and leaves
+        // the promoted keys to the source (point 8).
         store.set_column_import(knobs.vortex_store);
-        store.set_premise_key(knobs.premise_key.clone());
         Self::open_store(store, opts, knobs)
     }
 
@@ -300,7 +279,6 @@ impl Database {
             StoreTarget::from_vfs_with_codec_opening(vfs, codec, mode, knobs.codec_config.clone())?;
         // ADR-0734 point 2: same loader opt-in as `open_with`.
         store.set_column_import(knobs.vortex_store);
-        store.set_premise_key(knobs.premise_key.clone());
         Self::open_store(store, opts, knobs)
     }
 
@@ -332,7 +310,6 @@ impl Database {
         reject_cypherlite_env()?;
         let preview = resolve_preview_features()?;
         let vortex_store = resolve_vortex_store(opts, &preview)?;
-        let premise_key = resolve_premise_key(vortex_store);
         Ok(OpenKnobs {
             csv_policy: Self::load_csv_policy(opts)?,
             logical_graph_size_limit: resolve_memory_limit(opts)?,
@@ -345,7 +322,6 @@ impl Database {
             pattern_engine: resolve_pattern_engine()?,
             snapshot_codec: resolve_snapshot_codec(opts)?,
             codec_config: resolve_codec_config(opts)?,
-            premise_key,
             checkpoint_interval: resolve_checkpoint_interval(opts),
             bulk_batch_limits: resolve_bulk_batch_limits()?,
             wal_payload_limit: resolve_wal_payload_limit(opts)?,
@@ -401,7 +377,6 @@ impl Database {
             // Spent before this point: it asked the loader for the
             // column-batch import, which attached the store tier.
             vortex_store: _,
-            premise_key,
         } = knobs;
         let (
             ScreenedOpen {
@@ -430,11 +405,6 @@ impl Database {
         // pre-share store-level bundle, so every namespace and session of
         // the store routes alike and a follower keeps it across a reload.
         graph.configure_pattern_engine(pattern_engine);
-        // ADR-0734 point 8: the premise key rides the store opt-in. The
-        // loader left it to the column source, and the graph serves every
-        // promoted key back through that source — the source names them, so
-        // nothing here configures a key.
-        let _ = &premise_key;
         // ADR-0120 §2/§4: the loaded document is the store's ontology
         // state. It drives the WAL segment magic explicitly (over the
         // scanned active segment's default); no document keeps today's

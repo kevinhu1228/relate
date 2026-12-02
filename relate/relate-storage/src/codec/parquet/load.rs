@@ -214,12 +214,13 @@ pub(crate) fn load_nodes(
     load_batches(graph, bytes, Kind::Node, &origin, wide_node_rows)
 }
 
-/// The store-on node load (ADR-0734 point 2): decode one parquet-wide node
-/// part, fill the compact records (the double write), and hand the part's
-/// promoted columns — the `id` column plus one column per promoted key — to
-/// the engine's column-batch hook as Arrow batches. A store without a
-/// parquet-wide checkpoint never reaches here: only `Origin::Part` comes
-/// here, and the loader only on the column-import opt-in.
+/// The store-on node load (ADR-0734 points 2 and 8): decode one
+/// parquet-wide node part, fill the compact records with its residual keys,
+/// and hand the part's promoted columns — the `id` column plus one column
+/// per promoted key — to the engine's column-batch hook as Arrow batches. A
+/// store without a parquet-wide checkpoint never reaches here: only
+/// `Origin::Part` comes here, and the loader only on the column-import
+/// opt-in.
 ///
 /// The part decodes on the load pool: its parquet row groups are cut one
 /// span each and `workers` consecutive spans decode concurrently per wave
@@ -237,7 +238,6 @@ pub(crate) fn load_node_part(
     graph: &dyn relate_engine_api::GraphImport,
     bytes: Vec<u8>,
     origin: Origin,
-    premise_key: Option<&str>,
 ) -> Result<()> {
     let file = Bytes::from(bytes);
     let builder = preflight(file.clone())?;
@@ -272,7 +272,6 @@ pub(crate) fn load_node_part(
         graph,
         origin: &origin,
         decoded: &decoded,
-        premise_key,
     }
     .peekable();
     // A part with no rows hands the hook nothing; one with rows streams its
@@ -306,7 +305,6 @@ struct NodePartBatches<'a> {
     graph: &'a dyn relate_engine_api::GraphImport,
     origin: &'a Origin,
     decoded: &'a Decoded,
-    premise_key: Option<&'a str>,
 }
 
 #[cfg(feature = "vortex-store")]
@@ -341,14 +339,9 @@ impl NodePartBatches<'_> {
         let mut tasks = Vec::with_capacity(end - self.next_span);
         for span in self.next_span..end {
             let reader = self.spans.reader(span)?;
-            let (rules, decoded, graph, origin, premise_key) = (
-                self.rules,
-                self.decoded,
-                self.graph,
-                self.origin,
-                self.premise_key,
-            );
-            tasks.push(move || node_part_span(reader, rules, decoded, graph, origin, premise_key));
+            let (rules, decoded, graph, origin) =
+                (self.rules, self.decoded, self.graph, self.origin);
+            tasks.push(move || node_part_span(reader, rules, decoded, graph, origin));
         }
         self.next_span = end;
         for result in relate_core::run_load_tasks(tasks) {
@@ -372,10 +365,10 @@ type SpanBatches = Vec<(RecordBatch, relate_core::TransientLease)>;
 #[cfg(feature = "vortex-store")]
 type SpanIdBounds = Option<(i64, i64)>;
 
-/// Decode one span of a parquet-wide node part: install each batch's rows in
-/// the compact records (the double write), hand the promoted columns back as
-/// the hook's projection, and return the span's first and last id for the
-/// part's cross-span order check.
+/// Decode one span of a parquet-wide node part: install each batch's residual
+/// rows in the compact records, hand the promoted columns back as the hook's
+/// projection, and return the span's first and last id for the part's
+/// cross-span order check.
 #[cfg(feature = "vortex-store")]
 fn node_part_span(
     reader: ParquetRecordBatchReader,
@@ -383,7 +376,6 @@ fn node_part_span(
     decoded: &Decoded,
     graph: &dyn relate_engine_api::GraphImport,
     origin: &Origin,
-    premise_key: Option<&str>,
 ) -> Result<(SpanIdBounds, SpanBatches)> {
     let mut window = rules.restart();
     let mut bounds: Option<(i64, i64)> = None;
@@ -399,19 +391,9 @@ fn node_part_span(
                 None => (*first, *last),
             });
         }
-        // The double write: the compact records still receive every row,
-        // promoted columns and residual alike — except ADR-0734 point 8's
-        // one configured premise key, which a part that promotes it hands
-        // to the column source alone.
-        wide_node_rows_impl(
-            graph,
-            origin,
-            &batch,
-            &ids,
-            decoded,
-            rules.columns(),
-            premise_key,
-        )?;
+        // ADR-0734 point 8: a part's promoted columns belong to the column
+        // source alone; the compact records receive the residual keys.
+        wide_node_rows_impl(graph, origin, &batch, &ids, decoded, rules.columns(), true)?;
         batches.push((promoted_batch(&batch, rules.columns())?, lease));
     }
     Ok((bounds, batches))
@@ -456,13 +438,14 @@ pub(super) fn wide_node_rows(
     decoded: &Decoded,
     columns: &[(String, ColumnType)],
 ) -> Result<()> {
-    wide_node_rows_impl(graph, origin, batch, ids, decoded, columns, None)
+    wide_node_rows_impl(graph, origin, batch, ids, decoded, columns, false)
 }
 
-/// [`wide_node_rows`] with ADR-0734 point 8's premise key: a part that
-/// promotes `drop_key` installs the row without it (the column source holds
-/// it), so a store-on restore stops duplicating that one key in the compact
-/// records. Every other column and the residual stay as the double write.
+/// [`wide_node_rows`] with ADR-0734 point 8's promotion policy: `drop_promoted`
+/// leaves every promoted key to the column source (the store-on loader), so
+/// the compact record keeps only the residual keys; a monolith keeps the
+/// double write. A promoted key named `id` never becomes a store column (the
+/// store's own id column owns that name), so the compact record keeps it.
 fn wide_node_rows_impl(
     graph: &dyn relate_engine_api::GraphImport,
     origin: &Origin,
@@ -470,15 +453,8 @@ fn wide_node_rows_impl(
     ids: &Int64Array,
     decoded: &Decoded,
     columns: &[(String, ColumnType)],
-    drop_key: Option<&str>,
+    drop_promoted: bool,
 ) -> Result<()> {
-    // Only a key the part promotes as a store column can be dropped: a
-    // residual key is not in the column source, and a promoted key named
-    // `id` never becomes one (the store's own id column owns that name), so
-    // the compact record must keep it.
-    let drop_key = drop_key
-        .filter(|key| *key != "id")
-        .filter(|key| columns.iter().any(|(name, _)| name == key));
     let head = wide::reserved_width(Kind::Node);
     if batch.num_columns() != head + columns.len() + 1 {
         return Err(Error::storage("node shard: wide column layout"));
@@ -530,10 +506,14 @@ fn wide_node_rows_impl(
             props: &props,
         };
         let (mut properties, row_bytes) = row.properties(Kind::Node, decoded, row_bytes)?;
-        // ADR-0734 point 8: the configured premise key is the column
-        // source's, not the compact record's (when this part promotes it).
-        if let Some(key) = drop_key {
-            properties.remove(key);
+        // ADR-0734 point 8: a part's promoted keys are the column source's,
+        // not the compact record's.
+        if drop_promoted {
+            for (key, _) in columns {
+                if key != "id" {
+                    properties.remove(key);
+                }
+            }
         }
         let node = Node {
             id: ids.value(i),

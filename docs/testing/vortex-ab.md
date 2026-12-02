@@ -12,10 +12,10 @@ The harness builds the release `relate` CLI with the `vortex-store` and
 default), reusing a cached copy when one is present. Each of the six runs is
 a separate
 `relate query 'RETURN 1' --read-only` process on a fresh copy of that
-checkpoint. Store-on passes `--vortex-store` and
-`RELATE_VORTEX_PREMISE_KEY=key`, so the promoted `key` column is served by the
-column source and dropped from the compact records; store-off unsets both, so
-an exported preview flag cannot leak into the baseline. Peak RSS is
+checkpoint. Store-on passes `--vortex-store`, so the promoted `key` column is
+served by the column source and dropped from the compact records; store-off
+passes neither, so an exported preview flag cannot leak into the baseline.
+Peak RSS is
 `/usr/bin/time -l`'s `maximum resident set size`; the load average
 (`sysctl -n vm.loadavg`) is stamped before every run.
 

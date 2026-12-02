@@ -150,7 +150,7 @@ if [ "$need_generate" -eq 1 ]; then
 	gen_tmp="$CACHE_ROOT/.checkpoint-$NODES-$KEY_KIND.tmp.$$"
 	rm -rf "$gen_tmp"
 	printf 'vortex-ab: generating the %s-node %s-key checkpoint\n' "$NODES" "$KEY_KIND" >&2
-	env -u RELATE_PREVIEW -u RELATE_VORTEX_PREMISE_KEY \
+	env -u RELATE_PREVIEW \
 		"$BIN" query "$STMT" --database "$gen_tmp" --snapshot-format parquet >/dev/null
 	validate_checkpoint "$gen_tmp"
 	printf '%s\n' "$STAMP" >"$gen_tmp/stamp"
@@ -176,11 +176,11 @@ run_one() { # $1 = off|on, $2 = run number
 	local brace l1 l5 l15 tail
 	read -r brace l1 l5 l15 tail <<<"$(sysctl -n vm.loadavg)"
 	if [ "$mode" = on ]; then
-		env -u RELATE_PREVIEW RELATE_VORTEX_PREMISE_KEY="$KEY" \
+		env -u RELATE_PREVIEW \
 			"$TIME_BIN" -l "$BIN" query 'RETURN 1' --database "$dir" --read-only --vortex-store \
 			>/dev/null 2>"$out" || { sed -n '1,20p' "$out" >&2; die "store-on run $run failed"; }
 	else
-		env -u RELATE_PREVIEW -u RELATE_VORTEX_PREMISE_KEY \
+		env -u RELATE_PREVIEW \
 			"$TIME_BIN" -l "$BIN" query 'RETURN 1' --database "$dir" --read-only \
 			>/dev/null 2>"$out" || { sed -n '1,20p' "$out" >&2; die "store-off run $run failed"; }
 	fi

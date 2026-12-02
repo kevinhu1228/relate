@@ -10,5 +10,7 @@ mod ontology;
 mod paths;
 mod plan;
 mod recovery;
+#[cfg(feature = "vortex-store")]
+mod rewrite;
 mod theater;
 mod writer;

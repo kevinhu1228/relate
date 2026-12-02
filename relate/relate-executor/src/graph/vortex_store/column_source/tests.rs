@@ -19,7 +19,7 @@ use crate::metrics::KernelRung;
 use crate::overlay::ExecGraph;
 
 use super::super::row_group::{Cells, GroupZone, InputColumn, PromotedKind, RowGroupTable};
-use super::ColumnSource;
+use super::{take_group_id_decodes, take_zone_decodes, ColumnSource};
 
 fn s(text: &str) -> Option<String> {
     Some(text.to_string())
@@ -357,7 +357,11 @@ fn column_source_charge_is_counted_in_structure_bytes() {
     let _ = source.column(0, "v", 0).expect("decode").expect("carried");
     let cache = source.cache_bytes();
     assert!(cache > 0, "the read decoded a group into the cache");
-    let charged = compressed + cache;
+    assert!(
+        source.zone_cache_bytes() > 0,
+        "the same read decoded the key's zone vector into the metadata cache"
+    );
+    let charged = compressed + source.decoded_bytes();
     assert_eq!(source.structure_bytes(), charged);
 
     let graph = Graph::default();
@@ -379,6 +383,50 @@ fn column_source_charge_is_counted_in_structure_bytes() {
         graph.structure_bytes() - before_structure,
         charged,
         "structure_bytes counts the compressed chunks plus the cache"
+    );
+}
+
+/// The zone vector and the group id lists are decoded once and cached: a
+/// 100-group part scanned in ten batches, the batches repeated three times,
+/// reads the key's zone table once and each group's id column once, and both
+/// metadata caches are counted in the source's charge.
+#[test]
+fn zone_cache_decodes_each_zone_table_and_group_id_list_once() {
+    let table = int_part(400, 4);
+    let compressed = table.file_bytes();
+    let source = ColumnSource::new(vec![table], 1 << 20, 0);
+    assert_eq!(source.groups(0).expect("part 0").len(), 100);
+    let ids: Vec<NodeId> = (0..400).collect();
+    let batches: Vec<&[NodeId]> = ids.chunks(40).collect();
+
+    let _ = take_zone_decodes();
+    let _ = take_group_id_decodes();
+
+    for _ in 0..3 {
+        for batch in &batches {
+            let groups = source.zone_groups(batch, &["v"]).expect("zones");
+            assert_eq!(groups.len(), 10, "a batch touches ten groups");
+            let mut out = vec![None; batch.len()];
+            let uncovered = source.read_into(batch, "v", &mut out).expect("read");
+            assert!(uncovered.is_empty(), "a full part is fully covered");
+        }
+    }
+
+    assert_eq!(take_zone_decodes(), 1, "one zone vector per (part, key)");
+    assert_eq!(
+        take_group_id_decodes(),
+        100,
+        "one id list per row group, however often the batches repeat"
+    );
+    assert!(source.zone_cache_bytes() > 0, "the zone vector is retained");
+    assert!(
+        source.group_id_cache_bytes() > 0,
+        "the group id lists are retained"
+    );
+    assert_eq!(
+        source.structure_bytes(),
+        compressed + source.decoded_bytes(),
+        "the metadata caches are counted in the source's charge"
     );
 }
 

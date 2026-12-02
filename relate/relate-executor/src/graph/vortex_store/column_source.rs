@@ -4,7 +4,9 @@
 //! (min, max, null count) read from the file's own statistics. Decoded
 //! groups live in a byte-bounded cache, so a key that is Int-promoted in one
 //! part and residual or another type in a second is answered for each part
-//! correctly, and reading one group at a time never holds a whole column.
+//! correctly, and reading one group at a time never holds a whole column. A
+//! part's zone vector and its groups' id lists are decoded once and cached
+//! beside the groups, charged the same way.
 //!
 //! The source owns no graph and no dispatch: the loader, the batched read and
 //! the operator variants (ADR-0734 points 3 and 8) build on it. Its retained
@@ -63,6 +65,74 @@ pub(crate) struct ColumnSource {
     /// load while the set is empty, so an unchanged store pays no lock.
     dirty_present: AtomicBool,
     cache: Mutex<GroupCache>,
+    /// The zone vectors, one per `(part, key)`: the file's whole statistics
+    /// table decoded once, so every group's zone lookup reads the vector
+    /// instead of re-decoding it.
+    zones: Mutex<MetaCache<(usize, String), GroupZone>>,
+    /// The ascending id lists, one per `(part, group)`: decoded once for the
+    /// batched read's per-id binary search.
+    group_ids: Mutex<MetaCache<(usize, usize), i64>>,
+}
+
+/// A decoded metadata cache: each entry decoded once and charged by its
+/// entries' bytes, so the zone vectors and group id lists are retained under
+/// the source's memory charge rather than re-read per batch.
+struct MetaCache<K, V> {
+    entries: HashMap<K, (Arc<Vec<V>>, u64)>,
+    bytes: u64,
+}
+
+impl<K, V> Default for MetaCache<K, V> {
+    fn default() -> Self {
+        Self {
+            entries: HashMap::new(),
+            bytes: 0,
+        }
+    }
+}
+
+impl<K: Eq + std::hash::Hash, V> MetaCache<K, V> {
+    fn get(&self, key: &K) -> Option<Arc<Vec<V>>> {
+        self.entries.get(key).map(|(values, _)| Arc::clone(values))
+    }
+
+    fn insert(&mut self, key: K, values: Arc<Vec<V>>, size: u64) {
+        if let Some((_, previous)) = self.entries.insert(key, (values, size)) {
+            self.bytes = self.bytes.saturating_sub(previous);
+        }
+        self.bytes = self.bytes.saturating_add(size);
+    }
+}
+
+// The test-side decode tallies: how many times a zone table and a group id
+// column were read from the file. The zone-cache test proves each is decoded
+// once across repeated batches (ADR-0734 point 4).
+#[cfg(test)]
+thread_local! {
+    static ZONE_DECODES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    static GROUP_ID_DECODES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// Take (and clear) the zone-table decode tally.
+#[cfg(test)]
+pub(super) fn take_zone_decodes() -> u64 {
+    ZONE_DECODES.with(|decodes| decodes.replace(0))
+}
+
+/// Take (and clear) the group id column decode tally.
+#[cfg(test)]
+pub(super) fn take_group_id_decodes() -> u64 {
+    GROUP_ID_DECODES.with(|decodes| decodes.replace(0))
+}
+
+#[cfg(test)]
+fn note_zone_decode() {
+    ZONE_DECODES.with(|decodes| decodes.set(decodes.get() + 1));
+}
+
+#[cfg(test)]
+fn note_group_id_decode() {
+    GROUP_ID_DECODES.with(|decodes| decodes.set(decodes.get() + 1));
 }
 
 impl std::fmt::Debug for ColumnSource {
@@ -138,6 +208,8 @@ impl ColumnSource {
             dirty: RwLock::new(Arc::new(HashSet::new())),
             dirty_present: AtomicBool::new(false),
             cache: Mutex::new(GroupCache::default()),
+            zones: Mutex::new(MetaCache::default()),
+            group_ids: Mutex::new(MetaCache::default()),
         }
     }
 
@@ -222,7 +294,44 @@ impl ColumnSource {
         if table.column_kind(key).is_none() {
             return Ok(None);
         }
-        Ok(table.group_stats(key)?.into_iter().nth(group))
+        Ok(self.zone_vector(part, key)?.get(group).cloned())
+    }
+
+    /// The part's whole zone vector for `key`, decoded from the file's
+    /// statistics once and cached: every group's zone lookup reads this
+    /// vector instead of re-decoding the zone table.
+    fn zone_vector(&self, part: usize, key: &str) -> Result<Arc<Vec<GroupZone>>> {
+        let cache_key = (part, key.to_owned());
+        if let Some(hit) = self.zones.lock().unwrap().get(&cache_key) {
+            return Ok(hit);
+        }
+        let zones = Arc::new(self.part(part)?.group_stats(key)?);
+        #[cfg(test)]
+        note_zone_decode();
+        let size = zone_bytes(&zones);
+        self.zones
+            .lock()
+            .unwrap()
+            .insert(cache_key, Arc::clone(&zones), size);
+        Ok(zones)
+    }
+
+    /// One group's ascending node ids, decoded once per `(part, group)` and
+    /// cached for the batched read's per-id binary search.
+    fn group_id_list(&self, part: usize, group: usize) -> Result<Arc<Vec<i64>>> {
+        let cache_key = (part, group);
+        if let Some(hit) = self.group_ids.lock().unwrap().get(&cache_key) {
+            return Ok(hit);
+        }
+        let ids = Arc::new(self.part(part)?.group_ids(group)?);
+        #[cfg(test)]
+        note_group_id_decode();
+        let size = (ids.len() as u64).saturating_mul(std::mem::size_of::<i64>() as u64);
+        self.group_ids
+            .lock()
+            .unwrap()
+            .insert(cache_key, Arc::clone(&ids), size);
+        Ok(ids)
     }
 
     /// The batch's ids bucketed by the row group that holds them, with the
@@ -311,16 +420,35 @@ impl ColumnSource {
         Ok(Some(column))
     }
 
-    /// The source's retained bytes: the parts' compressed chunks plus the
+    /// The source's retained bytes: the parts' compressed chunks plus every
     /// decoded cache — the charge `Graph::structure_bytes` folds in.
     pub(crate) fn structure_bytes(&self) -> u64 {
         let compressed: u64 = self.tables.iter().map(RowGroupTable::file_bytes).sum();
-        compressed.saturating_add(self.cache.lock().unwrap().bytes)
+        compressed.saturating_add(self.decoded_bytes())
     }
 
-    /// The decoded cache's resident bytes.
+    /// Every decoded cache's resident bytes: the group columns, the zone
+    /// vectors and the group id lists. The memory charge counts this term, so
+    /// a metadata decode is charged like a group decode.
+    pub(super) fn decoded_bytes(&self) -> u64 {
+        self.cache_bytes()
+            .saturating_add(self.zone_cache_bytes())
+            .saturating_add(self.group_id_cache_bytes())
+    }
+
+    /// The decoded group columns' resident bytes.
     pub(super) fn cache_bytes(&self) -> u64 {
         self.cache.lock().unwrap().bytes
+    }
+
+    /// The cached zone vectors' resident bytes.
+    fn zone_cache_bytes(&self) -> u64 {
+        self.zones.lock().unwrap().bytes
+    }
+
+    /// The cached group id lists' resident bytes.
+    fn group_id_cache_bytes(&self) -> u64 {
+        self.group_ids.lock().unwrap().bytes
     }
 
     /// The decoded cache's high-water mark.
@@ -364,7 +492,7 @@ impl ColumnSource {
                     "column source carries {key:?} in part {part} but decoded no column"
                 ))
             })?;
-            let group_ids = self.part(*part)?.group_ids(*group)?;
+            let group_ids = self.group_id_list(*part, *group)?;
             for (index, id) in members {
                 match group_ids.binary_search(id) {
                     Ok(row) => out[*index] = present(column.value_at(row)),
@@ -554,6 +682,28 @@ fn broken_column(kind: &str, row: usize, value: &Value) -> Error {
     Error::storage(format!(
         "a {kind} column decoded {value:?} in row {row} — a broken column"
     ))
+}
+
+/// A zone vector's retained heap: one zone struct per row group plus the
+/// string bounds' bytes. The metadata cache's charge is counted in these.
+fn zone_bytes(zones: &[GroupZone]) -> u64 {
+    let slots = (zones.len() as u64).saturating_mul(std::mem::size_of::<GroupZone>() as u64);
+    zones.iter().fold(slots, |bytes, zone| {
+        bytes
+            .saturating_add(zone_value_bytes(&zone.min))
+            .saturating_add(zone_value_bytes(&zone.max))
+    })
+}
+
+/// A zone bound's retained heap: a string bound's bytes plus the value slot.
+fn zone_value_bytes(value: &Option<Value>) -> u64 {
+    match value {
+        Some(Value::String(text)) => {
+            (std::mem::size_of::<Value>() as u64).saturating_add(text.len() as u64)
+        }
+        Some(_) => std::mem::size_of::<Value>() as u64,
+        None => 0,
+    }
 }
 
 /// A decoded column's retained heap: the struct, the null bitmap's words,

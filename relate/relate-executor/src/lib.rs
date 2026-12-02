@@ -140,6 +140,11 @@ pub use graph::take_index_rebuilds;
 #[cfg(feature = "test-hooks")]
 #[doc(hidden)]
 pub use graph::take_vector_matrix_serves;
+// The row-group size the vortex store's loader seals with, overridden by a
+// dependent crate's tests that need many small groups.
+#[cfg(all(feature = "vortex-store", feature = "test-hooks"))]
+#[doc(hidden)]
+pub use graph::with_column_group_rows;
 // The adjacency side the `test-hooks` sealed-chunk count takes — the storage
 // open tests' wiring surface across the crate boundary.
 #[cfg(feature = "test-hooks")]

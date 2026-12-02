@@ -17,18 +17,11 @@ use crate::exec::test_support::write_scratch;
 use crate::graph::Graph;
 use crate::overlay::ExecGraph;
 
-use super::row_group::{Cells, InputColumn, RowGroupTable};
+use super::test_table::{ints, table};
 use super::ColumnSource;
 
 /// The premise key under test.
 const PREMISE: &str = "k";
-
-fn int_col(name: &str, values: Vec<Option<i64>>) -> InputColumn {
-    InputColumn {
-        name: name.into(),
-        cells: Cells::Int(values),
-    }
-}
 
 fn node(id: NodeId, other: i64) -> Node {
     Node {
@@ -57,7 +50,7 @@ fn restored_population() -> (Graph, Vec<i64>) {
 
     let ids: Vec<i64> = (0..values.len() as i64).collect();
     let cells: Vec<Option<i64>> = values.iter().map(|v| Some(*v)).collect();
-    let table = RowGroupTable::write(&ids, &[int_col(PREMISE, cells)], 1024).expect("write part");
+    let table = table(&ids, vec![(PREMISE, ints(cells))], 1024);
     let source = Arc::new(ColumnSource::new(vec![table], 1 << 20, g.commit_ts()));
     assert!(
         g.attach_column_source(source),

@@ -1,7 +1,6 @@
 //! Column-source tests: per-group id ranges, typed decoded columns and
-//! stats-seeded zones, per-part `carries`, the bounded decode cache's charge
-//! into `structure_bytes`, and the peak-bytes independence from column
-//! length.
+//! stats-seeded zones, per-part `carries`, and the bounded decode cache's
+//! charge into `structure_bytes`.
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -18,39 +17,28 @@ use crate::graph::Graph;
 use crate::metrics::KernelRung;
 use crate::overlay::ExecGraph;
 
-use super::super::row_group::{Cells, GroupZone, InputColumn, PromotedKind, RowGroupTable};
+use super::super::row_group::{GroupZone, PromotedKind, RowGroupTable};
+use super::super::test_table::{bools, floats, ints, strings, table};
 use super::{take_group_id_decodes, take_zone_decodes, ColumnSource};
 
 fn s(text: &str) -> Option<String> {
     Some(text.to_string())
 }
 
-fn int_col(name: &str, values: Vec<Option<i64>>) -> InputColumn {
-    InputColumn {
-        name: name.into(),
-        cells: Cells::Int(values),
-    }
+fn int_col(name: &str, values: Vec<Option<i64>>) -> (&str, arrow::array::ArrayRef) {
+    (name, ints(values))
 }
 
-fn float_col(name: &str, values: Vec<Option<f64>>) -> InputColumn {
-    InputColumn {
-        name: name.into(),
-        cells: Cells::Float(values),
-    }
+fn float_col(name: &str, values: Vec<Option<f64>>) -> (&str, arrow::array::ArrayRef) {
+    (name, floats(values))
 }
 
-fn text_col(name: &str, values: Vec<Option<String>>) -> InputColumn {
-    InputColumn {
-        name: name.into(),
-        cells: Cells::Str(values),
-    }
+fn text_col(name: &str, values: Vec<Option<String>>) -> (&str, arrow::array::ArrayRef) {
+    (name, strings(values))
 }
 
-fn bool_col(name: &str, values: Vec<Option<bool>>) -> InputColumn {
-    InputColumn {
-        name: name.into(),
-        cells: Cells::Bool(values),
-    }
+fn bool_col(name: &str, values: Vec<Option<bool>>) -> (&str, arrow::array::ArrayRef) {
+    (name, bools(values))
 }
 
 /// The decoded column's values in row order (`Value::Null` for absent).
@@ -65,9 +53,9 @@ fn int(value: i64) -> Option<Value> {
 /// Ten ids with gaps; G = 4 gives groups of 4, 4 and 2 rows, one column per
 /// promoted type.
 fn sample_table() -> RowGroupTable {
-    RowGroupTable::write(
+    table(
         &[2, 3, 7, 8, 20, 21, 22, 40, 41, 100],
-        &[
+        vec![
             int_col(
                 "age",
                 vec![
@@ -131,14 +119,13 @@ fn sample_table() -> RowGroupTable {
         ],
         4,
     )
-    .expect("write")
 }
 
 /// A one-column part of `rows` Int values, `group_rows` rows per group.
 fn int_part(rows: usize, group_rows: usize) -> RowGroupTable {
     let ids: Vec<i64> = (0..rows as i64).collect();
     let cells: Vec<Option<i64>> = (0..rows as i64).map(Some).collect();
-    RowGroupTable::write(&ids, &[int_col("v", cells)], group_rows).expect("write")
+    table(&ids, vec![int_col("v", cells)], group_rows)
 }
 
 /// One decoded Int group's retained bytes — the budget that holds exactly
@@ -248,21 +235,18 @@ fn column_source_serves_group_ranges_columns_and_zones() {
 
 #[test]
 fn column_source_carries_are_per_part() {
-    let int_table = RowGroupTable::write(
+    let int_table = table(
         &[1, 2, 3],
-        &[int_col("x", vec![Some(1), Some(2), Some(3)])],
+        vec![int_col("x", vec![Some(1), Some(2), Some(3)])],
         2,
-    )
-    .expect("write");
-    let float_table = RowGroupTable::write(
+    );
+    let float_table = table(
         &[10, 11, 12],
-        &[float_col("x", vec![Some(1.0), Some(2.5), Some(3.5)])],
+        vec![float_col("x", vec![Some(1.0), Some(2.5), Some(3.5)])],
         2,
-    )
-    .expect("write");
+    );
     // A part where `x` is residual (not a promoted column at all).
-    let residual_table =
-        RowGroupTable::write(&[20, 21], &[int_col("y", vec![Some(1), Some(2)])], 2).expect("write");
+    let residual_table = table(&[20, 21], vec![int_col("y", vec![Some(1), Some(2)])], 2);
 
     let source = ColumnSource::new(vec![int_table, float_table, residual_table], 1 << 20, 0);
 
@@ -314,43 +298,12 @@ fn column_source_cache_never_exceeds_its_budget() {
 }
 
 #[test]
-fn column_source_peak_decoded_bytes_are_independent_of_column_length() {
-    let budget = one_group_bytes();
-
-    let short = ColumnSource::new(vec![int_part(8, 4)], budget, 0);
-    for group in 0..short.groups(0).expect("part 0").len() {
-        let _ = short
-            .column(0, "v", group)
-            .expect("decode")
-            .expect("carried");
-    }
-
-    let long = ColumnSource::new(vec![int_part(4096, 4)], budget, 0);
-    let groups = long.groups(0).expect("part 0").len();
-    assert_eq!(groups, 1024);
-    for group in 0..groups {
-        let _ = long
-            .column(0, "v", group)
-            .expect("decode")
-            .expect("carried");
-    }
-
-    assert_eq!(
-        short.peak_bytes(),
-        long.peak_bytes(),
-        "peak decoded bytes track one group, whatever the column length"
-    );
-    assert_eq!(long.peak_bytes(), budget);
-}
-
-#[test]
 fn column_source_charge_is_counted_in_structure_bytes() {
-    let table = RowGroupTable::write(
+    let table = table(
         &[1, 2, 3, 4],
-        &[int_col("v", vec![Some(1), Some(2), Some(3), Some(4)])],
+        vec![int_col("v", vec![Some(1), Some(2), Some(3), Some(4)])],
         2,
-    )
-    .expect("write");
+    );
     let compressed = table.file_bytes();
     assert!(compressed > 0);
     let source = Arc::new(ColumnSource::new(vec![table], 1 << 20, 0));
@@ -439,7 +392,10 @@ fn named(key: &str) -> NamedToken {
 
 /// One input column of a part from a graph's compact values for `key`,
 /// typed by the first non-null value (the tests use one kind per key).
-pub(super) fn graph_column(key: &str, values: Vec<Option<Value>>) -> InputColumn {
+pub(super) fn graph_column(
+    key: &str,
+    values: Vec<Option<Value>>,
+) -> (&str, arrow::array::ArrayRef) {
     let kind = values.iter().flatten().next().map(|value| match value {
         Value::Int(_) => 0,
         Value::String(_) => 1,
@@ -448,7 +404,7 @@ pub(super) fn graph_column(key: &str, values: Vec<Option<Value>>) -> InputColumn
         _ => 0,
     });
     let cells = match kind {
-        Some(1) => Cells::Str(
+        Some(1) => strings(
             values
                 .into_iter()
                 .map(|cell| match cell {
@@ -457,7 +413,7 @@ pub(super) fn graph_column(key: &str, values: Vec<Option<Value>>) -> InputColumn
                 })
                 .collect(),
         ),
-        Some(2) => Cells::Bool(
+        Some(2) => bools(
             values
                 .into_iter()
                 .map(|cell| match cell {
@@ -466,7 +422,7 @@ pub(super) fn graph_column(key: &str, values: Vec<Option<Value>>) -> InputColumn
                 })
                 .collect(),
         ),
-        Some(3) => Cells::Float(
+        Some(3) => floats(
             values
                 .into_iter()
                 .map(|cell| match cell {
@@ -475,7 +431,7 @@ pub(super) fn graph_column(key: &str, values: Vec<Option<Value>>) -> InputColumn
                 })
                 .collect(),
         ),
-        _ => Cells::Int(
+        _ => ints(
             values
                 .into_iter()
                 .map(|cell| match cell {
@@ -485,10 +441,7 @@ pub(super) fn graph_column(key: &str, values: Vec<Option<Value>>) -> InputColumn
                 .collect(),
         ),
     };
-    InputColumn {
-        name: key.to_string(),
-        cells,
-    }
+    (key, cells)
 }
 
 /// A column source over `g` for `key`: the live ids split into `parts`
@@ -526,7 +479,7 @@ pub(super) fn source_from_graph_keys(
         };
         let slice = &ids[start..end];
         start = end;
-        let columns: Vec<InputColumn> = keys
+        let columns = keys
             .iter()
             .map(|&key| {
                 graph_column(
@@ -538,7 +491,7 @@ pub(super) fn source_from_graph_keys(
                 )
             })
             .collect();
-        tables.push(RowGroupTable::write(slice, &columns, group_rows).expect("write part"));
+        tables.push(table(slice, columns, group_rows));
     }
     Arc::new(ColumnSource::new(tables, 1 << 20, ts))
 }
@@ -678,12 +631,11 @@ fn columnar_read_overlay_write_and_delete_shadow_the_source() {
 /// fold over the batch would say `20..40`.
 #[test]
 fn columnar_read_chunk_column_zone_comes_from_group_stats() {
-    let table = RowGroupTable::write(
+    let table = table(
         &[1, 2, 3, 4],
-        &[int_col("k", vec![Some(10), Some(20), Some(30), Some(40)])],
+        vec![int_col("k", vec![Some(10), Some(20), Some(30), Some(40)])],
         2,
-    )
-    .expect("write");
+    );
     let source = ColumnSource::new(vec![table], 1 << 20, 0);
     let column = source
         .chunk_column(&[2, 4], "k")

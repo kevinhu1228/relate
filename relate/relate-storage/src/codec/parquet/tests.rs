@@ -793,10 +793,12 @@ fn streamed_load(bytes: &[u8]) -> (Graph, u64) {
     (graph, tracker.peak_bytes())
 }
 
-/// ADR-0734 point 2, the streaming import: the loader hands every decoded
-/// batch to the hook as it decodes it, so the transient peak it retains is a
-/// few row groups whatever the part's size — and the imported table holds
-/// exactly the values the non-streamed load holds.
+/// ADR-0734 point 2, the streaming import: the loader hands a wave of
+/// decoded batches to the hook as it decodes them (one span per parquet row
+/// group, one load thread here), so the transient peak it retains is a few
+/// row groups whatever the part's size — and the imported table holds
+/// exactly the values the non-streamed load holds. The group size is the
+/// test override, so the part seals one group per parquet row group.
 #[cfg(feature = "vortex-store")]
 #[test]
 fn loader_stream_retains_a_few_row_groups_whatever_the_part_size() {
@@ -804,7 +806,8 @@ fn loader_stream_retains_a_few_row_groups_whatever_the_part_size() {
     let bytes = streaming_node_part(groups * ROW_GROUP_CAP);
     let batch_bytes = one_batch_bytes(&bytes);
 
-    let (streamed, peak) = streamed_load(&bytes);
+    let (streamed, peak) =
+        relate_executor::with_column_group_rows(ROW_GROUP_CAP, || streamed_load(&bytes));
     assert_eq!(
         streamed.imported_column_batches(),
         groups as u64,
@@ -819,7 +822,8 @@ fn loader_stream_retains_a_few_row_groups_whatever_the_part_size() {
     // Twice the part, the same few-row-group bound: the peak does not grow
     // with the part size.
     let doubled = streaming_node_part(2 * groups * ROW_GROUP_CAP);
-    let (_, doubled_peak) = streamed_load(&doubled);
+    let (_, doubled_peak) =
+        relate_executor::with_column_group_rows(ROW_GROUP_CAP, || streamed_load(&doubled));
     assert!(
         doubled_peak <= 4 * batch_bytes,
         "peak {doubled_peak} bytes over {} row groups, one batch is {batch_bytes}",

@@ -145,14 +145,12 @@ impl std::fmt::Debug for ColumnSource {
 }
 
 /// The decoded-group cache: an LRU keyed by `(part, key, group)`, bounded by
-/// the source's byte budget. `peak` is the high-water mark the
-/// length-independence test reads.
+/// the source's byte budget.
 #[derive(Default)]
 struct GroupCache {
     entries: HashMap<CacheKey, Arc<Column>>,
     order: VecDeque<CacheKey>,
     bytes: u64,
-    peak: u64,
 }
 
 impl GroupCache {
@@ -191,7 +189,6 @@ impl GroupCache {
         self.entries.insert(key.clone(), column);
         self.order.push_back(key);
         self.bytes = self.bytes.saturating_add(size);
-        self.peak = self.peak.max(self.bytes);
     }
 }
 
@@ -449,11 +446,6 @@ impl ColumnSource {
     /// The cached group id lists' resident bytes.
     fn group_id_cache_bytes(&self) -> u64 {
         self.group_ids.lock().unwrap().bytes
-    }
-
-    /// The decoded cache's high-water mark.
-    pub(super) fn peak_bytes(&self) -> u64 {
-        self.cache.lock().unwrap().peak
     }
 
     /// The group-aware batched read (ADR-0734 point 3): scatter `key`'s value

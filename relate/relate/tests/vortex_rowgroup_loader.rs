@@ -3,7 +3,9 @@
 //! shards while still filling the compact records (the double write), so a
 //! store-on reopen answers every node property exactly as a store-off reopen
 //! — on the Native and the Memory VFS — and a WAL replay after the checkpoint
-//! keeps the store and the compact records agreeing.
+//! keeps the store and the compact records agreeing. The load runs on the
+//! load pool with the same table at any worker count, and the attached
+//! column source is the store tier `vortex_store_attached` reports.
 //!
 //! A file of its own: the negative control (a store-off open in the same
 //! process) relies on the preview Once staying unset, the process-global
@@ -70,8 +72,8 @@ fn assert_roundtrip(open: impl Fn(OpenOptions) -> Database) {
     let db = open(store_on());
     assert_eq!(db.column_source_parts(), 1, "one parquet-wide node part");
     assert!(
-        !db.vortex_store_attached(),
-        "the column source is the one store tier — no graph-built store attaches"
+        db.vortex_store_attached(),
+        "the column source is the one store tier and the reported one"
     );
     let on = nodes(&db);
     assert_eq!(on, off, "every node property equals its store-off value");
@@ -110,8 +112,8 @@ fn loader_wal_replay_keeps_store_and_compact_records_agreeing() {
     let db = Database::open_vfs(Arc::clone(&vfs), store_on()).unwrap();
     assert_eq!(db.column_source_parts(), 1, "the checkpointed node part");
     assert!(
-        !db.vortex_store_attached(),
-        "the source serves, the graph-built store does not attach"
+        db.vortex_store_attached(),
+        "the source serves and is the reported store tier"
     );
 
     // The source's first group holds the three checkpointed rows (ids 0..3);
@@ -140,5 +142,123 @@ fn loader_wal_replay_keeps_store_and_compact_records_agreeing() {
             Value::Int(40),
             Value::Int(50),
         ]
+    );
+}
+
+/// A checkpoint of `rows` `:N` nodes carrying `age = i`, parquet-wide.
+fn seed_rows_and_checkpoint(db: &Database, rows: i64) {
+    let mut conn = db.connect().unwrap();
+    conn.query(&format!(
+        "UNWIND range(0, {}) AS i CREATE (:N {{age: i}})",
+        rows - 1
+    ))
+    .unwrap();
+    db.checkpoint().unwrap();
+}
+
+/// Every part's row groups, each group's decoded `age` values — the table
+/// shape two opens must agree on. The read past the last group is the typed
+/// out-of-range refusal that ends the walk.
+fn row_group_tables(db: &Database) -> Vec<Vec<Vec<Value>>> {
+    (0..db.column_source_parts())
+        .map(|part| {
+            let mut groups = Vec::new();
+            loop {
+                match db.column_source_group_values(part, "age", groups.len()) {
+                    Ok(Some(values)) => groups.push(values),
+                    Ok(None) => break,
+                    Err(error) => {
+                        assert!(
+                            error.to_string().contains("is out of range"),
+                            "unexpected read past the last row group: {error}"
+                        );
+                        break;
+                    }
+                }
+            }
+            groups
+        })
+        .collect()
+}
+
+/// The checkpoint's count, sum and bounds over `age`.
+fn node_answers(db: &Database) -> Vec<Vec<Value>> {
+    let mut conn = db.connect().unwrap();
+    conn.query(
+        "MATCH (n:N) RETURN count(n) AS c, sum(n.age) AS s, min(n.age) AS lo, max(n.age) AS hi",
+    )
+    .unwrap()
+    .rows
+}
+
+/// The store-on node-part load runs on the load pool: the same checkpoint
+/// opened with one and with four load threads builds identical row-group
+/// tables (the batch order is the file's at every worker count) and answers
+/// every query the same.
+#[test]
+fn loader_threads_rebuild_the_same_row_group_tables_and_answers() {
+    let dir = tempfile::tempdir().unwrap();
+    let uri = dir.path().to_str().unwrap().to_string();
+    {
+        let db = Database::open(&uri).unwrap();
+        // Three store row groups over twenty parquet row groups.
+        seed_rows_and_checkpoint(&db, 20_000);
+    }
+    let open = |threads: usize| {
+        Database::open_with(
+            &uri,
+            OpenOptions {
+                vortex_store: true,
+                load_threads: Some(threads),
+                ..Default::default()
+            },
+        )
+        .unwrap()
+    };
+    let (one_tables, one_answer) = {
+        let db = open(1);
+        (row_group_tables(&db), node_answers(&db))
+    };
+    let (four_tables, four_answer) = {
+        let db = open(4);
+        (row_group_tables(&db), node_answers(&db))
+    };
+    assert!(
+        !one_tables.is_empty(),
+        "the checkpoint restored a parquet-wide node part"
+    );
+    // The measured row-group size: 20,000 rows seal as 8192, 8192 and 3616.
+    let group_sizes: Vec<usize> = one_tables.iter().flatten().map(Vec::len).collect();
+    assert_eq!(
+        group_sizes,
+        vec![8192, 8192, 3616],
+        "the measured 8192-row groups"
+    );
+    assert_eq!(
+        one_tables, four_tables,
+        "the same row-group tables at 1 and 4 load threads"
+    );
+    assert_eq!(
+        one_answer, four_answer,
+        "the same query answers at 1 and 4 load threads"
+    );
+}
+
+/// The attached column source is the store tier the CLI's store note and the
+/// serve banner report: `vortex_store_attached` covers it, so a parquet-wide
+/// store-on open says so.
+#[test]
+fn attach_report_names_a_parquet_wide_column_source_store() {
+    let dir = tempfile::tempdir().unwrap();
+    let uri = dir.path().to_str().unwrap().to_string();
+    {
+        let db = Database::open(&uri).unwrap();
+        seed_and_checkpoint(&db);
+    }
+    let db = Database::open_with(&uri, store_on()).unwrap();
+    assert_eq!(db.column_source_parts(), 1, "one parquet-wide node part");
+    assert!(
+        db.vortex_store_attached(),
+        "the CLI's store note and the serve banner report the attached column source"
     );
 }

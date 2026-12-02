@@ -5,6 +5,8 @@
 //! slices.
 
 use std::collections::BTreeMap;
+#[cfg(feature = "vortex-store")]
+use std::collections::VecDeque;
 use std::ops::Range;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -17,7 +19,7 @@ use relate_core::{Error, Node, Relationship, Result, Value};
 use relate_engine_api::props_from_json;
 
 #[cfg(feature = "vortex-store")]
-use super::rules::IdWindow;
+use super::rules::ascending;
 use super::rules::ShardRules;
 use super::{
     accumulate, check_row, encode, envelope, invalid, preflight, span, wide, ColumnType, Envelope,
@@ -219,13 +221,17 @@ pub(crate) fn load_nodes(
 /// parquet-wide checkpoint never reaches here: only `Origin::Part` comes
 /// here, and the loader only on the column-import opt-in.
 ///
-/// The part decodes on the current thread, in file order, so the hook
-/// receives its batches ordered and the engine can seal one row-group table
-/// per part. The hook pulls each batch as it decodes ([`NodePartBatches`]),
-/// so the loader holds one batch — never the part. Every rule the concurrent
+/// The part decodes on the load pool: its parquet row groups are cut one
+/// span each and `workers` consecutive spans decode concurrently per wave
+/// ([`NodePartBatches`]), the same [`current_load_threads`] parallelism the
+/// ordinary node load runs. A wave's batches reach the hook in file order,
+/// so the engine seals the same row-group table at every worker count, and
+/// the loader retains one wave — never the part. Every rule the concurrent
 /// path keeps still holds: the shard schema, the ids ascending across
-/// batches and inside the part range, and the ADR-0086 row and decoded
-/// envelopes, charged by one [`Decoded`].
+/// batches and spans and inside the part range, and the ADR-0086 row and
+/// decoded envelopes, charged by one [`Decoded`].
+///
+/// [`current_load_threads`]: relate_core::current_load_threads
 #[cfg(feature = "vortex-store")]
 pub(crate) fn load_node_part(
     graph: &dyn relate_engine_api::GraphImport,
@@ -247,20 +253,30 @@ pub(crate) fn load_node_part(
         }
     };
     let decoded = Decoded::new();
-    let spans = SpanReaders::open(file, builder.metadata(), 1)?;
+    // One span per parquet row group: a wave of `workers` consecutive groups
+    // decodes on the pool, so the retained batches stay bounded by the wave
+    // whatever the part's size.
+    let spans = SpanReaders::open(
+        file,
+        builder.metadata(),
+        builder.metadata().num_row_groups(),
+    )?;
     let mut batches = NodePartBatches {
-        reader: spans.reader(0)?,
-        window: rules.restart(),
+        spans,
+        workers: relate_core::current_load_threads().get(),
+        next_span: 0,
+        last_id: None,
+        ready: VecDeque::new(),
+        in_flight: None,
         rules: &rules,
         graph,
         origin: &origin,
         decoded: &decoded,
         premise_key,
-        lease: None,
     }
     .peekable();
     // A part with no rows hands the hook nothing; one with rows streams its
-    // batches as it decodes them.
+    // batches in file order as the pool decodes them.
     if batches.peek().is_none() {
         return Ok(());
     }
@@ -268,21 +284,29 @@ pub(crate) fn load_node_part(
 }
 
 /// One parquet-wide node part's promoted-column batches, pulled by the
-/// engine's hook as the loader decodes them: every pull installs the
-/// decoded batch's rows in the compact records (the double write) and
-/// returns its projection to the hook's shape. The batch's transient lease
-/// is held until the next pull, so the bytes the hook retains are charged
-/// and the loader itself holds one batch, never the part.
+/// engine's hook: every pull that finds the buffer empty decodes the next
+/// wave — up to `workers` consecutive parquet row groups on the load pool —
+/// installing each decoded batch's rows in the compact records (the double
+/// write) and buffering its projection to the hook's shape. The wave's
+/// results come back in span order, so the hook always receives the part's
+/// batches in file order. A batch's transient lease is held until the next
+/// pull, so the bytes the hook retains are charged and the loader itself
+/// holds one wave, never the part.
 #[cfg(feature = "vortex-store")]
 struct NodePartBatches<'a> {
-    reader: ParquetRecordBatchReader,
-    window: IdWindow,
+    spans: SpanReaders,
+    workers: usize,
+    next_span: usize,
+    /// The last id of the spans decoded so far, checked across the wave
+    /// boundary as [`span::load`] checks across its spans.
+    last_id: Option<i64>,
+    ready: VecDeque<(RecordBatch, relate_core::TransientLease)>,
+    in_flight: Option<relate_core::TransientLease>,
     rules: &'a ShardRules,
     graph: &'a dyn relate_engine_api::GraphImport,
     origin: &'a Origin,
     decoded: &'a Decoded,
     premise_key: Option<&'a str>,
-    lease: Option<relate_core::TransientLease>,
 }
 
 #[cfg(feature = "vortex-store")]
@@ -290,45 +314,107 @@ impl Iterator for NodePartBatches<'_> {
     type Item = Result<RecordBatch>;
 
     fn next(&mut self) -> Option<Self::Item> {
-        // The hook has dropped the previous batch by the time it pulls the
-        // next one, so that batch's lease ends here.
-        self.lease = None;
-        let batch = match self.reader.next()? {
-            Ok(batch) => batch,
-            Err(error) => return Some(Err(Error::storage(error.to_string()))),
-        };
-        if let Err(error) = self.decoded.batch(batch.num_rows()) {
-            return Some(Err(error));
+        // The hook has converted and dropped the previous batch by the time
+        // it pulls the next one, so that batch's lease ends here.
+        self.in_flight = None;
+        while self.ready.is_empty() {
+            if self.next_span >= self.spans.span_count() {
+                return None;
+            }
+            if let Err(error) = self.fill_wave() {
+                return Some(Err(error));
+            }
         }
-        Some(self.promoted(batch))
+        let (batch, lease) = self.ready.pop_front().expect("ready is non-empty");
+        self.in_flight = Some(lease);
+        Some(Ok(batch))
     }
 }
 
 #[cfg(feature = "vortex-store")]
 impl NodePartBatches<'_> {
-    /// One decoded batch on its way to the hook: its rows install in the
-    /// compact records, its promoted columns project to the hook's shape,
-    /// and its lease holds until the hook pulls the next batch.
-    fn promoted(&mut self, batch: RecordBatch) -> Result<RecordBatch> {
-        self.lease = Some(relate_core::record_transient_lease(
-            batch.get_array_memory_size() as u64,
-        ));
-        let ids = self.window.ids(&batch)?;
+    /// Decode the next wave of `workers` consecutive spans on the load pool
+    /// and buffer their batches in span order, folding each span's id bounds
+    /// into the part's ascending check.
+    fn fill_wave(&mut self) -> Result<()> {
+        let end = (self.next_span + self.workers).min(self.spans.span_count());
+        let mut tasks = Vec::with_capacity(end - self.next_span);
+        for span in self.next_span..end {
+            let reader = self.spans.reader(span)?;
+            let (rules, decoded, graph, origin, premise_key) = (
+                self.rules,
+                self.decoded,
+                self.graph,
+                self.origin,
+                self.premise_key,
+            );
+            tasks.push(move || node_part_span(reader, rules, decoded, graph, origin, premise_key));
+        }
+        self.next_span = end;
+        for result in relate_core::run_load_tasks(tasks) {
+            let (bounds, batches) = result?;
+            if let Some((first, last)) = bounds {
+                ascending(self.last_id, first)?;
+                self.last_id = Some(last);
+            }
+            self.ready.extend(batches);
+        }
+        Ok(())
+    }
+}
+
+/// One span's decoded promoted batches, each with the transient lease that
+/// keeps its bytes charged until the hook consumes it.
+#[cfg(feature = "vortex-store")]
+type SpanBatches = Vec<(RecordBatch, relate_core::TransientLease)>;
+
+/// The first and last id one span decoded, in file order.
+#[cfg(feature = "vortex-store")]
+type SpanIdBounds = Option<(i64, i64)>;
+
+/// Decode one span of a parquet-wide node part: install each batch's rows in
+/// the compact records (the double write), hand the promoted columns back as
+/// the hook's projection, and return the span's first and last id for the
+/// part's cross-span order check.
+#[cfg(feature = "vortex-store")]
+fn node_part_span(
+    reader: ParquetRecordBatchReader,
+    rules: &ShardRules,
+    decoded: &Decoded,
+    graph: &dyn relate_engine_api::GraphImport,
+    origin: &Origin,
+    premise_key: Option<&str>,
+) -> Result<(SpanIdBounds, SpanBatches)> {
+    let mut window = rules.restart();
+    let mut bounds: Option<(i64, i64)> = None;
+    let mut batches = Vec::new();
+    for batch in reader {
+        let batch = batch.map_err(|e| Error::storage(e.to_string()))?;
+        let lease = relate_core::record_transient_lease(batch.get_array_memory_size() as u64);
+        decoded.batch(batch.num_rows())?;
+        let ids = window.ids(&batch)?;
+        if let (Some(first), Some(last)) = (ids.values().first(), ids.values().last()) {
+            bounds = Some(match bounds {
+                Some((first_seen, _)) => (first_seen, *last),
+                None => (*first, *last),
+            });
+        }
         // The double write: the compact records still receive every row,
         // promoted columns and residual alike — except ADR-0734 point 8's
         // one configured premise key, which a part that promotes it hands
         // to the column source alone.
         wide_node_rows_impl(
-            self.graph,
-            self.origin,
+            graph,
+            origin,
             &batch,
             &ids,
-            self.decoded,
-            self.rules.columns(),
-            self.premise_key,
+            decoded,
+            rules.columns(),
+            premise_key,
         )?;
-        promoted_batch(&batch, self.rules.columns())
+        batches.push((promoted_batch(&batch, rules.columns())?, lease));
     }
+    Ok((bounds, batches))
 }
 
 /// Project one decoded node batch to the store's column-batch shape (ADR-0734

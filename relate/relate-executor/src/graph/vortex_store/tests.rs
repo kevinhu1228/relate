@@ -6,7 +6,7 @@
 use relate_core::Value;
 use relate_names::{NamedToken, SmallName, Token};
 
-use super::row_group::{Cells, InputColumn, RowGroupTable};
+use super::test_table::{ints, table};
 use super::Graph;
 use crate::exec::test_support::exec_autocommit;
 use crate::overlay::ExecGraph;
@@ -27,15 +27,11 @@ fn a_restore_attaches_only_the_column_source_which_serves_point_reads() {
     let ids = g.all_node_ids_at(g.commit_ts());
     assert_eq!(ids.len(), 4);
 
-    let table = RowGroupTable::write(
+    let table = table(
         &ids,
-        &[InputColumn {
-            name: "k".into(),
-            cells: Cells::Int(vec![Some(1), Some(2), Some(3), Some(4)]),
-        }],
+        vec![("k", ints(vec![Some(1), Some(2), Some(3), Some(4)]))],
         2,
-    )
-    .expect("one part");
+    );
     g.column_parts.push(table);
     g.attach_pending_column_source();
 

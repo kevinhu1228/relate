@@ -12,15 +12,11 @@ use relate_core::{Error, Result, Value};
 
 use arrow::datatypes::{DataType as ArrowDataType, Schema as ArrowSchema};
 use arrow::record_batch::RecordBatch;
-use vortex::array::arrays::primitive::PrimitiveArray;
-use vortex::array::arrays::struct_::{Struct, StructArray, StructArrayExt};
-use vortex::array::arrays::varbin::VarBinArray;
-use vortex::array::arrays::BoolArray;
+use vortex::array::arrays::struct_::{Struct, StructArrayExt};
 use vortex::array::iter::ArrayIteratorAdapter;
-use vortex::array::validity::Validity;
-use vortex::array::{ArrayRef, IntoArray, MaskFuture, VortexSessionExecute};
+use vortex::array::{ArrayRef, MaskFuture, VortexSessionExecute};
 use vortex::arrow::ArrowSessionExt;
-use vortex::buffer::{Buffer, ByteBuffer};
+use vortex::buffer::ByteBuffer;
 use vortex::file::{
     OpenOptionsSessionExt, VortexFile, WriteOptionsSessionExt, WriteStrategyBuilder,
 };
@@ -38,64 +34,6 @@ use super::vortex_error;
 
 /// The id column's name; a promoted key may not take it.
 const ID_COLUMN: &str = "id";
-
-/// One promoted column's cells, one per input row; `None` = the key is
-/// absent on that row (the checkpoint's null cell).
-pub(super) enum Cells {
-    Bool(Vec<Option<bool>>),
-    Int(Vec<Option<i64>>),
-    Float(Vec<Option<f64>>),
-    Str(Vec<Option<String>>),
-}
-
-impl Cells {
-    fn len(&self) -> usize {
-        match self {
-            Cells::Bool(v) => v.len(),
-            Cells::Int(v) => v.len(),
-            Cells::Float(v) => v.len(),
-            Cells::Str(v) => v.len(),
-        }
-    }
-
-    /// The promoted type this column claims in its part — the per-(part,
-    /// key) answer `carries` reads without decoding, and the type the
-    /// decoded [`Column`](crate::exec::chunk::Column) is built in.
-    fn kind(&self) -> PromotedKind {
-        match self {
-            Cells::Bool(_) => PromotedKind::Bool,
-            Cells::Int(_) => PromotedKind::Int,
-            Cells::Float(_) => PromotedKind::Float,
-            Cells::Str(_) => PromotedKind::Utf8,
-        }
-    }
-
-    fn to_array(&self) -> vortex::array::ArrayRef {
-        match self {
-            Cells::Bool(v) => BoolArray::from_iter(v.iter().copied()).into_array(),
-            Cells::Int(v) => {
-                let data: Vec<i64> = v.iter().map(|c| c.unwrap_or(0)).collect();
-                let valid: Vec<bool> = v.iter().map(Option::is_some).collect();
-                PrimitiveArray::new(Buffer::from(data), Validity::from_iter(valid)).into_array()
-            }
-            Cells::Float(v) => {
-                let data: Vec<f64> = v.iter().map(|c| c.unwrap_or(0.0)).collect();
-                let valid: Vec<bool> = v.iter().map(Option::is_some).collect();
-                PrimitiveArray::new(Buffer::from(data), Validity::from_iter(valid)).into_array()
-            }
-            Cells::Str(v) => {
-                let data: Vec<Option<&str>> = v.iter().map(|c| c.as_deref()).collect();
-                VarBinArray::from_nullable_strs(data).into_array()
-            }
-        }
-    }
-}
-
-/// One named promoted column of a part.
-pub(super) struct InputColumn {
-    pub(super) name: String,
-    pub(super) cells: Cells,
-}
 
 /// The typed buffer a promoted key claims in one part (ADR-0734): the same
 /// key may be Int here, Float-or-residual there, so the answer is per
@@ -146,56 +84,9 @@ pub(super) struct RowGroupTable {
     /// The sealed file's own length: the retained compressed chunks the
     /// column source charges to the memory counter (ADR-0734 point 9).
     file_bytes: u64,
-    rows: usize,
 }
 
 impl RowGroupTable {
-    /// Seal `columns` (all `ids.len()` rows) into a table of `group_rows`-row
-    /// groups. `ids` must be strictly ascending (a part's own invariant);
-    /// every column must carry one cell per id and a unique, non-`id` name.
-    pub(super) fn write(ids: &[i64], columns: &[InputColumn], group_rows: usize) -> Result<Self> {
-        if group_rows == 0 {
-            return Err(vortex_error("a row group needs at least one row"));
-        }
-        if ids.windows(2).any(|pair| pair[0] >= pair[1]) {
-            return Err(vortex_error("part ids are not strictly ascending"));
-        }
-        let mut seen = std::collections::BTreeSet::new();
-        for column in columns {
-            if column.name == ID_COLUMN || !seen.insert(column.name.as_str()) {
-                return Err(vortex_error(format!(
-                    "column name {:?} is the id column or repeats",
-                    column.name
-                )));
-            }
-            if column.cells.len() != ids.len() {
-                return Err(vortex_error(format!(
-                    "column {:?} has {} cells for {} ids",
-                    column.name,
-                    column.cells.len(),
-                    ids.len()
-                )));
-            }
-        }
-        let mut names: Vec<&str> = vec![ID_COLUMN];
-        let mut children =
-            vec![
-                PrimitiveArray::new(Buffer::from(ids.to_vec()), Validity::NonNullable).into_array(),
-            ];
-        for column in columns {
-            names.push(column.name.as_str());
-            children.push(column.cells.to_array());
-        }
-        let table = StructArray::try_new(names.into(), children, ids.len(), Validity::NonNullable)
-            .map_err(vortex_error)?
-            .into_array();
-        let kinds = columns
-            .iter()
-            .map(|column| (column.name.clone(), column.cells.kind()))
-            .collect();
-        seal(vec![table], ids, kinds, group_rows)
-    }
-
     /// Seal one part's decoded Arrow batches (ADR-0734 point 2) into a
     /// table: `schema` is the batch shape the parquet loader projects — the
     /// `id` column first, then one nullable column per promoted key, the
@@ -266,10 +157,6 @@ impl RowGroupTable {
         seal(arrays, &ids, kinds, group_rows)
     }
 
-    pub(super) fn rows(&self) -> usize {
-        self.rows
-    }
-
     pub(super) fn groups(&self) -> &[GroupMeta] {
         &self.groups
     }
@@ -327,25 +214,6 @@ impl RowGroupTable {
         group_stats(&self.rt, &self.vfile, column)
     }
 
-    /// The (group, row-in-group) of node `id`, or `None` when this part does
-    /// not hold it: a binary search of the group id ranges, then one of the
-    /// group's own (ascending) ids.
-    pub(super) fn locate(&self, id: i64) -> Result<Option<(usize, usize)>> {
-        let group = self.groups.partition_point(|meta| meta.id_max < id);
-        let Some(meta) = self.groups.get(group) else {
-            return Ok(None);
-        };
-        if id < meta.id_min {
-            return Ok(None);
-        }
-        let ids = self.read_group(ID_COLUMN, group)?;
-        let found = ids.binary_search_by(|cell| match cell {
-            Some(Value::Int(value)) => value.cmp(&id),
-            _ => std::cmp::Ordering::Greater,
-        });
-        Ok(found.ok().map(|row| (group, row)))
-    }
-
     /// One group's ascending node ids, decoded once — the batched read locates
     /// each requested id's row inside its group by a binary search of this
     /// list (ADR-0734 point 3), so it reads it once per touched group rather
@@ -365,10 +233,9 @@ impl RowGroupTable {
 }
 
 /// Seal `arrays` — the part's rows in `ids` order, split across the decoded
-/// batches — into one table of `group_rows`-row groups with `columns`' kinds.
-/// `write` (the graph-built path) and `from_arrow_batches` (the loader's
-/// path) share this one writer, so both produce the same chunked file the
-/// per-group reads expect.
+/// batches — into one table of `group_rows`-row groups with `columns`' kinds:
+/// the loader's one write path, producing the chunked file the per-group
+/// reads expect.
 fn seal(
     arrays: Vec<ArrayRef>,
     ids: &[i64],
@@ -425,7 +292,6 @@ fn seal(
         groups,
         columns,
         file_bytes,
-        rows: ids.len(),
     })
 }
 

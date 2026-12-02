@@ -24,12 +24,10 @@ use super::Graph;
 
 // The row-group column source (ADR-0734 step 30): built over RowGroupTables,
 // charged and read by the loader and the per-group reads (steps 40-50).
-#[cfg_attr(not(test), allow(dead_code))]
 mod column_source;
 pub(crate) use column_source::{ColumnSource, GroupZones};
 mod columns;
 // The loader's column-batch hook (ADR-0734 point 2) seals parts into it.
-#[cfg_attr(not(test), allow(dead_code))]
 mod row_group;
 
 use row_group::RowGroupTable;
@@ -44,9 +42,42 @@ pub(crate) struct PremiseKey {
 }
 
 /// One row group per this many rows in the loader-sealed parts (ADR-0734
-/// point 1): the parquet writer's own row-group size, so a decoded group is
-/// one shard row group.
-const COLUMN_GROUP_ROWS: usize = 1024;
+/// point 1), the measurement's `G`: pruning stays at row-group granularity
+/// while the file grows only 2.5% beside the default writer's blocks.
+const COLUMN_GROUP_ROWS: usize = 8192;
+
+/// The row-group size the loader seals with: [`COLUMN_GROUP_ROWS`], or the
+/// test override a dependent crate's tests set (`test-hooks`) so a test can
+/// seal many small groups without staging 8192 rows each.
+fn column_group_rows() -> usize {
+    #[cfg(feature = "test-hooks")]
+    if let Some(rows) = TEST_COLUMN_GROUP_ROWS.with(std::cell::Cell::get) {
+        return rows;
+    }
+    COLUMN_GROUP_ROWS
+}
+
+#[cfg(feature = "test-hooks")]
+thread_local! {
+    static TEST_COLUMN_GROUP_ROWS: std::cell::Cell<Option<usize>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// Run `f` with the loader sealing row groups of `rows` rows — the
+/// `test-hooks` seam for a dependent crate's tests (`cfg(test)` items do not
+/// exist across a crate boundary).
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub fn with_column_group_rows<T>(rows: usize, f: impl FnOnce() -> T) -> T {
+    struct Restore(Option<usize>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            TEST_COLUMN_GROUP_ROWS.with(|cell| cell.set(self.0));
+        }
+    }
+    let _restore = Restore(TEST_COLUMN_GROUP_ROWS.with(|cell| cell.replace(Some(rows))));
+    f()
+}
 
 /// The decoded-group cache's byte budget (ADR-0734 point 9): one bounded
 /// cache over every part, so a read never holds a whole column and the
@@ -221,11 +252,12 @@ impl Graph {
 
     /// The loader's column-batch hook (ADR-0734 point 2): seal one
     /// parquet-wide node part's decoded Arrow batches into a row-group table
-    /// and stage it. The batches are pulled from `batches` one at a time as
-    /// the loader decodes them, so the part is never held whole beside the
-    /// table; the conversion is `from_arrow_record_batch`, and the promoted
-    /// columns never become `Node`/`PropertyMap` values here. The staged
-    /// tables are sealed into the column source at `finish_restore`.
+    /// and stage it. The batches arrive in file order — the loader decodes
+    /// the part's row groups on the load pool and hands them over as it
+    /// goes — so the part is never held whole beside the table; the
+    /// conversion is `from_arrow_record_batch`, and the promoted columns
+    /// never become `Node`/`PropertyMap` values here. The staged tables are
+    /// sealed into the column source at `finish_restore`.
     pub(crate) fn stage_node_part(
         &self,
         batches: &mut dyn Iterator<Item = Result<RecordBatch>>,
@@ -252,7 +284,7 @@ impl Graph {
         let table = RowGroupTable::from_arrow_batches(
             schema.as_ref(),
             std::iter::once(Ok(first)).chain(rest),
-            COLUMN_GROUP_ROWS,
+            column_group_rows(),
         )?;
         self.column_parts.push(table);
         Ok(())
@@ -443,5 +475,7 @@ fn vortex_error(error: impl std::fmt::Display) -> Error {
 
 #[cfg(test)]
 mod premise_tests;
+#[cfg(test)]
+mod test_table;
 #[cfg(test)]
 mod tests;

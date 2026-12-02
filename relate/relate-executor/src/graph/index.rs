@@ -367,9 +367,11 @@ impl Graph {
         self.indexes.clear();
         let ts = self.commit_ts();
         for id in self.all_node_ids_at(ts) {
-            if let Some(n) = self.node_at(id, ts) {
-                let label_ids: Vec<u32> =
-                    n.labels.iter().map(|l| self.interner.intern(l)).collect();
+            // Labels only: the label postings need no property map, so the
+            // rebuild never materializes a row (ADR-0033) — and with a
+            // column source attached it never reads a promoted column.
+            if let Some(labels) = self.node_labels_at(id, ts) {
+                let label_ids: Vec<u32> = labels.iter().map(|l| self.interner.intern(l)).collect();
                 self.label_index_insert(id, &label_ids);
             }
         }

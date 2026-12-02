@@ -342,11 +342,6 @@ pub struct Graph {
     /// part, sealed into `column_source` at `finish_restore`.
     #[cfg(feature = "vortex-store")]
     column_parts: vortex_store::PendingColumnParts,
-    /// ADR-0734 point 8's first slice: the one promoted key a store-on
-    /// restore leaves to the column source, so every reader serves it from
-    /// there. Empty = no premise key (store off, or the double write).
-    #[cfg(feature = "vortex-store")]
-    premise_key: std::sync::OnceLock<vortex_store::PremiseKey>,
     /// How many Arrow batches the loader's column-batch hook received
     /// (ADR-0734 point 2) — the seam that proves the promoted columns
     /// reached the store as batches, never as `Node` values.
@@ -450,13 +445,13 @@ pub struct Graph {
     used_bytes: AtomicU64,
 }
 
-/// Without the `vortex-store` feature the premise key never exists: no
-/// column source can attach, so the readers' premise hooks are no-ops. The
-/// stubs keep the call sites free of `cfg` and their bindings free of
-/// `unused_mut` (a no-op cannot mutate through `&mut`).
+/// Without the `vortex-store` feature no column source can attach, so the
+/// readers' promoted-key hooks are no-ops. The stubs keep the call sites
+/// free of `cfg` and their bindings free of `unused_mut` (a no-op cannot
+/// mutate through `&mut`).
 #[cfg(not(feature = "vortex-store"))]
 impl Graph {
-    pub(crate) fn premise_restored_value(
+    pub(crate) fn promoted_restored_value(
         &self,
         _id: NodeId,
         _kid: u32,
@@ -465,11 +460,11 @@ impl Graph {
         None
     }
 
-    pub(crate) fn merge_premise_node(&self, _id: NodeId, _xmin: u64, node: Node) -> Node {
+    pub(crate) fn merge_promoted_node(&self, _id: NodeId, _xmin: u64, node: Node) -> Node {
         node
     }
 
-    pub(crate) fn push_premise_key(
+    pub(crate) fn push_promoted_keys(
         &self,
         _id: NodeId,
         _xmin: u64,
@@ -478,7 +473,7 @@ impl Graph {
         keys
     }
 
-    pub(crate) fn merge_premise_live(
+    pub(crate) fn merge_promoted_live(
         &self,
         _id: NodeId,
         live: crate::store::LiveNode,
@@ -499,8 +494,6 @@ impl Default for Graph {
             column_source: std::sync::OnceLock::new(),
             #[cfg(feature = "vortex-store")]
             column_parts: Default::default(),
-            #[cfg(feature = "vortex-store")]
-            premise_key: std::sync::OnceLock::new(),
             #[cfg(all(feature = "vortex-store", feature = "test-hooks"))]
             imported_column_batches: AtomicU64::new(0),
             next_node_id: AtomicI64::new(0),
@@ -780,10 +773,11 @@ impl Graph {
         let vers = self.nodes.get(&id)?;
         let ver = visible_version(&vers, ts)?;
         let node = ver.live.to_node(id, &self.interner);
-        // ADR-0734 point 8: a restored version's materialized row merges
-        // the premise key the loader left to the column source, so `to_node`
-        // / export / the checkpoint writer see the full row.
-        Some(self.merge_premise_node(id, ver.xmin, node))
+        // ADR-0734 points 7-8: a restored version's materialized row merges
+        // the promoted keys the loader left to the column source with the
+        // residual compact record, so `to_node` / export / the checkpoint
+        // writer see the full row.
+        Some(self.merge_promoted_node(id, ver.xmin, node))
     }
 
     /// Label-only view of a node — no property-map materialization (ADR-0033).
@@ -854,9 +848,9 @@ impl Graph {
         let Some(ver) = visible_version(&vers, ts) else {
             return Vec::new();
         };
-        // ADR-0734 point 8: a restored row's key set includes the premise
-        // key the column source holds.
-        self.push_premise_key(id, ver.xmin, ver.live.props.keys_as_strings(&self.interner))
+        // ADR-0734 points 7-8: a restored row's key set includes every
+        // promoted key the column source holds.
+        self.push_promoted_keys(id, ver.xmin, ver.live.props.keys_as_strings(&self.interner))
     }
 
     pub fn rel_prop_keys_at(&self, id: RelId, ts: u64) -> Vec<String> {

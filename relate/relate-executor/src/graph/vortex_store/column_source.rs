@@ -50,6 +50,11 @@ pub(crate) struct GroupZones {
 /// across parts.
 pub(crate) struct ColumnSource {
     tables: Vec<RowGroupTable>,
+    /// Every promoted key any part carries, one entry per distinct name —
+    /// the set the readers merge with the residual compact record
+    /// (ADR-0734 point 7). Per-(part, key) presence stays `carries`'s
+    /// answer; this is only the union of names.
+    keys: Vec<Arc<str>>,
     budget: u64,
     /// The base snapshot this source answers FROM — the checkpoint's commit
     /// timestamp at attach (ADR-0734 point 6). A read below it predates the
@@ -198,8 +203,17 @@ impl ColumnSource {
     /// `base_ts`. The cache is empty and no id is dirty until a read decodes
     /// a group and a commit marks one.
     pub(super) fn new(tables: Vec<RowGroupTable>, budget: u64, base_ts: u64) -> ColumnSource {
+        let mut keys: Vec<Arc<str>> = Vec::new();
+        for table in &tables {
+            for name in table.column_names() {
+                if !keys.iter().any(|key| &**key == name) {
+                    keys.push(Arc::from(name));
+                }
+            }
+        }
         ColumnSource {
             tables,
+            keys,
             budget,
             base_ts,
             dirty: RwLock::new(Arc::new(HashSet::new())),
@@ -281,6 +295,19 @@ impl ColumnSource {
     /// be a different type, or residual, in another part.
     pub(super) fn carries(&self, part: usize, key: &str) -> Option<PromotedKind> {
         self.tables.get(part)?.column_kind(key)
+    }
+
+    /// The promoted keys the source carries — the distinct names any part
+    /// promotes — and the set a node read merges with its residual compact
+    /// record. Empty when every part is residual.
+    pub(super) fn keys(&self) -> &[Arc<str>] {
+        &self.keys
+    }
+
+    /// Whether any part promotes `key` — the guard that keeps an unpromoted
+    /// key's point read off the group lookup.
+    pub(super) fn holds_key(&self, key: &str) -> bool {
+        self.keys.iter().any(|promoted| &**promoted == key)
     }
 
     /// One group's zone (min, max, null count) for `key`, read from the

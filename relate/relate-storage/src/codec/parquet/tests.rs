@@ -686,25 +686,23 @@ fn loader_store_on_reassembles_the_part_deterministically() {
 /// ADR-0734 point 8's first slice: a store-on restore with one configured
 /// premise key stops installing that key in the compact records — a part
 /// that promotes it hands it to the column source alone — while every
-/// other promoted column and the residual stay in the double write. With
-/// the graph's premise key configured, the node read serves it back from
-/// the source.
+/// other promoted column and the residual stay in the double write. Once
+/// the restore tail attaches the source, the graph serves the key back.
 #[cfg(feature = "vortex-store")]
 #[test]
 fn premise_slice_loader_drops_the_configured_key_from_the_compact_records() {
     let (off_graph, bytes, ids) = promoted_node_part();
     let on = Graph::default();
     load_node_part(&on, bytes.clone(), Origin::Part(0..i64::MAX), Some("age")).unwrap();
-    on.finish_restore();
-
+    // Before the restore tail attaches the source, the compact records are
+    // the only tier, and they lack the dropped key.
     for &id in &ids {
         let compact = on.node_at(id, 1).unwrap().properties;
-        // The premise key is gone from the compact record …
         assert!(
             compact.get("age").is_none(),
             "node {id} keeps the premise key in the compact record"
         );
-        // … while every other promoted column and the residual remain.
+        // Every other promoted column and the residual remain.
         let full = off_graph.node_at(id, 1).unwrap().properties;
         for key in ["score", "ok", "name", "tags"] {
             assert_eq!(
@@ -714,6 +712,7 @@ fn premise_slice_loader_drops_the_configured_key_from_the_compact_records() {
             );
         }
     }
+    on.finish_restore();
 
     // The column source carries the dropped key's values.
     assert_eq!(
@@ -721,9 +720,8 @@ fn premise_slice_loader_drops_the_configured_key_from_the_compact_records() {
         vec![Value::Int(10), Value::Int(20), Value::Int(30)]
     );
 
-    // A graph configured with the premise key serves it back through the
-    // source: the node read returns the full row again.
-    on.configure_premise_key("age");
+    // The graph serves every key its source carries back through it: the
+    // node read returns the full row again.
     for &id in &ids {
         assert_eq!(
             on.node_at(id, 1).unwrap().properties,
@@ -734,6 +732,77 @@ fn premise_slice_loader_drops_the_configured_key_from_the_compact_records() {
             on.node_prop_at(id, 1, "age"),
             off_graph.node_prop_at(id, 1, "age"),
             "node {id} point-reads the premise key from the source"
+        );
+    }
+}
+
+/// ADR-0734 points 7-8 for the checkpoint encoder: a store-on graph whose
+/// compact records lack a promoted key dumps a part that carries it again —
+/// `part_columns` and `encode_wide_rows` both read the node through
+/// `node_at`, which merges the column source with the residual — and the
+/// dumped part reopens to the same rows store-on and store-off.
+#[cfg(feature = "vortex-store")]
+#[test]
+fn reader_export_dump_and_reopen_roundtrip_store_on_matches_store_off() {
+    let (off_graph, bytes, ids) = promoted_node_part();
+    // Store-off truth: the plain loader reads the compact records alone.
+    let off = Graph::default();
+    load_part(load_nodes, &off, &bytes).unwrap();
+    // Store-on: the loader drops the premise key into the column source.
+    let on = Graph::default();
+    load_node_part(&on, bytes.clone(), Origin::Part(0..i64::MAX), Some("age")).unwrap();
+    on.finish_restore();
+    assert!(on.has_column_source(), "the part attached a column source");
+
+    // The encoder derives the part's columns from `node_at`, so the dropped
+    // key is promoted again — it reads the source, not the compact record.
+    let columns = part_columns(Kind::Node, &on, 1, &ids, &[]);
+    let keys: Vec<&str> = columns.iter().map(|(key, _)| key.as_str()).collect();
+    assert_eq!(keys, ["age", "name", "ok", "score"]);
+
+    // Dump the part from the store-on graph and reopen it both ways.
+    let (dumped, _) = with_wide_shard_writer(Kind::Node, &columns, file_ceiling(), |writer| {
+        encode_wide_rows(writer, &on, 1, Kind::Node, &ids, &columns)
+    })
+    .unwrap();
+    let reopened_off = Graph::default();
+    load_part(load_nodes, &reopened_off, &dumped).unwrap();
+    let reopened_on = Graph::default();
+    load_node_part(
+        &reopened_on,
+        dumped.to_vec(),
+        Origin::Part(0..i64::MAX),
+        None,
+    )
+    .unwrap();
+    reopened_on.finish_restore();
+
+    for &id in &ids {
+        let want = off_graph.node_at(id, 1).unwrap().properties;
+        assert_eq!(
+            off.node_at(id, 1).unwrap().properties,
+            want,
+            "node {id} off"
+        );
+        assert_eq!(
+            on.node_at(id, 1).unwrap().properties,
+            want,
+            "node {id} on: the source key is served back"
+        );
+        assert_eq!(
+            reopened_off.node_at(id, 1).unwrap().properties,
+            want,
+            "node {id} reopened off"
+        );
+        assert_eq!(
+            reopened_on.node_at(id, 1).unwrap().properties,
+            want,
+            "node {id} reopened on"
+        );
+        assert_eq!(
+            on.node_prop_keys_at(id, 1).len(),
+            want.len(),
+            "node {id} key set names every restored key"
         );
     }
 }

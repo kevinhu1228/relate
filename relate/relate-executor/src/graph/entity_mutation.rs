@@ -191,11 +191,11 @@ impl Graph {
 
     pub(in crate::graph) fn cow_node(&self, id: NodeId) -> Option<LiveNode> {
         // ADR-0734 point 8: a write copies the node's full row into the live
-        // tier. A restored row's compact record no longer holds the premise
-        // key, so the copy takes it from the column source before the edit —
-        // the written record then shadows the base row for every key, and a
-        // `SET n.premise = null` removes a value that is really there rather
-        // than leaving an absence the source would fill again.
+        // tier. A restored row's compact record no longer holds the promoted
+        // keys, so the copy takes them from the column source before the
+        // edit — the written record then shadows the base row for every key,
+        // and a `SET n.key = null` removes a value that is really there
+        // rather than leaving an absence the source would fill again.
         let restored = self
             .nodes
             .get(&id)
@@ -203,7 +203,7 @@ impl Graph {
             .is_some_and(|xmin| xmin == super::restore::RESTORED_XMIN);
         let live = cow(&self.write_ts, &self.nodes, id)?;
         Some(if restored {
-            self.merge_premise_live(id, live)
+            self.merge_promoted_live(id, live)
         } else {
             live
         })

@@ -1,10 +1,10 @@
 //! The Vortex row-group property store (ADR-0734), behind the default-off
 //! `vortex-store` gate (ADR-0703): one column source per node part, built
 //! at restore from the parquet-wide shards, whose decoded row groups feed
-//! every read shape, plus ADR-0734 point 8's premise key. ADR-0665's
-//! graph-built store — its builder and whole-column decode caches — is
-//! retired: the column source is the one store tier, so a store-on restore
-//! never builds a second copy of the promoted columns.
+//! every read shape. ADR-0665's graph-built store — its builder and
+//! whole-column decode caches — is retired: the column source is the one
+//! store tier, so a store-on restore never builds a second copy of the
+//! promoted columns.
 //!
 //! The source's retained bytes are charged to the memory counter and
 //! folded into `structure_bytes`, and a commit's changed ids reach its
@@ -31,15 +31,6 @@ mod columns;
 mod row_group;
 
 use row_group::RowGroupTable;
-
-/// ADR-0734 point 8's premise key: the one promoted key the column source
-/// holds to the exclusion of the compact records, kept as its interned id
-/// (the readers compare ids) and its wire name (the source is keyed by it).
-#[derive(Debug)]
-pub(crate) struct PremiseKey {
-    kid: u32,
-    name: Arc<str>,
-}
 
 /// One row group per this many rows in the loader-sealed parts (ADR-0734
 /// point 1), the measurement's `G`: pruning stays at row-group granularity
@@ -122,13 +113,29 @@ impl Graph {
     /// `structure_bytes` folds the same term in, so `recompute_used`
     /// reproduces the charge. First attach wins; a second call leaves the
     /// installed source untouched and returns `false`.
+    ///
+    /// The source's promoted key names are interned here: a store-on
+    /// restore may leave them out of the compact records, so no property
+    /// row interns them, and every `kid`-keyed read (the `PropStore` seam,
+    /// an index recheck, a copy-on-write) must still resolve its name.
     #[doc(hidden)]
     pub(crate) fn attach_column_source(&self, source: Arc<ColumnSource>) -> bool {
         if self.column_source.set(source).is_err() {
             return false;
         }
+        for key in self.promoted_keys() {
+            self.interner.intern(key);
+        }
         self.charge(self.column_source_structure_bytes() as i64);
         true
+    }
+
+    /// The attached column source's promoted key names — the set every
+    /// restored row's materialization, key set and point read merge with
+    /// the residual compact record (ADR-0734 points 7-8). Empty when no
+    /// source is attached.
+    fn promoted_keys(&self) -> &[Arc<str>] {
+        self.column_source.get().map_or(&[], |source| source.keys())
     }
 
     /// The attached column source's retained bytes, or zero when none is
@@ -343,106 +350,104 @@ impl Graph {
         self.column_source.get().is_some()
     }
 
-    /// Configure ADR-0734 point 8's premise key: the one promoted key a
-    /// store-on restore leaves to the column source. Interns the name (the
-    /// loader dropped it from every row, so nothing else would) and serves
-    /// every reader's premise read from the source from here on. First call
-    /// wins; a graph without the feature or without a source is unchanged.
-    #[doc(hidden)]
-    pub fn configure_premise_key(&self, key: &str) {
-        let kid = self.interner.intern(key);
-        let name = self.interner.get(kid);
-        let _ = self.premise_key.set(PremiseKey { kid, name });
-    }
-
-    /// A point read of the premise key from the column source, charged to
-    /// the memory counter so the decode cache never drifts from the
-    /// recount oracle. `None` when no premise key is configured, `kid` is
-    /// not it, no source is attached, or the source does not hold `id`.
-    pub(crate) fn premise_point(&self, id: NodeId, kid: u32) -> Option<Value> {
-        let premise = self.premise_key.get()?;
-        if premise.kid != kid {
+    /// A restored value for one property key, read through the attached
+    /// column source and charged to the memory counter. `None` when the key
+    /// is not promoted, no source is attached, or the source holds no value
+    /// for `id`.
+    fn promoted_point(&self, id: NodeId, key: &str) -> Option<Value> {
+        let source = self.column_source.get()?;
+        if !source.holds_key(key) {
             return None;
         }
-        let source = self.column_source.get()?;
         let mut out = [None];
-        let read = self
-            .with_column_source_charge(source, || source.read_into(&[id], &premise.name, &mut out));
+        let read =
+            self.with_column_source_charge(source, || source.read_into(&[id], key, &mut out));
         read.ok().and_then(|_| out[0].clone())
     }
 
-    /// [`Self::premise_point`] for one restored version: the premise key of
-    /// a version born at [`RESTORED_XMIN`](crate::graph::restore::RESTORED_XMIN)
-    /// is the column source's; a version any write created carries its full
-    /// row in the compact records, a delete included, so it never reads the
-    /// source (a deleted premise key must not resurrect).
-    pub(crate) fn premise_restored_value(&self, id: NodeId, kid: u32, xmin: u64) -> Option<Value> {
+    /// [`Self::promoted_point`] for one restored version: a version born at
+    /// [`RESTORED_XMIN`](crate::graph::restore::RESTORED_XMIN) holds its
+    /// promoted properties only in the column source; a version any write
+    /// created carries its full row in the compact records, a delete
+    /// included, so it never reads the source (a deleted promoted key must
+    /// not resurrect).
+    pub(crate) fn promoted_restored_value(&self, id: NodeId, kid: u32, xmin: u64) -> Option<Value> {
         if xmin != super::restore::RESTORED_XMIN {
             return None;
         }
-        self.premise_point(id, kid)
+        self.promoted_point(id, &self.interner.get(kid))
     }
 
-    /// Merge the premise key from the source into a materialized node read
-    /// of a restored version — the `to_node`/export/checkpoint-writer path.
-    pub(crate) fn merge_premise_node(
+    /// Merge the source's promoted keys into a materialized node read of a
+    /// restored version — the `to_node` / export / checkpoint-writer path.
+    /// A key the compact record already carries keeps its value: the record
+    /// is the written row's authority, the source fills what it left out.
+    pub(crate) fn merge_promoted_node(
         &self,
         id: NodeId,
         xmin: u64,
         mut node: relate_core::Node,
     ) -> relate_core::Node {
-        let Some(premise) = self.premise_key.get() else {
-            return node;
-        };
-        if xmin != super::restore::RESTORED_XMIN
-            || node.properties.contains_key(premise.name.as_ref())
-        {
+        if xmin != super::restore::RESTORED_XMIN {
             return node;
         }
-        if let Some(value) = self.premise_point(id, premise.kid) {
-            std::sync::Arc::make_mut(&mut node.properties).insert(premise.name.to_string(), value);
+        for key in self.promoted_keys() {
+            if node.properties.contains_key(key) {
+                continue;
+            }
+            if let Some(value) = self.promoted_point(id, key) {
+                std::sync::Arc::make_mut(&mut node.properties).insert(key.to_string(), value);
+            }
         }
         node
     }
 
-    /// Push the premise key onto a restored row's key set when the column
-    /// source holds a value for it — the `keys(n)` / property-iteration path.
-    pub(crate) fn push_premise_key(
+    /// Push every promoted key the source holds a value for onto a restored
+    /// row's key set — the `keys(n)` / property-iteration path. A key the
+    /// key set already lists is skipped without a source read.
+    pub(crate) fn push_promoted_keys(
         &self,
         id: NodeId,
         xmin: u64,
         mut keys: Vec<String>,
     ) -> Vec<String> {
-        let Some(premise) = self.premise_key.get() else {
-            return keys;
-        };
         if xmin != super::restore::RESTORED_XMIN {
             return keys;
         }
-        if self.premise_point(id, premise.kid).is_some() {
-            keys.push(premise.name.to_string());
+        for key in self.promoted_keys() {
+            if keys.iter().any(|present| present == &**key) {
+                continue;
+            }
+            if self.promoted_point(id, key).is_some() {
+                keys.push(key.to_string());
+            }
         }
         keys
     }
 
-    /// Merge the premise key from the source into a copy-on-write live
-    /// record (ADR-0734 point 6): a write copies the node's full row into
-    /// the live tier, so the written record shadows the base row for every
-    /// key — a later `SET n.premise = null` must remove the value, not
-    /// leave the loader-dropped absence for the source to fill again.
-    pub(crate) fn merge_premise_live(
+    /// Merge the source's promoted keys into a copy-on-write live record
+    /// (ADR-0734 point 6): a write copies the node's full row into the live
+    /// tier, so the written record shadows the base row for every key — a
+    /// later `SET n.key = null` must remove the value, not leave the
+    /// loader-dropped absence for the source to fill again.
+    pub(crate) fn merge_promoted_live(
         &self,
         id: NodeId,
         mut live: crate::store::LiveNode,
     ) -> crate::store::LiveNode {
-        let Some(premise) = self.premise_key.get() else {
-            return live;
-        };
-        if live.props.get(premise.kid).is_some() {
-            return live;
-        }
-        if let Some(value) = self.premise_point(id, premise.kid) {
-            live.props.set(premise.kid, value);
+        for key in self.promoted_keys() {
+            // Attach interns every promoted key name, so a source key
+            // always has its id.
+            let kid = self
+                .interner
+                .get_id(key)
+                .expect("attach interns every column source key");
+            if live.props.get(kid).is_some() {
+                continue;
+            }
+            if let Some(value) = self.promoted_point(id, key) {
+                live.props.set(kid, value);
+            }
         }
         live
     }
@@ -475,6 +480,8 @@ fn vortex_error(error: impl std::fmt::Display) -> Error {
 
 #[cfg(test)]
 mod premise_tests;
+#[cfg(test)]
+mod readers_tests;
 #[cfg(test)]
 mod test_table;
 #[cfg(test)]

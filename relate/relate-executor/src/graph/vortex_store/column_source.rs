@@ -20,7 +20,7 @@
 //! row group is never zone-skipped or zone-folded.
 
 use std::cmp::Ordering;
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
 use std::sync::{Arc, Mutex, RwLock};
 
@@ -29,7 +29,7 @@ use relate_core::{Error, NodeId, Result, Value};
 use crate::exec::chunk::{Column, ColumnData, ColumnZone, NullBitmap};
 use crate::graph::StreamedGroup;
 
-use super::row_group::{GroupMeta, GroupZone, PromotedKind, RowGroupTable};
+use super::row_group::{GroupMeta, GroupZone, PromotedKind, RowGroupTable, RowPatch};
 
 /// One decoded group is cached under its `(part, key, group)`.
 type CacheKey = (usize, String, usize);
@@ -50,7 +50,11 @@ pub(crate) struct GroupZones {
 /// commit feed stamps, and one bounded cache of decoded group columns shared
 /// across parts.
 pub(crate) struct ColumnSource {
-    tables: Vec<RowGroupTable>,
+    /// The parts, one table each. The seal swaps a rewritten part in by
+    /// replacing this vector's `Arc` under the write lock, so a reader that
+    /// took a snapshot keeps the base it started with and never sees a mix
+    /// of pre- and post-seal chunks.
+    tables: RwLock<Arc<Vec<Option<Arc<RowGroupTable>>>>>,
     /// Every promoted key any part carries, one entry per distinct name —
     /// the set the readers merge with the residual compact record
     /// (ADR-0734 point 7). Per-(part, key) presence stays `carries`'s
@@ -61,14 +65,18 @@ pub(crate) struct ColumnSource {
     /// timestamp at attach (ADR-0734 point 6). A read below it predates the
     /// source's rows, so the source declines.
     base_ts: u64,
-    /// The ids a commit wrote or deleted since attach. Such an id answers
-    /// from the compact or live tier, never from the base columns, and a row
-    /// group holding one is never zone-skipped or zone-folded. Appended once
-    /// per commit inside the publication close, before the commit timestamp
-    /// becomes visible; an aborted write never reaches it.
-    dirty: RwLock<Arc<HashSet<NodeId>>>,
+    /// The delta: the ids a commit wrote or deleted since the base was
+    /// last sealed, each stamped with the commit timestamp that marked it
+    /// (ADR-0734 point 6). Such an id answers from the compact or live
+    /// tier, never from the base columns, and a row group holding one is
+    /// never zone-skipped or zone-folded. Appended once per commit inside
+    /// the publication close, before the commit timestamp becomes visible;
+    /// an aborted write never reaches it. The stamp is what lets a seal
+    /// drop exactly the entries it folded: an id a later commit re-marked
+    /// carries a newer stamp and stays in the delta.
+    dirty: RwLock<Arc<HashMap<NodeId, u64>>>,
     /// Whether any commit has marked an id: the one fact the read fast paths
-    /// load while the set is empty, so an unchanged store pays no lock.
+    /// load while the delta is empty, so an unchanged store pays no lock.
     dirty_present: AtomicBool,
     cache: Mutex<GroupCache>,
     /// The zone vectors, one per `(part, key)`: the file's whole statistics
@@ -159,7 +167,7 @@ fn note_group_id_decode() {
 impl std::fmt::Debug for ColumnSource {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ColumnSource")
-            .field("parts", &self.tables.len())
+            .field("parts", &self.tables().len())
             .field("budget", &self.budget)
             .finish_non_exhaustive()
     }
@@ -228,16 +236,27 @@ impl ColumnSource {
             }
         }
         ColumnSource {
-            tables,
+            tables: RwLock::new(Arc::new(
+                tables
+                    .into_iter()
+                    .map(|table| Some(Arc::new(table)))
+                    .collect(),
+            )),
             keys,
             budget,
             base_ts,
-            dirty: RwLock::new(Arc::new(HashSet::new())),
+            dirty: RwLock::new(Arc::new(HashMap::new())),
             dirty_present: AtomicBool::new(false),
             cache: Mutex::new(GroupCache::default()),
             zones: Mutex::new(MetaCache::default()),
             group_ids: Mutex::new(MetaCache::default()),
         }
+    }
+
+    /// The installed parts — one `Arc` snapshot, so a read sees one base
+    /// whatever a concurrent seal swaps in.
+    fn tables(&self) -> Arc<Vec<Option<Arc<RowGroupTable>>>> {
+        self.tables.read().unwrap().clone()
     }
 
     /// Feed the ids a commit wrote or deleted since attach — the publication
@@ -246,23 +265,84 @@ impl ColumnSource {
     /// before the new commit timestamp becomes visible to readers, so a
     /// reader that resolves the new timestamp finds the ids already marked.
     /// An aborted write never reaches here.
-    pub(crate) fn commit_dirty(&self, ids: &[NodeId]) {
+    pub(crate) fn commit_dirty(&self, ts: u64, ids: &[NodeId]) {
         if ids.is_empty() {
             return;
         }
         let mut guard = self.dirty.write().unwrap();
-        Arc::make_mut(&mut *guard).extend(ids.iter().copied());
+        let map = Arc::make_mut(&mut *guard);
+        for &id in ids {
+            map.insert(id, ts);
+        }
         self.dirty_present.store(true, AtomicOrdering::Release);
     }
 
-    /// The commit-dirty ids, if any commit changed a row since attach — one
-    /// relaxed-path load while none has, else one read lock and one `Arc`
-    /// clone (the read never locks twice).
-    fn dirty(&self) -> Option<Arc<HashSet<NodeId>>> {
+    /// The delta's entries — each changed id with the commit timestamp that
+    /// marked it — or empty when no commit changed a row since the base was
+    /// last sealed. One relaxed-path load while none has, else one read
+    /// lock and one `Arc` clone (the read never locks twice).
+    pub(super) fn delta(&self) -> Vec<(NodeId, u64)> {
         if !self.dirty_present.load(AtomicOrdering::Acquire) {
-            return None;
+            return Vec::new();
         }
-        Some(self.dirty.read().unwrap().clone())
+        let dirty = self.dirty.read().unwrap().clone();
+        dirty.iter().map(|(&id, &ts)| (id, ts)).collect()
+    }
+
+    /// The delta's resident bytes: one id plus its stamp per entry — the
+    /// term a sustained-write seal keeps bounded.
+    pub(super) fn delta_bytes(&self) -> u64 {
+        let entries = self.delta().len() as u64;
+        entries.saturating_mul((std::mem::size_of::<NodeId>() + std::mem::size_of::<u64>()) as u64)
+    }
+
+    /// The delta's entry count.
+    pub(super) fn delta_rows(&self) -> usize {
+        self.delta().len()
+    }
+
+    /// Drop the entries of the rows a seal folded into the base: an entry a
+    /// concurrent commit re-stamped keeps its newer stamp and stays — the
+    /// base row it was folded with is older than that commit.
+    pub(super) fn clear_delta(&self, sealed: &[(NodeId, u64)]) {
+        if sealed.is_empty() {
+            return;
+        }
+        let mut guard = self.dirty.write().unwrap();
+        let map = Arc::make_mut(&mut *guard);
+        for &(id, stamp) in sealed {
+            if map.get(&id) == Some(&stamp) {
+                map.remove(&id);
+            }
+        }
+        self.dirty_present
+            .store(!map.is_empty(), AtomicOrdering::Release);
+    }
+
+    /// Fold one part's committed delta rows into a rewritten part and swap
+    /// it in (ADR-0734 point 6): the part's own groups are read, each
+    /// patched row replaced by its committed cells (or dropped), and the
+    /// rewritten table installed as one `Arc` swap — a concurrent reader
+    /// keeps the base it started with. A part left with no rows keeps its
+    /// slot but answers nothing; its cached decodes are dropped either way.
+    pub(super) fn seal_part(&self, part: usize, patches: &HashMap<NodeId, RowPatch>) -> Result<()> {
+        let rewritten = {
+            let tables = self.tables();
+            part_table(&tables, part)?.rewrite(patches)?
+        };
+        {
+            let mut guard = self.tables.write().unwrap();
+            let mut next: Vec<Option<Arc<RowGroupTable>>> = guard.iter().cloned().collect();
+            match rewritten {
+                Some(rewritten) => next[part] = Some(Arc::new(rewritten)),
+                None => next[part] = None,
+            }
+            *guard = Arc::new(next);
+        }
+        *self.cache.lock().unwrap() = GroupCache::default();
+        *self.zones.lock().unwrap() = MetaCache::default();
+        *self.group_ids.lock().unwrap() = MetaCache::default();
+        Ok(())
     }
 
     /// Whether the source may answer every id at `ts` — the scan column's and
@@ -272,10 +352,11 @@ impl ColumnSource {
         if ts < self.base_ts {
             return false;
         }
-        let Some(dirty) = self.dirty() else {
+        if !self.dirty_present.load(AtomicOrdering::Acquire) {
             return true;
-        };
-        !ids.iter().any(|id| dirty.contains(id))
+        }
+        let dirty = self.dirty.read().unwrap();
+        !ids.iter().any(|id| dirty.contains_key(id))
     }
 
     /// The positions in `ids` the source may no longer answer at `ts` — a
@@ -286,27 +367,29 @@ impl ColumnSource {
         if ts < self.base_ts {
             return (0..ids.len()).collect();
         }
-        let Some(dirty) = self.dirty() else {
+        if !self.dirty_present.load(AtomicOrdering::Acquire) {
             return Vec::new();
-        };
+        }
+        let dirty = self.dirty.read().unwrap();
         ids.iter()
             .enumerate()
-            .filter(|&(_, id)| dirty.contains(id))
+            .filter(|&(_, id)| dirty.contains_key(id))
             .map(|(index, _)| index)
             .collect()
     }
 
     /// How many parts the source holds.
     pub(super) fn parts(&self) -> usize {
-        self.tables.len()
+        self.tables().len()
     }
 
-    /// The part's promoted column names, in the part's write order.
-    pub(super) fn column_names(&self, part: usize) -> impl Iterator<Item = &str> {
-        self.tables
+    /// The part's promoted columns, in the part's write order.
+    pub(super) fn part_columns(&self, part: usize) -> Vec<(String, PromotedKind)> {
+        self.tables()
             .get(part)
-            .into_iter()
-            .flat_map(|table| table.column_names())
+            .and_then(|table| table.as_ref())
+            .map(|table| table.columns().to_vec())
+            .unwrap_or_default()
     }
 
     /// The part holding `id`'s row group — the id's part for a source-wide
@@ -325,26 +408,47 @@ impl ColumnSource {
     }
 
     /// One part's row groups — each group's id range and row count.
-    pub(super) fn groups(&self, part: usize) -> Option<&[GroupMeta]> {
-        self.tables.get(part).map(RowGroupTable::groups)
+    pub(super) fn groups(&self, part: usize) -> Option<Vec<GroupMeta>> {
+        self.tables()
+            .get(part)
+            .and_then(|table| table.as_ref())
+            .map(|table| table.groups().to_vec())
     }
 
     /// Stream every part's row groups (ADR-0734 point 8's builder view):
     /// each group's ascending ids beside its promoted columns, decoded for
     /// the group alone and dropped after the visit. No group enters the
     /// cache, so a whole-population builder holds one group at a time
-    /// whatever the row-group count.
+    /// whatever the row-group count. The parts come from one snapshot, so a
+    /// concurrent seal never mixes two bases under the visitor.
     pub(super) fn stream_rows(&self, visit: &mut impl FnMut(&StreamedGroup<'_>)) -> Result<()> {
-        for part in 0..self.tables.len() {
-            let names: Vec<String> = self.column_names(part).map(str::to_owned).collect();
-            let groups = self.groups(part).map_or(0, |groups| groups.len());
-            for group in 0..groups {
-                let ids = self.part(part)?.group_ids(group)?;
+        let tables = self.tables();
+        for table in tables.iter().flatten() {
+            let names: Vec<String> = table.column_names().map(str::to_owned).collect();
+            // One zone vector per carried key, decoded transiently for the
+            // part (never entering the shared metadata cache).
+            let zones: Vec<Option<Vec<GroupZone>>> = names
+                .iter()
+                .map(|name| match table.column_kind(name) {
+                    Some(_) => table.group_stats(name).map(Some),
+                    None => Ok(None),
+                })
+                .collect::<Result<Vec<_>>>()?;
+            for (group, _) in table.groups().iter().enumerate() {
+                let ids = table.group_ids(group)?;
                 let mut columns = Vec::with_capacity(names.len());
-                for name in &names {
-                    if let Some(column) = self.decode_group(part, name, group)? {
-                        columns.push((name.clone(), column));
-                    }
+                for (name, zones) in names.iter().zip(&zones) {
+                    let Some(kind) = table.column_kind(name) else {
+                        continue;
+                    };
+                    let zone = zones
+                        .as_ref()
+                        .and_then(|zones| zones.get(group))
+                        .ok_or_else(|| {
+                            Error::storage(format!("row group {group} of {name:?} has no zone"))
+                        })?;
+                    let values = table.read_group(name, group)?;
+                    columns.push((name.clone(), build_column(kind, &values, zone)?));
                 }
                 #[cfg(test)]
                 note_stream_peak(stream_bytes(&ids, &columns));
@@ -354,26 +458,11 @@ impl ColumnSource {
         Ok(())
     }
 
-    /// Decode one group's column transiently — the streaming counterpart of
-    /// [`Self::column`], which never enters the bounded cache.
-    fn decode_group(&self, part: usize, key: &str, group: usize) -> Result<Option<Column>> {
-        let Some(kind) = self.carries(part, key) else {
-            return Ok(None);
-        };
-        let values = self.part(part)?.read_group(key, group)?;
-        let Some(zone) = self.zone(part, key, group)? else {
-            return Err(Error::storage(format!(
-                "row group {group} of {key:?} has no zone in part {part}"
-            )));
-        };
-        Ok(Some(build_column(kind, &values, &zone)?))
-    }
-
     /// The type `key` is promoted as in `part`, or `None` when the key is
     /// residual in that part. The answer is per (part, key): the same key may
     /// be a different type, or residual, in another part.
     pub(super) fn carries(&self, part: usize, key: &str) -> Option<PromotedKind> {
-        self.tables.get(part)?.column_kind(key)
+        part_table(&self.tables(), part).ok()?.column_kind(key)
     }
 
     /// The promoted keys the source carries — the distinct names any part
@@ -393,7 +482,8 @@ impl ColumnSource {
     /// file's statistics — no column data is decoded. `None` when the part
     /// does not carry the key.
     pub(super) fn zone(&self, part: usize, key: &str, group: usize) -> Result<Option<GroupZone>> {
-        let table = self.part(part)?;
+        let tables = self.tables();
+        let table = part_table(&tables, part)?;
         if table.column_kind(key).is_none() {
             return Ok(None);
         }
@@ -408,7 +498,8 @@ impl ColumnSource {
         if let Some(hit) = self.zones.lock().unwrap().get(&cache_key) {
             return Ok(hit);
         }
-        let zones = Arc::new(self.part(part)?.group_stats(key)?);
+        let tables = self.tables();
+        let zones = Arc::new(part_table(&tables, part)?.group_stats(key)?);
         #[cfg(test)]
         note_zone_decode();
         let size = zone_bytes(&zones);
@@ -426,7 +517,8 @@ impl ColumnSource {
         if let Some(hit) = self.group_ids.lock().unwrap().get(&cache_key) {
             return Ok(hit);
         }
-        let ids = Arc::new(self.part(part)?.group_ids(group)?);
+        let tables = self.tables();
+        let ids = Arc::new(part_table(&tables, part)?.group_ids(group)?);
         #[cfg(test)]
         note_group_id_decode();
         let size = (ids.len() as u64).saturating_mul(std::mem::size_of::<i64>() as u64);
@@ -447,8 +539,9 @@ impl ColumnSource {
         let mut order: Vec<(usize, usize)> = Vec::new();
         let mut buckets: BTreeMap<(usize, usize), Vec<usize>> = BTreeMap::new();
         let mut ungrouped: Vec<usize> = Vec::new();
+        let tables = self.tables();
         for (index, &id) in ids.iter().enumerate() {
-            match self.group_of(id) {
+            match group_in(&tables, id) {
                 Some(group) => {
                     if !buckets.contains_key(&group) {
                         order.push(group);
@@ -470,7 +563,7 @@ impl ColumnSource {
             }
             let rows = self
                 .groups(part)
-                .and_then(|groups| groups.get(index))
+                .and_then(|groups| groups.get(index).copied())
                 .map_or(0, |meta| meta.rows);
             out.push(GroupZones {
                 indices: buckets
@@ -507,8 +600,8 @@ impl ColumnSource {
         if let Some(hit) = self.cache.lock().unwrap().get(&cache_key) {
             return Ok(Some(hit));
         }
-        let table = self.part(part)?;
-        let values = table.read_group(key, group)?;
+        let tables = self.tables();
+        let values = part_table(&tables, part)?.read_group(key, group)?;
         let Some(zone) = self.zone(part, key, group)? else {
             return Err(Error::storage(format!(
                 "row group {group} of {key:?} has no zone in part {part}"
@@ -526,7 +619,12 @@ impl ColumnSource {
     /// The source's retained bytes: the parts' compressed chunks plus every
     /// decoded cache — the charge `Graph::structure_bytes` folds in.
     pub(crate) fn structure_bytes(&self) -> u64 {
-        let compressed: u64 = self.tables.iter().map(RowGroupTable::file_bytes).sum();
+        let compressed: u64 = self
+            .tables()
+            .iter()
+            .flatten()
+            .map(|table| table.file_bytes())
+            .sum();
         compressed.saturating_add(self.decoded_bytes())
     }
 
@@ -574,11 +672,17 @@ impl ColumnSource {
             "ids and out lengths must match for the columnar read"
         );
         out.fill(None);
+        let tables = self.tables();
         let mut buckets: BTreeMap<(usize, usize), Vec<(usize, NodeId)>> = BTreeMap::new();
         let mut uncovered = Vec::new();
         for (index, &id) in ids.iter().enumerate() {
-            match self.group_of(id) {
-                Some((part, group)) if self.carries(part, key).is_some() => {
+            match group_in(&tables, id) {
+                Some((part, group))
+                    if tables
+                        .get(part)
+                        .and_then(|table| table.as_ref())
+                        .is_some_and(|table| table.column_kind(key).is_some()) =>
+                {
                     buckets.entry((part, group)).or_default().push((index, id));
                 }
                 _ => uncovered.push(index),
@@ -628,8 +732,9 @@ impl ColumnSource {
     /// parts) void to none, the same no-estimate rule the fold keeps.
     fn stats_zone(&self, ids: &[NodeId], key: &str) -> Result<ColumnZone> {
         let mut touched: BTreeSet<(usize, usize)> = BTreeSet::new();
+        let tables = self.tables();
         for &id in ids {
-            if let Some(group) = self.group_of(id) {
+            if let Some(group) = group_in(&tables, id) {
                 touched.insert(group);
             }
         }
@@ -675,27 +780,35 @@ impl ColumnSource {
     }
 
     /// The `(part, group)` whose id lane holds `id`: a binary search of each
-    /// part's group id ranges, latest part first (a legacy overlap resolves to
-    /// the later row, as restore does). A gap inside the lane still names its
-    /// group here — the row lookup settles presence.
+    /// part's group id ranges, latest part first (an overlap between parts
+    /// resolves to the later row, as restore does). A gap inside the lane
+    /// still names its group here — the row lookup settles presence.
     fn group_of(&self, id: NodeId) -> Option<(usize, usize)> {
-        for (part, table) in self.tables.iter().enumerate().rev() {
-            let groups = table.groups();
-            let group = groups.partition_point(|meta| meta.id_max < id);
-            if let Some(meta) = groups.get(group) {
-                if id >= meta.id_min {
-                    return Some((part, group));
-                }
+        group_in(&self.tables(), id)
+    }
+}
+
+/// The `(part, group)` whose id lane holds `id` over one snapshot.
+fn group_in(tables: &[Option<Arc<RowGroupTable>>], id: NodeId) -> Option<(usize, usize)> {
+    for (part, table) in tables.iter().enumerate().rev() {
+        let Some(table) = table else { continue };
+        let groups = table.groups();
+        let group = groups.partition_point(|meta| meta.id_max < id);
+        if let Some(meta) = groups.get(group) {
+            if id >= meta.id_min {
+                return Some((part, group));
             }
         }
-        None
     }
+    None
+}
 
-    fn part(&self, part: usize) -> Result<&RowGroupTable> {
-        self.tables
-            .get(part)
-            .ok_or_else(|| Error::storage(format!("column source part {part} is out of range")))
-    }
+/// One part of an `Arc` snapshot, or the typed out-of-range error.
+fn part_table(tables: &[Option<Arc<RowGroupTable>>], part: usize) -> Result<&RowGroupTable> {
+    tables
+        .get(part)
+        .and_then(|table| table.as_deref())
+        .ok_or_else(|| Error::storage(format!("column source part {part} is gone")))
 }
 
 /// Build one decoded group column: the typed buffer and null bitmap from the

@@ -329,7 +329,7 @@ impl Graph {
         }
         #[cfg(feature = "vortex-store")]
         if let Some(source) = self.column_source.get() {
-            source.commit_dirty(&ids);
+            source.commit_dirty(ts, &ids);
         }
         let Some(store) = self.attached_prop_store() else {
             return;

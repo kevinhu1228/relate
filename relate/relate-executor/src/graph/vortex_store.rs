@@ -13,6 +13,7 @@
 //! through the lazy postings and the aggregate ladder through the postings
 //! walk and the scan.
 
+use std::collections::{BTreeMap, HashMap};
 #[cfg(feature = "test-hooks")]
 use std::sync::atomic::Ordering as AtomicOrdering;
 use std::sync::{Arc, Mutex};
@@ -20,7 +21,7 @@ use std::sync::{Arc, Mutex};
 use arrow::record_batch::RecordBatch;
 use relate_core::{Error, NodeId, Result, Value};
 
-use super::{Graph, StreamedGroup};
+use super::{live_version, Graph, StreamedGroup};
 
 // The row-group column source (ADR-0734 step 30): built over RowGroupTables,
 // charged and read by the loader and the per-group reads (steps 40-50).
@@ -30,7 +31,7 @@ mod columns;
 // The loader's column-batch hook (ADR-0734 point 2) seals parts into it.
 mod row_group;
 
-use row_group::RowGroupTable;
+use row_group::{RowGroupTable, RowPatch};
 
 /// One row group per this many rows in the loader-sealed parts (ADR-0734
 /// point 1), the measurement's `G`: pruning stays at row-group granularity
@@ -308,8 +309,8 @@ impl Graph {
     /// Seal the staged parts into the column source and attach it
     /// (ADR-0734 point 2): after the restore's last part, the tables become
     /// one source — first attach wins, and an empty staging attaches
-    /// nothing (a store without parquet-wide node parts keeps the
-    /// graph-built store).
+    /// nothing (a store whose checkpoint carries no parquet-wide node part
+    /// has no base tier).
     pub(crate) fn attach_pending_column_source(&self) {
         if self.column_parts.is_empty() {
             return;
@@ -389,8 +390,9 @@ impl Graph {
         (0..source.parts())
             .map(|part| {
                 source
-                    .column_names(part)
-                    .filter_map(|name| self.interner.get_id(name))
+                    .part_columns(part)
+                    .into_iter()
+                    .filter_map(|(name, _)| self.interner.get_id(&name))
                     .collect()
             })
             .collect()
@@ -505,6 +507,129 @@ impl Graph {
         live
     }
 
+    /// Fold the committed delta rows into rewritten base chunks at the
+    /// checkpoint's cut `ts` and drop their delta entries (ADR-0734 point
+    /// 6): every part holding a changed row is rebuilt from its own groups
+    /// with the row's committed promoted cells patched in, swapped in as one
+    /// part, and the row's entry dropped from the serving gate. A row is
+    /// folded only when its committed state at `ts` is the whole story —
+    /// exactly one version, born at or before `ts`; a row a snapshot pin
+    /// keeps an older version of, or one a commit wrote after the cut, stays
+    /// in the delta and answers from the compact or live tier.
+    ///
+    /// Rows no part holds (created since the restore) have no base chunk to
+    /// fold into; their entries are dropped all the same, because the live
+    /// tier holds the row and the checkpoint file carries it to the next
+    /// open. The one entry point the checkpoint calls after its dump and
+    /// version GC; a row the seal cannot fold is retried at the next
+    /// checkpoint.
+    #[cfg(feature = "vortex-store")]
+    #[doc(hidden)]
+    pub fn seal_column_delta(&self, ts: u64) -> Result<()> {
+        let Some(source) = self.column_source.get().cloned() else {
+            return Ok(());
+        };
+        let delta = source.delta();
+        if delta.is_empty() {
+            return Ok(());
+        }
+        let mut sealable: BTreeMap<usize, Vec<(NodeId, u64)>> = BTreeMap::new();
+        let mut unplaced: Vec<(NodeId, u64)> = Vec::new();
+        for (id, stamp) in delta {
+            if self.seal_ready(id, ts).is_none() {
+                continue;
+            }
+            match source.part_of(id) {
+                Some(part) => sealable.entry(part).or_default().push((id, stamp)),
+                None => unplaced.push((id, stamp)),
+            }
+        }
+        source.clear_delta(&unplaced);
+        for (sealed_parts, (part, entries)) in sealable.into_iter().enumerate() {
+            if seal_fault_after().is_some_and(|after| sealed_parts == after) {
+                return Err(Error::storage(
+                    "vortex store: the seal fault hook refused this part",
+                ));
+            }
+            let ids: Vec<NodeId> = entries.iter().map(|(id, _)| *id).collect();
+            let patches = self.seal_patches(&source, part, &ids);
+            let before = source.structure_bytes();
+            source.seal_part(part, &patches)?;
+            self.charge(source.structure_bytes() as i64 - before as i64);
+            source.clear_delta(&entries);
+        }
+        Ok(())
+    }
+
+    /// The delta's resident bytes — the changed-id entries a seal keeps
+    /// bounded (ADR-0734 point 6). Zero when no source is attached.
+    #[cfg(feature = "vortex-store")]
+    #[doc(hidden)]
+    pub fn column_source_delta_bytes(&self) -> u64 {
+        self.column_source
+            .get()
+            .map_or(0, |source| source.delta_bytes())
+    }
+
+    /// The delta's entry count — the seam a sustained-write test asserts.
+    #[cfg(feature = "vortex-store")]
+    #[doc(hidden)]
+    pub fn column_source_delta_rows(&self) -> usize {
+        self.column_source
+            .get()
+            .map_or(0, |source| source.delta_rows())
+    }
+
+    /// Whether a delta row's committed state at `ts` is the whole story —
+    /// exactly one version, born at or before `ts`. A row with a retained
+    /// older version (a pinned reader) or a write newer than the cut keeps
+    /// its delta entry.
+    fn seal_ready(&self, id: NodeId, ts: u64) -> Option<SealRow> {
+        let Some(chain) = self.nodes.get(&id) else {
+            // GC collected the row entirely: the base must drop it.
+            return Some(SealRow::Deleted);
+        };
+        let mut versions = chain.iter();
+        let first = versions.next()?;
+        if versions.next().is_some() || first.xmin > ts {
+            return None;
+        }
+        if first.xmax == 0 {
+            return Some(SealRow::Live);
+        }
+        (first.xmax <= ts).then_some(SealRow::Deleted)
+    }
+
+    /// One part's rewrite patches: each id's committed promoted cells in the
+    /// part's column order, or `None` for a row gone at the cut.
+    fn seal_patches(
+        &self,
+        source: &ColumnSource,
+        part: usize,
+        ids: &[NodeId],
+    ) -> HashMap<NodeId, RowPatch> {
+        let kids: Vec<Option<u32>> = source
+            .part_columns(part)
+            .iter()
+            .map(|(name, _)| self.interner.get_id(name))
+            .collect();
+        let mut patches = HashMap::with_capacity(ids.len());
+        for &id in ids {
+            let live = self
+                .nodes
+                .get(&id)
+                .as_ref()
+                .and_then(|chain| live_version(chain))
+                .map(|ver| {
+                    kids.iter()
+                        .map(|kid| kid.and_then(|kid| ver.live.prop_by_id(kid)))
+                        .collect()
+                });
+            patches.insert(id, live);
+        }
+        patches
+    }
+
     /// One attached group's decoded column values (`Value::Null` for an
     /// absent cell), or `None` when no source is attached or the part does
     /// not carry the key — the loader tests' read of the sealed table.
@@ -527,6 +652,50 @@ impl Graph {
     }
 }
 
+/// One delta row's committed state as the seal sees it at the cut: live
+/// (fold its committed cells into the base) or deleted (drop its base row).
+#[derive(Clone, Copy)]
+enum SealRow {
+    Live,
+    Deleted,
+}
+
+#[cfg(any(test, feature = "test-hooks"))]
+thread_local! {
+    /// How many parts a seal rewrites before it refuses — the fault
+    /// injection the crash and mid-seal tests set (`None` = never).
+    static SEAL_FAULT_AFTER: std::cell::Cell<Option<usize>> =
+        const { std::cell::Cell::new(None) };
+}
+
+#[cfg(any(test, feature = "test-hooks"))]
+fn seal_fault_after() -> Option<usize> {
+    SEAL_FAULT_AFTER.with(std::cell::Cell::get)
+}
+
+/// A production build injects no seal fault.
+#[cfg(not(any(test, feature = "test-hooks")))]
+fn seal_fault_after() -> Option<usize> {
+    None
+}
+
+/// Run `f` with the seal refusing after it rewrote `parts` parts — the
+/// fault injection of the crash-consistency tests (`test-hooks` for a
+/// dependent crate's tests; `cfg(test)` items do not exist across a crate
+/// boundary).
+#[cfg(any(test, feature = "test-hooks"))]
+#[doc(hidden)]
+pub fn with_seal_fault_after<T>(parts: usize, f: impl FnOnce() -> T) -> T {
+    struct Restore(Option<usize>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            SEAL_FAULT_AFTER.with(|cell| cell.set(self.0));
+        }
+    }
+    let _restore = Restore(SEAL_FAULT_AFTER.with(|cell| cell.replace(Some(parts))));
+    f()
+}
+
 fn vortex_error(error: impl std::fmt::Display) -> Error {
     Error::storage(format!("vortex store: {error}"))
 }
@@ -539,6 +708,8 @@ mod premise_tests;
 mod reader_tests;
 #[cfg(test)]
 mod readers_tests;
+#[cfg(test)]
+mod seal_tests;
 #[cfg(test)]
 mod test_table;
 #[cfg(test)]

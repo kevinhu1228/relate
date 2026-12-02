@@ -626,6 +626,15 @@ impl Database {
             .column_source_group_values(part, key, group)
     }
 
+    /// The column source's delta entry count — the changed rows a
+    /// checkpoint's seal folds into the base (ADR-0734 point 6). Zero when
+    /// the store was not opted in or every delta row is sealed.
+    #[cfg(feature = "vortex-store")]
+    #[doc(hidden)]
+    pub fn column_source_delta_rows(&self) -> usize {
+        self.inner.graph.column_source_delta_rows()
+    }
+
     /// Checkpoint when this handle can write. A read-only or follow handle
     /// succeeds without writing (ADR-0136). [`Self::checkpoint`] still
     /// returns the read-only error.

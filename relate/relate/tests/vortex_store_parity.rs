@@ -421,3 +421,147 @@ fn store_on_fuzz_predicates_match_store_off() {
     );
     assert!(coverage.nan_literal > 0, "a NaN literal must be exercised");
 }
+
+// ---- The seal step (ADR-0734 point 6) ----------------------------------
+
+/// A store opened store-on after seeding `SEED` and checkpointing it.
+fn sealed_store(uri: &str) -> Database {
+    {
+        let db = Database::open_with(uri, store_on()).unwrap();
+        let mut conn = db.connect().unwrap();
+        conn.query(SEED).unwrap();
+        db.checkpoint().unwrap();
+    }
+    Database::open_with(uri, store_on()).unwrap()
+}
+
+/// The checkpoint's seal folds the writes into the base chunks and drops the
+/// delta: after the checkpoint the delta is empty, and a reopen reads the
+/// written values back from the base tier the checkpoint published.
+#[test]
+fn delta_seal_checkpoint_reopen_reads_the_written_values_from_the_base_tier() {
+    let dir = tempfile::tempdir().unwrap();
+    let uri = dir.path().to_str().unwrap().to_string();
+    let db = sealed_store(&uri);
+    assert!(
+        db.column_source_parts() >= 1,
+        "the store-on open restored a part"
+    );
+    let mut conn = db.connect().unwrap();
+    conn.query("MATCH (n:N) WHERE n.i = 30 SET n.i = 31, n.s = 'changed'")
+        .unwrap();
+    conn.query("MATCH (n:N) WHERE n.i = 40 DETACH DELETE n")
+        .unwrap();
+    conn.query("CREATE (:N {i: 80, f: 8.5, s: 'created'})")
+        .unwrap();
+    assert!(
+        db.column_source_delta_rows() > 0,
+        "the writes are the delta before the checkpoint"
+    );
+
+    db.checkpoint().unwrap();
+    assert_eq!(
+        db.column_source_delta_rows(),
+        0,
+        "the checkpoint's seal folded every committed delta row"
+    );
+
+    let read = "MATCH (n:N) RETURN id(n) AS id, n.i AS i, n.s AS s ORDER BY id(n)";
+    let expected = rows(&mut conn, read);
+    assert_eq!(
+        rows(
+            &mut conn,
+            "MATCH (n:N) WHERE n.i = 31 AND n.s = 'changed' RETURN count(n) AS c"
+        ),
+        vec![vec!["1".to_string()]],
+        "the written row is the committed state"
+    );
+    drop(conn);
+    drop(db);
+
+    let db = Database::open_with(&uri, store_on()).unwrap();
+    assert_eq!(
+        db.column_source_delta_rows(),
+        0,
+        "a reopen starts with an empty delta"
+    );
+    let mut conn = db.connect().unwrap();
+    assert_eq!(
+        rows(&mut conn, read),
+        expected,
+        "the reopen reads the written values from the checkpoint's base tier"
+    );
+}
+
+/// A WAL-only write above a sealed checkpoint still replays on reopen: the
+/// seal's in-memory rewrite leaves the WAL tail untouched.
+#[test]
+fn delta_seal_wal_replay_after_reopen() {
+    let dir = tempfile::tempdir().unwrap();
+    let uri = dir.path().to_str().unwrap().to_string();
+    let db = sealed_store(&uri);
+    let mut conn = db.connect().unwrap();
+    conn.query("MATCH (n:N) WHERE n.i = 30 SET n.i = 31")
+        .unwrap();
+    db.checkpoint().unwrap();
+    assert_eq!(
+        db.column_source_delta_rows(),
+        0,
+        "the seal folded the write"
+    );
+    // Above the checkpoint floor: the WAL is the only home of this row.
+    conn.query("CREATE (:N {i: 95, f: 9.5, s: 'wal'})").unwrap();
+    drop(conn);
+    drop(db);
+
+    let db = Database::open_with(&uri, store_on()).unwrap();
+    let mut conn = db.connect().unwrap();
+    assert_eq!(
+        rows(&mut conn, "MATCH (n:N) WHERE n.i = 31 RETURN count(n) AS c"),
+        vec![vec!["1".to_string()]],
+        "the sealed write is in the checkpoint"
+    );
+    assert_eq!(
+        rows(&mut conn, "MATCH (n:N) WHERE n.i = 95 RETURN count(n) AS c"),
+        vec![vec!["1".to_string()]],
+        "the WAL-only row replays on reopen"
+    );
+}
+
+/// A fault injected during the seal leaves the published checkpoint intact:
+/// the seal runs after the dump, so a reopen answers the new files, never a
+/// mix of the old and the new state.
+#[test]
+fn delta_seal_crash_during_the_seal_reopens_consistent() {
+    let dir = tempfile::tempdir().unwrap();
+    let uri = dir.path().to_str().unwrap().to_string();
+    let db = sealed_store(&uri);
+    let mut conn = db.connect().unwrap();
+    conn.query("MATCH (n:N) WHERE n.i = 30 SET n.i = 31, n.s = 'changed'")
+        .unwrap();
+    conn.query("MATCH (n:N) WHERE n.i = 50 SET n.i = 51, n.s = 'changed'")
+        .unwrap();
+    let read = "MATCH (n:N) RETURN n.i AS i, n.s AS s ORDER BY n.i";
+    let written = rows(&mut conn, read);
+    assert_eq!(written.len(), 6, "every row is still live before the dump");
+
+    // The checkpoint publishes, then the seal refuses before folding any
+    // part: the failed seal is reported, the checkpoint stays durable.
+    relate_executor::with_seal_fault_after(0, || db.checkpoint()).unwrap();
+    assert!(
+        db.column_source_delta_rows() > 0,
+        "the injected fault stopped the seal before it folded a row"
+    );
+    drop(conn);
+    drop(db);
+
+    let db = Database::open_with(&uri, store_on()).unwrap();
+    let mut conn = db.connect().unwrap();
+    // The reopen answers the published checkpoint — the whole written state,
+    // never a row mixing the old and the new values.
+    assert_eq!(
+        rows(&mut conn, read),
+        written,
+        "the reopen answers the published checkpoint, never a mix"
+    );
+}

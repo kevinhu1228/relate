@@ -26,6 +26,11 @@ pub(crate) enum Binding {
     /// Statically known list: a list literal or a `COLLECT {…}` result.
     /// Property access is InvalidArgumentType.
     List,
+    /// A group variable: a list a quantified path or var-length
+    /// relationship binds per iteration. Behaves as `List` everywhere except
+    /// the quantified-predicate scope rule; an import across a `CALL` scope
+    /// boundary demotes it to `List` (a plain outer value inside the body).
+    Group,
     /// Literal map. MATCH as a node/rel is a type conflict.
     Map,
     /// A statically-known UNWIND/FOR element kind: the source resolves to
@@ -64,11 +69,16 @@ impl ElementKind {
 }
 
 impl Binding {
-    /// Whether the binding holds a non-entity value (a scalar, list or map
-    /// literal, or the unconstrained `Value`): exactly the class a
-    /// subquery-expression body's pattern may shadow.
+    /// Whether the binding holds a non-entity value (a scalar, list, group
+    /// or map binding): exactly the class a subquery-expression body's
+    /// pattern may shadow. The unconstrained `Value` and the UNWIND/FOR
+    /// element binding are excluded — their reuse follows the adoption arm
+    /// in `bind`.
     pub(crate) fn is_non_entity(self) -> bool {
-        matches!(self, Binding::Scalar | Binding::List | Binding::Map)
+        matches!(
+            self,
+            Binding::Scalar | Binding::List | Binding::Group | Binding::Map
+        )
     }
 
     /// The one "statically non-map" membership test: a scalar or list —
@@ -76,7 +86,10 @@ impl Binding {
     /// to read and is not a DELETE target. Path is deliberately separate:
     /// it is an entity kind with its own messages.
     pub(crate) fn is_statically_non_map(self) -> bool {
-        matches!(self, Binding::Scalar | Binding::List | Binding::Element(_))
+        matches!(
+            self,
+            Binding::Scalar | Binding::List | Binding::Group | Binding::Element(_)
+        )
     }
 
     /// The one "statically non-node" classification (REL8-2781): the
@@ -108,6 +121,22 @@ impl Binding {
     pub(crate) fn plain_kind(self) -> Binding {
         match self {
             Binding::Element(kind) => kind.plain(),
+            other => other,
+        }
+    }
+
+    /// The one list-shape test: a list or a group variable, through an
+    /// UNWIND/FOR element's pinned kind. Group variables are lists to every
+    /// policy except the quantified-predicate scope rule.
+    pub(crate) fn is_list_like(self) -> bool {
+        matches!(self.plain_kind(), Binding::List | Binding::Group)
+    }
+
+    /// The binding an import carries across a `CALL` scope boundary: a
+    /// group variable is a plain list value inside the body.
+    pub(crate) fn demoted_for_call(self) -> Binding {
+        match self {
+            Binding::Group => Binding::List,
             other => other,
         }
     }
@@ -379,6 +408,9 @@ pub(crate) fn bind(
     }
     match prev {
         prev if prev == kind => Ok(()),
+        // A pre-bound list is the reuse shape of a var-length relationship
+        // (`[rels*2]` over a projected list); the binding stays as it was.
+        Binding::List if kind == Binding::Group => Ok(()),
         // The unconstrained `Value` — and the UNWIND/FOR element binding,
         // whose static kind only feeds the statically-non-map rules —
         // adopts any concrete kind.
@@ -430,7 +462,7 @@ pub(crate) fn pattern_local_bindings(p: &PathPattern) -> Vec<(&SmallName, Bindin
             out.push((
                 v,
                 if r.var_length {
-                    Binding::List
+                    Binding::Group
                 } else {
                     Binding::Rel
                 },
@@ -458,7 +490,7 @@ fn collect_element_bindings<'a>(
                     out.push((
                         name,
                         if grouped {
-                            Binding::List
+                            Binding::Group
                         } else {
                             Binding::Node
                         },
@@ -470,7 +502,7 @@ fn collect_element_bindings<'a>(
                     out.push((
                         name,
                         if grouped || rel.var_length {
-                            Binding::List
+                            Binding::Group
                         } else {
                             Binding::Rel
                         },
@@ -480,7 +512,7 @@ fn collect_element_bindings<'a>(
             PatternElement::Quantified(qpp) => {
                 collect_element_bindings(&qpp.elements, true, out);
                 if let Some(name) = &qpp.subpath_variable {
-                    out.push((name, Binding::List));
+                    out.push((name, Binding::Group));
                 }
             }
         }

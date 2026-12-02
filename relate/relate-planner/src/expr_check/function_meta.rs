@@ -148,7 +148,13 @@ const FUNCTION_META: &[FunctionMeta] = &[
         rule: Some(rule_length_non_path_literal),
         int_sites: &[],
         rejected_kinds: Some((
-            &[Binding::Node, Binding::Rel, Binding::Scalar, Binding::List],
+            &[
+                Binding::Node,
+                Binding::Rel,
+                Binding::Scalar,
+                Binding::List,
+                Binding::Group,
+            ],
             LENGTH_REQUIRES_A_PATH,
         )),
         env_rule: None,
@@ -158,7 +164,12 @@ const FUNCTION_META: &[FunctionMeta] = &[
     shape_rule("point", reject_invalid_point_literals),
     kind_row(
         "properties",
-        &[Binding::Scalar, Binding::List, Binding::Path],
+        &[
+            Binding::Scalar,
+            Binding::List,
+            Binding::Group,
+            Binding::Path,
+        ],
         "properties() needs a node, relationship, or map",
     ),
     int_sites_row(

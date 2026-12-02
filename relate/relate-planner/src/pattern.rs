@@ -100,7 +100,7 @@ fn check_gpm_element_exprs(
                     // bridge.
                     !local_names.contains(&SmallName::from_name(name.as_str()))
                         && env.get_name(&SmallName::from_name(name.as_str()))
-                            == Some(&Binding::List)
+                            == Some(&Binding::Group)
                 }) {
                     return Err(Error::syntax(
                         "NonLocalGroupVariableReference: quantified predicates cannot reference another group variable",
@@ -383,10 +383,7 @@ fn name_is_legal(
         // outer pre-binding is absent or a list (a pinned UNWIND/FOR list
         // element included — it IS a list)
         GroupOrigin::VarLengthRel
-            if !seen.contains(name)
-                && outer
-                    .get_name(name)
-                    .is_none_or(|b| b.plain_kind() == Binding::List) =>
+            if !seen.contains(name) && outer.get_name(name).is_none_or(|b| b.is_list_like()) =>
         {
             Ok(())
         }

@@ -218,7 +218,7 @@ fn collect_value_pins(plan: &LogicalPlan, params: &BTreeMap<String, Value>) -> P
             // consults.
             for pattern in patterns {
                 for (name, binding) in crate::binding::pattern_local_bindings(pattern) {
-                    if binding == Binding::List {
+                    if binding.is_list_like() {
                         varlen_reused.push(name.clone());
                     }
                 }
@@ -592,7 +592,7 @@ fn plan_has_bound_unwind_element_access(plan: &LogicalPlan, pins: &Pins) -> bool
     // the documented property.
     if pinned.iter().any(|pin| {
         pin.source == PinSource::UnwindSource
-            && pin.binding.plain_kind() != Binding::List
+            && !pin.binding.is_list_like()
             && pins.varlen_reused.contains(&pin.name)
     }) {
         return true;

@@ -63,6 +63,13 @@ pub(super) fn check_call_subquery_clause(
         }
         relate_ir::CallScope::None | relate_ir::CallScope::Wildcard => env.clone(),
     };
+    // An import crosses the scope boundary as a plain value: a group
+    // variable is a list inside the body, and the quantified-predicate
+    // group rule stays scoped to the pattern that bound it.
+    let imported: Env = imported
+        .into_iter()
+        .map(|(name, binding)| (name, binding.demoted_for_call()))
+        .collect();
     // The body's two name lists — one derivation read everywhere below (the
     // shadowing check, the star rule, validation, and the export-set
     // insertion): the seed is what the body sees (the whole outer scope for

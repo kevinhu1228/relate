@@ -526,3 +526,37 @@ fn pattern_comprehension_bodies_reject_juxtaposed_node_patterns() {
         "RETURN [p = ((a)-->(b))+ ((c)-->(d)){2,3} | p] AS r",
     );
 }
+
+// ---- NonLocalGroupVariableReference: CALL imports are outer values ----
+
+#[test]
+fn a_call_import_is_an_outer_value_in_a_quantified_predicate() {
+    let mut conn = connection();
+    // `pre` is a group variable out here but an imported plain value inside
+    // the body, so a quantified-path predicate may read it.
+    run(
+        &mut conn,
+        "MATCH (:A)-[pre*]->(:B) \
+         CALL (pre) { MATCH ((a)-->(b) WHERE size(pre) > 0)+ RETURN count(*) AS c } \
+         RETURN c",
+    );
+    run(
+        &mut conn,
+        "MATCH ((x)-->(y))+ \
+         CALL (x) { MATCH ((a)-->(b) WHERE size(x) > 0)+ RETURN count(*) AS c } \
+         RETURN c",
+    );
+    // The importing-WITH form of a naked CALL crosses the same boundary.
+    run(
+        &mut conn,
+        "MATCH ((x)-->(y))+ \
+         CALL { WITH x MATCH ((a)-->(b) WHERE size(x) > 0)+ RETURN count(*) AS c } \
+         RETURN c",
+    );
+    // Still rejected where the group is bound in the same scope.
+    assert_rejected(
+        &mut conn,
+        "MATCH ((x)-->(y))+ ((a)-->(b) WHERE size(x) > 0)+ RETURN 1",
+        "NonLocalGroupVariableReference",
+    );
+}

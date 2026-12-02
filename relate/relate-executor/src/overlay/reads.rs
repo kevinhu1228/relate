@@ -327,7 +327,7 @@ impl ExecGraph<'_> {
         ids: &[NodeId],
         (name, token): &relate_names::NamedToken,
         out: &mut [Option<Value>],
-    ) {
+    ) -> Result<()> {
         assert_eq!(
             ids.len(),
             out.len(),
@@ -340,15 +340,15 @@ impl ExecGraph<'_> {
                 for (i, &id) in ids.iter().enumerate() {
                     out[i] = self.node_prop(id, text);
                 }
-                return;
+                return Ok(());
             }
             let kid = self.prop_key_id_resolved(text, *token);
             #[cfg(feature = "vortex-store")]
             if self
                 .base
-                .columnar_point_batch(ids, text, kid, self.snapshot_ts(), out)
+                .columnar_point_batch(ids, text, kid, self.snapshot_ts(), out)?
             {
-                return;
+                return Ok(());
             }
             if let Some(kid) = kid {
                 self.base.point_batch_through(
@@ -361,7 +361,8 @@ impl ExecGraph<'_> {
             } else {
                 out.fill(None);
             }
-        });
+            Ok(())
+        })
     }
 
     /// The row groups `ids` touch with the zones of the predicate `keys`

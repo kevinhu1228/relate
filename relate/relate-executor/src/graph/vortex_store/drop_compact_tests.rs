@@ -1,0 +1,54 @@
+//! ADR-0734 point 8's hard error: after the loader drops a part's promoted
+//! keys from the compact records, a column-source decode failure must surface
+//! as a typed storage error, never as an absent value — there is no compact
+//! record left to fall back to, and a decline would silently answer every
+//! read of that key null. The failure is injected as a corrupt chunk
+//! (`with_column_decode_fault`).
+
+use std::collections::BTreeMap;
+
+use relate_core::{Error, Value};
+use relate_names::{NamedToken, SmallName, Token};
+
+use crate::graph::Graph;
+use crate::overlay::ExecGraph;
+
+use super::test_table::{ints, store_on as on_fixture};
+use super::with_column_decode_fault;
+
+fn named(key: &str) -> NamedToken {
+    (SmallName::from_name(key), Token::Unresolved)
+}
+
+/// A store-on restore's population: the compact records hold the residual
+/// `other` key alone, and the attached column source carries the promoted
+/// `k` for the same ids.
+fn store_on(rows: i64) -> Graph {
+    let props = |i: i64| {
+        BTreeMap::from([
+            ("other".to_string(), Value::Int(i * 7)),
+            ("k".to_string(), Value::Int(i % 16)),
+        ])
+    };
+    let k: Vec<Option<i64>> = (0..rows).map(|i| Some(i % 16)).collect();
+    on_fixture(rows, 4, props, vec![("k", ints(k))], true)
+}
+
+#[test]
+fn drop_compact_decode_error_is_a_storage_error_not_an_absent_value() {
+    let graph = store_on(16);
+    let ts = graph.commit_ts();
+    let ids = graph.all_node_ids_at(ts);
+    assert_eq!(ids.len(), 16);
+    let view = ExecGraph::read_at(&graph, ts);
+    let mut out = vec![None; ids.len()];
+
+    let error = with_column_decode_fault(|| view.node_prop_batch(&ids, &named("k"), &mut out))
+        .expect_err("a corrupt chunk is a hard error, never an absent value");
+    assert!(matches!(error, Error::Storage(_)), "{error}");
+    assert!(error.to_string().contains("corrupt chunk"), "{error}");
+    assert!(
+        out.iter().all(Option::is_none),
+        "the failed read answered no value"
+    );
+}

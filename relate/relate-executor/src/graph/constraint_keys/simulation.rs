@@ -339,7 +339,7 @@ fn project<'v>(
 }
 
 /// [`project`] over owned values — the committed view's source-aware read,
-/// where a restored row's premise key arrives from the column source
+/// where a restored row's promoted keys arrive from the column source
 /// (ADR-0734 point 8).
 fn project_owned(
     keys: &HashSet<u32>,
@@ -357,8 +357,8 @@ fn project_owned(
 impl ConstraintKeyScope {
     /// The committed constrained view of `entity`, read under the entity
     /// guard but cloning only the labels/type and the constrained values.
-    /// A restored node's premise key comes from the column source
-    /// (ADR-0734 point 8), never from the compact record that dropped it.
+    /// A restored node's promoted keys come from the column source
+    /// (ADR-0734 point 8), never from the compact record that dropped them.
     fn committed_view(&self, graph: &Graph, entity: EntityId) -> Option<KeyView> {
         match entity {
             EntityId::Node(id) => {

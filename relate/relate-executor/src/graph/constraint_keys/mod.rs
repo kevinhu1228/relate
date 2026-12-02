@@ -176,9 +176,9 @@ impl KeySpec {
     /// does not carry the label or any component is missing/null/NaN. A
     /// null never equals under `unique` (several nulls coexist), a NaN
     /// never equals itself, and a missing `key` property is the
-    /// required-property check, not uniqueness. A restored version's premise
-    /// key (`xmin == RESTORED_XMIN`) comes from the column source (ADR-0734
-    /// point 8), so a constraint on that key sees the value the compact
+    /// required-property check, not uniqueness. A restored version's promoted
+    /// keys (`xmin == RESTORED_XMIN`) come from the column source (ADR-0734
+    /// point 8), so a constraint on such a key sees the value the compact
     /// record no longer holds; a write's after-image passes `None`, since it
     /// carries its full row.
     fn live_node_tuple(

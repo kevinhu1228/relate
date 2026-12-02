@@ -21,7 +21,7 @@ use std::sync::{Arc, Mutex};
 use arrow::record_batch::RecordBatch;
 use relate_core::{Error, NodeId, Result, Value};
 
-use super::{live_version, Graph, StreamedGroup};
+use super::{live_version, visible_version, Graph, StreamedGroup};
 
 // The row-group column source (ADR-0734 step 30): built over RowGroupTables,
 // charged and read by the loader and the per-group reads (steps 40-50).
@@ -32,6 +32,12 @@ mod columns;
 mod row_group;
 
 use row_group::{RowGroupTable, RowPatch};
+
+/// The corrupt-chunk fault injection, used by a dependent crate's hard-error
+/// tests (`test-hooks`).
+#[cfg(any(test, feature = "test-hooks"))]
+#[doc(hidden)]
+pub use row_group::with_column_decode_fault;
 
 /// One row group per this many rows in the loader-sealed parts (ADR-0734
 /// point 1), the measurement's `G`: pruning stays at row-group granularity
@@ -155,9 +161,11 @@ impl Graph {
     /// source's base snapshot, is cleared and handed to that fallback (point
     /// 5) — the base columns no longer speak for them. Answers `false` — the
     /// whole batch left to the caller's store/compact path — when no source is
-    /// attached or a decode failed (the additive preview's fallback, exactly
-    /// the store miss's). Every decode's cache growth is charged to the memory
-    /// counter so `recompute_used` stays the oracle.
+    /// attached. A decode failure is the typed storage error it is
+    /// (ADR-0734 point 8): the loader dropped the promoted keys from the
+    /// compact records, so a decline would answer them absent. Every decode's
+    /// cache growth is charged to the memory counter so `recompute_used`
+    /// stays the oracle.
     pub(crate) fn columnar_point_batch(
         &self,
         ids: &[NodeId],
@@ -165,27 +173,23 @@ impl Graph {
         kid: Option<u32>,
         ts: u64,
         out: &mut [Option<Value>],
-    ) -> bool {
+    ) -> Result<bool> {
         let Some(source) = self.column_source.get() else {
-            return false;
+            return Ok(false);
         };
         let read = self.with_column_source_charge(source, || source.read_into(ids, key, out));
-        match read {
-            Ok(mut uncovered) => {
-                let unserved = source.unserved(ts, ids);
-                for &index in &unserved {
-                    out[index] = None;
-                }
-                uncovered.extend(unserved);
-                if let Some(kid) = kid {
-                    for index in uncovered {
-                        out[index] = self.node_prop_row(ids[index], ts, kid);
-                    }
-                }
-                true
-            }
-            Err(_) => false,
+        let mut uncovered = read?;
+        let unserved = source.unserved(ts, ids);
+        for &index in &unserved {
+            out[index] = None;
         }
+        uncovered.extend(unserved);
+        if let Some(kid) = kid {
+            for index in uncovered {
+                out[index] = self.node_prop_row(ids[index], ts, kid);
+            }
+        }
+        Ok(true)
     }
 
     /// Whether the attached column source may answer every id at `ts` — the
@@ -321,6 +325,17 @@ impl Graph {
             COLUMN_DECODE_CACHE_BUDGET,
             self.commit_ts(),
         )));
+    }
+
+    /// The compact record's own property key names for `id` at `ts`, without
+    /// the attached column source's promoted keys merged in — the store-on
+    /// loader tests' proof that a parquet-wide part's promoted keys were left
+    /// to the source (ADR-0734 point 8). `None` when no row is visible.
+    #[doc(hidden)]
+    pub fn compact_prop_keys(&self, id: NodeId, ts: u64) -> Option<Vec<String>> {
+        let vers = self.nodes.get(&id)?;
+        let ver = visible_version(&vers, ts)?;
+        Some(ver.live.props.keys_as_strings(&self.interner))
     }
 
     /// How many parts the attached column source holds — the loader tests'
@@ -703,7 +718,7 @@ fn vortex_error(error: impl std::fmt::Display) -> Error {
 #[cfg(test)]
 mod account_tests;
 #[cfg(test)]
-mod premise_tests;
+mod drop_compact_tests;
 #[cfg(test)]
 mod reader_tests;
 #[cfg(test)]

@@ -150,6 +150,12 @@ pub use graph::with_column_group_rows;
 #[cfg(all(feature = "vortex-store", feature = "test-hooks"))]
 #[doc(hidden)]
 pub use graph::with_seal_fault_after;
+// The column decode's fault injection, used by a dependent crate's hard-error
+// tests: after the drop a store decode failure must surface, never answer
+// absent (`test-hooks`).
+#[cfg(all(feature = "vortex-store", feature = "test-hooks"))]
+#[doc(hidden)]
+pub use graph::with_column_decode_fault;
 // The adjacency side the `test-hooks` sealed-chunk count takes — the storage
 // open tests' wiring surface across the crate boundary.
 #[cfg(feature = "test-hooks")]

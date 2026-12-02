@@ -7,11 +7,11 @@ use super::id_vec::IdVec;
 use super::*;
 use crate::store::NameCache;
 
-/// Every checkpoint row is restored as a version born at ts 1. The premise
-/// slice's one discriminator: a version with this birth timestamp is a
-/// restored base row (never rewritten), so its premise key lives only in the
-/// column source; a version a write created (any other `xmin`) carries its
-/// full row in the compact records.
+/// Every checkpoint row is restored as a version born at ts 1. The one
+/// discriminator: a version with this birth timestamp is a restored base row
+/// (never rewritten), so its promoted keys live only in the column source; a
+/// version a write created (any other `xmin`) carries its full row in the
+/// compact records.
 pub(super) const RESTORED_XMIN: u64 = 1;
 
 /// Install a slice's checkpoint rows as each id's only version, inline,

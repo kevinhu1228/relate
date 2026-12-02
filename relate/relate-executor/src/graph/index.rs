@@ -768,7 +768,7 @@ impl Graph {
                 // profile-hot `to_map` path, ADR-0033), and the visible
                 // version's read stays inside the one `nodes` guard it
                 // borrows. `prop_for_version` serves a restored version's
-                // premise key from the column source (ADR-0734 point 8).
+                // promoted keys from the column source (ADR-0734 point 8).
                 self.nodes.get(id).is_some_and(|vers| {
                     visible_version(&vers, ts).is_some_and(|ver| {
                         self.prop_for_version(**id, &ver, kid).is_some_and(|value| {

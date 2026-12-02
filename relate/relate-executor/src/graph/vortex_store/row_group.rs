@@ -286,6 +286,11 @@ impl RowGroupTable {
     /// One column of one row group, decoded: the only decode path — a whole
     /// column is never read.
     pub(super) fn read_group(&self, column: &str, group: usize) -> Result<Vec<Option<Value>>> {
+        if decode_fault() {
+            return Err(vortex_error(
+                "injected corrupt chunk: the row group refused to decode",
+            ));
+        }
         let meta = self
             .groups
             .get(group)
@@ -635,6 +640,42 @@ fn group_stats<R: BlockingRuntime>(
             })
         })
         .collect()
+}
+
+#[cfg(any(test, feature = "test-hooks"))]
+thread_local! {
+    /// Whether a column decode refuses — the corrupt-chunk fault the store's
+    /// hard-error tests inject (`false` = decode normally).
+    static DECODE_FAULT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[cfg(any(test, feature = "test-hooks"))]
+fn decode_fault() -> bool {
+    DECODE_FAULT.with(std::cell::Cell::get)
+}
+
+/// A production build injects no decode fault.
+#[cfg(not(any(test, feature = "test-hooks")))]
+fn decode_fault() -> bool {
+    false
+}
+
+/// Run `f` with every column decode refusing as a corrupt chunk does — the
+/// hard error a store-on read must report once the loader dropped the
+/// promoted keys from the compact records (ADR-0734 point 8). `test-hooks`
+/// for a dependent crate's tests; `cfg(test)` items do not exist across a
+/// crate boundary.
+#[cfg(any(test, feature = "test-hooks"))]
+#[doc(hidden)]
+pub fn with_column_decode_fault<T>(f: impl FnOnce() -> T) -> T {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            DECODE_FAULT.with(|cell| cell.set(self.0));
+        }
+    }
+    let _restore = Restore(DECODE_FAULT.with(|cell| cell.replace(true)));
+    f()
 }
 
 #[cfg(test)]

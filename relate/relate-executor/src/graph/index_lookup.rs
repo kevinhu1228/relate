@@ -43,8 +43,8 @@ impl RecheckWalk<'_, '_> {
         self.examined += 1;
         // The raw version's labels and values, never `node_at`: a store-on
         // re-check must not materialize a node's property map per candidate,
-        // and `prop_for_version` serves a restored version's premise key from
-        // the column source (ADR-0734 point 8).
+        // and `prop_for_version` serves a restored version's promoted keys
+        // from the column source (ADR-0734 point 8).
         let hit = self.graph.nodes.get(&id).is_some_and(|vers| {
             visible_version(&vers, self.spec.ts).is_some_and(|ver| {
                 self.graph
@@ -353,7 +353,7 @@ impl Graph {
 
     /// [`Self::node_matches`] over a visible version, without materializing a
     /// node: the interned labels plus every sought value read through
-    /// [`Self::prop_for_version`], so a restored version's premise key comes
+    /// [`Self::prop_for_version`], so a restored version's promoted keys come
     /// from the column source (ADR-0734 point 8). A label or key the interner
     /// never saw matches nothing — the fail-closed rule
     /// [`Self::intern_labels`] states.

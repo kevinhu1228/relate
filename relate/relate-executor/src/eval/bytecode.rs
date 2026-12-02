@@ -357,7 +357,7 @@ impl PreparedBytecode<'_> {
             let buf = &mut self.prop_buffers[k_idx];
             buf.clear();
             buf.resize(live.len(), None);
-            ctx.graph.node_prop_batch(&live, key, buf);
+            ctx.graph.node_prop_batch(&live, key, buf)?;
         }
 
         // Evaluate bytecode program per surviving candidate row

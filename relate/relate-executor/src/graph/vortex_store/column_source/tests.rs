@@ -545,7 +545,7 @@ fn columnar_read_batch_matches_the_compact_records_over_two_gapped_parts() {
     let mut compared = 0usize;
     for chunk in ids.chunks(1024) {
         let mut out = vec![None; chunk.len()];
-        view.node_prop_batch(chunk, &key, &mut out);
+        view.node_prop_batch(chunk, &key, &mut out).unwrap();
         for (index, &id) in chunk.iter().enumerate() {
             assert_eq!(
                 out[index],
@@ -583,7 +583,7 @@ fn columnar_read_batch_scatters_an_unsorted_string_column() {
 
     let ids: Vec<NodeId> = vec![7, 2, 11, 2, 0, 9, 5, 11];
     let mut out = vec![None; ids.len()];
-    view.node_prop_batch(&ids, &key, &mut out);
+    view.node_prop_batch(&ids, &key, &mut out).unwrap();
     let want: Vec<Option<Value>> = ids
         .iter()
         .map(|&id| g.node_prop_at(id, ts, "name"))
@@ -607,7 +607,9 @@ fn columnar_read_overlay_write_and_delete_shadow_the_source() {
 
     // The read view answers the source's committed value.
     let mut out = vec![None];
-    ExecGraph::read_at(&g, ts).node_prop_batch(&[id], &key, &mut out);
+    ExecGraph::read_at(&g, ts)
+        .node_prop_batch(&[id], &key, &mut out)
+        .unwrap();
     assert_eq!(out[0], g.node_prop_at(id, ts, "k"));
 
     // A write view's scratch shadows the base tier: the written value, then
@@ -616,7 +618,7 @@ fn columnar_read_overlay_write_and_delete_shadow_the_source() {
     let view = ExecGraph::write(&g, &scratch);
     view.set_property_node(id, "k", Value::Int(99));
     let mut written = vec![None];
-    view.node_prop_batch(&[id], &key, &mut written);
+    view.node_prop_batch(&[id], &key, &mut written).unwrap();
     assert_eq!(
         written[0],
         Some(Value::Int(99)),
@@ -624,7 +626,7 @@ fn columnar_read_overlay_write_and_delete_shadow_the_source() {
     );
     view.delete_node(id, false).unwrap();
     let mut deleted = vec![None];
-    view.node_prop_batch(&[id], &key, &mut deleted);
+    view.node_prop_batch(&[id], &key, &mut deleted).unwrap();
     assert_eq!(deleted[0], None, "the delete shadows the source");
 }
 

@@ -96,6 +96,11 @@ pub use vortex_store::with_column_group_rows;
 #[cfg(all(feature = "vortex-store", feature = "test-hooks"))]
 #[doc(hidden)]
 pub use vortex_store::with_seal_fault_after;
+// The column decode's fault injection, used by a dependent crate's hard-error
+// tests (`test-hooks`).
+#[cfg(all(feature = "vortex-store", feature = "test-hooks"))]
+#[doc(hidden)]
+pub use vortex_store::with_column_decode_fault;
 mod rebuild;
 mod redo_preflight;
 mod rel_postings;

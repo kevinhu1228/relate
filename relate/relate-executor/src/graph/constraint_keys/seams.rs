@@ -29,7 +29,7 @@ pub(in crate::graph) enum TrackedNodeEdit {
     Untracked,
     /// The edit can change a constrained tuple; `before` is the committed
     /// view captured before the edit landed, with the version's birth
-    /// timestamp so a restored row's premise key can be read from the column
+    /// timestamp so a restored row's promoted keys can be read from the column
     /// source (`None` = the entity did not exist then).
     Tracked {
         id: NodeId,
@@ -238,8 +238,8 @@ impl Graph {
             let mut delta = 0i64;
             for kc in index.constraints.values_mut() {
                 // A write's after-image carries its full row, so it has no
-                // restored premise to read back; the before-image may be a
-                // restored row whose premise key is the column source's
+                // restored base to read back; the before-image may be a
+                // restored row whose promoted keys are the column source's
                 // (ADR-0734 point 8).
                 let from = before
                     .and_then(|(xmin, node)| kc.spec.live_node_tuple(self, id, Some(xmin), node));

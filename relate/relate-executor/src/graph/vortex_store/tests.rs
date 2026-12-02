@@ -44,7 +44,9 @@ fn a_restore_attaches_only_the_column_source_which_serves_point_reads() {
 
     let ts = g.commit_ts();
     let mut out = vec![None; ids.len()];
-    ExecGraph::read_at(&g, ts).node_prop_batch(&ids, &named("k"), &mut out);
+    ExecGraph::read_at(&g, ts)
+        .node_prop_batch(&ids, &named("k"), &mut out)
+        .unwrap();
     assert_eq!(
         out,
         [1, 2, 3, 4].map(|value| Some(Value::Int(value))),

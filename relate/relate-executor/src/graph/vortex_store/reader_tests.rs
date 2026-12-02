@@ -4,7 +4,7 @@
 //! simulation, and the vector matrix all read a restored row's promoted
 //! properties from the column source's row groups instead of the compact
 //! records. Each stores the same rows twice — the store-on graph drops the
-//! premise key from its compact records and carries it in the attached
+//! promoted key from its compact records and carries it in the attached
 //! source — so every reader's answer must equal the store-off one, and the
 //! equality build must hold one decoded group whatever the row-group count.
 
@@ -23,11 +23,11 @@ use super::column_source::take_stream_peak;
 use super::test_table::{ints, store_off as off_fixture, store_on as on_fixture, table};
 use super::ColumnSource;
 
-/// The premise key the store-on compact records drop.
-const PREMISE: &str = "k";
+/// The promoted key the store-on compact records drop.
+const PROMOTED: &str = "k";
 
 /// One population row's properties: a unique `i`, a low-cardinality `name`,
-/// and the promoted premise key `k`.
+/// and the promoted key `k`.
 fn props(i: i64) -> BTreeMap<String, Value> {
     BTreeMap::from([
         ("i".to_string(), Value::Int(i)),
@@ -35,7 +35,7 @@ fn props(i: i64) -> BTreeMap<String, Value> {
             "name".to_string(),
             Value::String(format!("n{}", i % 7).into()),
         ),
-        (PREMISE.to_string(), Value::Int(i % 16)),
+        (PROMOTED.to_string(), Value::Int(i % 16)),
     ])
 }
 
@@ -50,7 +50,7 @@ fn store_off(rows: i64) -> Graph {
 /// every key but the promoted `k`, which the attached source carries.
 fn store_on(rows: i64, group_rows: usize) -> Graph {
     let cells: Vec<Option<i64>> = (0..rows).map(|i| Some(i % 16)).collect();
-    let graph = on_fixture(rows, group_rows, props, vec![(PREMISE, ints(cells))], true);
+    let graph = on_fixture(rows, group_rows, props, vec![(PROMOTED, ints(cells))], true);
     graph.rebuild_indexes();
     graph
 }
@@ -71,17 +71,17 @@ fn reader_index_label_and_postings_match_store_off() {
 
     // The lazy equality postings: unique ids per `i`, 16 buckets on `k`.
     for value in 0..16 {
-        let mut on_ids = on.equality_postings("Item", PREMISE, &Value::Int(value));
-        let mut off_ids = off.equality_postings("Item", PREMISE, &Value::Int(value));
+        let mut on_ids = on.equality_postings("Item", PROMOTED, &Value::Int(value));
+        let mut off_ids = off.equality_postings("Item", PROMOTED, &Value::Int(value));
         on_ids.sort_unstable();
         off_ids.sort_unstable();
         assert_eq!(on_ids, off_ids, "equality bucket for k = {value}");
     }
 
     // The declared RANGE pair's build and its re-check.
-    on.materialize_range_index("Item", PREMISE);
-    off.materialize_range_index("Item", PREMISE);
-    let seek = BTreeMap::from([(PREMISE.to_string(), Value::Int(3))]);
+    on.materialize_range_index("Item", PROMOTED);
+    off.materialize_range_index("Item", PROMOTED);
+    let seek = BTreeMap::from([(PROMOTED.to_string(), Value::Int(3))]);
     let labels = vec!["Item".to_string()];
     assert_eq!(
         on.lookup_nodes_at(&labels, &seek, on.commit_ts()).unwrap(),
@@ -95,18 +95,36 @@ fn reader_index_label_and_postings_match_store_off() {
         .is_empty());
 }
 
-/// The per-key statistics of the promoted premise key publish the store-off
+/// The eager per-version pair walk — the incremental index path's one value
+/// read — serves a restored row's promoted value from the source, the same
+/// value the store-off record carries.
+#[test]
+fn reader_index_pair_walk_serves_the_promoted_value_store_on() {
+    let on = store_on(8, 4);
+    let lid = on.interned_id("Item").expect("the label is interned");
+    let kid = on
+        .interned_id(PROMOTED)
+        .expect("the promoted key is interned");
+    let ts = on.commit_ts();
+    for id in on.all_node_ids_at(ts) {
+        let mut values = Vec::new();
+        on.for_each_node_pair_value(id, lid, kid, |value, _| values.push(value.clone()));
+        assert_eq!(values, vec![Value::Int(id % 16)], "node {id} pair walk");
+    }
+}
+
+/// The per-key statistics of the promoted key publish the store-off
 /// figures: the source's streamed column feeds the same accumulators.
 #[test]
 fn reader_index_key_stats_match_store_off() {
     let off = store_off(200);
     let on = store_on(200, 16);
     for graph in [&off, &on] {
-        assert!(graph.key_stats_named("Item", PREMISE).is_none());
+        assert!(graph.key_stats_named("Item", PROMOTED).is_none());
         assert_eq!(graph.build_pending_key_stats(usize::MAX, || true), 1);
     }
-    let off_stats = off.key_stats_named("Item", PREMISE).expect("published");
-    let on_stats = on.key_stats_named("Item", PREMISE).expect("published");
+    let off_stats = off.key_stats_named("Item", PROMOTED).expect("published");
+    let on_stats = on.key_stats_named("Item", PROMOTED).expect("published");
     assert_eq!(on_stats.count, off_stats.count);
     assert_eq!(on_stats.declined, off_stats.declined);
     assert_eq!(on_stats.distinct, off_stats.distinct);
@@ -129,7 +147,7 @@ fn reader_index_census_matches_store_off() {
     let on_census = on.heap_census();
     assert_eq!(
         on_census.node_props, off_census.node_props,
-        "the premise column's cells are counted once each"
+        "the promoted column's cells are counted once each"
     );
     assert_eq!(
         on_census.node_string_bytes, off_census.node_string_bytes,
@@ -138,7 +156,7 @@ fn reader_index_census_matches_store_off() {
 }
 
 /// The constraint-key backfill and the admission simulation read the
-/// promoted premise key from the source: the committed map holds the same
+/// promoted key from the source: the committed map holds the same
 /// tuples and a duplicate edit is rejected exactly as store-off.
 #[test]
 fn reader_index_constraint_verdicts_match_store_off() {
@@ -148,7 +166,7 @@ fn reader_index_constraint_verdicts_match_store_off() {
         name: "u".to_string(),
         relationship: false,
         label: "Item".to_string(),
-        properties: vec![PREMISE.to_string()],
+        properties: vec![PROMOTED.to_string()],
         kind: ConstraintType::Unique.as_str().to_string(),
         property_type: None,
         enforced_label: None,
@@ -181,7 +199,7 @@ fn reader_index_constraint_verdicts_match_store_off() {
     let edit = |id: i64| {
         vec![RedoOp::SetNodeProp {
             id,
-            key: PREMISE.to_string(),
+            key: PROMOTED.to_string(),
             value: Value::Int(1),
         }]
     };
@@ -204,15 +222,15 @@ fn reader_index_vector_matrix_matches_store_off() {
             Value::Float((i % 3) as f64),
         ]))
     };
-    let make = |drop_premise: bool| {
+    let make = |drop_promoted: bool| {
         let graph = Graph::default();
         graph.set_commit_ts(16);
         let nodes: Vec<Node> = (0..32)
             .map(|i| {
                 let mut properties = props(i);
                 properties.insert("v".to_string(), floats(i));
-                if drop_premise {
-                    properties.remove(PREMISE);
+                if drop_promoted {
+                    properties.remove(PROMOTED);
                 }
                 Node {
                     id: i,
@@ -223,11 +241,11 @@ fn reader_index_vector_matrix_matches_store_off() {
             .collect();
         graph.load_checkpoint_nodes(&nodes).unwrap();
         graph.finish_restore();
-        if drop_premise {
+        if drop_promoted {
             let ts = graph.commit_ts();
             let ids = graph.all_node_ids_at(ts);
             let cells: Vec<Option<i64>> = (0..32).map(|i| Some(i % 16)).collect();
-            let part = table(&ids, vec![(PREMISE, ints(cells))], 8);
+            let part = table(&ids, vec![(PROMOTED, ints(cells))], 8);
             graph.attach_column_source(Arc::new(ColumnSource::new(vec![part], 1 << 20, ts)));
         }
         graph.rebuild_indexes();
@@ -262,7 +280,7 @@ fn reader_index_equality_build_stream_independent_of_group_count() {
     let mut buckets = Vec::new();
     for graph in [&short, &long] {
         let _ = take_stream_peak();
-        let ids = graph.equality_postings("Item", PREMISE, &Value::Int(1));
+        let ids = graph.equality_postings("Item", PROMOTED, &Value::Int(1));
         peaks.push(take_stream_peak());
         buckets.push(ids.len());
     }

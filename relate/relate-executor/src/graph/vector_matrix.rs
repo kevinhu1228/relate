@@ -293,7 +293,7 @@ impl Graph {
     }
 
     /// The carrier's contribution at snapshot `ts`. A restored version's
-    /// premise key comes from the column source (ADR-0734 point 8), so a
+    /// promoted keys come from the column source (ADR-0734 point 8), so a
     /// vector index on that key packs the value the compact record dropped.
     fn pack_node(&self, id: NodeId, lid: u32, kid: u32, ts: u64, dim: usize) -> Packed {
         let Some(versions) = self.nodes.get(&id) else {

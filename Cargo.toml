@@ -139,7 +139,7 @@ quick-xml = "0.37"
 # YAML 1.2 for the ontology document format (ADR-0227 §5, the R6 record).
 # Pure safe Rust, no build script, small tree; `encoding` (non-UTF-8 input
 # decoding) is unused — documents arrive as UTF-8 text.
-saphyr = { version = "0.2", default-features = false }
+saphyr = { version = "0.4", default-features = false }
 # The event-stream parser saphyr builds on (same crate release): used
 # directly for the ontology depth screen.
 saphyr-parser = { version = "0.2", default-features = false }

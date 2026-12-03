@@ -177,7 +177,7 @@ httparse = "1.10"
 # compiles: no C toolchain, no libz-sys, no new lockfile package.
 flate2 = { version = "1.1", default-features = false, features = ["rust_backend"] }
 ureq = "3.4"
-sha2 = "0.10"
+sha2 = "0.11"
 # SSHSIG verification for release `SHA256SUMS` (ADR-0115). Pure Rust, no
 # native build; `alloc` is needed for `PublicKey::verify`/`SshSig`.
 ssh-key = { version = "0.6", default-features = false, features = ["alloc", "ed25519"] }

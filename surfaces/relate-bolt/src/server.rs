@@ -52,7 +52,7 @@ impl Args {
         }
     }
 
-    fn open_options(&self) -> OpenOptions {
+    fn open_options(&self, advertised_address: Option<String>) -> OpenOptions {
         OpenOptions {
             wal_dir: self.wal_dir.clone(),
             checkpoint_interval: self
@@ -71,6 +71,11 @@ impl Args {
             markdown_body_properties: None,
             load_csv_dir: self.load_csv_dir.clone(),
             load_csv_max_bytes: None,
+            advertised_address,
+            // A network surface never fetches on a client's behalf: remote
+            // LOAD CSV is a CLI-process opt-in (ADR-0723), and the server
+            // Args carries no flag for it.
+            load_csv_remote: None,
             load_threads: None,
             mode: if self.read_only {
                 relate::OpenMode::ReadOnly
@@ -93,6 +98,13 @@ impl Args {
             // the standalone Args carries no flag of its own, like the
             // product serve path's `--vortex-store` does.
             vortex_store: false,
+            // ADR-0719: the typed preview opt-in for a Bolt-served store
+            // is the environment row and the store's `relate.yaml` (the
+            // open's union) — the standalone Args carries no flag of its
+            // own, like the product serve path's `--preview` does. A
+            // host embedding this server opts in through
+            // `OpenOptions::preview` directly.
+            preview: relate::PreviewFeatures::none(),
             follow_gap: Default::default(),
         }
     }
@@ -120,7 +132,8 @@ pub fn serve(args: &Args) -> Result<(), Box<dyn Error + Send + Sync>> {
 }
 
 /// [`serve`] on a listener the caller already bound. `None` binds `args.bind`
-/// at the same point `serve` always has. The e2e harness uses `Some` so it
+/// before the store opens, so the store advertises the bound address
+/// (ADR-0729). The e2e harness uses `Some` so it
 /// holds its port from boot to serve: a probed-then-dropped port can be taken
 /// by another process before the server binds, and the readiness probe would
 /// then talk to the wrong listener.
@@ -171,11 +184,17 @@ pub fn serve_on(
     for line in banner {
         eprintln!("{line}");
     }
-    let db = Arc::new(Database::open_with(&args.uri, args.open_options())?);
+    // ADR-0729: bind before the open — the store advertises the bound
+    // address (an ephemeral `:0` bind resolves to its real port here).
     let listener = match listener {
         Some(listener) => listener,
         None => TcpListener::bind(&args.bind)?,
     };
+    let advertised = listener.local_addr()?.to_string();
+    let db = Arc::new(Database::open_with(
+        &args.uri,
+        args.open_options(Some(advertised)),
+    )?);
     let transport = Transport {
         plaintext_allowed: policy.plaintext_allowed,
         websocket: args.ws_policy(auth_config.is_enabled()),

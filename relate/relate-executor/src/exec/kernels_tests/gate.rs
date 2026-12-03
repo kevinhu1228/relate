@@ -17,13 +17,8 @@ fn the_gate_declines_every_unsupported_shape() {
         "OPTIONAL MATCH (a:Alpha)-[:R]->(b:Beta)-[:S]->(g:Gamma) RETURN a.k AS ak LIMIT 99",
         // A var-length hop keeps the recursive walker.
         "MATCH (a:Alpha)-[:R*2]->(b:Beta)-[:S]->(g:Gamma) RETURN a.k AS ak LIMIT 99",
-        // A two-entry property map is two predicates on one variable.
-        "MATCH (a:Alpha {k: 1, s: 'ash'})-[:R]->(b:Beta)-[:S]->(g:Gamma) \
-         RETURN a.k AS ak LIMIT 99",
-        // A predicate outside the closed vocabulary.
+        // A predicate outside the bytecode vocabulary (function call).
         "MATCH (a:Alpha)-[:R]->(b:Beta)-[:S]->(g:Gamma) WHERE size(g.name) > 1 \
-         RETURN a.k AS ak LIMIT 99",
-        "MATCH (a:Alpha)-[:R]->(b:Beta)-[:S]->(g:Gamma) WHERE a.k > 1 AND a.s IS NULL \
          RETURN a.k AS ak LIMIT 99",
         // A predicate naming an outer variable (the driving row binds).
         "UNWIND [1, 2] AS min MATCH (a:Alpha)-[:R]->(b:Beta)-[:S]->(g:Gamma) \
@@ -37,8 +32,8 @@ fn the_gate_declines_every_unsupported_shape() {
         "MATCH (a:Alpha)-[:R]->(b:Beta)-[:S]->(g:Gamma) RETURN a.k AS ak",
         // A DISTINCT follower takes the cap.
         "MATCH (a:Alpha)-[:R]->(b:Beta)-[:S]->(g:Gamma) RETURN DISTINCT a.k AS ak LIMIT 2",
-        // A one-hop pattern is below the chain's floor and not a pair.
-        "MATCH (a:Alpha)-[:R]->(b:Beta) RETURN a.k AS ak LIMIT 99",
+        // A pattern with hops exceeding MAX_UNROLL_HOPS keeps the recursive walker.
+        "MATCH (a:Alpha)-[:R*40]->(b:Beta) RETURN a.k AS ak LIMIT 99",
         // The counted expression reading a rel variable keeps the probe.
         "MATCH (h:Hub)-[r:A]->(t:Tag), (h)-[:B]->(u:Tag) \
          RETURN count(DISTINCT id(r)) > 0 AS has_pair",
@@ -49,6 +44,12 @@ fn the_gate_declines_every_unsupported_shape() {
     ] {
         differential(&g, cypher, ExpectedEngagement::Declined);
     }
+    // A one-hop pattern engages the composable morsel pipeline.
+    differential(
+        &g,
+        "MATCH (a:Alpha)-[:R]->(b:Beta) RETURN a.k AS ak LIMIT 99",
+        ExpectedEngagement::Engaged,
+    );
 }
 
 /// The cost gate's hub-star refusal: a hub population whose driven work
@@ -135,4 +136,29 @@ fn the_matcher_declines_one_node_sides_and_anonymous_pairs() {
         "MATCH ()-[:A]->(), ()-[:B]->() RETURN 1 AS one LIMIT 99",
         ExpectedEngagement::Declined,
     );
+}
+
+/// ADR-0720 + ADR-0666: multi-entry property maps, multi-predicate conjunctions,
+/// and boolean `OR`/`NOT`/3-valued `NULL` expressions over one node variable
+/// compile into `Prog::Bytecode`, engage the contracted kernels, and produce
+/// answers identical to the general per-row walker.
+#[test]
+fn bytecode_multi_predicate_and_boolean_ops_match_walker() {
+    let g = families();
+    for cypher in [
+        "MATCH (a:Alpha {k: 1, s: 'ash'})-[:R]->(b:Beta)-[:S]->(g:Gamma) \
+         RETURN a.k AS ak LIMIT 99",
+        "MATCH (a:Alpha)-[:R]->(b:Beta)-[:S]->(g:Gamma) WHERE a.k > 1 AND a.s IS NULL \
+         RETURN a.k AS ak LIMIT 99",
+        "MATCH (a:Alpha)-[:R]->(b:Beta)-[:S]->(g:Gamma) WHERE a.k >= 1 AND a.k <= 3 \
+         RETURN a.k AS ak LIMIT 99",
+        "MATCH (a:Alpha)-[:R]->(b:Beta)-[:S]->(g:Gamma) WHERE a.k = 1 OR a.s = 'birch' \
+         RETURN a.k AS ak LIMIT 99",
+        "MATCH (a:Alpha)-[:R]->(b:Beta)-[:S]->(g:Gamma) WHERE NOT (a.k = 1) \
+         RETURN a.k AS ak LIMIT 99",
+        "MATCH (a:Alpha)-[:R]->(b:Beta)-[:S]->(g:Gamma) WHERE NOT (a.s = 'missing') \
+         RETURN a.k AS ak LIMIT 99",
+    ] {
+        differential(&g, cypher, ExpectedEngagement::Engaged);
+    }
 }

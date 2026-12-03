@@ -4,7 +4,8 @@ area: surface
 date: 2026-09-30
 deciders: CypherLite maintainers
 name: 0143-browser-dbms-procedures
-status: accepted
+status: superseded
+status_note: by [ADR-0273](./0273-adr-session-plumbing.md)
 tags:
   - bolt
   - conformance

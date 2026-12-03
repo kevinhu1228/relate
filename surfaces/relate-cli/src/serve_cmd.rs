@@ -157,6 +157,34 @@ fn bind(flag: &str, host: &str, port: u16) -> Result<(u16, TcpListener), i32> {
     }
 }
 
+/// A bound surface's `host:port` endpoint: the bound port beside `--host`,
+/// rendered the one way: the startup lines, the discovery document's
+/// `bolt_direct` and the store's advertised address (ADR-0729) all read it.
+#[cfg(feature = "surface")]
+fn endpoint(host: &str, port: u16) -> String {
+    format!("{}:{port}", url_host(host))
+}
+
+/// The `(bolt, http)` bound endpoints of this run, from each surface's bound
+/// port — each `None` when that surface was not requested or this build
+/// compiles none ([`endpoint`] per port), so setup reads each surface's endpoint once.
+#[cfg(any(feature = "bolt", feature = "http"))]
+fn bound_endpoints(
+    host: &str,
+    #[cfg(feature = "bolt")] bolt: Option<u16>,
+    #[cfg(feature = "http")] http: Option<u16>,
+) -> (Option<String>, Option<String>) {
+    #[cfg(feature = "bolt")]
+    let bolt = bolt.map(|port| endpoint(host, port));
+    #[cfg(not(feature = "bolt"))]
+    let bolt = None;
+    #[cfg(feature = "http")]
+    let http = http.map(|port| endpoint(host, port));
+    #[cfg(not(feature = "http"))]
+    let http = None;
+    (bolt, http)
+}
+
 /// Unwrap a setup step or print its error and return the exit code: the one
 /// shape every `serve` setup failure takes. Exit code 1 (a startup
 /// failure); [`or_report_as`] is the same epilogue with a caller-chosen
@@ -402,6 +430,11 @@ fn store_options(cmd: &ServeCmd) -> Result<relate::OpenOptions, i32> {
     // served surfaces share. `None` leaves the engine's own resolution
     // (`RELATE_SNAPSHOT_FORMAT`, then the build default).
     options.snapshot_codec = cmd.snapshot_format;
+    // ADR-0719: the typed preview opt-in — the validated `--preview`
+    // list onto the one open the served surfaces share, unioned there
+    // with the variable and the store's `relate.yaml` declaration. An
+    // absent flag is the empty set, which adds nothing to that union.
+    options.preview = cmd.preview;
     Ok(options)
 }
 
@@ -492,6 +525,25 @@ fn setup(cmd: &ServeCmd) -> Result<Ready, i32> {
         }),
         None => None,
     };
+    // ADR-0729: the store advertises the bound endpoint of the serving
+    // surface — Bolt, else HTTP — composed from the bound port `bind`
+    // already read and the `--host` the discovery document's `bolt_direct`
+    // also renders. MCP is an agent transport, not a Desktop/Browser
+    // connection target, so it never advertises. Resolved here, beside the
+    // binds and before the `--load` side effects, so it cannot fail late.
+    #[cfg(any(feature = "bolt", feature = "http"))]
+    let (bolt_endpoint, http_endpoint) = bound_endpoints(
+        &cmd.host,
+        #[cfg(feature = "bolt")]
+        bolt.as_ref().map(|surface| surface.port),
+        #[cfg(feature = "http")]
+        http.as_ref().map(|(port, _)| *port),
+    );
+    #[cfg(any(feature = "bolt", feature = "http"))]
+    let options = relate::OpenOptions {
+        advertised_address: bolt_endpoint.clone().or(http_endpoint),
+        ..options
+    };
     // LABS-903 (ADR-0500): `--load SOURCE` resolves into the store this run
     // opens — the same shared resolution the query session rides
     // (`crate::load::resolve`): the memory turn-into for a `:memory:`
@@ -561,9 +613,7 @@ fn setup(cmd: &ServeCmd) -> Result<Ready, i32> {
         port,
         listener,
         #[cfg(feature = "bolt")]
-        bolt_direct: bolt
-            .as_ref()
-            .map(|surface| format!("bolt://{}:{}", url_host(&cmd.host), surface.port)),
+        bolt_direct: bolt_endpoint.map(|endpoint| format!("bolt://{endpoint}")),
         #[cfg(not(feature = "bolt"))]
         bolt_direct: None,
     });

@@ -51,3 +51,15 @@ curl -u neo4j:s3cret -X POST http://127.0.0.1:7474/db/neo4j/query/v2 \
 ```
 
 The result's `data.values` is `[[{"$type":"Integer","_value":"42"}]]`.
+
+A UUID — `uuid()`'s result or a stored UUID property — tags its own kind
+under a typed `Accept`, and is its canonical hyphenated text under
+`application/json` (ADR-0747):
+
+```sh
+curl -u neo4j:s3cret -X POST http://127.0.0.1:7474/db/neo4j/query/v2 \
+  -H 'content-type: application/json' \
+  -H 'Accept: application/vnd.neo4j.query' \
+  -d '{"statement": "RETURN uuid() AS u"}'
+# {"data":{"fields":["u"],"values":[[{"$type":"UUID","_value":"018f…"}]],…}
+```

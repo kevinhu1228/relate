@@ -7,6 +7,7 @@
 
 use relate_core::Value;
 
+use crate::graph::Graph;
 use crate::pattern_engine::PatternEngine;
 
 use super::test_support::{
@@ -324,8 +325,8 @@ fn a_declining_frontier_rung_offers_the_fold_nothing() {
     use relate_front::parse_and_lower;
     use relate_ir::Clause;
 
-    use super::kernels::frontier_run::try_frontier_rows;
-    use super::kernels::with_frontier_table_budget;
+    use super::frontier::frontier_run::try_frontier_rows;
+    use super::frontier::with_frontier_table_budget;
     use super::pattern_policies::RowFold;
     use crate::ctx::ExecCtx;
     use crate::overlay::ExecGraph;
@@ -391,7 +392,7 @@ fn parked_fold_pairs_are_charged_against_the_expression_limit() {
     use relate_front::parse_and_lower;
     use relate_ir::Clause;
 
-    use super::kernels::frontier_run::try_frontier_rows;
+    use super::frontier::frontier_run::try_frontier_rows;
     use super::pattern_policies::RowFold;
     use crate::ctx::ExecCtx;
     use crate::overlay::ExecGraph;
@@ -448,4 +449,77 @@ fn parked_fold_pairs_are_charged_against_the_expression_limit() {
         ),
         "{err}"
     );
+}
+
+fn person_graph() -> Graph {
+    let g = Graph::default();
+    super::test_support::exec_autocommit(
+        &g,
+        "CREATE (a:Person {name: 'Alice'}),
+               (b1:Person {name: 'Bob', age: 25, score: 2, min_score: 5}),
+               (b2:Person {name: 'Charlie', age: 15, score: 3, min_score: 1}),
+               (b3:Person {name: 'Dave', age: 30, score: 10, min_score: 8}),
+               (b4:Person {name: 'Eve', age: 18, score: 8, min_score: 12}),
+               (a)-[:KNOWS]->(b1),
+               (a)-[:KNOWS]->(b2),
+               (a)-[:KNOWS]->(b3),
+               (a)-[:KNOWS]->(b4)",
+    )
+    .unwrap();
+    g
+}
+
+#[test]
+fn single_node_boolean_bytecode_predicate_in_path_fold() {
+    let g = person_graph();
+    for (matched, rest, expected) in [
+        // OR
+        (
+            "MATCH (a:Person)-[:KNOWS]->(b:Person) WHERE b.age > 20 OR b.score < 5",
+            "RETURN count(b) AS c",
+            3,
+        ),
+        // NOT
+        (
+            "MATCH (a:Person)-[:KNOWS]->(b:Person) WHERE NOT (b.age <= 20)",
+            "RETURN count(b) AS c",
+            2,
+        ),
+        // Mirrored comparison
+        (
+            "MATCH (a:Person)-[:KNOWS]->(b:Person) WHERE 20 < b.age",
+            "RETURN count(b) AS c",
+            2,
+        ),
+        // Two-property comparison
+        (
+            "MATCH (a:Person)-[:KNOWS]->(b:Person) WHERE b.score > b.min_score",
+            "RETURN count(b) AS c",
+            2,
+        ),
+    ] {
+        let (written, held) = written_and_held(matched, rest);
+        assert_agrees_with_held(person_graph, "folded", &written, &held);
+        let records = profiled(&g, &written);
+        assert_eq!(
+            records.len(),
+            1,
+            "path fold must consume the aggregating RETURN into clause 0 for {written}"
+        );
+        let head = record_for(&records, 0);
+        assert_eq!(
+            head.rows, 1,
+            "path fold emits the single aggregated group row directly for {written}"
+        );
+        assert_eq!(
+            head.kernel, None,
+            "path fold runs try_match_folds, not the walker"
+        );
+        let got = exec_cypher(&g, &written);
+        assert_eq!(
+            got.rows,
+            vec![vec![Value::Int(expected)]],
+            "count for {written}"
+        );
+    }
 }

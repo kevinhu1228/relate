@@ -4,7 +4,7 @@ area: engine
 date: 2026-09-26
 deciders: CypherLite maintainers
 name: 0111-engine-bounded-execution
-status: proposed
+status: accepted
 tags:
   - executor
   - memory

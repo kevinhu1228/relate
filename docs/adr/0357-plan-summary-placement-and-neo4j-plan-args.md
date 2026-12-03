@@ -3,7 +3,8 @@ type: adr
 area: engine
 claim: d6fa67d25bc682d31fd0b198f0888472ea01f4f0
 name: 0357-plan-summary-placement-and-neo4j-plan-args
-status: accepted
+status: superseded
+status_note: by [ADR-0359](./0359-single-plan-renderer-at-the-boundary.md)
 tags:
   - observability
 title: Plan summary on the drained result, with Neo4j-shaped plan args

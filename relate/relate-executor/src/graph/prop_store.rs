@@ -16,6 +16,7 @@
 use std::sync::{Arc, OnceLock};
 
 use relate_core::{NodeId, Value};
+use relate_ir::BinaryOp;
 
 use super::*;
 
@@ -37,6 +38,74 @@ pub trait PropStore: Send + Sync + std::fmt::Debug {
     /// store miss (the store is additive — its worst case is the default
     /// engine's every case).
     fn point(&self, ts: u64, id: NodeId, kid: u32) -> Option<Value>;
+
+    /// Batched point read: the values of `kid` on `ids`, visible at `ts`,
+    /// written position-wise into `out`.
+    ///
+    /// The default implementation loops [`Self::point`] into `out`.
+    fn point_batch(&self, ts: u64, ids: &[NodeId], kid: u32, out: &mut [Option<Value>]) {
+        assert_eq!(
+            ids.len(),
+            out.len(),
+            "ids and out lengths must match for point_batch"
+        );
+        for (i, &id) in ids.iter().enumerate() {
+            out[i] = self.point(ts, id, kid);
+        }
+    }
+
+    /// Evaluates a binary comparison predicate `column op lit` on `ids` carrying
+    /// property `kid` at `ts`, clearing non-matching bits in `mask`.
+    ///
+    /// Bit `i` in `mask` corresponds to `ids[i]`. Only active bits (already set)
+    /// need to be checked. For any non-matching (or null/incomparable, following
+    /// Cypher 3VL) candidate, its bit in `mask` is cleared.
+    ///
+    /// Returns `Some(())` if the filter was applied, or `None` if the store
+    /// declines (e.g. delta overlay present, unsupported type or op, incomparable
+    /// or NaN case), in which case the caller falls back to `point_batch` or
+    /// scalar evaluation.
+    fn filter_range(
+        &self,
+        _ts: u64,
+        _ids: &[NodeId],
+        _kid: u32,
+        _op: BinaryOp,
+        _lit: &Value,
+        _mask: &mut [u64],
+    ) -> Option<()> {
+        None
+    }
+
+    /// Evaluates aggregations (`wants`: Count, Min, Max) over the subset of `ids`
+    /// where `mask` has the corresponding bit set at `ts`.
+    ///
+    /// Returns `Some(Vec<Value>)` aligned with `wants` (one value per ask), or
+    /// `None` to decline.
+    fn folds_masked(
+        &self,
+        _ts: u64,
+        _ids: &[NodeId],
+        _mask: &[u64],
+        _kid: u32,
+        _wants: &[PropFold],
+    ) -> Option<Vec<Value>> {
+        None
+    }
+
+    /// Computes grouped counts `(value, count)` for distinct non-null values of `kid`
+    /// over the subset of `ids` where `mask` has the corresponding bit set at `ts`.
+    ///
+    /// Returns `Some(Vec<(Value, u64)>)` or `None` to decline.
+    fn grouped_counts_masked(
+        &self,
+        _ts: u64,
+        _ids: &[NodeId],
+        _mask: &[u64],
+        _kid: u32,
+    ) -> Option<Vec<(Value, u64)>> {
+        None
+    }
 
     /// Whether the store carries a column for interned key `kid`. A store
     /// that promotes only some types answers the keys it carries. Required,
@@ -139,6 +208,76 @@ impl Graph {
             .and_then(|store| store.point(ts, id, kid))
             .or_else(|| self.node_prop_row(id, ts, kid))
     }
+
+    pub(crate) fn point_batch_through(
+        &self,
+        store: Option<&dyn PropStore>,
+        ts: u64,
+        ids: &[NodeId],
+        kid: u32,
+        out: &mut [Option<Value>],
+    ) {
+        assert_eq!(
+            ids.len(),
+            out.len(),
+            "ids and out lengths must match for point_batch_through"
+        );
+        if let Some(store) = store.filter(|store| store.carries(kid)) {
+            store.point_batch(ts, ids, kid, out);
+            for (i, &id) in ids.iter().enumerate() {
+                if out[i].is_none() {
+                    out[i] = self.node_prop_row(id, ts, kid);
+                }
+            }
+        } else {
+            for (i, &id) in ids.iter().enumerate() {
+                out[i] = self.node_prop_row(id, ts, kid);
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn filter_range_through(
+        &self,
+        store: Option<&dyn PropStore>,
+        ts: u64,
+        ids: &[NodeId],
+        kid: u32,
+        op: BinaryOp,
+        lit: &Value,
+        mask: &mut [u64],
+    ) -> Option<()> {
+        let store = store.filter(|s| s.carries(kid))?;
+        store.filter_range(ts, ids, kid, op, lit, mask)
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn folds_masked_through(
+        &self,
+        store: Option<&dyn PropStore>,
+        ts: u64,
+        ids: &[NodeId],
+        mask: &[u64],
+        kid: u32,
+        wants: &[PropFold],
+    ) -> Option<Vec<Value>> {
+        let store = store.filter(|s| s.carries(kid))?;
+        let served = store.folds_masked(ts, ids, mask, kid, wants)?;
+        (served.len() == wants.len()).then_some(served)
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn grouped_counts_masked_through(
+        &self,
+        store: Option<&dyn PropStore>,
+        ts: u64,
+        ids: &[NodeId],
+        mask: &[u64],
+        kid: u32,
+    ) -> Option<Vec<(Value, u64)>> {
+        let store = store.filter(|s| s.carries(kid))?;
+        store.grouped_counts_masked(ts, ids, mask, kid)
+    }
 }
 
 /// The default store: the compact live records in the MVCC version chains.
@@ -148,6 +287,70 @@ impl PropStore for Graph {
             self.serving_store(ts).map(|store| store.as_ref()),
             ts,
             id,
+            kid,
+        )
+    }
+
+    fn point_batch(&self, ts: u64, ids: &[NodeId], kid: u32, out: &mut [Option<Value>]) {
+        self.point_batch_through(
+            self.serving_store(ts).map(|store| store.as_ref()),
+            ts,
+            ids,
+            kid,
+            out,
+        );
+    }
+
+    fn filter_range(
+        &self,
+        ts: u64,
+        ids: &[NodeId],
+        kid: u32,
+        op: BinaryOp,
+        lit: &Value,
+        mask: &mut [u64],
+    ) -> Option<()> {
+        self.filter_range_through(
+            self.serving_store(ts).map(|store| store.as_ref()),
+            ts,
+            ids,
+            kid,
+            op,
+            lit,
+            mask,
+        )
+    }
+
+    fn folds_masked(
+        &self,
+        ts: u64,
+        ids: &[NodeId],
+        mask: &[u64],
+        kid: u32,
+        wants: &[PropFold],
+    ) -> Option<Vec<Value>> {
+        self.folds_masked_through(
+            self.serving_store(ts).map(|store| store.as_ref()),
+            ts,
+            ids,
+            mask,
+            kid,
+            wants,
+        )
+    }
+
+    fn grouped_counts_masked(
+        &self,
+        ts: u64,
+        ids: &[NodeId],
+        mask: &[u64],
+        kid: u32,
+    ) -> Option<Vec<(Value, u64)>> {
+        self.grouped_counts_masked_through(
+            self.serving_store(ts).map(|store| store.as_ref()),
+            ts,
+            ids,
+            mask,
             kid,
         )
     }

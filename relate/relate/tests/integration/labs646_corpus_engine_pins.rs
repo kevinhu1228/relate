@@ -3,15 +3,13 @@
 //! pinned as behavior tests so neither can change silently — and so the
 //! corpus's recorded row counts stay explainable.
 //!
-//! 1. `count(p)` over a **fixed-length** path pattern raises
+//! 1. `count(p)` over a **fixed-length** path pattern previously raised
 //!    `UndefinedVariable: variable 'p' not defined`, while the same
 //!    aggregation over a var-length spelling of the identical language
 //!    (`*1..1`) and `count(*)` both work. The bound path variable of a
-//!    fixed-length pattern is not visible to the aggregate. This is a
-//!    known engine defect characterized by the spike and carried by
-//!    LABS-646 (the corpus queries spell their aggregations around it);
-//!    fixing it must flip this pin — the assertion below deliberately
-//!    fails when the variable becomes defined.
+//!    fixed-length pattern was not visible under the retired one-hop fold;
+//!    under composable morsel execution (ADR-0730), it is now defined and
+//!    matches the var-length spelling.
 //! 2. Per-branch `LIMIT` in a `UNION` composes additively: each branch
 //!    caps its own rows, the union keeps distinct rows, so two branches
 //!    capped at 100 can legitimately answer 115 — past the single cap
@@ -22,22 +20,24 @@
 
 use crate::common;
 
-use common::{connection, err_text, rows};
+use common::{connection, rows};
 
 #[test]
-fn labs646_count_over_a_fixed_length_path_variable_is_undefined() {
+fn labs646_count_over_a_fixed_length_path_variable_matches_var_length() {
     let mut c = connection();
     common::run(
         &mut c,
         "CREATE (a:A {i: 1})-[:R]->(b:A {i: 2}), (a)-[:R]->(:A {i: 3})",
     );
-    // The defect: the fixed-length pattern's bound `p` is not defined
-    // where the aggregate sees it. Flip this arm (and the header note)
-    // when the fix lands.
-    let err = err_text(c.query("MATCH p = (a:A {i: 1})-[:R]->(b) RETURN count(p) AS c"));
-    assert!(
-        err.contains("UndefinedVariable: variable 'p' not defined"),
-        "the fixed-length pin changed: {err}"
+    // The defect: the fixed-length pattern's bound `p` was not defined
+    // under the retired one-hop fold. Under morsel aggregation (ADR-0730),
+    // the variable is defined and matches the var-length spelling.
+    assert_eq!(
+        rows(
+            &mut c,
+            "MATCH p = (a:A {i: 1})-[:R]->(b) RETURN count(p) AS c"
+        ),
+        vec![vec![relate::Value::Int(2)]]
     );
     // The same language, var-length spelling: the variable is defined
     // and the count is the same two paths.

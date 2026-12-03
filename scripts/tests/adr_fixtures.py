@@ -1,6 +1,7 @@
 """Shared fixtures for the ADR-number script suites.
 
-The ADR suites (`test_adr_mint.py`, `test_check_adr_numbers.py`) drive
+The ADR suites (`test_adr_mint.py`, `test_check_adr_numbers.py`,
+`test_check_adr_merge_gate.py`) drive
 fixture git repos and run the script under test as a subprocess. They
 previously carried per-file copies of the asserting git runner (the same
 `assert result.returncode == 0` policy line), the script-subprocess
@@ -12,7 +13,7 @@ init-plus-push in the other — so a policy change had to land in two
 copies to keep the suites from drifting apart. The shared pieces now live
 here, exactly once:
 
-- `AdrFixture` — the one fixture construction, used by both suites: a
+- `AdrFixture` — the one fixture construction, used by every suite: a
   bare `origin` remote plus one work repo whose seeded `main` is pushed
   to it, and the `feature` branch forked from main for the checker suite.
   The work repo is seeded in place (the old seed-repo-plus-clone round
@@ -24,6 +25,12 @@ here, exactly once:
   checker's change and ledger, and `counter_tip`/`counter_log`/
   `counter_next`/`write_counter`/`install_hook` drive the mint's remote
   ledger.
+- `adr_body` — the one ADR-file builder for the suites' fixture bodies:
+  the vault frontmatter form with the codec's canonical key order,
+  emitting `claim:`/`status:` only when the caller passes them (None
+  omits the key — the shapes a checker must report as missing).
+- `FixtureTestBase` — the one per-test fixture base: setUp builds the
+  AdrFixture every test method starts from, cleanup removes it.
 - `run_git` — the one asserting git runner. env is a required keyword
   argument (pass GIT_ENV), so the deterministic identity is enforced at
   the boundary. check=True (the default) asserts success, naming the
@@ -60,6 +67,8 @@ from __future__ import annotations
 import os
 import subprocess
 import sys
+import tempfile
+import unittest
 from pathlib import Path
 
 from child_env import child_env
@@ -336,3 +345,47 @@ class AdrFixture:
         hook = self.remote / "hooks" / name
         hook.write_text(body)
         hook.chmod(0o755)
+
+
+def adr_body(
+    number: str,
+    claim: str | None,
+    context: str = "fixture",
+    status: str | None = "proposed",
+) -> str:
+    """An ADR file in the migrated vault form: the frontmatter fence
+    with the codec's canonical key order (type, claim when present,
+    name, status when present, title), the closing fence, a blank
+    line, then the body — the H1 title heading and one section.
+
+    ``status=None`` emits no status key at all — the shape a checker
+    must report as missing rather than default, the same modeling
+    ``claim=None`` gives the mint proof.
+    """
+    lines = ["---", "type: adr"]
+    if claim is not None:
+        lines.append(f"claim: {claim}")
+    lines.append(f"name: {number}-fixture-decision")
+    if status is not None:
+        lines.append(f"status: {status}")
+    lines += [
+        "title: fixture decision",
+        "---",
+        "",
+        f"# ADR-{number}: fixture decision",
+        "",
+        "## Context",
+        "",
+        context,
+        "",
+    ]
+    return "\n".join(lines)
+
+
+class FixtureTestBase(unittest.TestCase):
+    """One shared fixture repo per test, seeded with the existing ADR."""
+
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.fx = AdrFixture(Path(self._tmp.name), ("0001-existing-decision.md",))

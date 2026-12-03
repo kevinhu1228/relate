@@ -4,7 +4,7 @@ area: engine
 date: 2026-09-23
 deciders: CypherLite maintainers
 name: 0097-exclusive-storage-ownership
-status: proposed
+status: accepted
 tags:
   - storage
 title: Exclusive ownership and private creation for persistent storage

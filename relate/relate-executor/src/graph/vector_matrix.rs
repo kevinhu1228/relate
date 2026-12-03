@@ -45,7 +45,8 @@ use super::access::visible_version;
 #[cfg(feature = "test-hooks")]
 use super::build_counter::SharedCounter;
 use super::Graph;
-use crate::vector_similarity::{value_coord, value_coords};
+use crate::vector_similarity::value_coords;
+use relate_model::VectorCoordKind;
 
 #[cfg(feature = "test-hooks")]
 static SERVED: SharedCounter = SharedCounter::new();
@@ -146,9 +147,11 @@ enum Packed {
     /// length, or a coordinate the scan would skip on (a non-number or a
     /// non-finite number). The `Value` scan skips exactly these.
     Skip,
-    /// A candidate whose coordinates do not all fit `f32` exactly (a
-    /// FLOAT64 or large INT vector). The matrix cannot score it
-    /// bit-identically, so the scan falls back while one exists.
+    /// A candidate the matrix must not hold: coordinates that do not all fit
+    /// `f32` exactly (a FLOAT64 or large INT vector), which it cannot score
+    /// bit-identically, or a half-width vector (ADR-0736), whose 2-byte rows
+    /// an `f32` copy would double. The scan falls back to the `Value` scan,
+    /// which reads the 16-bit rows in place, while one exists.
     Inexact,
 }
 
@@ -252,16 +255,27 @@ fn pack_value(value: &Value, dim: usize) -> Packed {
     if coords.len() != dim {
         return Packed::Skip;
     }
+    // ADR-0736 §6: a FLOAT16/BFLOAT16 property holds two bytes per
+    // coordinate; this matrix would hold a second four-byte copy and cancel
+    // the saving. Decline — the `Value` scan converts the 16-bit rows in the
+    // kernel's one coordinate read — rather than copy.
+    if coords.is_half_width() {
+        return Packed::Inexact;
+    }
+    // One row-construction rule (ADR-0706): every source narrows through
+    // the uniform reader with the canonical FLOAT32 exactness predicate —
+    // an `f32` family narrows to itself (exact by construction), so no
+    // per-family fast path is needed.
     let mut row = Vec::with_capacity(dim);
     let mut exact = true;
-    for coord in coords.iter() {
-        // `value_coord` is the scan's own coordinate read: a non-number or
-        // non-finite coordinate skips the whole candidate there, so here.
-        let Some(c) = value_coord(coord) else {
+    for i in 0..dim {
+        // `coord_f64` is the scan's own coordinate read: a non-number or
+        // non-finite list entry skips the whole candidate there, so here.
+        let Some(c) = coords.coord_f64(i) else {
             return Packed::Skip;
         };
         let narrowed = c as f32;
-        exact &= f64::from(narrowed) == c;
+        exact &= VectorCoordKind::Float32.is_exact(c);
         row.push(narrowed);
     }
     if exact {
@@ -431,6 +445,30 @@ mod tests {
             matches!(pack_value(&big, 1), Packed::Inexact),
             "2^30+1 is not"
         );
+    }
+
+    #[test]
+    fn a_half_width_vector_declines_instead_of_doubling_its_footprint() {
+        use relate_model::VectorCoords;
+        let f16 = |xs: &[f64]| {
+            Value::vector(
+                VectorCoordKind::Float16,
+                VectorCoords::from_coords(
+                    VectorCoordKind::Float16,
+                    xs.iter().map(|&x| relate_model::Coord::F(x)),
+                )
+                .expect("exact in FLOAT16"),
+            )
+        };
+        let f32v = Value::vector(
+            VectorCoordKind::Float32,
+            VectorCoords::from_f32(vec![1.0f32, 0.5]),
+        );
+        // The same numbers: the FLOAT32 vector packs, the FLOAT16 one declines.
+        assert!(matches!(pack_value(&f32v, 2), Packed::Row(_)));
+        assert!(matches!(pack_value(&f16(&[1.0, 0.5]), 2), Packed::Inexact));
+        // A wrong-length half-width vector is still just not a candidate.
+        assert!(matches!(pack_value(&f16(&[1.0]), 2), Packed::Skip));
     }
 
     #[test]

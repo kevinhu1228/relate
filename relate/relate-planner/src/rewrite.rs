@@ -2,13 +2,14 @@
 
 use std::collections::HashSet;
 
-use relate_ir::{BinaryOp, Clause, Expr, LabelExpr, NodePattern, PathPattern};
+use relate_ir::{BinaryOp, Clause, Expr, LabelExpr, NodePattern, PathPattern, RelPattern};
 use relate_names::{NamedToken, SmallName};
 
 use crate::order::order_patterns;
 use crate::stats::PatternStats;
 
 pub fn rewrite_part(clauses: &mut [Clause], stats: &dyn PatternStats) {
+    hoist_match_inline_where(clauses);
     let introduced = push_match_where_down(clauses);
     let mut scope: Vec<String> = Vec::new();
     let mut bound = HashSet::new();
@@ -30,8 +31,78 @@ pub fn rewrite_part(clauses: &mut [Clause], stats: &dyn PatternStats) {
             // through `advance_scope` below).
             order_patterns(patterns, &bound, where_clause.as_ref(), stats);
         }
+        if let Clause::CallSubquery { query, .. } = clause {
+            for part in &mut query.parts {
+                rewrite_part(&mut part.clauses, stats);
+            }
+        }
         advance_scope(&mut scope, &mut bound, clause, &introduced[i]);
     }
+}
+
+/// Hoist inline `where_clause` from top-level non-quantified nodes with static labels
+/// into the enclosing MATCH clause's `where_clause`, provided the predicate does not
+/// reference any peer variable in the same pattern.
+fn hoist_match_inline_where(clauses: &mut [Clause]) {
+    for clause in clauses {
+        match clause {
+            Clause::Match {
+                patterns,
+                where_clause,
+                ..
+            } => {
+                let mut hoisted = Vec::new();
+                for p in patterns
+                    .iter_mut()
+                    .filter(|p| p.has_compact_alternating_elements())
+                {
+                    let peer_vars: Vec<SmallName> =
+                        relate_ir::path_pattern_vars(p).cloned().collect();
+                    let mut changed = false;
+                    for node in &mut p.nodes {
+                        if !node.labels.is_empty() && node.where_clause.is_some() {
+                            let w = node.where_clause.as_ref().unwrap();
+                            if is_self_contained(node.variable.as_ref(), w, &peer_vars) {
+                                let w = node.where_clause.take().unwrap();
+                                flatten_into(w, &mut hoisted);
+                                changed = true;
+                            }
+                        }
+                    }
+                    if changed {
+                        p.rebuild_elements();
+                    }
+                }
+                if !hoisted.is_empty() {
+                    let mut conjuncts = Vec::new();
+                    if let Some(e) = where_clause.take() {
+                        flatten_into(e, &mut conjuncts);
+                    }
+                    conjuncts.extend(hoisted);
+                    *where_clause = Expr::conjunction(conjuncts);
+                }
+            }
+            Clause::CallSubquery { query, .. } => {
+                for part in &mut query.parts {
+                    hoist_match_inline_where(&mut part.clauses);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn is_self_contained(node_var: Option<&SmallName>, expr: &Expr, peer_vars: &[SmallName]) -> bool {
+    let mut vars = HashSet::new();
+    relate_ir::expr_vars(expr, &mut vars);
+    if let Some(self_var) = node_var {
+        self_var.with_str(|s| {
+            vars.remove(s);
+        });
+    }
+    !vars
+        .iter()
+        .any(|v| peer_vars.iter().any(|pv| pv == v.as_str()))
 }
 
 /// Move each MATCH-level `WHERE` conjunct to the earliest clause of its run
@@ -165,7 +236,7 @@ fn commit_where_assignment(
 /// bind already validated the query, so its error is an invariant here.
 /// The lazy scope is the pass's ordered running scope: the subquery arm
 /// seeds on it in declaration order.
-fn bindings_of(clause: &Clause, scope: &[String]) -> Vec<String> {
+pub(crate) fn bindings_of(clause: &Clause, scope: &[String]) -> Vec<String> {
     crate::names::clause_bindings(clause, || scope.to_vec()).expect("bind validated the query")
 }
 
@@ -174,7 +245,7 @@ fn bindings_of(clause: &Clause, scope: &[String]) -> Vec<String> {
 /// ordered list is the subquery seed's declaration order; the set is the
 /// membership index the placement tests read. `WITH` replaces both
 /// through the canonical projection fold.
-fn advance_scope(
+pub(crate) fn advance_scope(
     scope: &mut Vec<String>,
     bound: &mut HashSet<String>,
     clause: &Clause,
@@ -238,11 +309,12 @@ fn fold_where(
     flatten_into(expr, &mut conjuncts);
     // The label-conjunction folds run before the disjunction folds: a
     // companion label conjunct beside a disjunction must land in the
-    // node's conjunction FIRST — folded after the `Or`, its
-    // `static_labels` normalization declines the non-conjunction
-    // expression and the scan loses the conjunction's narrowing, so
-    // statement order must not decide whether `WHERE (p:A OR p:B) AND
-    // p:C` scans `:C` (LABS-1083 review: the fold is order-independent).
+    // node's conjunction FIRST — folded after the `Or`, the conjunction
+    // fold's derivation (`static_conjunction_labels`) declines the
+    // non-conjunction expression and the scan loses the conjunction's
+    // narrowing, so statement order must not decide whether
+    // `WHERE (p:A OR p:B) AND p:C` scans `:C` (LABS-1083 review: the
+    // fold is order-independent).
     let defers_to_disjunction_pass = |conjunct: &Expr| {
         or_label_predicates(conjunct).is_some()
             || matches!(
@@ -295,8 +367,7 @@ fn fold_conjunct(
     {
         if let Expr::Variable(v) = expr.as_ref() {
             if introduced_unbound(v) {
-                if let Some(labels) = static_labels(label_expr).filter(|labels| !labels.is_empty())
-                {
+                if let Some(labels) = label_expr.static_conjunction_labels() {
                     return add_labels(patterns, v, &labels);
                 }
                 if let Some(disjuncts) = static_label_disjunction(label_expr) {
@@ -334,7 +405,7 @@ fn fold_conjunct(
 /// leaf is a plain label predicate on that same variable — the WHERE
 /// spelling `p:A OR p:B OR p:C` (the parenthesized `p:(A|B)` lowers to
 /// one LabelPredicate with an `Or` label expression instead, handled
-/// beside `static_labels`). A bare label predicate is never a
+/// beside the conjunction fold). A bare label predicate is never a
 /// disjunction of its own — it is the conjunction fold's conjunct — so
 /// only an `Or` tree answers, and it always carries at least two
 /// leaves: the caller never re-checks arity or variables.
@@ -389,11 +460,11 @@ fn collect_or_leaves(expr: &Expr) -> Option<(SmallName, Vec<SmallName>)> {
 /// beside the `Or` is the pattern's post-fold shape, not a foldable
 /// predicate (folding its disjuncts alone would drop the base), and a
 /// one-arm `Or` is identity — both decline. The two classifiers are
-/// disjoint: `static_labels` answers conjunctions, this one answers
-/// disjunctions of plain labels only.
+/// disjoint: `static_conjunction_labels` answers conjunctions, this one
+/// answers disjunctions of plain labels only.
 fn static_label_disjunction(expr: &LabelExpr) -> Option<Vec<SmallName>> {
     let arms = expr.static_disjunction_arms()?;
-    if !arms.base().is_empty() || arms.len() < 2 {
+    if !arms.base().is_empty() || arms.disjuncts().len() < 2 {
         return None;
     }
     Some(
@@ -406,29 +477,69 @@ fn static_label_disjunction(expr: &LabelExpr) -> Option<Vec<SmallName>> {
 
 /// The folds' node-targeting walk, the one spelling of the scaffolding
 /// every fold shares (the label conjunction, the label disjunction, the
-/// property map): compact-view-only — a GPM pattern's `nodes`/`rels` may
-/// be cleared or duplicated beside the `elements` the GPM engine walks,
-/// so a fold landing in `nodes` could desync from them; such patterns
-/// are skipped and the conjunct stays in the WHERE clause. The walk
-/// yields every node carrying the variable (a cyclic pattern spells one
-/// variable on several entries); the fold that lands decides, and what
-/// each fold builds from the node stays at the fold (the conjunction
-/// fold keeps the plan-resolved tokens, the disjunction fold composes
-/// label expressions) — the walk is the shared policy, never the
-/// payload.
-fn fold_target_nodes<'a>(
-    patterns: &'a mut [PathPattern],
+/// property map): admits every pattern whose `nodes`/`rels` and `elements`
+/// are in 1-to-1 alternating correspondence (plain patterns and fixed-length
+/// patterns carrying inline `WHERE` predicates), and mirrors any accepted
+/// mutation into `elements[2 * i]` so the GPM walker sees the folded labels
+/// and properties too. Quantified or path-level GPM patterns (where `nodes`
+/// may be cleared or non-alternating) are skipped and their conjuncts stay
+/// in the `WHERE` clause.
+/// Try to fold a predicate into a pattern node or relationship with variable `var`.
+///
+/// Both `on_node` and `on_rel` return `Some(updated)` when accepted or `None`
+/// when declined. A declining fold leaves the element unchanged. On acceptance,
+/// the updated element replaces the old one and `p.elements` is rebuilt when
+/// present so the GPM walker sees the folded element too.
+fn try_fold_element(
+    patterns: &mut [PathPattern],
     var: &SmallName,
-) -> impl Iterator<Item = &'a mut NodePattern> {
-    // The variable is cloned into the filter so the returned iterator
-    // borrows nothing but the patterns (an `impl Iterator` return cannot
-    // carry the argument reference's lifetime).
-    let var = var.clone();
-    patterns
+    mut on_node: impl FnMut(&NodePattern) -> Option<NodePattern>,
+    mut on_rel: impl FnMut(&RelPattern) -> Option<RelPattern>,
+) -> bool {
+    for p in patterns
         .iter_mut()
-        .filter(|p| !p.needs_gpm())
-        .flat_map(|p| p.nodes.iter_mut())
-        .filter(move |n| n.variable.as_ref() == Some(&var))
+        .filter(|p| p.has_compact_alternating_elements())
+    {
+        for node in &mut p.nodes {
+            if node.variable.as_ref() == Some(var) {
+                if let Some(updated) = on_node(node) {
+                    *node = updated;
+                    p.rebuild_elements();
+                    return true;
+                }
+            }
+        }
+        for rel in &mut p.rels {
+            if rel.variable.as_ref() == Some(var) {
+                if let Some(updated) = on_rel(rel) {
+                    *rel = updated;
+                    p.rebuild_elements();
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+fn try_fold_node(
+    patterns: &mut [PathPattern],
+    var: &SmallName,
+    mut fold: impl FnMut(&mut NodePattern) -> bool,
+) -> bool {
+    try_fold_element(
+        patterns,
+        var,
+        |node| {
+            let mut candidate = node.clone();
+            if fold(&mut candidate) {
+                Some(candidate)
+            } else {
+                None
+            }
+        },
+        |_| None,
+    )
 }
 
 /// Fold a static label disjunction on an introduced, unbound variable
@@ -444,19 +555,16 @@ fn add_label_disjunction(
     var: &SmallName,
     disjuncts: &[SmallName],
 ) -> bool {
-    for n in fold_target_nodes(patterns, var) {
+    try_fold_node(patterns, var, |n| {
         // Same faithfulness guard as `add_labels`: a non-static existing
         // label expression is left alone (this candidate declines, a
         // later one may still take the fold). The base stays names —
         // one list the entailment test and the final expression both
         // read, never wrapped in `LabelExpr::Label`s only to be
         // re-discriminated below.
-        let base: Vec<SmallName> = match n.label_expr.as_ref() {
-            None => n.label_names().cloned().collect(),
-            Some(expr) => match static_labels(expr) {
-                Some(labels) => labels,
-                None => continue,
-            },
+        let base: Vec<SmallName> = match n.conjunction_names() {
+            Some(names) => names,
+            None => return false,
         };
         // One disjunct the node already carries as a conjunction
         // label makes the whole `Or` always true under the node's own
@@ -472,36 +580,8 @@ fn add_label_disjunction(
         } else {
             LabelExpr::And(base.into_iter().map(LabelExpr::Label).chain([or]).collect())
         });
-        return true;
-    }
-    false
-}
-
-/// The flat label set of a static conjunction (`A`, `A&B`, `(A&B)&C`), or
-/// `None` when the expression is anything else — a disjunction, negation,
-/// wildcard or dynamic leaf anywhere in the tree makes the whole expression
-/// unfoldable. Gated on [`LabelExpr::is_static_conjunction`], the one
-/// predicate for "a conjunction of plain labels" and the only place it is
-/// consulted: callers ask this helper, never the raw predicate.
-///
-/// Flattening leaf by leaf and comparing the collected labels against the
-/// item count used to accept `(A&B)&!(B&C)` as `{A, B}` (the inner `And`
-/// contributed two labels for one item), folded the pattern to those two
-/// labels and dropped the predicate -- so the negation never applied.
-fn static_labels(expr: &LabelExpr) -> Option<Vec<SmallName>> {
-    match expr {
-        LabelExpr::Label(label) => Some(vec![label.clone()]),
-        LabelExpr::And(items) if expr.is_static_conjunction() => {
-            // `is_static_conjunction` guarantees every item is static too,
-            // so the recursion cannot drop one.
-            items
-                .iter()
-                .map(static_labels)
-                .collect::<Option<Vec<_>>>()
-                .map(|parts| parts.concat())
-        }
-        _ => None,
-    }
+        true
+    })
 }
 
 fn eq_prop(expr: &Expr) -> Option<(SmallName, NamedToken, Expr)> {
@@ -522,26 +602,23 @@ fn eq_prop(expr: &Expr) -> Option<(SmallName, NamedToken, Expr)> {
 }
 
 fn add_labels(patterns: &mut [PathPattern], var: &SmallName, labels: &[SmallName]) -> bool {
-    for n in fold_target_nodes(patterns, var) {
+    try_fold_node(patterns, var, |n| {
         // The rebuild below replaces `label_expr` with the pattern's
         // own static label set plus the folded conjunct, so it is only
         // faithful when that set holds every label the pattern needs: a
         // disjunction/negation/wildcard/dynamic expression
-        // (`MATCH (n:A|B) WHERE n:C`) would be narrowed to `{C}`.
-        let mut folded = match n.label_expr.as_ref() {
-            None => n.labels.clone(),
-            // A label the pattern already resolved keeps its token.
-            Some(expr) => match static_labels(expr) {
-                Some(labels) => labels
-                    .into_iter()
-                    .map(|label| {
-                        let (_, token) =
-                            label.with_str(|name| relate_ir::named_token(&n.labels, name));
-                        (label, token)
-                    })
-                    .collect(),
-                None => continue,
-            },
+        // (`MATCH (n:A|B) WHERE n:C`) would be narrowed to `{C}` —
+        // `conjunction_names` is that set's one spelling, and this
+        // candidate declines when it does not answer.
+        let mut folded = match n.conjunction_names() {
+            None => return false,
+            Some(names) => names
+                .into_iter()
+                .map(|label| {
+                    let (_, token) = label.with_str(|name| relate_ir::named_token(&n.labels, name));
+                    (label, token)
+                })
+                .collect::<Vec<relate_names::NamedToken>>(),
         };
         // A label folded in from the WHERE has no token yet: resolution
         // ran before this rewrite and no resolver is in scope here, so
@@ -551,36 +628,51 @@ fn add_labels(patterns: &mut [PathPattern], var: &SmallName, labels: &[SmallName
                 folded.push(relate_names::unresolved(l.clone()));
             }
         }
+        // The rebuild derives the expression from the final list
+        // through the one constructor; an empty list is no
+        // requirement, and declines the fold with the candidate
+        // untouched.
+        let Some(expr) = LabelExpr::conjunction_of(folded.iter().map(|(name, _)| name.clone()))
+        else {
+            return false;
+        };
         n.labels = folded;
-        n.label_expr = Some(LabelExpr::And(
-            n.label_names().cloned().map(LabelExpr::Label).collect(),
-        ));
-        return true;
-    }
-    false
+        n.label_expr = Some(expr);
+        true
+    })
 }
 
 fn add_prop(patterns: &mut [PathPattern], var: &SmallName, key: NamedToken, val: Expr) -> bool {
-    // Same compact-view-only scope as the label folds
-    // ([`fold_target_nodes`]'s doc) — spelled here rather than shared,
-    // because this fold targets relationships too (a variable may name
-    // one), and a relationship's match inside its pattern comes after
-    // that pattern's nodes.
-    for p in patterns.iter_mut().filter(|p| !p.needs_gpm()) {
-        for n in &mut p.nodes {
-            if n.variable.as_ref() == Some(var) {
-                // Map-bridge feed: IR map keys are value-domain
-                // (runtime `Value::Map`), rendered once here.
-                return merge_prop_map(&mut n.properties, &mut n.prop_keys, key, val);
+    try_fold_element(
+        patterns,
+        var,
+        |node| {
+            let mut candidate = node.clone();
+            if merge_prop_map(
+                &mut candidate.properties,
+                &mut candidate.prop_keys,
+                key.clone(),
+                val.clone(),
+            ) {
+                Some(candidate)
+            } else {
+                None
             }
-        }
-        for r in &mut p.rels {
-            if r.variable.as_ref() == Some(var) {
-                return merge_prop_map(&mut r.properties, &mut r.prop_keys, key, val);
+        },
+        |rel| {
+            let mut candidate = rel.clone();
+            if merge_prop_map(
+                &mut candidate.properties,
+                &mut candidate.prop_keys,
+                key.clone(),
+                val.clone(),
+            ) {
+                Some(candidate)
+            } else {
+                None
             }
-        }
-    }
-    false
+        },
+    )
 }
 
 /// Fold one `var.key = val` conjunct into the element's property map;

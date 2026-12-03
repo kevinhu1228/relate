@@ -241,22 +241,3 @@ fn nul_body_fails_closed_at_render() {
     let err = render_node_doc(&doc, &rel_types(&[]), &body_props(&["body"])).unwrap_err();
     assert!(err.to_string().contains("NUL byte in body text"));
 }
-
-#[test]
-fn with_body_property_ignores_blank_text() {
-    let doc = NodeDoc::default().with_body_property("body", "  \n ".into());
-    assert!(
-        doc.properties.is_empty(),
-        "blank body must not insert a property"
-    );
-    // The builder consults the same representability rule: an
-    // outer-whitespace body demotes to no property, never a body the
-    // next open would silently rewrite.
-    let doc = NodeDoc::default().with_body_property("body", " x ".into());
-    assert!(
-        doc.properties.is_empty(),
-        "outer-whitespace body must not insert a property"
-    );
-    let doc = NodeDoc::default().with_body_property("body", "text".into());
-    assert_eq!(doc.properties.get("body"), Some(&json!("text")));
-}

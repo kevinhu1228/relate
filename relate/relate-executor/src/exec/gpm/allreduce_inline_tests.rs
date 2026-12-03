@@ -377,11 +377,11 @@ fn raising_updates_surface_identically() {
 }
 
 /// Review round 1, the CRITICAL exactness hole: when the allReduce's
-/// `ident` (or accumulator) aliases a CIP-28 non-local singleton — a name
+/// `ident` (or accumulator) aliases a non-local singleton — a name
 /// referenced inside the quantification and declared later in the pattern,
-/// pre-bound to null on the walk's base row (ADR-0335) — the `initial`
-/// reads null mid-path but the pattern's final binding on the post-filter's
-/// completed row. Such a conjunct must be declined, never inlined: the
+/// unbound mid-path (its inner predicates are deferred to completion) —
+/// the `initial` has no binding mid-path but the pattern's final binding
+/// on the post-filter's completed row. Such a conjunct must be declined, never inlined: the
 /// pruned, pruning-disabled, and WITH-WHERE post-filter runs answer
 /// identically, and the hop counter shows the pruned statement expanding
 /// exactly like its pruning-disabled self — the conjunct never pruned.
@@ -399,7 +399,7 @@ fn an_initial_aliasing_a_later_binding_is_declined() {
     let graph = b.done();
     let body = |filter: &str| {
         format!(
-            "MATCH (a:Geo {{id:'s'}}) ((y:Geo)-[r:ROAD]-(z:Geo WHERE b IS NULL)){{1,2}} \
+            "MATCH (a:Geo {{id:'s'}}) ((y:Geo)-[r:ROAD]-(z:Geo WHERE b IS NOT NULL)){{1,2}} \
              (b:Geo {{id:'t'}}) \
              {filter} \
              RETURN a.id AS aid, b.id AS bid",

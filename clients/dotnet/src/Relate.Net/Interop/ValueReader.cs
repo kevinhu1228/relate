@@ -65,6 +65,8 @@ internal static class ValueReader
                 return new CypherDuration(months, days, seconds, nanos);
             case NativeValueKind.Vector:
                 return ReadVector(v);
+            case NativeValueKind.Uuid:
+                return ReadUuid(v);
             default:
                 return new UnsupportedValue(kind);
         }
@@ -143,6 +145,25 @@ internal static class ValueReader
         }
 
         return new GraphPath(nodes, rels);
+    }
+
+    /// <summary>
+    /// ADR-0747: the string accessor serves the canonical hyphenated text and
+    /// <see cref="Guid"/> is the natural value. The exact "D" parse keeps the
+    /// engine's strict RFC-4122 shape — a non-canonical text is an ABI
+    /// contract violation, reported through the typed channel like every
+    /// other one.
+    /// </summary>
+    private static Guid ReadUuid(nint v)
+    {
+        try
+        {
+            return Guid.ParseExact(ReadString(v), "D");
+        }
+        catch (FormatException)
+        {
+            throw new RelateException("The native library served a non-canonical UUID text.");
+        }
     }
 
     private static CypherVector ReadVector(nint v)

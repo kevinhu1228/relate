@@ -3,7 +3,8 @@ type: adr
 area: engine
 claim: 50180de65cdaeec90c5c4613b6e3c057519b7ef8
 name: 0478-frontier-nfa-qpp-kernel
-status: proposed
+status: superseded
+status_note: by [ADR-0516](./0516-frontier-rearrival-budget-fallthrough.md) and [ADR-0521](./0521-sparse-frontier-tables.md)
 tags:
   - pattern-matching
 title: The frontier-NFA QPP kernel

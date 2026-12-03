@@ -4,7 +4,8 @@ area: engine
 date: 2026-10-06
 deciders: Oskar Hane (agreed in conversation), CypherLite maintainers
 name: 0172-incremental-constraint-validation
-status: accepted
+status: superseded
+status_note: by [ADR-0173](./0173-overlay-owned-redo-log-and-scratch-index.md)
 tags:
   - catalog
 title: Incremental constraint validation
@@ -21,6 +22,7 @@ REFERENCES:
   - "[[adr/0184-composite-key-smallest-bucket-probe]]"
   - "[[adr/0185-relationship-equality-postings]]"
   - "[[adr/0439-commit-time-uniqueness]]"
+  - "[[adr/0765-uniqueness-checked-at-the-write]]"
 ---
 
 # 0172. Incremental constraint validation
@@ -647,3 +649,10 @@ miss.
   id)`, plus a scratch-side twin, and probes each touched relationship
  tuple the way §3 probes a node, choosing the property per [ADR-0184](./0184-composite-key-smallest-bucket-probe.md). §5
   is unchanged.
+- [ADR-0765](./0765-uniqueness-checked-at-the-write.md) moves the
+  uniqueness half of this ADR's checks to the write: each write that gives
+  an entity a constrained tuple is probed when it lands, and its violation
+  is raised at the statement boundary ahead of every other check, so a
+  later clause can no longer repair a duplicate and §6's error selection
+  now applies to the boundary's own checks only. This ADR's incremental
+  validation is unchanged and still runs at the boundary.

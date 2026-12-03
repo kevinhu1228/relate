@@ -1,3 +1,4 @@
+use super::far_probe::take_far_equality_materializations;
 use super::far_probe::take_far_node_index_rejects;
 use super::far_probe::take_far_range_materializations;
 use super::test_support::exec_autocommit;
@@ -338,4 +339,74 @@ fn repeated_small_frontiers_materialize_once_their_total_catches_the_estimate() 
     // plan (0 rejects); its dedup behavior stays pinned by the
     // comma-joined prefilter shapes.
     assert_eq!(take_far_node_index_rejects(), 0);
+}
+
+/// Twenty `M` memories mention two `E` entities (ten each); no index, so a
+/// `WHERE r.user = ...` far-node seek is served from the lazy equality
+/// postings, which have no count without building the bucket.
+fn lazy_equality_graph() -> Graph {
+    let g = Graph::default();
+    g.begin_write().unwrap();
+    let entities: Vec<_> = (0..2)
+        .map(|k| {
+            g.create_node(
+                vec!["E".into()],
+                BTreeMap::from([("key".into(), Value::Int(k))]),
+            )
+            .unwrap()
+        })
+        .collect();
+    for i in 0..20_i64 {
+        let m = g
+            .create_node(
+                vec!["M".into()],
+                BTreeMap::from([
+                    ("id".into(), Value::Int(i)),
+                    ("user".into(), Value::String(format!("u{}", i % 4).into())),
+                ]),
+            )
+            .unwrap();
+        g.create_rel(
+            m,
+            entities[(i % 2) as usize],
+            "MENTIONS".into(),
+            BTreeMap::new(),
+        )
+        .unwrap();
+    }
+    g.commit_write();
+    g
+}
+
+#[test]
+fn far_node_lazy_equality_seek_waits_for_the_frontier() {
+    // The aggregate carries `e` into the second MATCH, so no one-hop fold
+    // serves it: each input row prepares its own far probe. Each `e` has
+    // ten neighbors, fewer than the twenty `M` ids the label count bounds
+    // the bucket by, so the probe filters the walked neighbors and never
+    // builds the `user` bucket. Unpriced, it built the bucket per row.
+    const QUERY: &str = "UNWIND [0, 1, 2, 3] AS b MATCH (m:M {id: b})-[:MENTIONS]->(e:E) \
+         WITH e, count(*) AS c \
+         MATCH (e)<-[:MENTIONS]-(r:M) WHERE r.user = 'u0' \
+         RETURN r.id AS id ORDER BY id";
+    let g = lazy_equality_graph();
+    let _ = take_far_equality_materializations();
+    let r = exec_cypher(&g, QUERY);
+    let expected: Vec<Vec<Value>> = (0..20).step_by(4).map(|i| vec![Value::Int(i)]).collect();
+    assert_eq!(r.rows, expected);
+    assert_eq!(take_far_equality_materializations(), 0);
+}
+
+#[test]
+fn equality_row_estimate_counts_the_bucket() {
+    let g = far_node_index_graph();
+    assert_eq!(
+        g.pattern_equality_rows("B", "code", &Value::Int(1)),
+        Some(1)
+    );
+    assert_eq!(
+        g.pattern_equality_rows("B", "code", &Value::Int(9)),
+        Some(0)
+    );
+    assert_eq!(g.pattern_equality_rows("B", "loose", &Value::Int(1)), None);
 }

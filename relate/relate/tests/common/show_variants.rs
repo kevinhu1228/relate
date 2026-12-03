@@ -1,16 +1,31 @@
-//! The CIP-275 graph-type display-variant suites' shared fixtures.
+//! The graph-type display-variant suites' shared fixtures.
 
-use super::{connection, scalar_one, set_preview_once};
+use super::{gated_connection, scalar_one};
 
-/// The CIP-275 graph-type display-variant suites' shared gated connection:
-/// the graph-type preview features those suites declare their fixtures
-/// with, set before any store opens.
+use relate::{OpenOptions, PreviewFeature};
+
+/// The graph-type preview features the display-variant suites declare
+/// their fixtures with (ADR-0756: all four scopes are hidden — no
+/// preview source can name them — so the set is built from the
+/// registry's own constructor, the one opt-in).
+/// Every open that must run these fixtures carries it, including
+/// directory stores.
+const SHOW_VARIANTS_FEATURES: &[PreviewFeature] = &[
+    PreviewFeature::GraphTypeOptProps,
+    PreviewFeature::GraphTypeDefaultValues,
+    PreviewFeature::GraphTypeImpliedLabels,
+    PreviewFeature::GraphTypeShowVariants,
+];
+
+/// The suites' fixtures as the typed open option ([`super::preview_options`]
+/// over the list above) — the spelling a directory-store open carries.
+pub fn show_variants_options() -> OpenOptions {
+    super::preview_options(SHOW_VARIANTS_FEATURES)
+}
+
+/// The graph-type display-variant suites' shared gated connection.
 pub fn show_variants_connection() -> relate::Connection {
-    set_preview_once(
-        "graph-type-opt-props,graph-type-default-values,graph-type-implied-labels,\
-         graph-type-show-variants",
-    );
-    connection()
+    gated_connection(SHOW_VARIANTS_FEATURES)
 }
 
 /// The printed shape of an engine graph-type specification: no backticks,

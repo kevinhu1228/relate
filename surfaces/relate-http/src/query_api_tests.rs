@@ -76,13 +76,13 @@ pub(crate) const BROWSER_ACCEPT: &str =
 /// Accept list it negotiates the response with.
 pub(crate) const BROWSER_CONTENT_TYPE: &str = "application/vnd.neo4j.query";
 
-/// The hosted Browser and Console wrapper's Accept negotiation, added
-/// to any statement request — the one decoration both Browser
-/// delegates below share.
-fn with_browser_accept(mut request: Request) -> Request {
+/// The one Accept attachment: `accept` onto an already-built request —
+/// the Browser delegates' fixed list and every other Accept-carrying
+/// test route through this, so the mechanism exists once.
+pub(super) fn with_accept(mut request: Request, accept: &str) -> Request {
     request
         .headers
-        .push(("accept".to_string(), BROWSER_ACCEPT.to_string()));
+        .push(("accept".to_string(), accept.to_string()));
     request
 }
 
@@ -91,14 +91,20 @@ fn with_browser_accept(mut request: Request) -> Request {
 /// the fixed-dialect twin of [`tx_post`], so no Browser-scenario test
 /// builds a request through one dialect and swaps its headers.
 pub(super) fn tx_post_browser(path: &str, body: &str) -> Request {
-    with_browser_accept(tx_post_with_type(path, Some(BROWSER_CONTENT_TYPE), body))
+    with_accept(
+        tx_post_with_type(path, Some(BROWSER_CONTENT_TYPE), body),
+        BROWSER_ACCEPT,
+    )
 }
 
 /// The hosted Browser and Console wrapper's statement POST at the
 /// auto-commit query route of one database — [`post_with_type`]'s
 /// Browser spelling, the fixed-dialect twin of [`post_typed`].
 pub(super) fn post_browser(database: &str, body: &str) -> Request {
-    with_browser_accept(post_with_type(database, Some(BROWSER_CONTENT_TYPE), body))
+    with_accept(
+        post_with_type(database, Some(BROWSER_CONTENT_TYPE), body),
+        BROWSER_ACCEPT,
+    )
 }
 
 /// A statement POST at an explicit path with an explicit content type

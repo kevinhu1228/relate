@@ -114,7 +114,11 @@ fn validate_statement(
         crate::validate::validate_variable_types(stmt),
         crate::validate::validate_aggregation_semantics(stmt),
         crate::validate::validate_expression_constraints(stmt),
-        // ADR-0497 §4: the function-name admission gate.
+        // ADR-0497 §4: the function-name admission gate — deliberately
+        // after `validate_aggregation_semantics`, whose nesting rule reads
+        // gated aggregate aliases as aggregates (the planner's registry
+        // pin), and after the battery, whose boolean-position policy
+        // defers gated names to this gate (ADR-0715).
         crate::validate::validate_function_admission(stmt, options.preview),
         // LABS-709: dynamic key/label operands whose value is statically
         // known from a binding (a `WITH`-projected variable) or from a bound
@@ -186,34 +190,43 @@ fn lower_clauses(clauses: &[cl::Clause]) -> Result<Vec<mdb::Clause>> {
     let mut out = Vec::with_capacity(clauses.len());
     for c in clauses {
         if let cl::Clause::StandaloneOrderBy(page) = c {
-            for stage in &page.stages {
-                let (order, skip, limit) = match stage {
-                    cl::PageStage::OrderBy(items) => (lower_order(items)?, None, None),
-                    cl::PageStage::Skip(expr) => (Vec::new(), Some(lower_expr(expr)?), None),
-                    cl::PageStage::Limit(expr) => (Vec::new(), None, Some(lower_expr(expr)?)),
-                };
-                out.push(mdb::Clause::With {
-                    distinct: false,
-                    group_by: None,
-                    items: vec![mdb::Projection {
-                        expr: mdb::Expr::Star,
-                        alias: None,
-                        source_text: None,
-                    }],
-                    order,
-                    skip,
-                    limit,
-                    where_clause: None,
-                    // A page statement is not an importing WITH: the
-                    // origin keeps that distinction for the subquery rules.
-                    origin: mdb::WithOrigin::Page,
-                });
-            }
+            out.extend(lower_page(page)?);
             continue;
         }
         out.push(lower_clause(c)?);
     }
     Ok(out)
+}
+
+/// Expand a standalone page statement into one `WITH *` per stage (ORDER BY,
+/// SKIP/OFFSET, LIMIT), each stage in its written order.
+fn lower_page(page: &cl::StandaloneOrderByClause) -> Result<Vec<mdb::Clause>> {
+    page.stages
+        .iter()
+        .map(|stage| {
+            let (order, skip, limit) = match stage {
+                cl::PageStage::OrderBy(items) => (lower_order(items)?, None, None),
+                cl::PageStage::Skip(expr) => (Vec::new(), Some(lower_expr(expr)?), None),
+                cl::PageStage::Limit(expr) => (Vec::new(), None, Some(lower_expr(expr)?)),
+            };
+            Ok(mdb::Clause::With {
+                distinct: false,
+                group_by: None,
+                items: vec![mdb::Projection {
+                    expr: mdb::Expr::Star,
+                    alias: None,
+                    source_text: None,
+                }],
+                order,
+                skip,
+                limit,
+                where_clause: None,
+                // A page statement is not an importing WITH: the
+                // origin keeps that distinction for the subquery rules.
+                origin: mdb::WithOrigin::Page,
+            })
+        })
+        .collect()
 }
 
 /// Lower a `<group by clause>`: explicit keys replace the
@@ -286,7 +299,6 @@ mod pattern;
 mod search_filter;
 
 // The authored-label twin the facade's column restore reads (ADR-0663).
-pub(crate) use clause::authored_column_label;
 pub use clause::lower_order;
 use clause::*;
 pub use expr::{lower_expr, lower_type_expr};

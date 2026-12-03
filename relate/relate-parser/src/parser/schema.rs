@@ -547,7 +547,10 @@ impl<'a> Parser<'a> {
             let tok = self.next_token();
             return Ok(OptionsForm::Parameter(tok.literal.into_owned()));
         }
-        let pairs = self.parse_map_literal()?;
+        // The `OPTIONS` literal map keeps the wider key grammar (a quoted
+        // string-literal key stays accepted, like a pattern property
+        // map's — see `MapKeyGrammar`).
+        let pairs = self.parse_map_literal(MapKeyGrammar::NameOrString)?;
         // Map-bridge: OPTIONS keys are value-domain map keys (evaluated into
         // a runtime `Value::Map`), not scope names — the one MapPair→value
         // feed; SmallName scope maps (ADR-0509 stage 2) do not change it.

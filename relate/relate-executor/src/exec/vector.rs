@@ -8,48 +8,48 @@
 
 use std::collections::BTreeMap;
 
-use relate_core::{Error, PropertyMap, Result, Value};
+use relate_core::{Error, Result, Value};
 use relate_ir::SearchIndexSpec;
 use relate_model::EntityKind;
 
 use crate::ctx::ExecCtx;
 use crate::exec::candidates::{
-    expect_enumerated_candidate, index_population, ranked_candidates, resolve_search_index,
-    TopWindow,
+    enumerated_node_prop, expect_enumerated_candidate, index_population, node_population_ids,
+    ranked_candidates, resolve_search_index, TopWindow,
 };
+use crate::exec::count_vector_scan;
 use crate::exec::ddl_options::index_config;
 use crate::exec::search_filters::{
     prepare_search_filters, search_filter_passes, PreparedSearchFilter,
 };
+use crate::metrics::VectorScanCounters;
 use crate::overlay::ExecGraph;
 use crate::row::Row;
 use crate::vector_config::{StorableMetric, StoredVectorConfig};
-use crate::vector_similarity::{
-    similarity_row, similarity_values, value_coord, value_coords, PreparedQuery,
-};
+use crate::vector_similarity::{similarity_row, value_coords, PreparedQuery};
 
 pub(crate) fn vector_operand(value: &Value) -> Result<Option<Vec<f64>>> {
-    let values = match value {
-        Value::Null => return Ok(None),
-        Value::Vector { values, .. } | Value::List(values) => values,
-        _ => {
-            return Err(Error::ty(
-                "InvalidValueType: vector search requires a numeric list or VECTOR",
-            ))
-        }
+    // The query side converts once per search (ADR-0256) through the one
+    // candidate reader (ADR-0706): a packed VECTOR widens out of its
+    // family, a list keeps the per-element read — both with the scan's
+    // own skip contract for non-numbers.
+    if matches!(value, Value::Null) {
+        return Ok(None);
+    }
+    let Some(coords) = value_coords(value) else {
+        return Err(Error::ty(
+            "InvalidValueType: vector search requires a numeric list or VECTOR",
+        ));
     };
+    let values = coords
+        .to_f64_vec()
+        .ok_or_else(|| Error::ty("InvalidValueType: vector coordinates must be finite numbers"))?;
     if values.is_empty() {
         return Err(Error::ty(
             "InvalidValueType: vector search requires a non-empty vector",
         ));
     }
-    let mut out = Vec::with_capacity(values.len());
-    for value in values.iter() {
-        out.push(value_coord(value).ok_or_else(|| {
-            Error::ty("InvalidValueType: vector coordinates must be finite numbers")
-        })?);
-    }
-    Ok(Some(out))
+    Ok(Some(values))
 }
 
 /// One drift contract for every invalid stored index option: the
@@ -177,23 +177,38 @@ pub(crate) fn scan_candidates(
     let prepared = PreparedQuery::prepare(query);
     // ADR-0705: the packed matrix answers when it can serve this view
     // exactly; otherwise the `Value` sweep runs unchanged.
-    let top = match matrix_window(graph, scan, &prepared, limit, filters).transpose()? {
-        Some(top) => top,
-        None => value_window(graph, scan, &prepared, limit, filters)?,
+    // The serving path is recorded against the clause (PROFILE's vector-scan
+    // counters), so the matrix's decline is observable, not inferred.
+    let (top, served) = match matrix_window(graph, scan, &prepared, limit, filters).transpose()? {
+        Some(top) => (
+            top,
+            VectorScanCounters {
+                matrix: 1,
+                value_scan: 0,
+            },
+        ),
+        None => (
+            value_window(graph, scan, &prepared, limit, filters)?,
+            VectorScanCounters {
+                matrix: 0,
+                value_scan: 1,
+            },
+        ),
     };
+    count_vector_scan(served);
     // The survivors materialize through the one ranked composition
     // (exec::candidates), with the kind the caller passed.
     Ok(ranked_candidates(graph, kind, top.into_sorted_rows()))
 }
 
-/// The `Value` sweep (ADR-0256): the top-k window filled from the shared
-/// index population — every live entity the index covers, already gated
-/// by the population's own per-kind label/type policies — scored per
-/// candidate and filter-gated, [`matrix_window`]'s twin over `Value`
-/// coordinate lists. The unfiltered path never materializes a `Value`
-/// per scored candidate — only the ≤ limit survivors become entities in
-/// `scan_candidates`'s tail. Filtered (CIP-235 `WITH`) searches still
-/// evaluate properties per scored candidate and take the same flat path.
+/// The `Value` sweep (ADR-0256): the top-k window filled from the index's
+/// population — every live entity the index covers, already gated by the
+/// population's own per-kind label/type policies — scored per candidate and
+/// filter-gated, [`matrix_window`]'s twin over `Value` coordinate lists.
+/// Node indexes read one property per id (ADR-0706 decision 3) and only the
+/// ≤ limit survivors become entities in `scan_candidates`'s tail; a `WITH`
+/// filter reads a node's other properties only for a row the window would
+/// keep. Relationship indexes sweep the population's records.
 fn value_window(
     graph: &ExecGraph<'_>,
     scan: &VectorScan,
@@ -206,34 +221,50 @@ fn value_window(
         property,
         metric,
     } = scan;
-    // The one per-candidate scan body: indexed-property read, coordinate
-    // parse, score, filter gate.
-    let candidate_score = |id: i64, properties: &PropertyMap| -> Result<Option<f64>> {
-        let Some(value) = properties.get(property) else {
-            return Ok(None);
-        };
-        let Some(coords) = value_coords(value) else {
-            return Ok(None);
-        };
-        let Some(score) = similarity_values(*metric, prepared, coords) else {
-            return Ok(None);
-        };
-        if !search_filter_passes(graph, id, properties, filters)? {
-            return Ok(None);
+    // The one per-candidate scan body: coordinate parse and score of the
+    // indexed property the arm fetched; the arms differ only in how they
+    // fetch it and in how the filter gate reads the row.
+    let score_of =
+        |value: Option<&Value>| -> Option<f64> { value_coords(value?)?.score(*metric, prepared) };
+    let mut top = TopWindow::vector_window(limit);
+    if detail.relationship {
+        // Relationship carriers: the base has no per-type postings, so the
+        // population is the sweep and each record's properties are in hand.
+        for (id, properties) in index_population(graph, detail) {
+            if let Some(score) = score_of(properties.get(property)) {
+                top.push_if_passes(score, id, || {
+                    search_filter_passes(graph, id, &properties, filters)
+                })?;
+            }
         }
-        Ok(Some(score))
-    };
-    // The scan ranks from the top: a VECTOR source admits no SKIP (the
-    // front's 42N14), so its window is the LIMIT alone — the caller's
-    // growth loop pages the survivors (ADR-0678).
-    let mut top = TopWindow::new(0, limit);
-    // The one fetch-gate-push sweep.
-    for (id, properties) in index_population(graph, detail) {
-        if let Some(score) = candidate_score(id, &properties)? {
-            top.push(score, id);
+    } else {
+        // Node indexes (ADR-0706 decision 3): one single-key read per id,
+        // never the per-candidate full-map rebuild; the node's other
+        // properties are read only when a filter must see a row the window
+        // would keep.
+        for id in node_population_ids(graph, detail) {
+            let value = enumerated_node_prop(graph, id, property);
+            if let Some(score) = score_of(value.as_ref()) {
+                top.push_if_passes(score, id, || node_filters_pass(graph, id, filters))?;
+            }
         }
     }
     Ok(top)
+}
+
+/// The filter gate of an enumerated node: `true` with no filters (no read),
+/// otherwise the node's record read once for `search_filter_passes`. The
+/// node scan and the matrix scan share it.
+fn node_filters_pass(
+    graph: &ExecGraph<'_>,
+    id: i64,
+    filters: &[PreparedSearchFilter<'_>],
+) -> Result<bool> {
+    if filters.is_empty() {
+        return Ok(true);
+    }
+    let node = expect_enumerated_candidate(graph.node(id), id);
+    search_filter_passes(graph, id, &node.properties, filters)
 }
 
 /// The packed-matrix scan (ADR-0705): the same top-k window the `Value`
@@ -270,23 +301,14 @@ fn matrix_window(
     graph
         .base()
         .with_vector_matrix(label, property, graph.snapshot_ts(), dim, |matrix| {
-            let mut top = TopWindow::new(0, limit);
+            let mut top = TopWindow::vector_window(limit);
             for (id, row) in matrix.rows() {
                 let Some(score) = similarity_row(*metric, prepared, row) else {
                     continue;
                 };
-                if !filters.is_empty() {
-                    if !top.admits(score, id) {
-                        continue;
-                    }
-                    // The matrix serves this snapshot, so the row's node is
-                    // visible in it.
-                    let node = expect_enumerated_candidate(graph.node(id), id);
-                    if !search_filter_passes(graph, id, &node.properties, filters)? {
-                        continue;
-                    }
-                }
-                top.push(score, id);
+                // The matrix serves this snapshot, so the row's node is
+                // visible in it.
+                top.push_if_passes(score, id, || node_filters_pass(graph, id, filters))?;
             }
             Ok(top)
         })

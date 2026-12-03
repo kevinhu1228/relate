@@ -16,55 +16,21 @@ adr_fixtures.py.
 """
 
 import os
-import re
 import shlex
 import shutil
-import tempfile
 import unittest
 from pathlib import Path
 
 from adr_fixtures import (
     CHECK_SCRIPT,
-    AdrFixture,
     COUNTER_BRANCH,
     GIT_ENV,
     ROOT,
+    FixtureTestBase,
+    adr_body,
     run_git,
 )
 from script_loader import load
-
-
-def adr_body(number: str, claim: str | None, context: str = "fixture") -> str:
-    """An ADR file in the migrated vault form: the frontmatter fence
-    with the codec's canonical key order (type, claim when present,
-    name, status, title), the closing fence, a blank line, then the
-    body — the H1 title heading and one section."""
-    lines = ["---", "type: adr"]
-    if claim is not None:
-        lines.append(f"claim: {claim}")
-    lines += [
-        f"name: {number}-fixture-decision",
-        "status: proposed",
-        "title: fixture decision",
-        "---",
-        "",
-        f"# ADR-{number}: fixture decision",
-        "",
-        "## Context",
-        "",
-        context,
-        "",
-    ]
-    return "\n".join(lines)
-
-
-class FixtureTestBase(unittest.TestCase):
-    """One shared fixture repo per test, seeded with the existing ADR."""
-
-    def setUp(self) -> None:
-        self._tmp = tempfile.TemporaryDirectory()
-        self.addCleanup(self._tmp.cleanup)
-        self.fx = AdrFixture(Path(self._tmp.name), ("0001-existing-decision.md",))
 
 
 class CheckAdrNumbersTests(FixtureTestBase):

@@ -36,7 +36,10 @@ whether the clause ran the ADR-0468 batch scan/filter/project chain,
 `zone_skips` (LABS-645) how many conjunct-batch evaluations that chain's
 filter provably replaced with the correct empty survivor set via the
 chunk's derived per-column min/max zone, `memo` the expression-memo
-counters of ADR-0654 — see the [PROFILE memo-counters example](profile_memo.md)) and
+counters of ADR-0654 — see the [PROFILE memo-counters example](profile_memo.md);
+the `relate.plan/v1` projection of the same metrics (`plan_wire_json`) also
+carries `vector_scan`, `expand_into` and `hash_join` groups under an
+operator's `actual`, each only when that operator ran) and
 the typed warnings — the
 example profiles a
 27-row-labeled scan filtered to one row and asserts the scan's metrics

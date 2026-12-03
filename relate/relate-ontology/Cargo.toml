@@ -12,6 +12,10 @@ relate-names = { workspace = true }
 relate-core = { workspace = true }
 relate-parser = { workspace = true }
 indexmap = { workspace = true }
+# The published spec's document engine: decode/validate/encode (ADR-0744
+# §4). Relate's syntax layer (parse/value/serialize) and envelopes stay
+# on top of it.
+ontology-graph-spec = { workspace = true }
 saphyr = { workspace = true }
 saphyr-parser = { workspace = true }
 serde = { workspace = true }

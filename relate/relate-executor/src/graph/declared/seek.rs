@@ -308,6 +308,21 @@ impl Graph {
         Some(walk.finish())
     }
 
+    /// The length of [`Self::range_equality_ids`]'s answer, read from the
+    /// bucket's own length: the planner's per-row start estimate prices
+    /// an equality with it, and building the id set to count it made that
+    /// estimate O(bucket) on every input row.
+    pub(in crate::graph) fn range_equality_count(
+        &self,
+        lid: u32,
+        kid: u32,
+        value: &Value,
+    ) -> Option<usize> {
+        self.drain_pair(&self.indexes.range_pairs, lid, kid);
+        let st = self.indexes.range_pairs.get(&(lid, kid))?;
+        Some(order::equality_count(&st, value))
+    }
+
     /// Drain the range pair and read its equality postings. `None` when the
     /// pair vanished (a concurrent `DROP INDEX`), so the caller scans
     /// instead of reporting zero rows.

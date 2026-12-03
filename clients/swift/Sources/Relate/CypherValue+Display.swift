@@ -91,6 +91,8 @@ extension CypherValue: CustomStringConvertible {
             case .ints(let dtype, let values):
                 return "vector<\(dtype.rawValue)>[\(rendered(values))]"
             }
+        case .uuid(let u):
+            return u.uuidString.lowercased()
         }
     }
 }

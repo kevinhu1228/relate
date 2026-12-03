@@ -5,7 +5,8 @@ claim: ffc4b83048d2719965934ac977eb3cfff880949d
 date: 2026-10-16
 deciders: Oskar Hane (agreed in conversation), CypherLite maintainers
 name: 0330-release-chains-pages-deploy
-status: accepted
+status: superseded
+status_note: by [ADR-0546](./0546-release-discovery-via-relate-web.md)
 tags:
   - release
 title: The release run deploys the website after its gh-pages writes

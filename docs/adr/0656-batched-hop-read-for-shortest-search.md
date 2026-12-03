@@ -118,5 +118,11 @@ allocated for every node entered.
 - [ADR-0111](./0111-engine-bounded-execution.md) (cooperative cancellation
   sampling): the search's reader samples once per node entry through the
   statement's shared tick counter.
+- [ADR-0757](./0757-shortest-reader-ticks-cancellation-per-relationship.md):
+  the cancellation-polling clause above is revised — the reader now ticks
+  once per followed relationship through one batched tick add
+  (`cancel_ticks_n`), because the per-node-entry window's kill latency
+  grows with node degree (1024 hub entries ≈ 1024 × degree relationships
+  between token reads); the batching decision of this ADR stands.
 - [ADR-0555](./0555-operators-stream-rows-never-accumulate.md): the batch
   buffer is the bounded form this decision relies on.

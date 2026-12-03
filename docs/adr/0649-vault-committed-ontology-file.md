@@ -13,7 +13,8 @@ REFERENCES:
   - "[[adr/0406-markdown-vault-snapshot-codec]]"
   - "[[adr/0226-ontology-mappings]]"
   - "[[adr/0120-ontology-document-persistence]]"
-  - "[[adr/0487-ontology-spec-1-1-0-pin]]"
+  - "[[adr/0487-ontology-graph-spec-1-1-0-bump]]"
+  - "[[adr/0719-store-committed-config-file]]"
 ---
 
 # 0649: A vault-committed ontology file
@@ -49,6 +50,12 @@ missing piece is a committed source for it.
    view regeneration and the checkpoint's deletion phase alike. It is
    untrusted input: read under the ontology document class's 16 MiB
    bound (ADR-0120 §3), metadata-first.
+   The store config file's `markdown.ontology` key
+   ([ADR-0719](./0719-store-committed-config-file.md)) may relocate the
+   document: the key's root-relative path replaces the fixed spellings
+   for that store, and a vault carrying both a locator-named document
+   and a root default refuses as an ambiguous source — this decision's
+   pair refusal, widened to the locator.
 2. **Declarations seed the load.** The document's relationship types
    join the classification vocabulary — map-form frontmatter entries
    under a file-declared type are declared, the same evidence a bare
@@ -83,10 +90,20 @@ missing piece is a committed source for it.
    the catalog facts as the redo ops DDL commits record
    (`CreateIndex` + `CatalogIndexDetail`, `SetCurrentGraphType`) —
    every invariant the redo applier enforces holds for a committed
-   schema exactly as for a WAL-replayed one — then the document
-   becomes the store's ontology state and `db.ontology.set`/`drop`
-   refuse (one gate, in the commit preflight): the file is the
-   document's source. The carrier is the reusable half: the markdown
+   schema exactly as for a WAL-replayed one. The tail then splits by
+   role ([ADR-0719](./0719-store-committed-config-file.md)'s re-cut):
+   the **mapping facts** — the indexes, the current graph type — apply
+   unconditionally, the same role the load-side seed plays, and the
+   **document state** — the ontology slot `db.ontology.get` serves,
+   and the `MDBWAL02` segment-magic hold — installs only when the
+   `ontology` preview feature is enabled for that open. The set/drop
+   refusal still keys off the file's presence, one gate in the commit
+   preflight, opt-in or not: the file is the schema's source even while
+   its document state is not installed, so no procedure or facade path
+   swaps a document in beside it. A file-carrying vault opened without
+   the opt-in applies the mapping and holds no document state at all —
+   the store no longer holds ontology state its dialect cannot name.
+   The carrier is the reusable half: the markdown
    codec produces one from the vault's reserved file, and any future
    file-based store that defines committed schema files produces one
    through the same type — the extraction is the codec's own, the
@@ -119,12 +136,18 @@ missing piece is a committed source for it.
 ## Consequences
 
 The committed file makes the vault's schema travel, all of it: the
-relationship vocabulary, the key properties, the ontology document
-(`db.ontology.get` serves it; set/drop refuse), the current graph
+relationship vocabulary, the key properties, the current graph
 type, and the extension-envelope indexes — a fresh clone or a pulled
 edit opens with the declared schema applied, and the schema text
 mirror's verification never reads a committed change as drift. The
-file is optional — a vault without one behaves exactly as before.
+file is optional — a vault without one behaves exactly as before. The
+ontology document travels under the store's declared dialect
+([ADR-0719](./0719-store-committed-config-file.md)): with the
+`ontology` feature enabled for the open, `db.ontology.get` serves it
+and set/drop refuse; without it, the mapping stands alone — no
+document state, no procedure surface, segments `MDBWAL01` — a
+narrowing of the installed-state half this re-cut records and the
+changelog entry carries.
 The file's index option payloads get the DDL path's own per-kind
 validation and defaults (an option a `CREATE INDEX` would reject
 refuses the open naming the store; a declared `vector.dimensions`

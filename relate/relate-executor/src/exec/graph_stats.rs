@@ -7,28 +7,92 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use relate_core::Value;
-use relate_ir::{BinaryOp, Expr, NodePattern, RelPattern};
+use relate_ir::{BinaryOp, Expr, NodePattern, PathPattern, RelPattern};
 use relate_names::{NamedToken, SmallName, Token, TokenResolver};
 use relate_planner::{
-    endpoint_estimate, seed_on_rel_start, walk_cost, Bound, ContainsCount, DegreeMoments, KeyStats,
-    Provenance, RowEstimate,
+    endpoint_estimate, seed_on_rel_start, walk_cost, Basis, Bound, ContainsCount, DegreeMoments,
+    KeyStats, Provenance, RowEstimate,
 };
 
 use crate::graph::{key_heavy_count, key_value_admitted, Graph};
+use crate::overlay::ExecGraph;
+use crate::row::Row;
+
+/// A start's walked row estimate with the trust of the figure it was
+/// walked from (ADR-0694's provenance): the rows are what strategies
+/// compare, the basis only gates a strategy or breaks a tie between
+/// prices that are equal, never overrides a strictly cheaper row count.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct StartEstimate {
+    pub(crate) rows: u64,
+    pub(crate) basis: Basis,
+}
+
+impl StartEstimate {
+    /// The one price ordering: fewer rows first, then the more
+    /// trustworthy basis. Every start choice ranks by it, so no chooser
+    /// carries its own tie policy.
+    pub(super) fn key(self) -> (u64, std::cmp::Reverse<Basis>) {
+        (self.rows, std::cmp::Reverse(self.basis))
+    }
+
+    /// The cheaper of two prices; an equal price keeps the more
+    /// trustworthy basis (a tie-break, never an override of fewer rows).
+    pub(super) fn cheaper(self, other: StartEstimate) -> StartEstimate {
+        if other.key() < self.key() {
+            other
+        } else {
+            self
+        }
+    }
+}
 
 /// Construction goes through [`GraphStats::new`] (the ADR-0218 one-
-/// construction idiom the sibling plan-time stats impls use), so an
-/// inline build cannot drift from it.
+/// construction idiom the sibling plan-time stats impls use), or
+/// [`GraphStats::with_row`] when per-row entering bindings are available,
+/// so an inline build cannot drift from it.
 pub struct GraphStats<'a> {
     graph: &'a Graph,
     params: &'a BTreeMap<String, Value>,
+    row_ctx: Option<(&'a ExecGraph<'a>, &'a Row)>,
 }
 
 impl<'a> GraphStats<'a> {
     /// The one construction: the connection's graph and the statement's
     /// parameters.
     pub fn new(graph: &'a Graph, params: &'a BTreeMap<String, Value>) -> GraphStats<'a> {
-        GraphStats { graph, params }
+        GraphStats {
+            graph,
+            params,
+            row_ctx: None,
+        }
+    }
+
+    /// Row-aware construction: resolves entering-row expressions (such as
+    /// `UNWIND` scalars or outer-match properties) alongside literals and
+    /// parameters when pricing equality, range, and contains bounds.
+    pub(crate) fn with_row(
+        graph: &'a ExecGraph<'a>,
+        row: &'a Row,
+        params: &'a BTreeMap<String, Value>,
+    ) -> GraphStats<'a> {
+        GraphStats {
+            graph: graph.base(),
+            params,
+            row_ctx: (!row.is_empty()).then_some((graph, row)),
+        }
+    }
+
+    /// Resolve a seek bound: literals and parameters first, then (when a
+    /// row context is attached) entering-row expressions via `eval_bound`.
+    /// `Value::Null` returns `None` because null never matches a seek
+    /// predicate.
+    fn resolve_seek_value(&self, expr: &Expr) -> Option<Value> {
+        let value = expr.seek_value(self.params).or_else(|| {
+            let (exec_graph, row) = self.row_ctx?;
+            crate::eval::eval_bound(expr, exec_graph, row, self.params)
+        })?;
+        (!value.is_null()).then_some(value)
     }
 
     /// One element's compound start estimate (LABS-351): the planner's
@@ -52,8 +116,9 @@ impl<'a> GraphStats<'a> {
         where_conjuncts: impl Iterator<Item = &'c Expr> + Clone,
         first_hop: Option<&RelPattern>,
         reversed: bool,
-    ) -> u64 {
+    ) -> StartEstimate {
         let estimate = endpoint_estimate(np, bound, where_conjuncts, self);
+        let basis = estimate.basis();
         // Two local facts: the orientation flag is the caller's derived
         // one (the forward walker passes false, the backward walker's
         // k > 0 pivots pass true — LABS-426), and the walk prices this
@@ -67,8 +132,39 @@ impl<'a> GraphStats<'a> {
                 .map(|rel| (np, rel, seed_on_rel_start(rel, reversed))),
             self,
         );
-        rows.min(u64::MAX as u128) as u64
+        StartEstimate {
+            rows: rows.min(u64::MAX as u128) as u64,
+            basis,
+        }
     }
+}
+
+/// One element's degree-scaled start estimate with its adjacent first
+/// hop — the comparison both start selections run, spelled once
+/// (stellar F-1-1/F-1-2/F-1-4): the bound-pivot gate and
+/// `cheapest_start` rank candidates with the same numbers. Element 0's
+/// first hop is the path's first rel; element k walks `rels[k - 1]`
+/// backward. Element 0 is the start node the parsed-pattern invariant
+/// guarantees (F-8-4's boundary, stated once here). `choose_start`'s ranker and the hub join's cost gate are
+/// its callers, and the hub join's cost gate prices a pair's side B with it.
+pub(super) fn element_estimate<'a>(
+    stats: &GraphStats<'_>,
+    path: &'a PathPattern,
+    bound: relate_planner::Bound<'_>,
+    conjuncts: impl Iterator<Item = &'a relate_ir::Expr> + Clone,
+    k: usize,
+) -> StartEstimate {
+    // The walk, derived once (round 2, F-2-1: one branch on `k == 0`, not
+    // three spellings of it): k == 0 is the forward walker (seed
+    // nodes[0], hop rels[0]); k > 0 is the backward walker's pivot
+    // candidate — the walk from nodes[k] back through rels[k-1], the
+    // reversed evaluation of the planned spelling (LABS-426).
+    // `nodes[k]` exists for every k the callers pass (the parsed-pattern
+    // invariant: one more node than rels, index 0 the start node).
+    let np = &path.nodes[k];
+    let first_hop = path.rels.get(k.saturating_sub(1));
+    let reversed = k > 0;
+    stats.estimate(np, bound, conjuncts, first_hop, reversed)
 }
 
 impl GraphStats<'_> {
@@ -192,7 +288,7 @@ impl relate_planner::PatternStats for GraphStats<'_> {
         property: &NamedToken,
         value: &Expr,
     ) -> Option<u64> {
-        let value = value.seek_value(self.params)?;
+        let value = self.resolve_seek_value(value)?;
         let lid = self.id_of(label, *label_token)?;
         let kid = self.id_of(&property.0, property.1)?;
         self.graph.pattern_equality_rows_by_id(lid, kid, &value)
@@ -201,11 +297,9 @@ impl relate_planner::PatternStats for GraphStats<'_> {
     /// ADR-0486: the range window's posting-length count, delegated to
     /// [`Graph::pattern_range_rows`] — the same `range_seek_cardinality`
     /// the executor's own seek cardinality reads, so the ladder's price
-    /// and the runtime funnel decline together. The bound resolves the
-    /// `equality_rows` way: literals and parameters only, `None` for
-    /// anything else (a temporal literal's function call included — the
-    /// funnel's `eval`-resolved bound is the runtime's, not the
-    /// plan-time estimate's).
+    /// and the runtime funnel decline together. The bound resolves via
+    /// [`GraphStats::resolve_seek_value`]: literals and parameters at plan
+    /// time, plus entering-row expressions when a row context is attached.
     fn range_rows(
         &self,
         label: &NamedToken,
@@ -213,7 +307,7 @@ impl relate_planner::PatternStats for GraphStats<'_> {
         op: BinaryOp,
         bound: &Expr,
     ) -> Option<u64> {
-        let bound = bound.seek_value(self.params)?;
+        let bound = self.resolve_seek_value(bound)?;
         // The one by-name fallback: the range seek's owned forms are
         // names, so a resolved label still reads through the name-keyed
         // store path; an `Absent` label declines before any store read.
@@ -224,22 +318,21 @@ impl relate_planner::PatternStats for GraphStats<'_> {
         .flatten()
     }
 
-    /// LABS-643: the count is always measurable — the TEXT index's exact
-    /// answer, or without one the sampled estimate
-    /// ([`Graph::pattern_contains_rows`]) — so only a non-string needle
-    /// stays unmeasured (`None`, the ladder's fallback). The provenance
-    /// stays typed in [`ContainsCount`]; the planner compounds the
-    /// sampled form's scan floor on its one scale (ADR-0474). The sample
-    /// rides the name-keyed store path like `range_rows`; an `Absent`
-    /// label is the measurable zero the by-name path answers for a label
-    /// never interned.
+    /// The count is always measurable — the TEXT index's exact answer, or
+    /// without one the sampled estimate ([`Graph::pattern_contains_rows`])
+    /// — so only a non-string needle stays unmeasured (`None`, the ladder's
+    /// fallback). The provenance stays typed in [`ContainsCount`]; the
+    /// planner compounds the sampled form's scan floor on its one scale
+    /// (ADR-0474). The sample rides the name-keyed store path like
+    /// `range_rows`; an `Absent` label is the measurable zero the by-name
+    /// path answers for a label never interned.
     fn contains_rows(
         &self,
         label: &NamedToken,
         property: &NamedToken,
         needle: &Expr,
     ) -> Option<ContainsCount> {
-        let needle = needle.seek_value(self.params)?;
+        let needle = self.resolve_seek_value(needle)?;
         let Value::String(needle) = needle else {
             return None;
         };
@@ -260,17 +353,22 @@ impl relate_planner::PatternStats for GraphStats<'_> {
         self.graph.key_stats(lid, kid)
     }
 
-    /// An equality's row estimate with provenance, resolved the
-    /// `equality_rows` way (literals and parameters only). The sources
-    /// are ordered here and nowhere else: a declared index's postings
-    /// first, then the key's sketches.
+    /// A range bound's value, resolved via [`GraphStats::resolve_seek_value`].
+    fn bound_value(&self, bound: &Expr) -> Option<Value> {
+        self.resolve_seek_value(bound)
+    }
+
+    /// An equality's row estimate with provenance, resolved via
+    /// [`GraphStats::resolve_seek_value`]. The sources are ordered here
+    /// and nowhere else: a declared index's postings first, then the key's
+    /// sketches.
     fn equality_estimate(
         &self,
         label: &NamedToken,
         property: &NamedToken,
         value: &Expr,
     ) -> Option<RowEstimate> {
-        let value = value.seek_value(self.params)?;
+        let value = self.resolve_seek_value(value)?;
         let (lid, kid) = self.pair_ids(label, property)?;
         self.index_estimate(lid, kid, &value)
             .or_else(|| self.sketch_estimate(lid, kid, &value))

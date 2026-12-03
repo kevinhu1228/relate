@@ -4,7 +4,8 @@ area: engine
 date: 2026-09-17
 deciders: CypherLite / MemoryDB merge
 name: 0059-wal-redo-typed-payloads
-status: proposed
+status: superseded
+status_note: by [ADR-0078](./0078-typed-redo-in-process.md) and [ADR-0127](./0127-store-version-compatibility.md)
 tags:
   - catalog
   - wal

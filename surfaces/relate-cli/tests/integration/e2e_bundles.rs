@@ -21,6 +21,7 @@ const COMMAND_WORDS: &[&str] = &[
     "feedback",
     "agent-feedback",
     "pull",
+    "import",
     "push",
     "run",
     "info",
@@ -81,6 +82,10 @@ fn test_help_lists_only_compiled_in_commands() {
         cfg!(feature = "fetch-params")
     );
     assert_eq!(
+        stdout.contains("--load-csv-remote"),
+        cfg!(feature = "load-csv-remote")
+    );
+    assert_eq!(
         stdout.contains("readline-style editing"),
         cfg!(feature = "repl")
     );
@@ -101,6 +106,7 @@ fn test_command_help_pages_follow_the_build() {
             "clone" => "--to-snapshot-format",
             "info" => "--json",
             "pull" => "--allow-plaintext",
+            "import" => "--relationships",
             "push" => "--rel-key",
             "skill" => "otherwise refuse it",
             "upgrade" => "--yes",
@@ -179,6 +185,42 @@ fn test_fetch_params_fails_closed_without_the_fetch_params_feature() {
     assert!(
         stderr.contains(
             r#"--fetch-params is not compiled into this build (enable the "fetch-params" feature)"#
+        ),
+        "stderr: {stderr}"
+    );
+    assert!(!stderr.contains("unknown flag"), "{stderr}");
+}
+
+/// `--load-csv-remote` never pre-empts the no-side-effect exits: help and
+/// version still print in every build, including one that cannot honour the
+/// flag (the `--fetch-params` precedent: its resolution runs after them).
+#[test]
+fn test_load_csv_remote_does_not_pre_empt_help_or_version() {
+    let home = tempdir();
+    for args in [
+        &["--load-csv-remote", "--help"][..],
+        &["--load-csv-remote", "--version"],
+    ] {
+        let (status, stdout, stderr) = run_cli(Opts::new(args).in_home(home.path()));
+        assert!(status.success(), "{args:?}: {stderr}");
+        assert!(!stdout.is_empty(), "{args:?}");
+        assert!(!stderr.contains("not compiled"), "{args:?}: {stderr}");
+    }
+}
+
+/// Without the `load-csv-remote` feature, `--load-csv-remote` still parses
+/// and then fails closed at startup with the typed message (ADR-0270) —
+/// never an unknown-flag usage error, and never a fetch.
+#[cfg(not(feature = "load-csv-remote"))]
+#[test]
+fn test_load_csv_remote_fails_closed_without_the_load_csv_remote_feature() {
+    let home = tempdir();
+    let (status, _, stderr) =
+        run_cli(Opts::new(&["--load-csv-remote", "RETURN 1"]).in_home(home.path()));
+    assert_eq!(status.code(), Some(1), "stderr: {stderr}");
+    assert!(
+        stderr.contains(
+            r#"--load-csv-remote is not compiled into this build (enable the "load-csv-remote" feature)"#
         ),
         "stderr: {stderr}"
     );
@@ -327,6 +369,15 @@ fn assert_not_included(args: &[&str], command: &str) {
         std::fs::read_dir(cwd.path()).unwrap().count(),
         0,
         "{args:?} must not create a database"
+    );
+}
+
+#[cfg(not(feature = "import"))]
+#[test]
+fn test_import_is_not_included_without_import_feature() {
+    assert_not_included(
+        &["import", "--nodes", "A=a.csv", "--database", "db"],
+        "import",
     );
 }
 

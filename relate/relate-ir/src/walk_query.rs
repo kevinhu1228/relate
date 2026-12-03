@@ -15,7 +15,8 @@ use crate::search::SearchSpec;
 use crate::walk::each_label_expr_child;
 use crate::Bearing;
 use crate::{
-    Clause, Expr, LabelExpr, OrderItem, PathPattern, Projection, Query, RemoveItem, SetItem,
+    conditional_arm_bodies, Clause, Expr, LabelExpr, OrderItem, PathPattern, Projection, Query,
+    RemoveItem, SetItem,
 };
 
 mod pattern;
@@ -27,7 +28,7 @@ pub use clause::clause_read_vars;
 use pattern::for_each_payload_field;
 pub use pattern::{
     any_pattern_payload, pattern_anchor_variables, pattern_node_anchor_variables,
-    walk_pattern_elements, walk_pattern_payloads, PatternPayload,
+    patterns_share_an_anchor, walk_pattern_elements, walk_pattern_payloads, PatternPayload,
 };
 
 /// The syntactic role an expression occupies for a consumer that must tell
@@ -244,11 +245,10 @@ fn walk_clauses_at<'a>(
                 branches,
                 else_query,
             } => {
-                for (predicate, query) in branches {
-                    walk_expr(predicate, ExprRole::Read, on_clause, on_expr);
-                    walk_query_at(query, true, on_clause, on_expr);
-                }
-                if let Some(query) = else_query.as_deref() {
+                for (predicate, query) in conditional_arm_bodies(branches, else_query.as_deref()) {
+                    if let Some(predicate) = predicate {
+                        walk_expr(predicate, ExprRole::Read, on_clause, on_expr);
+                    }
                     walk_query_at(query, true, on_clause, on_expr);
                 }
             }
@@ -409,6 +409,9 @@ fn walk_pattern_full<'a>(
     for name in pattern.path_names() {
         on_binding(name);
     }
+    if let Some(name) = pattern.length_variable.as_deref() {
+        on_binding(name);
+    }
     walk_pattern_payloads(pattern, &mut |payload| {
         for_each_payload_field(
             payload,
@@ -554,6 +557,7 @@ mod tests {
         let pattern = PathPattern {
             variable: None,
             subpath_variable: None,
+            length_variable: None,
             nodes: Vec::new(),
             rels: Vec::new(),
             elements: vec![
@@ -570,6 +574,7 @@ mod tests {
                     max_hops: None,
                     where_clause: None,
                     quantified: false,
+                    legacy_type_separator: false,
                 }),
                 PatternElement::Quantified(QuantifiedPathPattern {
                     subpath_variable: None,
@@ -624,6 +629,7 @@ mod tests {
         let pattern = PathPattern {
             variable: None,
             subpath_variable: None,
+            length_variable: None,
             nodes: vec![node.clone()],
             rels: Vec::new(),
             elements: vec![PatternElement::Node(node)],
@@ -699,6 +705,7 @@ mod tests {
             max_hops: None,
             where_clause,
             quantified: false,
+            legacy_type_separator: false,
         };
         let node = |variable: Option<&str>,
                     label_expr: Option<LabelExpr>,
@@ -715,6 +722,7 @@ mod tests {
         let path = PathPattern {
             variable: None,
             subpath_variable: None,
+            length_variable: None,
             elements: vec![],
             nodes: vec![node(
                 Some("n"),
@@ -742,6 +750,7 @@ mod tests {
         let path = PathPattern {
             variable: None,
             subpath_variable: None,
+            length_variable: None,
             elements: vec![PatternElement::Quantified(crate::QuantifiedPathPattern {
                 subpath_variable: Some("q".into()),
                 elements: vec![PatternElement::Node(node(None, None, None, None))],

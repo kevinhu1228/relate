@@ -17,7 +17,7 @@
              signal counts). Recovery: `docker start`.
   - pause    `docker pause` — the cgroup freezer freezes every process;
              serve stays alive mid-whatever, still holding the
-             .cypherlite.writer flock (the freezer does not release file
+             .relate.writer flock (the freezer does not release file
              locks). Recovery: `docker unpause`, the thaw.
   - poweroff the lazyfs rig (docker-compose.lazyfs.yml, LABS-654): the
              store sits on a lazyfs FUSE mount INSIDE the container,
@@ -97,7 +97,7 @@
 (def ^:const storage-locked-text
   "The typed error text the engine prints when another writer holds the
   store (ADR-0097): 'Error: Failed to open Relate: storage locked:
-  /data/graph/.cypherlite.writer'. Matched on the typed fragment, not
+  /data/graph/.relate.writer'. Matched on the typed fragment, not
   the path — the path is the store's business."
   "storage locked:")
 
@@ -389,7 +389,7 @@
 (defn- storage-lock-probe!
   "The flock pin (ADR-0097): while the DB container is paused — its
   serve process frozen but ALIVE and still holding the
-  .cypherlite.writer lease — start a SECOND serve, from the same stock
+  .relate.writer lease — start a SECOND serve, from the same stock
   product image, against the same /data volume. It must be rejected:
   nonzero exit and the typed storage-locked error on stderr.
 
@@ -427,7 +427,7 @@
 (defn- pause!
   "docker pause = the cgroup freezer: every process in the DB container
   is frozen mid-instruction — the serve process neither dies nor
-  releases the .cypherlite.writer flock. Verified like every fault:
+  releases the .relate.writer flock. Verified like every fault:
   State.Paused from docker inspect, and a Bolt probe that cannot
   connect. While the writer is frozen with the lock held, the schedule's
   storage-lock probe runs (see storage-lock-probe!) — its evidence rides

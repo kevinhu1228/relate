@@ -153,7 +153,9 @@ impl MemoLive {
         }
     }
 
-    /// The shared budget in bytes.
+    /// The shared budget in bytes. Test-only: production sites read the
+    /// derived [`Self::table_ceiling`].
+    #[cfg(test)]
     pub(crate) fn budget(&self) -> u64 {
         self.budget
     }

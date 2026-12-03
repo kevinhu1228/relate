@@ -11,8 +11,11 @@ semantic error: SemanticError: preview feature 'ontology' is not enabled: set RE
 ```
 
 `SHOW PROCEDURES` omits the four rows while the opt-in is off and lists
-them once it is set. Deployments that manage the ontology must export the
-variable in the host or server environment before open.
+them once it is set. Deployments that manage the ontology opt in
+through any of the three additive sources (ADR-0719): the variable in
+the host or server environment, the typed `OpenOptions.preview` field
+(see [the preview opt-in example](preview_opt_in.md)), or a
+`relate.yaml` with `preview: [ontology]` committed beside the store.
 
 The `db.ontology.*` procedures (ADR-0121, ADR-0226, ADR-0227, ADR-0229,
 The `db.ontology.*` procedures (ADR-0121, ADR-0226, ADR-0227, ADR-0229,

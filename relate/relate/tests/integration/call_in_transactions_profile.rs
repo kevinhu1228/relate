@@ -11,7 +11,8 @@ use crate::common;
 
 use relate::Value;
 
-use common::{connection, find_node, plan, scalar};
+use common::plan::{find_node, plan};
+use common::{connection, scalar};
 
 /// REL8-2047: the batched call's body renders as the `CallSubquery`
 /// operator's plan children — what each batch runs, visible in EXPLAIN

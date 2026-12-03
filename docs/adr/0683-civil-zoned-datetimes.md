@@ -64,9 +64,13 @@ suites charge that size); a pinned size test guards the bound.
   (`time(datetime(…))`, `datetime(…)` keeping a zoned source verbatim),
   and the renderings all answer for the civil form; the pyo3 bridge
   keeps its generic `iso_string()` route. Component accessors
-  (`dt.year`, …) are the civil forms' one recorded divergence: like
-  `CivilDate`/`CivilDateTime`, a far-year value carries no accessor
-  vocabulary and the read is the typed rejection.
+  (`dt.year`, …) read as the kind the civil form extends, like
+  `CivilDate`/`CivilDateTime`: the calendar parts (including the ISO week
+  fields, over the wide day arithmetic) and the clock, offset and zone
+  parts are answered; `epochSeconds`/`epochMillis` read exactly while the
+  epoch-millisecond count fits an i64 and are the typed range failure past
+  it, where the reference engine overflows its long (both units derive
+  from the milliseconds).
 - **Persistence** — the WAL carries the value like the other civil
   variants (verified for `CivilDate`/`CivilDateTime`: create, reopen,
   replay). The JSON checkpoint bridge rejects it

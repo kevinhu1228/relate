@@ -186,3 +186,12 @@ node/relationship `name`s and constraint `label`s removed, property
   set-time-only policy) stand.
 - Supporting a later spec version remains a new ADR, as [ADR-0364](./0364-ontology-spec-main-gate.md) §1
   already prescribes.
+
+## Later references
+
+- [ADR-0744](./0744-ontology-spec-read-range-gate.md) widens §1's exact-URI rule to a read
+  range over the released spec versions: the canonical URI of every released version is
+  accepted (the retired 1.0.0 main URI included), an accepted older version is re-stamped
+  to the latest in the canonical form, and §4's set-time-only reader refusals lift for
+  content-conforming documents. §2's structural validation against the latest shapes is
+  unchanged — an older version's URI is accepted, never its retired members.

@@ -10,8 +10,8 @@ tags:
   - storage
 title: "A checkpoint with nothing to publish writes nothing: persist-on-drop and close paths skip the dump over a clean WAL and a published snapshot"
 REFERENCES:
-  - "[[adr/0406-the-markdown-vault-store]]"
-  - "[[adr/0105-ephemeral-stores-recycle-only]]"
+  - "[[adr/0406-markdown-vault-snapshot-codec]]"
+  - "[[adr/0105-optional-parquet-codec]]"
 ---
 
 # 0646: A checkpoint with nothing to publish writes nothing
@@ -25,7 +25,7 @@ their trigger fired, whether or not anything had changed since the last
 checkpoint.
 
 The cost is codec-shaped, and the markdown vault store
-([ADR-0406](./0406-the-markdown-vault-store.md)) pays it hardest. Its
+([ADR-0406](./0406-markdown-vault-snapshot-codec.md)) pays it hardest. Its
 dump is a whole-vault pipeline: re-walk and re-read every guarded file,
 re-render every node file, regenerate the derived views, serialize and
 journal the sidecar manifest, publish, then remove the journal — for a

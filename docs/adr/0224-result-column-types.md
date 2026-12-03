@@ -145,3 +145,6 @@ claim is made about later rows.
 - [ADR-0502](./0502-typed-c-abi-v2.md): the typed C ABI v2 removes `cypherlite_result_column_type` from
   the C ABI — per-value kinds from the native value walker replace the
   first-row stamp for C-ABI clients.
+- [ADR-0747](./0747-cyphervalue-uuid-variant.md): `CypherValue` gains the Uuid variant, so both classification
+  tables send a UUID to the reserved `UUID` kind — the name goes live;
+  the 18-name set is unchanged.

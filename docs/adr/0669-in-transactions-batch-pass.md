@@ -5,7 +5,7 @@ claim: af100c21d5762f0141de5ea8ce8fd0d6497a2d40
 date: 2026-11-23
 deciders: Relate maintainers
 name: 0669-in-transactions-batch-pass
-status: proposed
+status: accepted
 tags:
   - budget
   - bulk-load
@@ -122,3 +122,16 @@ admitted shape; every other `CALL` form keeps
   remains for the streaming follow-up is the pass's own batch crossing —
   the seeds it hands `execute_query_seeded` are the batch, and the
   body's output is discarded in favour of the outer rows.
+
+## Later references
+
+[ADR-0748](./0748-in-transactions-mixed-bodies-run-per-row.md) narrows
+the admission this ADR records: a body that mixes graph reads with
+graph writes — or carries a procedure call — takes the per-row path
+instead of the batch pass, so subquery executions observe the writes of
+the earlier executions of their batch (Neo4j's nested-loop semantics)
+at every batch size. The paragraph above that gives up the per-row
+read-after-write interleaving ("a caller needing per-row observation
+runs smaller batches") is superseded by it; the batch pass itself, for
+the write-only and read-only bodies the narrowed admission still takes,
+stands as decided.

@@ -157,3 +157,30 @@ fn the_pattern_leg_and_comprehension_wheres_coerce_lists_and_reject_non_booleans
         "TypeError",
     );
 }
+
+/// A `COLLECT { … }` subquery is a list by construction, so as a predicate
+/// it is the compile-time list-to-boolean type error (ADR-0715), in `WHERE`
+/// and `FILTER` alike — and, unlike a property read, no runtime conversion
+/// applies.
+#[test]
+fn a_collect_subquery_predicate_is_a_type_error() {
+    let mut c = connection();
+    c.query("CREATE (:CollectPred {x: 1})-[:R]->(:CollectPred {x: 2})")
+        .unwrap();
+    // The class is the one the list-returning builtin's rejection carries
+    // (ADR-0715's one shared rule), not a literal of its own.
+    let builtin_class = error_class_literal(&mut c, "MATCH (n) WHERE tail([1, 2]) RETURN n");
+    for query in [
+        "MATCH (n:CollectPred) WHERE COLLECT { MATCH (m:CollectPred) RETURN m } RETURN n",
+        "MATCH (n:CollectPred) FILTER COLLECT { MATCH (m:CollectPred) RETURN m } RETURN n",
+    ] {
+        assert_eq!(error_class_literal(&mut c, query), builtin_class, "{query}");
+    }
+    // The projection and comparison spellings are not boolean positions.
+    let n = rows(
+        &mut c,
+        "MATCH (n:CollectPred) WHERE size(COLLECT { MATCH (m:CollectPred) RETURN m }) = 2 \
+         RETURN n",
+    );
+    assert_eq!(n.len(), 2);
+}

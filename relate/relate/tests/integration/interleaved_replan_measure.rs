@@ -11,7 +11,7 @@
 //!
 //! ```text
 //! CARGO_TARGET_DIR=$PWD/target cargo test --profile corpus -p relate \
-//!   --test interleaved_replan_measure -- --ignored --nocapture
+//!   --test integration interleaved_replan_measure -- --ignored --nocapture
 //! ```
 //!
 //! It seeds a small `:User` label, warms the point-read template, then times

@@ -159,8 +159,13 @@ fn the_pair_builds_distinct_hint_never_requests_a_build() {
     assert_eq!(pump(&g), 1);
 
     let distinct = g.published_distinct(label, key).expect("published");
+    // The identity hash is seeded per process, so the estimate varies from
+    // run to run: the band is 4.5 standard errors of the 1024-register
+    // sketch (the bound `hll_counts_distinct_values_within_its_error` uses),
+    // not the 5% a single run once landed outside of. The sketch's accuracy
+    // is pinned deterministically by `hll_estimate_is_exact_for_fixed_hashes`.
     assert!(
-        (1_900..=2_100).contains(&distinct),
+        (1_700..=2_300).contains(&distinct),
         "2,000 unique values: {distinct}"
     );
     assert!(!g.has_pending_key_stats(), "the peek asked for nothing");
@@ -244,6 +249,34 @@ fn hll_counts_distinct_values_within_its_error() {
         // practice although the hash seed is per process.
         assert!(err < 0.15, "n={n} estimate={est} err={err}");
     }
+}
+
+/// A fixed bijective mixer (splitmix64 finalizer), so the sketch is fed the
+/// same hashes in every process, unlike the seeded identity hash.
+fn fixed_hash(i: u64) -> u64 {
+    let mut z = i.wrapping_add(0x9E37_79B9_7F4A_7C15);
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    z ^ (z >> 31)
+}
+
+#[test]
+fn hll_estimate_is_exact_for_fixed_hashes() {
+    // Deterministic: the same hashes give the same estimate in every run, so
+    // the 2,000-value case the seeded tests sample is checked at the 3.25%
+    // standard error (1.04 / sqrt(1024)) without depending on the seed.
+    let mut hll = Hll::new();
+    for i in 0..2_000u64 {
+        hll.insert(fixed_hash(i));
+    }
+    let est = hll.estimate();
+    let err = (est as f64 - 2_000.0).abs() / 2_000.0;
+    assert!(err < 0.0325 * 3.0, "estimate={est} err={err}");
+    let mut again = Hll::new();
+    for i in 0..2_000u64 {
+        again.insert(fixed_hash(i));
+    }
+    assert_eq!(again.estimate(), est, "the estimate is a pure function");
 }
 
 #[test]

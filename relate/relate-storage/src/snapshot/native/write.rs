@@ -17,9 +17,12 @@ use relate_engine_api::{CheckpointTheater, GraphExport};
 pub fn checkpoint_at(
     target: &StoreTarget,
     cut: &CheckpointCut<'_>,
-    rewrite: Rewrite,
-) -> Result<()> {
-    write_generation(target, cut, rewrite, shard_target_bytes()?)
+) -> Result<crate::version::PublishedMarker> {
+    // The published manifest's own `format_version` — this codec's marker
+    // subsystem (ADR-0747): the reported fact, never a second derivation.
+    // The rewrite policy is the cut's own field (this codec is its one
+    // reader).
+    write_generation(target, cut, shard_target_bytes()?)
 }
 
 /// Test-only: the dump at a chosen shard byte target. The budget is set
@@ -32,17 +35,22 @@ pub(crate) fn checkpoint_at_with_bytes(
     snapshot_ts: u64,
     target_bytes: u64,
     ontology: Option<&str>,
-) -> Result<()> {
-    let cut = CheckpointCut::take(graph, checkpoint_lsn, snapshot_ts, ontology)?;
-    cut.dump_with_marks(|| write_generation(target, &cut, Rewrite::Coalesce, target_bytes))
+) -> Result<crate::version::PublishedMarker> {
+    let cut = CheckpointCut::take(
+        graph,
+        checkpoint_lsn,
+        snapshot_ts,
+        ontology,
+        Rewrite::Coalesce,
+    )?;
+    cut.dump_with_marks(|| write_generation(target, &cut, target_bytes))
 }
 
 fn write_generation(
     target: &StoreTarget,
     cut: &CheckpointCut<'_>,
-    rewrite: Rewrite,
     target_bytes: u64,
-) -> Result<()> {
+) -> Result<crate::version::PublishedMarker> {
     if !(1..=MAX_FILE).contains(&target_bytes) {
         return Err(Error::storage(format!(
             "Parquet shard target must be in 1..={MAX_FILE} bytes"
@@ -65,7 +73,7 @@ fn write_generation(
         cut,
         cut.snapshot_ts(),
         target_bytes,
-        rewrite,
+        cut.rewrite(),
         &mut owned,
     );
     // The publish phase is known statically: a prepare failure cleans up as
@@ -78,7 +86,11 @@ fn write_generation(
     // The shared checkpoint tail (ADR-0481 §4/§5): the mirror publishes
     // after the manifest it reflects.
     crate::schema_files::finish_checkpoint(target, cut, cut.ontology_document())?;
-    Ok(())
+    // The typed marker of the manifest this generation just published —
+    // the reported fact, never re-typed at an entry (ADR-0747).
+    Ok(crate::version::PublishedMarker::ManifestVersion(
+        prepared.manifest.format_version,
+    ))
 }
 
 /// The invariant bundle threaded through the shard-write recursion
@@ -137,6 +149,9 @@ fn prepare_manifest(
 ) -> Result<Prepared> {
     let ontology = cut.ontology_document();
     let checkpoint_lsn = cut.lsn();
+    // This writer is the Parquet codec's; the manifest's version and its
+    // recorded codec name derive from the one binding.
+    let codec = SnapshotCodecKind::Parquet;
     // One fetch of the checkpoint's dirty marks covers both kinds below.
     let marks = ctx.graph.checkpoint_dirty();
     let (node_parts, retired_nodes) = rewrite_kind(ctx, Kind::Node, prev, &marks)?;
@@ -152,7 +167,10 @@ fn prepare_manifest(
         .transpose()?;
     let manifest = Manifest {
         // The Parquet codec writes the wide pair, always (ADR-0553).
-        format_version: crate::version::manifest::version_for_write(ontology_path.is_some(), true),
+        format_version: crate::version::manifest::version_for_write(
+            ontology_path.is_some(),
+            codec.writes_wide_parts(),
+        ),
         next_node_id: ctx.graph.next_node_id(),
         next_rel_id: ctx.graph.next_rel_id(),
         checkpoint_lsn,
@@ -161,7 +179,7 @@ fn prepare_manifest(
         rel_parts,
         bytes_per_node,
         bytes_per_rel,
-        codec: SnapshotCodecKind::Parquet,
+        codec,
         indexes: ctx.graph.named_indexes(),
         constraints: ctx.graph.named_constraints(),
         theater: Some(theater),

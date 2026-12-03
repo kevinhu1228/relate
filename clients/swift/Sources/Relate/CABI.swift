@@ -13,7 +13,7 @@ func check(
     throw takeError(err, what)
 }
 
-/// The error channel's one decode: the five-key `error_json` document into
+/// The error channel's one decode: the six-key `error_json` document into
 /// the typed engine error. A NULL or malformed json is a contract
 /// violation through `required`'s single path; a well-formed but unknown
 /// document is the typed error it returns, with the raw json riding the
@@ -24,6 +24,7 @@ func engineError(from json: UnsafePointer<CChar>?, what: String) -> RelateError 
         let gqlStatus: String
         let stage: String
         let retryable: Bool
+        let kind: String
         let message: String
     }
     do {
@@ -33,7 +34,7 @@ func engineError(from json: UnsafePointer<CChar>?, what: String) -> RelateError 
         let stage: EngineError.Stage = try closedWire(wire.stage, what: "unknown error stage")
         return .engine(EngineError(
             code: wire.code, gqlStatus: wire.gqlStatus, stage: stage,
-            retryable: wire.retryable, message: wire.message))
+            retryable: wire.retryable, kind: wire.kind, message: wire.message))
     } catch {
         return error
     }

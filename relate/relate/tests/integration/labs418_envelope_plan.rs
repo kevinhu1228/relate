@@ -2,6 +2,7 @@
 //! ADR-0381): a `relate.plan/v1` object on EXPLAIN/PROFILE, null on a
 //! plain run — the key the WASM surface and any C-ABI envelope reader sees.
 
+use crate::common;
 use relate::{plan_wire_json, query_result_to_wire, Database};
 use relate_test_support::deep_plan::{create_chain, long_create_chain, CLAUSES};
 
@@ -132,26 +133,18 @@ fn a_past_budget_chain_executes_and_refuses_only_its_plan_document() {
     // reads the tree's depth past the budget, and the budget check — the
     // first thing every plan-crossing boundary runs — refuses without
     // `to_value` ever building the engine `Value` tree.
-    let root = executed.plan_root().expect("PROFILE stamps the plan");
+    let root = common::plan::plan(&executed);
     assert!(
         root.plan_wire_depth() > relate::MAX_PLAN_WIRE_DEPTH,
         "the probe reads the typed tree's depth past the budget: {}",
         root.plan_wire_depth()
     );
-    match root.ensure_plan_wire_budget() {
-        Err(relate::Error::Capacity {
-            kind: relate::CapacityKind::PlanWire,
-            limit,
-            ..
-        }) => {
-            assert_eq!(
-                limit,
-                u64::from(relate::MAX_PLAN_WIRE_DEPTH),
-                "the typed refusal names the budget"
-            );
-        }
-        other => panic!("the typed budget check refuses a past-budget plan: {other:?}"),
-    }
+    assert_plan_wire_refusal(
+        &root
+            .ensure_plan_wire_budget()
+            .expect_err("the typed budget check refuses"),
+        "the typed budget check",
+    );
 
     // With the probe refusing before any build and the typed tree's own
     // drop an iterative drain (the security round's closure), the refusal
@@ -160,6 +153,18 @@ fn a_past_budget_chain_executes_and_refuses_only_its_plan_document() {
     // typed tree drops where it stands.
     let refusal = plan_wire_json(&executed)
         .expect_err("the past-budget plan document is refused, never truncated");
+    assert_plan_wire_refusal(&refusal, "the plan document build");
+    let text = refusal.to_string();
+    assert!(
+        text.contains("only its plan document is refused"),
+        "the text states the refusal's scope: {text}"
+    );
+}
+
+/// The plan-wire capacity refusal's one assertion — the typed class,
+/// the budget it names — spelled once for both refusal sites (the
+/// typed budget check, the document build).
+fn assert_plan_wire_refusal(refusal: &relate::Error, site: &str) {
     match refusal {
         relate::Error::Capacity {
             kind: relate::CapacityKind::PlanWire,
@@ -167,16 +172,11 @@ fn a_past_budget_chain_executes_and_refuses_only_its_plan_document() {
             ..
         } => {
             assert_eq!(
-                limit,
+                *limit,
                 u64::from(relate::MAX_PLAN_WIRE_DEPTH),
-                "the refusal names the budget"
-            );
-            let text = refusal.to_string();
-            assert!(
-                text.contains("only its plan document is refused"),
-                "the text states the refusal's scope: {text}"
+                "{site}: the refusal names the budget"
             );
         }
-        other => panic!("the refusal is the typed plan-wire capacity class, got {other:?}"),
+        other => panic!("{site}: the refusal is the plan-wire capacity class, got {other:?}"),
     }
 }

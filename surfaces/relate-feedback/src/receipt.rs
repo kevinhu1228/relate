@@ -2,7 +2,7 @@
 //! under the caller's config directory, so a person can see what was sent.
 //!
 //! A receipt exists for a locally rejected report and for every send
-//! attempt; an authorization or opt-out skip returns before this module is
+//! attempt; an authorization skip returns before this module is
 //! reached. A rejected report's receipt records `payload: null` — rejected
 //! text is never written — while a send attempt records the full payload it
 //! transmitted. The caller maps a write failure to `receipt_path: null` and

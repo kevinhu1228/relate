@@ -4,7 +4,8 @@ area: engine
 date: 2026-08-28
 deciders: MemoryDB maintainers
 name: 0009-logical-planner
-status: accepted
+status: superseded
+status_note: by [ADR-0024](./0024-match-rewrite-planner.md)
 tags:
   - planner
 title: Logical planner is a real pass, not only parse-then-execute

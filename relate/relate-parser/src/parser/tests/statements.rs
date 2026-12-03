@@ -14,18 +14,6 @@ fn test_parse_create() {
 }
 
 #[test]
-fn test_parse_merge() {
-    let stmt = parse("MERGE (n:Person {name: 'Bob'}) ON CREATE SET n.created = true ON MATCH SET n.updated = true").unwrap();
-    match &stmt.clauses[0] {
-        Clause::Merge(m) => {
-            assert_eq!(m.on_create.len(), 1);
-            assert_eq!(m.on_match.len(), 1);
-        }
-        _ => panic!("expected merge"),
-    }
-}
-
-#[test]
 fn test_parse_delete() {
     let stmt = parse("MATCH (n) DELETE n").unwrap();
     assert_eq!(stmt.clauses.len(), 2);

@@ -160,6 +160,17 @@ fn normalize_cypher(v: &CypherValue) -> Json {
         // (ADR-0280), never null — reuse the canonical wire encoding.
         CypherValue::Float(f) => relate_model::wire::json_f64(*f),
         CypherValue::Str(s) => Json::String(s.clone()),
+        // The bare-Display scalars — the temporals and a UUID (ADR-0747)
+        // — normalize through the Display: the model's `is_wire_scalar`
+        // owns the policy, and this variant list is its compile-forced
+        // arm (a guarded arm cannot prove exhaustiveness in Rust — the
+        // same accepted shape as the wire encoder's arm).
+        scalar @ (CypherValue::Date(_)
+        | CypherValue::Time(_, _)
+        | CypherValue::DateTime(_, _)
+        | CypherValue::LocalDateTime(_)
+        | CypherValue::Duration(_)
+        | CypherValue::Uuid(_)) => Json::String(scalar.to_string()),
         CypherValue::List(items) => Json::Array(items.iter().map(normalize_cypher).collect()),
         CypherValue::Map(map) => {
             let mut out = serde_json::Map::new();
@@ -212,13 +223,6 @@ fn normalize_cypher(v: &CypherValue) -> Json {
             }
             Json::Array(items)
         }
-        // Temporal values serialize via their Display — the canonical
-        // ISO-8601 spelling the Query API v2 carries in `_value`.
-        CypherValue::Date(_)
-        | CypherValue::Time(_, _)
-        | CypherValue::DateTime(_, _)
-        | CypherValue::LocalDateTime(_)
-        | CypherValue::Duration(_) => Json::String(v.to_string()),
         // Point: the engine's Display spelling (`point({srid, x, y[, z]})`).
         // The Neo4j side parses its EWKT wire spelling into a `PointValue`
         // and runs the same `Display` (see `point_from_ewkt`), so both

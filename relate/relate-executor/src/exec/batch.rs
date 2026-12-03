@@ -4,8 +4,8 @@
 //!
 //! The engagement gate ([`compile`]) is deliberately conservative: a
 //! single unpatterned node over the one unbound seed row, a static label
-//! conjunction, and `WHERE` conjuncts that each read one property of the
-//! scan variable against a row-invariant, deterministic bound. Anything
+//! conjunction, and `WHERE` conjuncts over the scan variable (single-property
+//! null/comparison fast paths or single-node boolean bytecode, ADR-0720). Anything
 //! it cannot prove it declines, and the dispatcher runs today's per-row
 //! `match_clause` unchanged — same plan, same rows, so the openCypher TCK
 //! is the net either way.
@@ -65,17 +65,19 @@
 use std::cmp::Ordering;
 
 use relate_core::{NodeId, Result, Value};
-use relate_ir::{var_prop_named, BinaryOp, Expr, MatchMode, NodePattern, PathPattern, UnaryOp};
+use relate_ir::{
+    is_pred_op, var_prop_named, BinaryOp, Expr, MatchMode, NodePattern, PathPattern, UnaryOp,
+};
 use relate_names::{NamedToken, SmallName};
 
 use crate::ctx::ExecCtx;
-use crate::eval::{binary_pure, eval};
+use crate::eval::bytecode::{NodeBytecode, SelectionMask};
+use crate::eval::{binary_pure, bound_is_row_invariant, eval};
 use crate::metrics::WalkStart;
 use crate::overlay::ExecGraph;
 use crate::pattern_walk::node_candidates;
 use crate::row::Row;
 
-use super::agg_fold::is_pred_op;
 use super::candidates::node_ok;
 use super::chunk::{Chunk, Column, ColumnZone, CHUNK_ROWS};
 use super::pushdown::flatten_and_owned;
@@ -162,7 +164,7 @@ pub(crate) fn try_scan_filter_batch(
         #[cfg(test)]
         batch_scanned(batch.len());
         let chunk = scan_chunk(graph, &plan, &batch);
-        let survivors = filter_chunk(ctx, &plan, &chunk)?;
+        let survivors = filter_chunk(ctx, &plan, &chunk, &batch)?;
         let kept = chunk.retain_rows(&survivors);
         let bound = kept.select_columns(&[VAR_SLOT]);
         out.extend(bound.to_rows());
@@ -224,6 +226,8 @@ enum BatchPred {
     /// `<var>.<key> IS [NOT] NULL` — answered from the column's null
     /// bitmap alone; no value is decoded and nothing can error.
     Null { slot: usize, is_null: bool },
+    /// General single-node predicate program compiled to bytecode (ADR-0720).
+    Bytecode(NodeBytecode),
 }
 
 /// The engagement gate. Every condition is a proof, not a heuristic: the
@@ -258,7 +262,7 @@ fn compile<'a>(
     }
     let node = &path.nodes[0];
     let var = node.variable.as_ref()?;
-    if node.properties.is_some() || node.where_clause.is_some() || !node.has_static_labels() {
+    if node.properties.is_some() || node.where_clause.is_some() || !node.labels_serve_by_name() {
         return None;
     }
     let mut plan = BatchPlan {
@@ -274,11 +278,13 @@ fn compile<'a>(
     Some(plan)
 }
 
-/// Compile one conjunct, appending any new scratch key to `keys`. `None`
-/// declines the whole clause: the per-row path evaluates shapes this
-/// vocabulary does not cover (functions over the row, `OR`, `NOT`,
-/// comparisons of two properties, …), and declining keeps those answers
-/// byte-identical.
+/// Compile one conjunct, appending any new scratch key to `keys`.
+///
+/// Single-property `Null` and row-invariant `Cmp` compile to their fast-path
+/// variants. All other single-node boolean predicates (`OR`, `NOT`, mirrored
+/// comparisons, two-property comparisons) compile to [`BatchPred::Bytecode`]
+/// (ADR-0720). `None` declines the whole clause when bytecode compilation
+/// declines (e.g. functions over the row, cross-variable predicates).
 fn compile_pred(expr: &Expr, var: &SmallName, keys: &mut Vec<NamedToken>) -> Option<BatchPred> {
     /// The chunk slot a predicate's key reads: an already-seen key keeps
     /// its column, a new one claims the next scratch slot.
@@ -293,44 +299,38 @@ fn compile_pred(expr: &Expr, var: &SmallName, keys: &mut Vec<NamedToken>) -> Opt
         }
     }
     match expr {
-        Expr::Unary { op, expr } => {
-            let is_null = match op {
-                UnaryOp::IsNull => true,
-                UnaryOp::IsNotNull => false,
-                _ => return None,
-            };
-            let (v, key) = var_prop_named(expr)?;
-            if v != var {
-                return None;
+        Expr::Unary {
+            op: op @ (UnaryOp::IsNull | UnaryOp::IsNotNull),
+            expr: inner,
+        } => {
+            if let Some((v, key)) = var_prop_named(inner) {
+                if v == var {
+                    return Some(BatchPred::Null {
+                        slot: slot_of(key, keys),
+                        is_null: *op == UnaryOp::IsNull,
+                    });
+                }
             }
-            Some(BatchPred::Null {
-                slot: slot_of(key, keys),
-                is_null,
-            })
         }
         Expr::Binary { op, left, right } if is_pred_op(*op) => {
-            // The property must be the scan variable's, on the left: a
-            // mirrored comparison declines (conservative, like the fold's
-            // operand-asymmetric declines).
-            let (v, key) = var_prop_named(left)?;
-            if v != var {
-                return None;
+            if let Some((v, key)) = var_prop_named(left) {
+                if v == var && bound_is_row_invariant(right) {
+                    return Some(BatchPred::Cmp {
+                        slot: slot_of(key, keys),
+                        op: *op,
+                        bound: (**right).clone(),
+                    });
+                }
             }
-            // The bound is row-invariant — no variables, no
-            // nondeterministic call, no scope-bearing variant — the one
-            // canonical proof (kernels/program.rs), so the filter
-            // evaluates it once per chunk instead of per row.
-            if !super::kernels::program::bound_is_row_invariant(right) {
-                return None;
-            }
-            Some(BatchPred::Cmp {
-                slot: slot_of(key, keys),
-                op: *op,
-                bound: (**right).clone(),
-            })
         }
-        _ => None,
+        _ => {}
     }
+    NodeBytecode::compile_entries_and_exprs(
+        Some(var),
+        std::iter::empty(),
+        std::slice::from_ref(expr),
+    )
+    .map(BatchPred::Bytecode)
 }
 
 /// The scan operator: one chunk over a batch of admitted candidates —
@@ -365,7 +365,12 @@ fn scan_chunk(graph: &ExecGraph<'_>, plan: &BatchPlan<'_>, batch: &[NodeId]) -> 
 /// vector in row order. Each conjunct walks its column once — the zone
 /// check first (LABS-645), then the rows; a row the conjunct drops is
 /// gone before the next conjunct runs.
-fn filter_chunk(ctx: ExecCtx<'_>, plan: &BatchPlan<'_>, chunk: &Chunk) -> Result<Vec<usize>> {
+fn filter_chunk(
+    ctx: ExecCtx<'_>,
+    plan: &BatchPlan<'_>,
+    chunk: &Chunk,
+    batch: &[NodeId],
+) -> Result<Vec<usize>> {
     let ExecCtx { graph, params, .. } = ctx;
     // The bound evaluates against a row with no bindings — it is
     // variable-free by the gate, so the row it cannot read is inert; this
@@ -391,6 +396,9 @@ fn filter_chunk(ctx: ExecCtx<'_>, plan: &BatchPlan<'_>, chunk: &Chunk) -> Result
                     continue;
                 }
                 survivors = apply_cmp(chunk.column(*slot), *op, &bound_value, survivors)?;
+            }
+            BatchPred::Bytecode(code) => {
+                survivors = apply_bytecode(ctx, code, batch, survivors)?;
             }
         }
     }
@@ -489,6 +497,28 @@ fn apply_null(column: &Column, is_null: bool, survivors: Vec<usize>) -> Vec<usiz
         .into_iter()
         .filter(|&row| column.is_null(row) == is_null)
         .collect()
+}
+
+/// One general bytecode predicate's pass over the survivor set (ADR-0720, ADR-0726).
+fn apply_bytecode(
+    ctx: ExecCtx<'_>,
+    code: &NodeBytecode,
+    batch: &[NodeId],
+    survivors: Vec<usize>,
+) -> Result<Vec<usize>> {
+    let mut prepared = code.prepare(ctx)?;
+    let mut mask = SelectionMask::empty();
+    for &idx in &survivors {
+        mask.set(idx);
+    }
+    prepared.eval_batch(ctx, batch, &mut mask)?;
+    let mut kept = Vec::with_capacity(mask.count_ones(batch.len()));
+    for idx in survivors {
+        if mask.is_set(idx) {
+            kept.push(idx);
+        }
+    }
+    Ok(kept)
 }
 
 #[cfg(test)]

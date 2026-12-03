@@ -80,6 +80,53 @@ pub(crate) fn tx_timeout(
     }
 }
 
+/// The `mode` of a RUN or BEGIN extra (Bolt 3+, ADR-0742): the request's
+/// access mode, the String `"r"` or `"w"`. Absent or null is the `w`
+/// default; any other shape or spelling is a malformed request — the
+/// `tx_timeout` precedent, never a silent fallback to a value the client
+/// did not send.
+pub(crate) fn access_mode(fields: &[Pack], index: usize) -> Result<relate::AccessMode, String> {
+    // The found value's one rendering — a String quoted, any other shape
+    // by its kind — so the rejection below spells the message once.
+    let shown = match extra(fields, index, "mode") {
+        None | Some(Pack::Null) => return Ok(relate::AccessMode::Write),
+        Some(Pack::String(mode)) => match mode.as_str() {
+            "r" => return Ok(relate::AccessMode::Read),
+            "w" => return Ok(relate::AccessMode::Write),
+            _ => format!("{mode:?}"),
+        },
+        Some(other) => other.kind_name().to_string(),
+    };
+    Err(format!(
+        "unsupported extra value for mode: {shown} (must be the String \"r\" or \"w\")"
+    ))
+}
+
+/// The per-statement settings a RUN or BEGIN extra carries (ADR-0692,
+/// ADR-0742): the statement budget and the access mode — the pair every
+/// statement resolves together, decoded once so the handlers share one
+/// malformed exit instead of a copy of the parse-and-fail ceremony each.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct StatementSettings {
+    /// The `tx_timeout`: `None` when absent, `0` the no-bound request.
+    pub(crate) timeout: Option<std::time::Duration>,
+    /// The `mode`: `Write` when absent or null.
+    pub(crate) access_mode: relate::AccessMode,
+}
+
+/// The one decode of the per-statement settings pair from the extra map
+/// at `fields[index]` — [`tx_timeout`] and [`access_mode`] composed, the
+/// one shared malformed exit both handlers fail their message with.
+pub(crate) fn statement_settings(
+    fields: &[Pack],
+    index: usize,
+) -> Result<StatementSettings, String> {
+    Ok(StatementSettings {
+        timeout: tx_timeout(fields, index)?,
+        access_mode: access_mode(fields, index)?,
+    })
+}
+
 /// The HELLO extra's `patch_bolt` list (ADR-0329): the requested patch
 /// names, in list order. A `patch_bolt` that is not a list contributes no
 /// name, and only the string entries of a list are names; a non-string

@@ -93,6 +93,17 @@ fn a_call_body_return_item_in_parens_carries_its_name() {
     accepts("CALL { MATCH (n) RETURN n } RETURN n");
 }
 
+/// A body's `LOAD CSV` alias binds for the body's own `RETURN`: the
+/// walker's introduction arms derive from the canonical
+/// `clause_introduced_names` fold, so the alias reaches scope exactly
+/// like `UNWIND`'s (before the derived arm, the clause was missing from
+/// the hand-spelled dispatch and the body's `RETURN row` was wrongly
+/// rejected as an undefined variable).
+#[test]
+fn a_load_csv_alias_binds_inside_a_scope_clause_body() {
+    accepts("CALL () { LOAD CSV FROM 'file:///rl-load-csv-scope.csv' AS row RETURN row }");
+}
+
 /// The 42N21 exemption vocabulary is a recorded, deliberately narrower
 /// subset of the canonical-name shapes: a `v.key` property access names
 /// a column at top level but is NOT exempt in a CALL body — the

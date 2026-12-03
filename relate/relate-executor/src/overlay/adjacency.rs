@@ -72,6 +72,20 @@ impl ExecGraph<'_> {
         self.base.typed_adj_len(id, dir, types)
     }
 
+    /// Whether any relationship of node `id` is visible to this view —
+    /// the one connectivity probe the `DeleteConnectedNode` policy reads
+    /// (ADR-0760). A relationship this view deleted is not one; a node
+    /// this view deleted keeps the relationships nothing deleted.
+    pub(crate) fn has_relationship(&self, id: NodeId) -> bool {
+        // The family's early-exit existence probe: the walk stops at the
+        // first visible relationship.
+        self.try_find_neighbor_resolved(id, Direction::Both, &RelTypes::Any, |_| {
+            Ok::<bool, std::convert::Infallible>(true)
+        })
+        .expect("the neighbor probe's predicate is infallible")
+        .is_some()
+    }
+
     /// The first neighbor of `id` (in `dir`, of `types`) for which `f`
     /// returns `true`, stopping the walk there — the early-exit idiom for
     /// existence probes (LABS-193). No match: `Ok(None)`. The name-keyed

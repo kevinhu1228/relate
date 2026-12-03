@@ -78,9 +78,9 @@ impl Formatter {
 ///   re-parseable.
 /// * **Map keys / identifiers are backticked when needed** via
 ///   [`cypher_output_identifier`], which also neutralizes control characters.
-/// * **Temporals and points round-trip** through their constructor calls
-///   (`date(...)`, `time(...)`, `datetime(...)`, `localdatetime(...)`,
-///   `duration(...)`, `point({...})`).
+/// * **Temporals, points and UUIDs round-trip** through their constructor
+///   calls (`date(...)`, `time(...)`, `datetime(...)`, `localdatetime(...)`,
+///   `duration(...)`, `point({...})`, `uuid('...')`).
 ///
 /// Values with no Cypher literal form (NODE / RELATIONSHIP / PATH / GEOMETRY /
 /// VECTOR) have no scalar spelling; as a documented, lossy last resort they are
@@ -105,11 +105,19 @@ pub fn cypher_literal(val: &CypherValue) -> String {
                 .collect();
             format!("{{{}}}", parts.join(", "))
         }
-        CypherValue::Date(d) => format!("date('{d}')"),
-        CypherValue::Time(..) => format!("time('{val}')"),
-        CypherValue::DateTime(..) => format!("datetime('{val}')"),
-        CypherValue::LocalDateTime(_) => format!("localdatetime('{val}')"),
-        CypherValue::Duration(_) => format!("duration('{val}')"),
+        // The bare-Display scalars — the temporals and a UUID
+        // (ADR-0747) — share one rule: the constructor call round-trips
+        // through the Display, which each kind's own form fixes; the
+        // constructor word is the model's one table and the body rides
+        // the one string escaper like every other literal body (no
+        // current member needs an escape — the escaper owns that fact
+        // now, not this arm).
+        scalar if let Some(constructor) = scalar.wire_constructor() => {
+            format!(
+                "{constructor}({})",
+                cypher_string_literal(&scalar.to_string())
+            )
+        }
         CypherValue::Point(p) => {
             let mut fields = format!(
                 "srid: {}, x: {}, y: {}",

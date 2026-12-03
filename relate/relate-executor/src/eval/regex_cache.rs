@@ -19,6 +19,7 @@ use std::borrow::Cow;
 use std::cell::RefCell;
 use std::num::NonZeroUsize;
 
+use crate::eval::regex_dialect::java_defaults;
 use crate::recency::RecencySlots;
 
 use regex::{Regex, RegexBuilder};
@@ -67,6 +68,13 @@ pub(in crate::eval) enum Mode {
     Anchored,
     /// `string.regexReplace`: the pattern as written, searched anywhere.
     Search,
+}
+
+impl Mode {
+    /// Every mode, beside the declaration so a new variant grows the
+    /// table here rather than leaving a test quietly sampling a subset.
+    #[cfg(test)]
+    const ALL: [Mode; 2] = [Mode::Anchored, Mode::Search];
 }
 
 /// What the table knows about a pattern.
@@ -126,11 +134,13 @@ fn anchored(pattern: &str) -> String {
     format!("^(?:{pattern})$")
 }
 
-/// The regex source a pattern compiles from under `mode`.
+/// The regex source a pattern compiles from under `mode`: the Java
+/// dialect's reading of the pattern, in the spelling `mode` needs.
 fn source(pattern: &str, mode: Mode) -> Cow<'_, str> {
+    let pattern = java_defaults(pattern);
     match mode {
-        Mode::Anchored => Cow::Owned(anchored(pattern)),
-        Mode::Search => Cow::Borrowed(pattern),
+        Mode::Anchored => Cow::Owned(anchored(&pattern)),
+        Mode::Search => pattern,
     }
 }
 
@@ -238,6 +248,9 @@ mod tests {
         for _ in 0..3 {
             assert!(regex_is_match("x", "(").is_err());
         }
+        // A trailing lone backslash is one the dialect rewrite leaves to
+        // the compile, which rejects it as before.
+        assert!(regex_is_match("a", r"a\").is_err());
         COMPILED.with(|c| assert!(c.borrow().0.iter().all(|slot| &*slot.pattern != "(")));
     }
 
@@ -301,6 +314,130 @@ mod tests {
             assert!(table.iter().all(|slot| &*slot.pattern != "a|p0"));
             assert_eq!(table.len(), CACHED_PATTERNS);
         });
+    }
+
+    /// Every assertion below is the answer `java.util.regex.Pattern`
+    /// gives, which is the dialect `=~` documents.
+    #[test]
+    fn the_class_escapes_are_ascii_as_in_java() {
+        // The Unicode letters a Unicode-aware `\w` would take.
+        assert!(!regex_is_match("é", r"\w+").unwrap());
+        assert!(!regex_is_match("日本語", r"\w+").unwrap());
+        assert!(!regex_is_match("١", r"\w").unwrap());
+        // ASCII word characters still match: `[a-zA-Z_0-9]`.
+        assert!(regex_is_match("a", r"\w+").unwrap());
+        assert!(regex_is_match("_", r"\w").unwrap());
+        assert!(regex_is_match("5", r"\w").unwrap());
+        // `\s` is the six ASCII whitespace characters, so U+00A0 is out
+        // and U+000B is in.
+        assert!(!regex_is_match("\u{a0}", r"\s").unwrap());
+        assert!(regex_is_match(" ", r"\s").unwrap());
+        assert!(regex_is_match("\u{b}", r"\s").unwrap());
+        assert!(!regex_is_match("\u{1c}", r"\s").unwrap());
+        // `\d` is `[0-9]`, not every Unicode decimal digit.
+        assert!(regex_is_match("1", r"\d").unwrap());
+        assert!(!regex_is_match("١", r"\d").unwrap());
+        // The negations are the exact complements, so a Unicode letter is
+        // `\W`, `\S` and `\D` at once.
+        assert!(regex_is_match("é", r"\W").unwrap());
+        assert!(!regex_is_match("a", r"\W").unwrap());
+        assert!(regex_is_match("é", r"\S").unwrap());
+        assert!(!regex_is_match(" ", r"\S").unwrap());
+        assert!(regex_is_match("é", r"\D").unwrap());
+        assert!(!regex_is_match("0", r"\D").unwrap());
+    }
+
+    #[test]
+    fn a_class_escape_reads_the_same_inside_a_character_class() {
+        // The ASCII set is spliced, so it carries into a class, a negated
+        // class and an intersection exactly as Java's does.
+        assert!(!regex_is_match("é", r"[\w]").unwrap());
+        assert!(regex_is_match("a", r"[\w]").unwrap());
+        assert!(regex_is_match("é", r"[^\w]").unwrap());
+        assert!(!regex_is_match("a", r"[^\w]").unwrap());
+        assert!(regex_is_match("é", r"[\W]").unwrap());
+        assert!(!regex_is_match("é", r"[^\W]").unwrap());
+        assert!(!regex_is_match("é", r"[\w\s]").unwrap());
+        assert!(regex_is_match("é", r"[\S]").unwrap());
+        assert!(regex_is_match("é", r"[\D]").unwrap());
+        assert!(regex_is_match("é", r"[^\wx]").unwrap());
+        assert!(!regex_is_match("x", r"[^\wx]").unwrap());
+        assert!(regex_is_match("b", r"[\w&&[^ac]]").unwrap());
+        assert!(!regex_is_match("a", r"[\w&&[^ac]]").unwrap());
+        // A quantified or alternated escape keeps its shape: the splice is
+        // one class, never a bare sequence an operator could split.
+        assert!(regex_is_match("a_9", r"\w{3}").unwrap());
+        assert!(regex_is_match("é", r"\w|\W").unwrap());
+    }
+
+    #[test]
+    fn a_posix_bracket_class_is_the_literal_set_java_reads() {
+        // Java has no POSIX bracket classes: `[[:alpha:]]` is a nested set
+        // of `:`, `a`, `l`, `p`, `h`.
+        assert!(!regex_is_match("A", "[[:alpha:]]").unwrap());
+        assert!(!regex_is_match("x", "[[:alpha:]]").unwrap());
+        assert!(regex_is_match("a", "[[:alpha:]]").unwrap());
+        assert!(regex_is_match("h", "[[:alpha:]]").unwrap());
+        assert!(regex_is_match(":", "[[:alpha:]]").unwrap());
+        // Same for a name the regex crate would otherwise take, and for
+        // one it would reject outright.
+        assert!(!regex_is_match("0", "[[:digit:]]").unwrap());
+        assert!(regex_is_match("d", "[[:digit:]]").unwrap());
+        assert!(regex_is_match("b", "[[:bogus:]]").unwrap());
+        assert!(!regex_is_match("a", "[[:bogus:]]").unwrap());
+        // Negated, nested deeper, or beside another member — still the
+        // literal reading.
+        assert!(regex_is_match("^", "[[:^alpha:]]").unwrap());
+        assert!(!regex_is_match("x", "[[:^alpha:]]").unwrap());
+        assert!(regex_is_match("a", "[[[:alpha:]]]").unwrap());
+        assert!(!regex_is_match("x", "[[[:alpha:]]]").unwrap());
+        assert!(regex_is_match("x", "[[:alpha:]x]").unwrap());
+        // A single bracket pair is the same set without the nesting.
+        assert!(regex_is_match("a", "[:alpha:]").unwrap());
+        assert!(!regex_is_match("A", "[:alpha:]").unwrap());
+    }
+
+    #[test]
+    fn everything_outside_the_rewrite_keeps_its_unicode_behavior() {
+        // Java's `.`, negated classes and `\p{…}` are Unicode-aware, and
+        // non-ASCII literals match themselves — none of it is rewritten.
+        assert!(regex_is_match("é", ".").unwrap());
+        assert!(regex_is_match("é", "[^a]").unwrap());
+        assert!(regex_is_match("é", r"\p{L}").unwrap());
+        assert!(regex_is_match("é", "é").unwrap());
+        assert!(regex_is_match("日本語", "日本語").unwrap());
+        assert!(!regex_is_match("é", "[^é]").unwrap());
+        // Java's `\b` is Unicode-aware even beside the ASCII class
+        // escapes, so it is left exactly as the regex crate spells it.
+        assert!(regex_is_match("é", r"\bé\b").unwrap());
+        assert!(regex_is_match("aé", r"a\Bé").unwrap());
+        assert!(!regex_is_match("aé", r"a\bé").unwrap());
+        // Inline flags and groups keep working.
+        assert!(regex_is_match("a", "(?i)A").unwrap());
+        assert!(regex_is_match("a", "(?<n>a)").unwrap());
+        assert!(!regex_is_match("ab", "a|b").unwrap());
+        // An escaped backslash is a literal `\`, so the `w` after it is an
+        // ordinary character, never a class escape.
+        assert!(regex_is_match(r"\w", r"\\w").unwrap());
+        assert!(!regex_is_match("a", r"\\w").unwrap());
+        // The ASCII sets survive an inline `(?x)`, which strips literal
+        // whitespace from a pattern.
+        assert!(regex_is_match(" ", r"(?x)\s").unwrap());
+    }
+
+    #[test]
+    fn every_mode_carries_the_same_defaults() {
+        // The dialect is applied at the seam both modes compile through,
+        // so `string.regexReplace`'s `\w` is as ASCII as `=~`'s, and its
+        // POSIX-looking brackets as literal. Stated over the enum's own
+        // table, so a new mode is covered here the moment it is declared.
+        for mode in Mode::ALL {
+            assert!(with_regex("é", mode, |re| re.is_match("é")).unwrap());
+            assert!(with_regex(r"\w+", mode, |re| re.is_match("abc")).unwrap());
+            assert!(!with_regex(r"\w+", mode, |re| re.is_match("é")).unwrap());
+            assert!(!with_regex("[[:alpha:]]", mode, |re| re.is_match("A")).unwrap());
+            assert!(with_regex("[[:alpha:]]", mode, |re| re.is_match("a")).unwrap());
+        }
     }
 
     #[test]

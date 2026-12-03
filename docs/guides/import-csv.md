@@ -51,6 +51,31 @@ The terminator must be exactly one character — a multi-character (or empty)
 `FIELDTERMINATOR` string fails with a type error instead of being truncated
 to its first character.
 
+## Import CSV from a URL
+
+`LOAD CSV` reads local files by default. With `--load-csv-remote` the CLI also
+reads `http://` and `https://` URLs:
+
+```bash
+relate --load-csv-remote -d ./data "
+  LOAD CSV WITH HEADERS FROM 'https://example.org/countries.csv' AS row
+  CREATE (:Country {name: trim(row.Country), region: trim(row.Region)})"
+```
+
+- Redirects are followed (up to 10 hops). An `https` URL never downgrades to
+  `http`: a redirect to plaintext fails with `LOAD CSV remote redirect refused`.
+- The 8 MiB source limit applies; a larger body fails with `LOAD CSV file
+  exceeds byte limit` instead of being truncated.
+- A query string is kept (presigned links work); a `#fragment` is dropped. A URL
+  with `user:password@` is refused.
+- Errors never name the URL: `remote source returned HTTP 404`, `timed out`,
+  `unreachable`.
+- The flag is off by default and `relate serve` does not accept it. There is no host
+  allowlist: enable it only for statements you wrote, since a URL can name an
+  internal address.
+
+Without the flag a URL fails with `LOAD CSV remote sources are not enabled`.
+
 ## Import CSV with dot-commands (withdrawn)
 
 The `.import` dot-command (csv / json / graphml / cypher) was withdrawn with

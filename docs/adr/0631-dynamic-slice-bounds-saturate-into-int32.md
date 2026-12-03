@@ -76,3 +76,16 @@ here as the derived share, not a separately probed fact.
 - Engine tests re-pin the three report probes plus the negative-direction
   and string-slice forms; relate-tck pins land in the compat harness's
   gap-report feature.
+
+## Later references
+
+- The string-slice *operand* surface this ADR's pins spelled with string
+  literals was later narrowed (relatedb/relate#1171, live Neo4j 2026.11
+  / Cypher 25 parity): a STRING operand whose type is statically known —
+  a literal or a constant expression — now rejects at compile time with
+  the single-index subscript's own
+  `InvalidArgumentType: subscript requires a list or map` detail, where
+  this ADR's probes sliced `'hello'[head(…)..]`. The Decision is
+  unchanged: the one `slice_bounds` helper and its saturation still
+  serve every slice that runs — a row-decided string operand included,
+  the spelling the saturation pins now ride.

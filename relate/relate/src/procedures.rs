@@ -15,7 +15,7 @@
 
 use std::collections::BTreeMap;
 
-use relate_executor::{is_void_procedure, Graph};
+use relate_executor::Graph;
 use relate_ir::{Clause, Expr};
 use relate_planner::LogicalPlan;
 
@@ -32,73 +32,28 @@ pub(crate) fn validate_calls(
     logical: &LogicalPlan,
     params: &BTreeMap<String, Value>,
 ) -> Result<()> {
-    // Full-descent walk: EVERY `CALL` in the clause tree — top-level
+    // One full-descent walk: EVERY `CALL` in the clause tree — top-level
     // clauses, `NEXT` stages, `CALL { … }` bodies, `WHEN`/`ELSE` branches,
     // `FOREACH` bodies and expression subqueries (via `walk_plan_clauses`)
-    // — is validated. Without the full descent a `CALL` in a nested
-    // position skipped every check below and an undeclared `YIELD` name
-    // silently bound null.
+    // — is validated against its resolved contract, and the 42N25 position
+    // rule reads the same contract (an empty output set IS the void fact),
+    // so one resolution per call answers both questions. Without the full
+    // descent a `CALL` in a nested position skipped every check and an
+    // undeclared `YIELD` name silently bound null.
     //
     // Deliberate contrast: the §4 42N17 offender collection
     // (`relate_planner::unsupported_system_clause_names`) stays
     // part-granular, because 42N17 judges the statement's top-level shape
     // while CALL validation must cover every call site. Do not "unify"
     // the two walks.
+    let in_query = !logical.is_standalone_call_shape();
     let mut result = Ok(());
     relate_planner::walk_plan_clauses(logical, &mut |clause| {
         if result.is_ok() {
-            result = validate_call_clause(graph, clause, params);
+            result = validate_call_clause(graph, clause, params, in_query);
         }
     });
-    if result.is_ok() {
-        validate_call_positions(graph, logical, &mut result);
-    }
     result
-}
-
-/// 42N25: a *non-void* procedure called from inside a query (a UNION arm
-/// with more than one clause, so the call cannot be the standalone
-/// `CALL proc()` form) must name its columns with `YIELD`. A void procedure
-/// (`db.awaitIndexes()`) is callable either way, which is why the process
-/// registry decides — never the call shape alone. Part-granular so the
-/// clause list's position is visible; nested `CALL { … }` bodies are not
-/// covered by the plan walk's part view.
-fn validate_call_positions(graph: &Graph, logical: &LogicalPlan, result: &mut Result<()>) {
-    relate_planner::walk_plan_parts(logical, &mut |part| {
-        // A leading `USE` is routing, not a query clause: `USE system CALL
-        // db.info()` is still the standalone-call form.
-        let query_clauses = part
-            .iter()
-            .filter(|clause| !matches!(clause, Clause::Use { .. }))
-            .count();
-        if result.is_err() || query_clauses < 2 {
-            return;
-        }
-        for clause in part {
-            let Clause::Call {
-                name,
-                args: relate_ir::CallArgs::Explicit(_),
-                yield_items,
-                ..
-            } = clause
-            else {
-                continue;
-            };
-            // The registry lookup clones the whole procedure (its stored
-            // rows included), so it is resolved only where the answer
-            // decides: a YIELDed call never pays for it.
-            if !yield_items.has_yield() {
-                let void =
-                    name.with_str(|text| is_void_procedure(graph.procedure(text).as_ref(), text));
-                if !void {
-                    *result = Err(Error::syntax(
-                        "MissingYield: 42N25 a procedure call inside a query must name its results with YIELD",
-                    ));
-                    return;
-                }
-            }
-        }
-    });
 }
 
 /// One call's resolved contract: its declared parameters, how many of them
@@ -109,6 +64,18 @@ struct CallContract {
     arg_types: Vec<String>,
     required_args: usize,
     output_names: Vec<String>,
+}
+
+impl CallContract {
+    /// The contract's void fact: no declared output columns. The one
+    /// spelling the compile-time 42N25 rule reads — both resolution arms
+    /// below build `output_names` from the same registry fields the
+    /// executor's canonical `is_void_procedure` reads (a registered
+    /// procedure's `yield_names`, a signature's return columns), so the
+    /// compile-time and runtime void classifications cannot drift.
+    fn is_void(&self) -> bool {
+        self.output_names.is_empty()
+    }
 }
 
 /// Resolve a call's contract out of the two registries, which have
@@ -145,11 +112,16 @@ fn resolve_call_contract(graph: &Graph, name: &relate_names::SmallName) -> Resul
 }
 
 /// The per-clause validation body of [`validate_calls`]: a no-op for
-/// non-`CALL` clauses.
+/// non-`CALL` clauses. In-query (`in_query`: anywhere but the statement's
+/// own lone call, `LogicalPlan::is_standalone_call_shape`), a non-void
+/// call must name its columns with `YIELD` (42N25) — the contract's empty
+/// output set is the void fact (`is_void_procedure`'s two arms read the
+/// same two registries), so the position rule costs no second resolution.
 fn validate_call_clause(
     graph: &Graph,
     clause: &Clause,
     params: &BTreeMap<String, Value>,
+    in_query: bool,
 ) -> Result<()> {
     let Clause::Call {
         name,
@@ -166,6 +138,7 @@ fn validate_call_clause(
     let explicit = args.is_explicit();
     let args = args.args();
     let contract = resolve_call_contract(graph, name)?;
+    let void = contract.is_void();
     let CallContract {
         arg_names,
         arg_types,
@@ -228,6 +201,15 @@ fn validate_call_clause(
             )));
         }
     }
+    // 42N25: inside a query, a non-void call names its columns or it names
+    // nothing. The contract already holds the void fact (an empty output
+    // set), so the check rides the one resolution above — no second
+    // registry lookup, and a YIELDed call never even asks.
+    if in_query && !yield_items.has_yield() && !void {
+        return Err(Error::syntax(
+            "MissingYield: 42N25 a procedure call inside a query must name its results with YIELD",
+        ));
+    }
     Ok(())
 }
 
@@ -252,6 +234,13 @@ fn static_expr_value(expr: &Expr) -> Option<Value> {
 /// namespace gate (`crate::gate`); its definition and rationale live beside
 /// the registry it reads (`relate_executor::call_is_write`).
 pub(crate) use relate_executor::call_is_write;
+
+/// The statement's one write-attempt fact (ADR-0402 Decision 2), re-exported
+/// for the READ access-mode gate (ADR-0742, `crate::gate`): the plan walk
+/// over the effect question and the planner's clause table. Its definition
+/// and rationale live in the exec module that records it at statement entry
+/// (`relate_executor::plan_mutates_store`).
+pub(crate) use relate_executor::plan_mutates_store;
 
 #[cfg(test)]
 mod tests {
@@ -302,13 +291,29 @@ mod tests {
             "{error}"
         );
 
-        let error = validate_calls(
-            &graph,
-            &plan_of("RETURN 1 AS x NEXT CALL db.createLabel"),
-            &no_params,
-        )
-        .unwrap_err();
-        assert!(error.to_string().contains("MissingParameter"), "{error}");
+        // A NEXT part or a UNION arm is never the standalone call form: a
+        // lone non-void call there must name its columns (42N25).
+        for cypher in [
+            "RETURN 1 AS x NEXT CALL db.labels()",
+            "RETURN 1 AS x NEXT CALL db.labels() NEXT RETURN 1 AS y",
+            "CALL db.labels() NEXT RETURN 1 AS y",
+            "CALL db.labels() UNION CALL db.labels()",
+        ] {
+            let error = validate_calls(&graph, &plan_of(cypher), &no_params).unwrap_err();
+            assert!(
+                error.to_string().contains("MissingYield"),
+                "{cypher}: {error}"
+            );
+        }
+        // A void procedure is callable bare in a NEXT part, as anywhere, and
+        // a leading USE keeps the whole-statement call standalone.
+        for cypher in [
+            "RETURN 1 AS x NEXT CALL db.awaitIndexes()",
+            "USE neo4j CALL db.labels()",
+        ] {
+            validate_calls(&graph, &plan_of(cypher), &no_params)
+                .unwrap_or_else(|error| panic!("{cypher}: {error}"));
+        }
     }
 
     #[test]

@@ -4,7 +4,8 @@ area: cli
 date: 2026-09-20
 deciders: CypherLite maintainers
 name: 0069-cli-lifecycle-commands
-status: accepted
+status: superseded
+status_note: by [ADR-0250](./0250-releases-json-update-discovery.md)
 tags:
   - commands
 title: CLI lifecycle commands as positionals, plus self-upgrade design

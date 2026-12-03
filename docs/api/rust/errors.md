@@ -34,10 +34,32 @@ scan the bindings use. The per-class code constants
 (`relate_error::SYNTAX_ERROR_CODE`, …) are the classification's own
 data, defined and exported by `relate_error` (the `relate` facade
 re-exports `error_info`, `ErrorInfo`, `ErrorStage`, `client_message`,
-`log_internal_original`, `INTERNAL_ERROR_INFO` and `INTERNAL_MESSAGE`); the
+`embedded_message`, `log_internal_original`, `INTERNAL_ERROR_INFO` and
+`INTERNAL_MESSAGE`); the
 GQLSTATUS values HTTP's envelope restates are likewise public there
 (`relate_error::GQLSTATUS_GENERAL`, `GQLSTATUS_SYNTAX`,
 `GQLSTATUS_DATABASE_NOT_FOUND`).
+
+Beside the classification sit the two message policies, one per
+boundary kind (ADR-0745): `relate::client_message(&Error)` is the
+**remote** boundary's — the caller-facing classes' `Display` text, the
+internal class fixed `internal error` (ADR-0260; Bolt and HTTP read
+it) — and `relate::embedded_message(&Error)` is the **in-process
+embedder's** — the engine's `Display` text for every engine error but
+the engine-internal variant,
+storage, locked and IO messages included, because the embedder owns
+the process and supplied the store path those messages name (the C
+ABI and Python read it; wasm's Display conversion yields the same
+text for every error but the engine-internal variant, where wasm keeps
+its raw Display — the one recorded divergence, to be closed by the
+future policy change that adds wasm's typed port (ADR-0745 item 4).
+`Error::Internal` keeps the fixed text because its messages are
+engine internals — including the panic payloads the engine's own
+containment wraps into it). `relate::binding_error_metadata(&Error)`
+answers the machine kind (`"StorageError"`, `"SyntaxError"`, …) the
+bindings map onto their exception trees and the C ABI's error shape
+carries as its `kind` field (with `relate::INTERNAL_ERROR_KIND`, the
+boundary failures' own spelling).
 
 | Variant | Contract |
 | --- | --- |

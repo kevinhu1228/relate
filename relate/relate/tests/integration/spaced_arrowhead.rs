@@ -3,12 +3,14 @@
 //! exactly like the glued `->`, `-->` and `<- [...] -`, so the spaced
 //! spellings resolve to the same directions here. The single-dash forms
 //! (`- >` without a bracket body or closing dash, `->` without a leading
-//! dash) stay rejections on both sides of the whitespace, and a `<` in an
-//! expression context keeps its comparison meaning (`(a) < -1`).
+//! dash) stay rejections on both sides of the whitespace, and in an
+//! expression context a `<` keeps its comparison meaning (`(a) < -1`) and
+//! a `-` no relationship can continue past keeps its subtraction meaning
+//! (`(a) - 3`).
 
 use crate::common;
 
-use common::{connection, err_text, first_column};
+use common::{connection, err_text, first_column, rows};
 use relate::Value;
 
 /// One `:L1`/`:L2` pair with an `:R` edge each way, so every direction
@@ -149,4 +151,42 @@ fn a_named_pattern_comprehension_recognizes_the_spaced_left_head() {
         ),
         vec![Value::List(vec![Value::Int(2)].into())]
     );
+}
+
+/// REL8-2586: a `-` after a parenthesised operand is a subtraction unless
+/// a relationship continues past it (`[`, `-`, `->`); the answers match
+/// Neo4j 2026.11 (Cypher 25).
+#[test]
+fn a_dash_no_relationship_continues_past_is_a_subtraction() {
+    let mut c = connection();
+    for (q, want) in [
+        ("WITH 5 AS l2 RETURN (l2) - 3 AS c", vec![Value::Int(2)]),
+        ("WITH 5 AS l2 RETURN (l2) - (3) AS c", vec![Value::Int(2)]),
+        (
+            "WITH 5 AS l2, 1 AS m RETURN l2 AS c1, (l2) - (avg(m)) AS c2",
+            vec![Value::Int(5), Value::Float(4.0)],
+        ),
+        ("WITH 5 AS l2 RETURN (l2) + (3) AS c", vec![Value::Int(8)]),
+        ("WITH 5 AS l2 RETURN l2 - (3) AS c", vec![Value::Int(2)]),
+        ("WITH 5 AS l2 RETURN ((l2)) - (3) AS c", vec![Value::Int(2)]),
+        ("WITH 5 AS l2 RETURN (l2 - 3) AS c", vec![Value::Int(2)]),
+    ] {
+        assert_eq!(rows(&mut c, q), vec![want], "{q}");
+    }
+}
+
+/// The subtraction reading never claims a real relationship: the
+/// pattern predicate and the pattern comprehension still read `(a)-…`
+/// as a pattern.
+#[test]
+fn a_dash_a_relationship_continues_past_stays_a_pattern() {
+    let mut c = pair_store();
+    for q in [
+        "MATCH (a:L1), (b:L2) WHERE (a)-[:R]->(b) RETURN count(*)",
+        "MATCH (a:L1), (b:L2) WHERE (b)<--(a) RETURN count(*)",
+        "MATCH (a:L1), (b:L2) WHERE (a)--(b) RETURN count(*)",
+        "MATCH (a:L1) RETURN size([(a)-[:R]->(m) | m.p1])",
+    ] {
+        assert_eq!(rows(&mut c, q), vec![vec![Value::Int(1)]], "{q}");
+    }
 }

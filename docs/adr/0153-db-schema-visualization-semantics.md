@@ -4,7 +4,8 @@ area: engine
 date: 2026-09-30
 deciders: CypherLite maintainers
 name: 0153-db-schema-visualization-semantics
-status: accepted
+status: superseded
+status_note: by [ADR-0166](./0166-viz-catalog-detail.md) and [ADR-0187](./0187-viz-relationship-name-property.md)
 tags:
   - conformance
   - procedures

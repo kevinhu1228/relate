@@ -4,7 +4,7 @@ area: engine
 date: 2026-09-23
 deciders: CypherLite maintainers
 name: 0081-opt-in-load-csv-file-capability
-status: proposed
+status: accepted
 tags:
   - load
   - security
@@ -146,3 +146,8 @@ the recorded one before the bounded read, denying with the generic `LOAD CSV
 file unavailable` on mismatch. The remaining [ADR-0081](./0081-opt-in-load-csv-file-capability.md) rules (root
 confinement, regular-file requirement, byte cap, statement memoization and
 generic errors) are unchanged.
+
+[ADR-0723](./0723-remote-load-csv.md) lifts the "no HTTP fetching" rule for hosts
+that supply a fetcher: an http(s) source is read through a host-supplied hook under
+the byte cap above, off by default, with its own generic errors. The local-file
+rules, the generic `LOAD CSV file unavailable` wording and the canned fixture are unchanged.

@@ -133,10 +133,14 @@ try CypherValue.Vector(mlMultiArray)                  // a Core ML output, any s
   (`RelateError.invalidParameter`).
 - **Errors are typed** — calls are `throws(RelateError)`, so a `catch`
   block's `error` needs no cast. Every engine error carries `code`,
-  `gqlStatus`, `stage` (`compile`/`runtime`/`internal`) and `retryable`
+  `gqlStatus`, `stage` (`compile`/`runtime`/`internal`), `retryable` and
+  `kind` (the machine binding kind, ADR-0745: `"StorageError"`,
+  `"SyntaxError"`, `"WriteConflict"`)
   (`error.engineError`); branch on `isConstraintViolation`, `isSyntaxError`,
   `isMissingParameter`, `isWriteConflict` or `classification`, and retry
-  exactly when `retryable`, never on message text.
+  exactly when `retryable`, never on message text (the message is the
+  engine's own text for every engine error but the engine-internal
+  variant, ADR-0745).
 - **Metadata type names** — `QueryNotification`, `NotificationSeverity`,
   `NotificationCategory`, `DatabaseNamespace` (not `Notification` /
   `Namespace`, which collide with Foundation and SwiftUI).

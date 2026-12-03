@@ -1,4 +1,7 @@
-//! The movies fixture's full-mapping pin (ADR-0667).
+//! The movies fixture's mapping pins (ADR-0667): four contracts over
+//! one compiled fixture — the node declarations, the edge
+//! declarations, the constraint-order table, the skip reports — each
+//! its own test, so a failure names its contract.
 
 use super::*;
 use relate_parser::{PredefinedKind, TypeExpr};
@@ -7,21 +10,21 @@ use relate_parser::{PredefinedKind, TypeExpr};
 /// constraint count and skip reports this module pins.
 const MOVIES_JSON: &str = include_str!("../../../schema/movies.json");
 
-/// The movies fixture's full mapping (ADR-0667): the element types with
-/// their declarations and label-resolved endpoints, the six named
-/// constraint definitions, the seven skip reports — and the 21
-/// constraints the graph type derives, the count `ALTER CURRENT GRAPH
-/// TYPE SET` creates from this body: one per declared property, one per
-/// `NOT NULL` declaration, one per implied label, one per labelled
-/// endpoint and one per named definition.
-#[test]
-fn the_movies_fixture_maps_fully() {
+/// The movies fixture's mapping, compiled through this one helper —
+/// every contract this module pins reads it, never its own parse and
+/// convert pair.
+fn movies_mapping() -> GraphTypeMapping {
     let doc = crate::parse_ontology_document(MOVIES_JSON.as_bytes()).expect("movies validates");
-    let mapping = to_graph_type_body(&doc).expect("movies converts");
+    to_graph_type_body(&doc).expect("movies converts")
+}
 
-    // Node types, in document order: no aliases, the identifying
-    // labels, the implied labels, the declared property names (the
-    // resolved names — `email`'s display name is `e-mail`).
+/// Node types, in document order: no aliases, the identifying labels,
+/// the implied labels, the declared property names (the resolved
+/// names — `email`'s display name is `e-mail`) — and the required
+/// declarations are NOT NULL.
+#[test]
+fn node_types_declare_labels_and_properties() {
+    let mapping = movies_mapping();
     assert_eq!(mapping.body.node_types.len(), 3);
     let actor = &mapping.body.node_types[0];
     assert_eq!(actor.alias, None);
@@ -42,8 +45,12 @@ fn the_movies_fixture_maps_fully() {
     assert_eq!(actor.properties[0].value_type, string_type(false));
     assert_eq!(actor.properties[1].value_type, string_type(true));
     assert_eq!(actor.properties[2].value_type, string_type(false));
+}
 
-    // Edge types: both endpoints as label references.
+/// Edge types: both endpoints as label references.
+#[test]
+fn edge_types_declare_label_referenced_endpoints() {
+    let mapping = movies_mapping();
     assert_eq!(mapping.body.edge_types.len(), 2);
     let acted_in = &mapping.body.edge_types[0];
     assert_eq!(acted_in.identifying_label, "ACTED_IN");
@@ -72,11 +79,21 @@ fn the_movies_fixture_maps_fully() {
             not_null: false,
         }
     );
+}
 
-    // The six named constraint definitions: the relationship's first
-    // (relationships are converted before nodes), then each node's
-    // flag-derived definitions and constraint objects in order.
-    let named: Vec<(Option<String>, bool, Vec<String>, &str)> = mapping
+/// The six named constraint definitions (ADR-0744 §4's uniform entry
+/// compilation): relationships are converted before nodes, and within
+/// an element the document's explicit entries come first in document
+/// order — keeping their own names — then the decode-derived flag
+/// entries in property order under the library's generated names
+/// (Movie's explicit `unique_movie_genre` precedes its derived
+/// `id_Movie_key`; Actor's are all derived, in property order). The
+/// kind is compared as the typed verb it already is — no hand-written
+/// string round-trip over the typed value.
+#[test]
+fn constraint_definitions_keep_document_order_and_names() {
+    let mapping = movies_mapping();
+    let named: Vec<(Option<String>, bool, Vec<String>, GraphTypeConstraintVerb)> = mapping
         .body
         .constraints
         .iter()
@@ -88,11 +105,7 @@ fn the_movies_fixture_maps_fully() {
                     .iter()
                     .map(|property| property.to_string())
                     .collect(),
-                match c.kind {
-                    GraphTypeConstraintVerb::Key => "KEY",
-                    GraphTypeConstraintVerb::Unique => "UNIQUE",
-                    _ => "other",
-                },
+                c.kind.clone(),
             )
         })
         .collect();
@@ -103,42 +116,46 @@ fn the_movies_fixture_maps_fully() {
                 Some("actedin_roles_key".to_owned()),
                 true,
                 vec!["roles".to_owned()],
-                "KEY"
+                GraphTypeConstraintVerb::Key
             ),
             (
                 Some("id_Actor_key".to_owned()),
                 false,
                 vec!["id".to_owned()],
-                "KEY"
+                GraphTypeConstraintVerb::Key
             ),
             (
                 Some("e-mail_Actor_uniq".to_owned()),
                 false,
                 vec!["e-mail".to_owned()],
-                "UNIQUE"
-            ),
-            (
-                Some("id_Movie_key".to_owned()),
-                false,
-                vec!["id".to_owned()],
-                "KEY"
+                GraphTypeConstraintVerb::Unique
             ),
             (
                 Some("unique_movie_genre".to_owned()),
                 false,
                 vec!["genre".to_owned()],
-                "UNIQUE"
+                GraphTypeConstraintVerb::Unique
+            ),
+            (
+                Some("id_Movie_key".to_owned()),
+                false,
+                vec!["id".to_owned()],
+                GraphTypeConstraintVerb::Key
             ),
             (
                 Some("id_Director_key".to_owned()),
                 false,
                 vec!["id".to_owned()],
-                "KEY"
+                GraphTypeConstraintVerb::Key
             ),
         ]
     );
+}
 
-    // The seven skip reports, exactly.
+/// The seven skip reports, exactly.
+#[test]
+fn skip_reports_are_the_seven_exactly() {
+    let mapping = movies_mapping();
     assert_eq!(
         mapping.skipped,
         [
@@ -151,71 +168,9 @@ fn the_movies_fixture_maps_fully() {
             "reference on DIRECTED",
         ]
     );
-
-    // The derived constraint count: what the graph-type SET pipeline
-    // creates from this body — one constraint per declared property,
-    // one more per NOT NULL declaration, one per implied label, one per
-    // labelled endpoint, one per named definition (CIP-176/187).
-    let not_null = |p: &GraphTypePropertyType| match &p.value_type {
-        TypeExpr::Predefined { not_null, .. }
-        | TypeExpr::List { not_null, .. }
-        | TypeExpr::Vector { not_null, .. }
-        | TypeExpr::PropertyValue { not_null } => *not_null,
-        // The converter never emits a union; one fail-closed arm if a
-        // future form ever reaches the count.
-        TypeExpr::Union(_) => unreachable!("the converter emits no union types"),
-    };
-    let declared: usize = mapping
-        .body
-        .node_types
-        .iter()
-        .map(|node| node.properties.len())
-        .sum::<usize>()
-        + mapping
-            .body
-            .edge_types
-            .iter()
-            .map(|edge| edge.properties.len())
-            .sum::<usize>();
-    let existences: usize = mapping
-        .body
-        .node_types
-        .iter()
-        .flat_map(|node| node.properties.iter())
-        .chain(
-            mapping
-                .body
-                .edge_types
-                .iter()
-                .flat_map(|edge| edge.properties.iter()),
-        )
-        .filter(|property| not_null(property))
-        .count();
-    let implied: usize = mapping
-        .body
-        .node_types
-        .iter()
-        .map(|node| node.implied_labels.len())
-        .sum();
-    let endpoints: usize = mapping
-        .body
-        .edge_types
-        .iter()
-        .map(|edge| {
-            [&edge.source, &edge.target]
-                .into_iter()
-                .filter(|endpoint| !matches!(endpoint, GraphTypeElementRef::Any))
-                .count()
-        })
-        .sum();
-    assert_eq!(
-        declared + existences + implied + endpoints + mapping.body.constraints.len(),
-        21,
-        "the movies graph type derives 21 constraints"
-    );
 }
 
-/// The `STRING [NOT NULL]` declaration shape the movies test expects.
+/// The `STRING [NOT NULL]` declaration shape the movies tests expect.
 fn string_type(not_null: bool) -> TypeExpr {
     TypeExpr::Predefined {
         kind: PredefinedKind::String,

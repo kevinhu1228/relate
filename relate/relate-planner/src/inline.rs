@@ -649,8 +649,11 @@ mod tests {
             "MATCH ANY SHORTEST (n)-[r:T]->(m) RETURN n",
             "MATCH (n WHERE n.id = $i)-[r:T]->(m) RETURN n",
             "MATCH p = (n)-[r:T WHERE r.w > 1]->(m) RETURN p",
-            // Nested engines.
-            "CALL { MATCH (n) RETURN n }",
+            // Nested engines. (The CALL fixture keeps a unit body: a
+            // result-returning subquery call can no longer conclude a
+            // query, REL8-2594 — the wrapper escalates whatever the
+            // body, so the unit spelling proves the same arm.)
+            "CALL { MATCH (n) CREATE (:C) }",
             "FOREACH (x IN [1, 2] | CREATE (:N))",
             "WHEN true THEN { RETURN 1 AS x } ELSE { RETURN 2 AS x }",
             // Procedures.

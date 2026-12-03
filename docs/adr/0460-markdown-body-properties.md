@@ -134,3 +134,11 @@ the key-property constraint and the reserved view filenames.
   deleted and change how the next node of that label renders.
 - **lpgfs `in_TYPE` markers.** Rejected for the same reasons as in
   0406; `## <name>` headings are the markdown-native form.
+
+## Later references
+
+- [ADR-0746](./0746-vault-open-refuses-unparseable-frontmatter.md) removes the tolerance this ADR recorded for raw files
+  (an unparseable frontmatter no longer loads body-only into the
+  label's first body property — the open refuses the file, naming it
+  and the parse error with its line). The body-property grammar itself
+  is unchanged.

@@ -3,7 +3,8 @@
 
 use crate::UsedSet;
 use std::cell::{Cell, OnceCell};
-use std::collections::{BTreeMap, HashSet};
+use std::collections::BTreeMap;
+use std::sync::Arc;
 
 use relate_core::{NodeId, Path, RelId, Result, Value};
 use relate_ir::{Expr, MatchMode, NodePattern, PathPattern, PatternElement, RelPattern};
@@ -23,6 +24,7 @@ use crate::row::{Row, RowRung};
 
 mod early;
 mod emit;
+mod group_predicates;
 mod qpp;
 mod selector;
 mod shortest_route;
@@ -33,6 +35,7 @@ use crate::exec::rider::Rider;
 use crate::shortest::reject_static_common_end_nodes;
 use early::{early_predicates, EarlyPredicates};
 use emit::StateSink;
+use group_predicates::{deferred_predicates_hold, DeferredQpp, GroupPredicates};
 use qpp::gpm_expand_quantified;
 use shortest_route::match_shortest_route;
 pub(crate) use shortest_route::{fold_shortest_route, RouteCaches};
@@ -73,6 +76,9 @@ pub(crate) struct GpmState {
     pub current: NodeId,
     pub nodes: Vec<NodeId>,
     pub rels: Vec<RelId>,
+    /// Quantified predicates reading later-declared names, deferred to
+    /// completion (`deferred_predicates_hold`).
+    pub deferred: Vec<DeferredQpp>,
 }
 
 /// One hop's on-state mutation (`push_hop`) and its exact undo (`pop`)
@@ -165,6 +171,14 @@ pub(crate) struct GpmFilters {
     pub(crate) filters: Vec<ElementFilter>,
 }
 
+/// A quantified element's resolved table: its own elements' filters and
+/// its classified predicates (`group_predicates`), shared by every state
+/// the walk accepts through it.
+pub(crate) struct GroupFilter {
+    pub(crate) elements: Vec<ElementFilter>,
+    pub(crate) predicates: Arc<GroupPredicates>,
+}
+
 /// One pattern element's resolved filter slot — see [`GpmFilters`].
 pub(crate) enum ElementFilter {
     /// A Node element: nothing to filter.
@@ -173,7 +187,7 @@ pub(crate) enum ElementFilter {
     Rel(RelFilter),
     /// A Quantified element: its own elements' table (quantified groups
     /// cannot nest, so one level is exact).
-    Group(Vec<ElementFilter>),
+    Group(GroupFilter),
 }
 
 impl GpmFilters {
@@ -190,7 +204,8 @@ impl GpmFilters {
     fn resolve_elements(graph: &ExecGraph<'_>, elements: &[PatternElement]) -> Vec<ElementFilter> {
         elements
             .iter()
-            .map(|element| match element {
+            .enumerate()
+            .map(|(index, element)| match element {
                 PatternElement::Node(_) => ElementFilter::Node,
                 PatternElement::Relationship(rp) => {
                     ElementFilter::Rel(RelFilter::resolve(graph, rp))
@@ -203,7 +218,10 @@ impl GpmFilters {
                         inner.iter().all(|e| !matches!(e, ElementFilter::Group(_))),
                         "quantified path patterns cannot be nested (parser Rule 4)"
                     );
-                    ElementFilter::Group(inner)
+                    ElementFilter::Group(GroupFilter {
+                        elements: inner,
+                        predicates: Arc::new(GroupPredicates::of(elements, index)),
+                    })
                 }
             })
             .collect()
@@ -653,6 +671,9 @@ fn complete_state(gctx: &GpmCtx<'_>, path: &PathPattern, state: &mut GpmState) -
         &state.rels,
         &rung,
     );
+    if !deferred_predicates_hold(graph, &mut state.row, &state.deferred, params)? {
+        return Ok(false);
+    }
     if let Some(predicate) = path.where_clause.as_deref() {
         if !inline_predicate_holds(graph, &state.row, predicate, params)? {
             return Ok(false);
@@ -770,6 +791,7 @@ fn gpm_start_nodes(
                 current: id,
                 nodes,
                 rels: Vec::new(),
+                deferred: Vec::new(),
             });
         }
     }

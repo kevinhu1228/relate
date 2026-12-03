@@ -237,3 +237,10 @@ every load-bearing on-disk artifact byte-identical. The canonical map:
   on-disk keep of it) to `.relate/`, adopting existing stores by one
   directory rename at their first writable open. The lock and writer
   markers and the lock role bytes stay as this ADR kept them.
+- [ADR-0738](./0738-ownership-marker-rename.md) renames the ownership
+  markers (§4's on-disk keep of `.cypherlite.lock`, `.cypherlite.writer`,
+  and the `CYPHERLITE-LOCK-v1` role bytes) to `.relate.lock` /
+  `.relate.writer` with `RELATE-LOCK-v1` role bytes, adopting existing
+  stores per file at their first writable open. §4's other frozen
+  artifacts — the WAL and bundle magics and the format markers — stay
+  as this ADR kept them.

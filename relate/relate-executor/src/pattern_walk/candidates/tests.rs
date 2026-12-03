@@ -749,3 +749,119 @@ fn only_exact_scan_shapes_answer_a_capped_probe() {
     not.label_expr = Some(LabelExpr::Not(Box::new(LabelExpr::Label("A".into()))));
     assert!(!super::scan_answers_exactly(&not));
 }
+
+/// OR-union admits row-derived bounds (entering-row variables and
+/// properties) when every non-target variable in each leaf is bound in the
+/// entering row, keeping `node_reads` O(hits) instead of O(|L|). A null
+/// row-bound arm yields empty hits without declining the union; an unbound
+/// peer variable still declines to the scan tail.
+#[test]
+fn or_union_with_row_bound_variables_uses_index_seek() {
+    use crate::exec::test_support::exec_autocommit;
+
+    let g = Graph::default();
+    exec_autocommit(&g, "CREATE INDEX item_id FOR (n:Item) ON (n.id)").unwrap();
+    exec_autocommit(&g, "UNWIND range(0, 199) AS i CREATE (:Item {id: i})").unwrap();
+    exec_autocommit(&g, "CREATE (:Anchor {ref1: 10, ref2: 150})").unwrap();
+
+    let eg = ExecGraph::read(&g);
+    let np = pattern("n", &["Item"], None);
+    let params = BTreeMap::new();
+
+    // 1. Two row-bound scalar variables: `n.id = x OR n.id = y`.
+    let mut row = Row::new();
+    row.insert("x".into(), Value::Int(10));
+    row.insert("y".into(), Value::Int(150));
+    let or_scalars = Expr::Binary {
+        op: BinaryOp::Or,
+        left: Box::new(comparison(
+            "n",
+            "id",
+            BinaryOp::Eq,
+            Expr::Variable(SmallName::from_name("x")),
+        )),
+        right: Box::new(comparison(
+            "n",
+            "id",
+            BinaryOp::Eq,
+            Expr::Variable(SmallName::from_name("y")),
+        )),
+    };
+    let _ = crate::ctx::take_node_reads();
+    let ids = node_candidates(&eg, &np, &row, &params, std::slice::from_ref(&or_scalars)).unwrap();
+    let reads = crate::ctx::take_node_reads();
+    assert_eq!(ids.len(), 2);
+    assert!(
+        reads <= 4,
+        "OR-union with row-bound scalars must seek, not scan (reads={reads})"
+    );
+
+    // 2. Null in one arm (`x = null, y = 150`): empty hits for null arm,
+    //    indexed hit for the other arm, still O(hits).
+    let mut null_row = Row::new();
+    null_row.insert("x".into(), Value::Null);
+    null_row.insert("y".into(), Value::Int(150));
+    let _ = crate::ctx::take_node_reads();
+    let ids = node_candidates(&eg, &np, &null_row, &params, &[or_scalars]).unwrap();
+    let reads = crate::ctx::take_node_reads();
+    assert_eq!(ids.len(), 1);
+    assert!(
+        reads <= 2,
+        "OR-union with one null arm must still seek the non-null arm (reads={reads})"
+    );
+
+    // 3. Property accesses on an outer-bound node: `n.id = a.ref1 OR n.id = a.ref2`.
+    let anchor_ids = candidates(&g, &pattern("a", &["Anchor"], None));
+    assert_eq!(anchor_ids.len(), 1);
+    let anchor_node = eg.node_value(anchor_ids[0]);
+    let mut prop_row = Row::new();
+    prop_row.insert("a".into(), anchor_node);
+    let or_props = Expr::Binary {
+        op: BinaryOp::Or,
+        left: Box::new(comparison(
+            "n",
+            "id",
+            BinaryOp::Eq,
+            Expr::property(
+                Expr::Variable(SmallName::from_name("a")),
+                SmallName::from_name("ref1"),
+            ),
+        )),
+        right: Box::new(comparison(
+            "n",
+            "id",
+            BinaryOp::Eq,
+            Expr::property(
+                Expr::Variable(SmallName::from_name("a")),
+                SmallName::from_name("ref2"),
+            ),
+        )),
+    };
+    let _ = crate::ctx::take_node_reads();
+    let ids = node_candidates(&eg, &np, &prop_row, &params, &[or_props]).unwrap();
+    let reads = crate::ctx::take_node_reads();
+    assert_eq!(ids.len(), 2);
+    assert!(
+        reads <= 4,
+        "OR-union with outer-node property bounds must seek, not scan (reads={reads})"
+    );
+
+    // 4. Unbound peer variable declines the OR-union and falls back to scan.
+    let or_unbound = Expr::Binary {
+        op: BinaryOp::Or,
+        left: Box::new(comparison(
+            "n",
+            "id",
+            BinaryOp::Eq,
+            Expr::Variable(SmallName::from_name("x")),
+        )),
+        right: Box::new(comparison(
+            "n",
+            "id",
+            BinaryOp::Eq,
+            Expr::Variable(SmallName::from_name("unbound")),
+        )),
+    };
+    let ids = node_candidates(&eg, &np, &row, &params, &[or_unbound]).unwrap();
+    assert_eq!(ids.len(), 200);
+}

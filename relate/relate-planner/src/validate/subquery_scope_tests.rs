@@ -117,6 +117,7 @@ fn body_exports(
             import_names.clone(),
         ),
         &mut |_| false,
+        crate::validate::chain::ConcludingScope::Body,
     )
     .expect("the body validates")
 }
@@ -155,7 +156,10 @@ fn a_scope_clause_body_star_exports_only_its_own_names() {
         "a scope clause's imports are its seed"
     );
     assert_eq!(
-        body_exports("LET x = a + 1 RETURN *", &scope, &seed, &seed, &imports),
+        // The body binds its own `x`; the import `a` stays seed-side (the
+        // front's item check resolves a standalone body against no outer
+        // scope, so the fragment keeps no outer reference).
+        body_exports("LET x = 1 RETURN *", &scope, &seed, &seed, &imports),
         vec!["x".to_string()],
         "the scope-clause body's star exports only its own `x`"
     );

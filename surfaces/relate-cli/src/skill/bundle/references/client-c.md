@@ -61,7 +61,13 @@ explicit transaction — `"relate:<n>"`, the engine's commit sequence.
 - **One error shape, two channels** — statement failures are result-owned
   (never freed); every other failure fills the call's trailing
   `char **error_json` out-param (caller-owned, free with
-  `relate_free_string`). Parse it once and map `retryable` to your
+  `relate_free_string`). The JSON carries `code`, `gql_status`, `stage`,
+  `retryable`, `kind` (the machine binding kind, ADR-0745: branch on
+  `"StorageError"` / `"SyntaxError"` / `"WriteConflict"`) and `message`
+  (the engine's own text for every engine error but the engine-internal
+  variant, ADR-0745; the fixed `internal error` for engine-internal
+  failures and caught panics). Parse it once, branch on
+  `kind`, and map `retryable` to your
   transient class; never sniff message text. No thread-local slot, so the
   channel is async-safe.
 - **`relate_conn_commit` reports through its status** —
@@ -88,8 +94,10 @@ explicit transaction — `"relate:<n>"`, the engine's commit sequence.
 - **One connection, one thread at a time** — a `relate_database` may be
   shared across threads; a `relate_connection` (and a params builder)
   must not. A caught panic poisons the handle: close it and open a new one.
-- **`system_ontologies` is visible only under `RELATE_PREVIEW=ontology`
-  (ADR-0593)** — without the opt-in the connect fails "Graph not found:
+- **`system_ontologies` is visible only under the `ontology` preview
+  opt-in (ADR-0593; ADR-0719's sources: `RELATE_PREVIEW`, the
+  embedder's `OpenOptions.preview`, or the store's `relate.yaml`)**
+  — without the opt-in the connect fails "Graph not found:
   system_ontologies" and `SHOW DATABASES` lists two rows; with it, statements
   routed there fail as error results (42N17 text) — use the `db.ontology.*`
   procedures on `neo4j` instead. Unknown names fail "Graph not found".

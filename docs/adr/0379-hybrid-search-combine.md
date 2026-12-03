@@ -3,7 +3,8 @@ type: adr
 area: cypher
 claim: 9ddeb5a417f3977c391d314e2142eac1c06b7b43
 name: 0379-hybrid-search-combine
-status: accepted
+status: superseded
+status_note: by [ADR-0378](./0378-ontology-procedures-preview-gate.md)
 tags:
   - dialect
   - search
@@ -11,6 +12,7 @@ title: Hybrid search `COMBINE` behind the `hybrid-search` gate
 REFERENCES:
   - "[[adr/0371-preview-feature-gating]]"
   - "[[adr/0378-ontology-procedures-preview-gate]]"
+  - "[[adr/0756-hidden-preview-rows]]"
 ---
 
 # ADR-0379: Hybrid search `COMBINE` behind the `hybrid-search` gate
@@ -121,3 +123,7 @@ Adopt the hybrid-search canonical grammar and WRRF semantics, gated:
   store-level executor services; the `COMBINE` parse gate now receives the
   set from `Graph::preview()` under the admission read guard. The gated
   front entry and the hybrid-search registry row are unchanged.
+- [ADR-0756](./0756-hidden-preview-rows.md) hides this row: its scope name resolves through no preview
+  carrier, and a `COMBINE` statement fails closed with the row's own
+  authored sentence instead of the opt-in error. The gate, the detector
+  and the row stay in place for a later reopening.

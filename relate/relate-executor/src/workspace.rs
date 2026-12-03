@@ -140,7 +140,17 @@ pub(crate) fn owned_heap(value: &Value) -> u64 {
             }
         }
         Value::List(items) => unique_list(items),
-        Value::Vector { values, .. } => unique_list(values),
+        // The packed coordinates are one Arc'd slice (ADR-0706): the
+        // unique heap is the slice's own bytes, charged only when this
+        // value is the buffer's sole owner — the width and uniqueness
+        // tests are the model's own accessors.
+        Value::Vector { coords, .. } => {
+            if coords.is_unique() {
+                coords.byte_len()
+            } else {
+                0
+            }
+        }
         Value::Map(entries) => {
             if Arc::strong_count(entries) == 1 {
                 map_value_heap(entries)
@@ -369,12 +379,14 @@ pub(crate) fn binding_bytes(rows: &[(Row, UsedSet)]) -> u64 {
     bytes
 }
 
+#[cfg(test)]
 fn group_key_heap(key: &GroupKey) -> u64 {
     key.logical_bytes()
 }
 
 /// A set of `GroupKey`s under any hasher: its table plus each key's
 /// accounted heap.
+#[cfg(test)]
 pub(crate) fn group_key_set_bytes<S>(keys: &HashSet<GroupKey, S>) -> u64 {
     let mut bytes = buffer_bytes(keys.len(), size_of::<GroupKey>() as u64);
     for key in keys {
@@ -385,6 +397,7 @@ pub(crate) fn group_key_set_bytes<S>(keys: &HashSet<GroupKey, S>) -> u64 {
 
 /// The word tier of a distinct set holding `len` words of one tag: the
 /// stride-8 figure T1 and a T2 tag table share, so promotion is free.
+#[cfg(test)]
 pub(crate) fn word_set_bytes(len: usize) -> u64 {
     buffer_bytes(len, size_of::<u64>() as u64)
 }
@@ -392,6 +405,7 @@ pub(crate) fn word_set_bytes(len: usize) -> u64 {
 /// A distinct set's row-key table. The hot path adds
 /// [`distinct_row_insert_delta`]; this walk is the oracle and the figure a
 /// cloned set retains.
+#[cfg(test)]
 pub(crate) fn distinct_row_set_bytes<S>(keys: &HashSet<Vec<GroupKey>, S>) -> u64 {
     let mut bytes = buffer_bytes(keys.len(), size_of::<Vec<GroupKey>>() as u64);
     for key in keys {

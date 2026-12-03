@@ -364,6 +364,9 @@ fn negotiate_magic<S: Read + Write + SocketTimeouts>(
 }
 
 #[cfg(test)]
+#[path = "protocol_access_mode_tests.rs"]
+mod access_mode_tests;
+#[cfg(test)]
 #[path = "protocol_breach_tests.rs"]
 mod breach_tests;
 #[cfg(test)]

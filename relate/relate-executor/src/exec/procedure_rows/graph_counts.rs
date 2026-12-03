@@ -102,13 +102,7 @@ fn index_entry(
 /// confident are frequent, each with an upper-bound `count`.
 fn key_statistics_entry(published: &crate::graph::PublishedKeyStats) -> Value {
     let stats = &published.stats;
-    let sum = (stats.numeric_count > 0).then(|| {
-        let whole = i64::try_from(stats.int_sum).ok();
-        match whole {
-            Some(int) if stats.float_sum == 0.0 => Value::Int(int),
-            _ => Value::Float(stats.int_sum as f64 + stats.float_sum),
-        }
-    });
+    let sum = stats.sum();
     let heavy: Vec<Value> = stats
         .heavy
         .iter()

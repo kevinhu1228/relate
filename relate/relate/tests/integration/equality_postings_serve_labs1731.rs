@@ -13,7 +13,8 @@
 
 use crate::common;
 
-use common::{connection, has_notification, plan, run, scalar_one, tree_metric};
+use common::plan::{plan, tree_metric};
+use common::{connection, has_notification, run, scalar_one};
 use relate_model::wire::NotificationKind;
 use relate_test_support::temporal::{DST_OVERLAP_FIRST, DST_OVERLAP_SECOND};
 

@@ -3,7 +3,8 @@ type: adr
 area: surface
 claim: d3eea77402bb5046b38a44399d25859321049487
 name: 0345-plan-surface-alignment-cli-bolt-http
-status: accepted
+status: superseded
+status_note: by [ADR-0359](./0359-single-plan-renderer-at-the-boundary.md) and [ADR-0400](./0400-plan-table-presentation-lives-with-consumer.md)
 tags:
   - observability
 title: Plan surface alignment — CLI text rendering, Bolt and HTTP passthrough

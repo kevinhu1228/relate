@@ -19,7 +19,7 @@
 
 use relate_core::Result;
 use relate_ir::{Clause, DynamicLabelQuantifier, Expr, LabelExpr, NodePattern, PathPattern};
-use relate_names::{unresolved, NamedToken, SmallName};
+use relate_names::{unresolved, SmallName};
 use std::borrow::Cow;
 
 use crate::ctx::ExecCtx;
@@ -30,33 +30,40 @@ use super::count_stats::count_only_stats_result;
 use super::shortcut_common::match_return_pattern;
 use super::QueryResult;
 
-/// The names a dynamic operand evaluates to under `seed`, or `None` when
-/// the operand is not dynamic or its evaluation fails (the scan reproduces
-/// that failure only for a row it actually evaluates, so the operand stays
-/// dynamic and an empty store keeps answering as it always did).
-fn evaluated_names(ctx: ExecCtx<'_>, seed: &Row, expr: &LabelExpr) -> Option<Vec<String>> {
+/// The interned names a dynamic label operand resolves to, or `None`
+/// when the operand is not dynamic, its evaluation fails (the scan
+/// reproduces that failure only for a row it actually evaluates, so
+/// the operand stays dynamic and an empty store keeps answering as it
+/// always did), or it resolves to nothing usable — an empty name list
+/// denotes no requirement and declines here, where the list is
+/// produced. Strings become `SmallName`s once, through
+/// [`relate_names::intern_all`]. An `Any` over several names is a
+/// disjunction a conjunction cannot spell, and declines.
+fn evaluated_names(ctx: ExecCtx<'_>, seed: &Row, expr: &LabelExpr) -> Option<Vec<SmallName>> {
     let LabelExpr::Dynamic { expr, quantifier } = expr else {
         return None;
     };
-    // `Any` over several names is a disjunction a conjunction cannot spell.
     let names = dynamic_label_names(ctx.graph, seed, ctx.params, expr).ok()?;
     if *quantifier == DynamicLabelQuantifier::Any && names.len() != 1 {
         return None;
     }
-    Some(names)
+    let names = relate_names::intern_all(&names);
+    (!names.is_empty()).then_some(names)
 }
 
-/// The static label expression for resolved `names`: one label, or the
-/// conjunction `n:A:B` the front lowers a static multi-label to.
-fn static_expr(names: &[String]) -> LabelExpr {
-    match names {
-        [one] => LabelExpr::Label(SmallName::from_name(one)),
-        many => LabelExpr::And(
-            many.iter()
-                .map(|name| LabelExpr::Label(SmallName::from_name(name)))
-                .collect(),
-        ),
-    }
+/// Pair the one resolution's outputs on the node: the retained list
+/// and the rebuilt expression both derive from the same names —
+/// `conjunction_of`, the one constructor — so a resolved name means
+/// one thing wherever it lands. The names arrive non-empty by the
+/// resolvers' own declines (`evaluated_names` and
+/// `static_conjunction_labels` both answer `None` for an empty list),
+/// so the constructor always answers.
+fn set_resolved(node: &mut NodePattern, names: &[SmallName]) {
+    node.labels = relate_names::unresolved_all(names.iter().cloned());
+    node.label_expr = Some(
+        LabelExpr::conjunction_of(names.iter().cloned())
+            .expect("the resolvers decline an empty name list"),
+    );
 }
 
 /// Resolve a node's dynamic label operand in place; `true` when changed.
@@ -67,38 +74,8 @@ fn resolve_node(ctx: ExecCtx<'_>, seed: &Row, node: &mut NodePattern) -> bool {
     let Some(names) = evaluated_names(ctx, seed, expr) else {
         return false;
     };
-    set_labels(node, labels_of(&names), static_expr(&names));
+    set_resolved(node, &names);
     true
-}
-
-fn labels_of(names: &[String]) -> Vec<NamedToken> {
-    names
-        .iter()
-        .map(|name| unresolved(SmallName::from_name(name)))
-        .collect()
-}
-
-fn set_labels(node: &mut NodePattern, labels: Vec<NamedToken>, expr: LabelExpr) {
-    node.labels = labels;
-    node.label_expr = Some(expr);
-}
-
-/// The labels a static conjunction names, or `None` for any other shape —
-/// total over the expression, no fabricated empty list.
-fn static_labels(expr: &LabelExpr) -> Option<Vec<NamedToken>> {
-    match expr {
-        LabelExpr::Label(name) => Some(vec![unresolved(name.clone())]),
-        LabelExpr::And(items) => {
-            let mut labels = Vec::new();
-            for item in items {
-                labels.extend(static_labels(item)?);
-            }
-            (!labels.is_empty()).then_some(labels)
-        }
-        LabelExpr::Or(_) | LabelExpr::Not(_) | LabelExpr::Wildcard | LabelExpr::Dynamic { .. } => {
-            None
-        }
-    }
 }
 
 /// `WHERE n:$(x)` (or its static spelling) over a single unlabeled node
@@ -124,29 +101,29 @@ fn fold_where_label(
     if pattern.needs_gpm() {
         return false;
     }
-    let ([node], true, Expr::Variable(var)) =
-        (&mut pattern.nodes[..], pattern.rels.is_empty(), &**expr)
+    // The fold's one eligibility shape: a lone node, named by the
+    // predicate's variable, carrying no label requirement of its own
+    // (the WHERE conjunct supplies it) and no relationship.
+    let ([node], Expr::Variable(var)) = (&mut pattern.nodes[..], &**expr) else {
+        return false;
+    };
+    if !pattern.rels.is_empty()
+        || node.variable.as_ref() != Some(var)
+        || node.has_label_requirement()
+    {
+        return false;
+    }
+    // One total resolution, composed: a dynamic-and-resolvable operand
+    // answers first, every other shape (or a declined dynamic, which
+    // the conjunction fold cannot spell) answers through the one
+    // derivation. Both resolvers decline an empty name list, so the
+    // pairing cannot fail.
+    let Some(names) =
+        evaluated_names(ctx, seed, label_expr).or_else(|| label_expr.static_conjunction_labels())
     else {
         return false;
     };
-    if node.variable.as_ref() != Some(var) || node.label_expr.is_some() || !node.labels.is_empty() {
-        return false;
-    }
-    let (labels, folded) = match label_expr {
-        LabelExpr::Dynamic { .. } => {
-            let Some(names) = evaluated_names(ctx, seed, label_expr) else {
-                return false;
-            };
-            (labels_of(&names), static_expr(&names))
-        }
-        static_form => {
-            let Some(labels) = static_labels(static_form) else {
-                return false;
-            };
-            (labels, static_form.clone())
-        }
-    };
-    set_labels(node, labels, folded);
+    set_resolved(node, &names);
     *where_clause = None;
     true
 }
@@ -197,8 +174,8 @@ fn resolve_clause(ctx: ExecCtx<'_>, seed: &Row, clause: &Clause) -> Option<Claus
             let Some(expr) = &rel.type_expr else { continue };
             // A relationship has one type: only a single name resolves.
             if let Some([name]) = evaluated_names(ctx, seed, expr).as_deref() {
-                rel.types = vec![unresolved(SmallName::from_name(name))];
-                rel.type_expr = Some(LabelExpr::Label(SmallName::from_name(name)));
+                rel.types = vec![unresolved(name.clone())];
+                rel.type_expr = Some(LabelExpr::Label(name.clone()));
                 changed = true;
             }
         }

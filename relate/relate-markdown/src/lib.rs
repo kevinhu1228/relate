@@ -95,17 +95,20 @@ pub fn is_c0_del(ch: char) -> bool {
 
 // The public surface is exactly what the single consumer
 // (relate-storage's markdown codec) imports, plus the doctest's
-// entry points; nothing is exported speculatively.
-pub use body::{parse_body, BODY_KEY};
+// entry points (`parse_node_doc`, the only item without a storage
+// caller); nothing is exported speculatively. Audited: every other
+// item below has a storage caller.
+pub use body::BODY_KEY;
 pub use doc::{
     canonical_props_json, is_reserved_view_file_name, parse_node_doc, parse_node_doc_root,
     render_node_doc, validate_body_properties, LinkEntry, NodeDoc, INDEX_VIEW, KEY_TARGET,
     LOG_VIEW,
 };
 pub use link::{parse_link, LinkTarget};
-pub use name::fold_case;
-pub use name::{compose, sanitize_label, sanitize_name_path};
-pub use yaml::{parse_yaml_value, split_frontmatter};
+pub use name::{compose, fold_case, sanitize_label, sanitize_name_path};
+pub use yaml::{
+    parse_frontmatter, parse_yaml_document, parse_yaml_value, split_frontmatter, YamlDocument,
+};
 
 /// The one body-property-list constructor the crate's test modules
 /// share (the body and doc suites both build lists from name slices).

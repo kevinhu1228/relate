@@ -3,7 +3,8 @@ type: adr
 area: surface
 claim: 24e79bb65278a3d77ada43b582d9324265f528b2
 name: 0306-read-only-follow-servers
-status: proposed
+status: superseded
+status_note: by [ADR-0480](./0480-one-access-flag-read-only-freshness.md)
 tags:
   - serve
 title: Read-only and follow opens for serve and cypherlite-mcp

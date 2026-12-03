@@ -4,7 +4,8 @@ area: cli
 date: 2026-10-02
 deciders: CypherLite maintainers
 name: 0286-fs-to-graph-explicit-db-exits
-status: accepted
+status: superseded
+status_note: by [ADR-0383](./0383-lab-database-flag.md)
 tags:
   - commands
   - load

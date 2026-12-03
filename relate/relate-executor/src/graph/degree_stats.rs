@@ -73,11 +73,13 @@ impl DegreeHistograms {
     /// `slot` owns. Saturating, like every other bucket mutation.
     ///
     /// Every release is paired with the `slot` that minted its entry
-    /// (the label-mutation seams pair 1:1, and the wholesale rebuild
-    /// mints none of them), so a vacant key here is unrepresentable in
-    /// the paired contract — a broken pairing fails at the seam that
-    /// broke it, not as a silently drifting histogram. The count
-    /// family's twin removal (`count_entry`) fails the same way.
+    /// (the label-mutation seams pair 1:1, `install_node` rebuckets a
+    /// created node's labels over any retained hops, and the wholesale
+    /// rebuild mints none of them), so a vacant key here is
+    /// unrepresentable in the paired contract — a broken pairing fails
+    /// at the seam that broke it, not as a silently drifting histogram.
+    /// The count family's twin removal (`count_entry`) fails the same
+    /// way.
     fn release(&mut self, key: (u32, u32), bucket: usize) {
         let buckets = self
             .0

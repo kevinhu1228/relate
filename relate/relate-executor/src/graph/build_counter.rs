@@ -38,8 +38,10 @@ impl BuildCounter {
 /// cross that boundary (ADR-0705's vector-matrix serve count). One static
 /// per seam; the name keeps concurrently running tests' counts separate.
 /// Read-and-reset by [`SharedCounter::take`], like [`BuildCounter`].
+#[allow(dead_code)]
 pub(crate) struct SharedCounter(Mutex<BTreeMap<String, u64>>);
 
+#[allow(dead_code)]
 impl SharedCounter {
     /// An empty counter, usable as a plain `static` initializer.
     pub(crate) const fn new() -> Self {

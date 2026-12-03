@@ -1,15 +1,17 @@
-//! The per-token property classification's tests (ADR-0667): every
-//! token of the closed 39-token `Neo4jType` enum maps to a declaration
-//! or is reported skipped, the untyped and dimensionless forms keep a
-//! requirement as `ANY NOT NULL`, vectors resolve their coordinate
-//! kinds and dimensions, and the empty resolved name never declares.
-//! Split from the converter's test module so the classification's
-//! tests sit beside their subject.
+//! The per-token property classification's tests (ADR-0667, on the
+//! published model since ADR-0744 §4): every token of the closed
+//! 39-token `Neo4jType` enum maps to a declaration or is reported
+//! skipped, the untyped and dimensionless forms keep a requirement as
+//! `ANY NOT NULL`, vectors resolve their coordinate kinds and
+//! dimensions, and the empty resolved name never declares. Split from
+//! the converter's test module so the classification's tests sit
+//! beside their subject.
 
 use super::*;
+use ontology_graph_spec::model::property::Neo4jType;
 
 /// A document with one node `N` whose only property is `p : <token>`.
-fn token_doc(token: &str) -> OntologyDocument {
+fn token_doc(token: &str) -> ontology_graph_spec::model::GraphModel {
     node_doc(json!({"p": {"type": token}}), json!({}))
 }
 
@@ -78,6 +80,10 @@ fn expected_mapping(ty: Neo4jType) -> Expected {
         T::ZonedTime => Expected::Predefined(PredefinedKind::ZonedTime),
         T::ListZonedTime => Expected::List(PredefinedKind::ZonedTime),
         T::Uuid => Expected::Predefined(PredefinedKind::Uuid),
+        // The published enum is `#[non_exhaustive]`: a token a later
+        // release adds has no expected mapping yet — this test fails
+        // first, so the token is classified deliberately.
+        _ => panic!("no expected mapping for a token the fixture list does not know"),
     }
 }
 
@@ -87,25 +93,16 @@ fn expected_skip(what: &str) -> String {
 }
 
 /// Every token of the closed 39-token `Neo4jType` enum, each mapped and
-/// reported independently of `Neo4jType::mapping`'s implementation.
+/// reported independently of `token_mapping`'s implementation.
 #[test]
 fn every_neo4j_token_maps_or_is_reported_skipped() {
-    let tokens: Vec<Neo4jType> = crate::model::NEO4J_TYPES
-        .iter()
-        .map(|(_, ty)| *ty)
-        .collect();
+    let tokens: Vec<Neo4jType> = crate::fixtures::schema_tokens("Neo4jType");
     assert_eq!(
         tokens.len(),
         39,
         "main's closed Neo4jType enum has 39 tokens"
     );
     for ty in tokens {
-        assert_eq!(
-            Neo4jType::parse(ty.as_str()),
-            Some(ty),
-            "{} is not in the closed vocabulary",
-            ty.as_str()
-        );
         let mapping = to_graph_type_body(&token_doc(ty.as_str()))
             .unwrap_or_else(|e| panic!("{} maps: {e}", ty.as_str()));
         match expected_mapping(ty) {
@@ -181,8 +178,10 @@ fn every_neo4j_token_maps_or_is_reported_skipped() {
     }
 }
 
-/// A token with no `type` member at all is the untyped form too: a skip
-/// entry, no declaration, and — required — `ANY NOT NULL`.
+/// A token with no `type` member at all is the untyped form too — the
+/// published model defaults it to `ANY` — so it classifies exactly like
+/// an explicit `ANY`: a skip entry, no declaration, and — required —
+/// `ANY NOT NULL`.
 #[test]
 fn untyped_and_required_properties() {
     let doc = node_doc(
@@ -316,7 +315,9 @@ fn vector_tokens_map_coordinate_kinds_and_dimensions() {
 }
 
 /// Empty names never declare or assert; a descriptive empty-named
-/// property is carried and reported skipped.
+/// property is carried and reported skipped. A flagged or listed empty
+/// name is a requirement the declaration cannot express — the
+/// requirement is what fails.
 #[test]
 fn empty_named_properties_fail_when_declared_or_asserted() {
     let declared = node_doc(json!({"": {"type": "STRING"}}), json!({}));
@@ -327,6 +328,8 @@ fn empty_named_properties_fail_when_declared_or_asserted() {
     assert!(text.contains("property ''"), "{text}");
     assert!(text.contains("non-empty"), "{text}");
 
+    // The `must_exist` shorthand arrives as an EXISTS entry; the
+    // requirement it places on the empty-named property is what fails.
     let flagged = node_doc(json!({"": {"must_exist": true}}), json!({}));
     let err = to_graph_type_body(&flagged).expect_err("an empty asserted name fails");
     let text = err.to_string();
@@ -342,6 +345,17 @@ fn empty_named_properties_fail_when_declared_or_asserted() {
     // The requirement the object places on the empty-named property is
     // what fails: an empty name cannot declare.
     assert!(text.contains("property ''"), "{text}");
+    assert!(text.contains("non-empty"), "{text}");
+
+    // A KEY or UNIQUE entry listing the empty property name names the
+    // entry in its refusal.
+    let asserted = node_doc(
+        json!({"": {}}),
+        json!({"c": {"type": "KEY", "properties": [""]}}),
+    );
+    let err = to_graph_type_body(&asserted).expect_err("an empty listed key name fails");
+    let text = err.to_string();
+    assert!(text.contains("constraint 'c'"), "{text}");
     assert!(text.contains("non-empty"), "{text}");
 
     // A purely descriptive empty-named property reports its untyped

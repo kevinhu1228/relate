@@ -2,7 +2,8 @@
 type: adr
 area: surface
 name: 0213-python-driver-result-ergonomics
-status: proposed
+status: superseded
+status_note: by [ADR-0214](./0214-python-result-graph.md)
 tags:
   - python
 title: Python driver-like result ergonomics — Record rows, single/peek/data, to_df

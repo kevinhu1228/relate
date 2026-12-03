@@ -21,6 +21,7 @@ use super::post_merge::{adopt_rows, land_feed, Landed, LandedTail};
 use super::scope::{return_columns, star_scope_names, visible_keys, ProjectionFields};
 use super::{materialize_rows_strict, QueryResult, RowFeed};
 use crate::consumer::{BatchFlow, StreamSink};
+use crate::csv::carry_position_keys;
 
 /// The statement's result columns for a `RETURN`/`WITH`: the shared
 /// [`return_columns`] item set, with a `RETURN *`/`WITH *` item expanded
@@ -500,12 +501,14 @@ fn merge_rows(
 /// The input as the merge paths consume it — the pipeline's
 /// materialization stage: a collected row vector, or — when the projection
 /// folds a generated feed ([`ProjectionClass::folds_feed`]: the
-/// aggregation, the ordered window over its once-resolved bounds, a
-/// pass-through, a DISTINCT first-seen pass) — the rows still flowing. A
-/// parked feed that resolves to no window is collected here under the one
-/// retaining charge, and the eager pre-projection page applies at this
-/// stage, so a `LIMIT 1` must not evaluate a later row whose projection
-/// raises an error (CIP-27). The charge is the container's own reservation
+/// aggregation, any non-aggregating projection including unlimited
+/// `ORDER BY` streamed through `land_feed`, the ordered window over its
+/// once-resolved bounds, a pass-through, or a DISTINCT first-seen pass) —
+/// the rows still flowing. Any feed that cannot fold (an `Aggregate {
+/// star: true }` projection) is collected here under the one retaining
+/// charge, and the eager pre-projection page applies at this stage, so a
+/// `LIMIT 1` must not evaluate a later row whose projection raises an
+/// error. The charge is the container's own reservation
 /// ([`crate::workspace::charge_row_buffer`]): the rows it holds for as long
 /// as it holds them — a streamed feed's rows belong to its producer and are
 /// priced there, so that probe is empty and the reservation is a no-op.
@@ -537,9 +540,7 @@ fn prepare_input<'a>(
             let charge = input.reservation(class)?;
             return Ok((input, charge));
         }
-        ProjectionInput::Feed(RowFeed::Held(stream))
-            if class.folds_feed(bounds) && !stream.is_held() =>
-        {
+        ProjectionInput::Feed(RowFeed::Held(stream)) if class.folds_feed() && !stream.is_held() => {
             // A streamed feed stays a stream — the guard already excluded
             // the held container (the one source whose probe is
             // non-empty) — and the reservation policy states where its
@@ -609,6 +610,7 @@ fn star_output_row(
             n.insert(k.clone(), refresh.apply(graph, v.clone()));
         }
     }
+    carry_position_keys(&r, &mut n);
     for (projection, name) in &class.value_items {
         let value = eval(graph, &r, &projection.expr, params)?;
         n.insert(name.clone(), refresh.apply(graph, value));
@@ -734,6 +736,7 @@ fn plain_output_row(
         })
         .collect::<Result<Vec<_>>>()?;
     let mut row2 = Row::new();
+    carry_position_keys(&row, &mut row2);
     for (name, value) in row.iter_mut() {
         if keep.contains(name.as_str()) {
             row2.insert(name.clone(), std::mem::replace(value, Value::Null));

@@ -49,6 +49,57 @@ fn geographic_distance_uses_neo4j_haversine_radius() {
     );
 }
 
+/// The reference pair the engines answer bit-for-bit identically: a
+/// well-conditioned separation (55°), so every trig call in the chain
+/// rounds the same in both engines and the operation-identical formulas
+/// (see `great_circle`) cannot drift. Live neo4j:2026.09.0 returns exactly
+/// this value; the exact assertion guards against a rearrangement of the
+/// arithmetic, which would move these bits.
+#[test]
+fn geographic_distance_is_bit_exact_against_the_reference_on_a_well_conditioned_pair() {
+    let Value::Float(d) = distance_of(geo(0.0, 0.0), geo(12.5, 55.0)) else {
+        panic!("expected float distance")
+    };
+    assert_eq!(d, 6227834.045164143);
+}
+
+/// Near-antipodal pairs are the one separation class where matching the
+/// reference to the last bit is not achievable by any engine: the
+/// `atan2(√α, √(1−α))` ending amplifies a 1-ULP difference in `sin` into
+/// ~11 ULP of distance (see `great_circle`), so the last digits follow
+/// the trig library.
+/// The recorded reference for this pair — live neo4j:2026.09.0, whose
+/// JVM's `Math.sin` returns a value 1 ULP below the correctly-rounded one
+/// at the near-π/2 argument — is `19602882.494631823`, while the same
+/// formula over every libm Relate targets (and over a JDK 11 JVM) returns
+/// `19602882.494631864`: a 2.1e-15 relative gap. The assertion pins that
+/// band, not either bit pattern; the `% 1.5` reading of the same pair
+/// rides the engine-level parity test, where the Cypher modulo itself is
+/// exercised.
+#[test]
+fn geographic_distance_far_apart_pairs_stay_within_the_reference_trig_jitter() {
+    // Built through `point()` so the 190° longitude wraps to -170° at
+    // construction, exactly as the reference stores it.
+    let a = point(&[
+        ("longitude", Value::Float(190.0)),
+        ("latitude", Value::Float(0.0)),
+    ])
+    .unwrap();
+    let b = point(&[
+        ("longitude", Value::Float(12.5)),
+        ("latitude", Value::Int(3)),
+    ])
+    .unwrap();
+    let Value::Float(d) = distance_of(a, b) else {
+        panic!("expected float distance")
+    };
+    let reference = 19602882.494631823;
+    assert!(
+        (d - reference).abs() <= 1e-9 * reference.abs(),
+        "distance {d} diverges from the reference {reference}"
+    );
+}
+
 /// `Srid::ALL` is the one table the code lookups and both expected-list
 /// messages derive from, and a fixed-size array cannot notice a new
 /// variant. The match below must name every variant, so an addition fails
@@ -294,37 +345,52 @@ fn srid_must_be_a_known_integer() {
     .is_err());
 }
 
+/// Each case is a map whose SRID disagrees with its dimension or key
+/// family; the label names the disagreement.
 #[test]
 fn srid_must_match_dimension_and_family() {
-    // 2D srid with z present.
-    assert!(point(&[
-        ("x", Value::Int(1)),
-        ("y", Value::Int(2)),
-        ("z", Value::Int(3)),
-        ("srid", Value::Int(7203)),
-    ])
-    .is_err());
-    // 3D srid without z.
-    assert!(point(&[
-        ("x", Value::Int(1)),
-        ("y", Value::Int(2)),
-        ("srid", Value::Int(9157)),
-    ])
-    .is_err());
-    // Geographic keys with a cartesian srid.
-    assert!(point(&[
-        ("latitude", Value::Int(59)),
-        ("longitude", Value::Int(18)),
-        ("srid", Value::Int(7203)),
-    ])
-    .is_err());
-    // 3D geographic srid without z/height.
-    assert!(point(&[
-        ("latitude", Value::Int(59)),
-        ("longitude", Value::Int(18)),
-        ("srid", Value::Int(4979)),
-    ])
-    .is_err());
+    let cases: [(&str, &[(&str, Value)]); 4] = [
+        (
+            "2D srid with z present",
+            &[
+                ("x", Value::Int(1)),
+                ("y", Value::Int(2)),
+                ("z", Value::Int(3)),
+                ("srid", Value::Int(7203)),
+            ],
+        ),
+        (
+            "3D srid without z",
+            &[
+                ("x", Value::Int(1)),
+                ("y", Value::Int(2)),
+                ("srid", Value::Int(9157)),
+            ],
+        ),
+        (
+            "geographic keys with a cartesian srid",
+            &[
+                ("latitude", Value::Int(59)),
+                ("longitude", Value::Int(18)),
+                ("srid", Value::Int(7203)),
+            ],
+        ),
+        (
+            "3D geographic srid without z/height",
+            &[
+                ("latitude", Value::Int(59)),
+                ("longitude", Value::Int(18)),
+                ("srid", Value::Int(4979)),
+            ],
+        ),
+    ];
+    for (label, pairs) in cases {
+        assert!(point(pairs).is_err(), "{label}");
+    }
+}
+
+#[test]
+fn srid_accepts_matching_dimension_and_family() {
     // Cartesian keys accept any of the four srids, dimension-checked.
     let (srid, x, y, z) = srid_xyz(
         &point(&[

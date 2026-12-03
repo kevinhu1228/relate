@@ -15,14 +15,14 @@ use relate_ir::{
     QuantifiedPathPattern, Query, RelPattern,
 };
 
-use super::super::graph_stats::GraphStats;
-use super::super::kernels::frontier::{run, FrontierRun, WalkBudget};
-use super::super::kernels::frontier_match::{
+use super::super::frontier::frontier::{run, FrontierRun, WalkBudget};
+use super::super::frontier::frontier_match::{
     compile_frontier, decode_consumer, Consumer, FrontierContract,
 };
-use super::super::kernels::frontier_tables::fresh_tables;
-use super::super::kernels::nfa::{compile, FrontierNfa, Pool};
-use super::super::kernels::rearival::RuleBuffers;
+use super::super::frontier::frontier_tables::fresh_tables;
+use super::super::frontier::nfa::{compile, FrontierNfa, Pool};
+use super::super::frontier::rearival::RuleBuffers;
+use super::super::graph_stats::GraphStats;
 use super::super::pushdown::flatten_and_owned;
 use super::{build, profiled, served, Builder, Built};
 use crate::ctx::ExecCtx;
@@ -77,6 +77,7 @@ pub(crate) fn one_hop_rel(types: &[&str]) -> RelPattern {
         max_hops: Some(1),
         where_clause: None,
         quantified: false,
+        legacy_type_separator: false,
     }
 }
 
@@ -114,6 +115,7 @@ pub(crate) fn path_pattern(elements: Vec<PatternElement>) -> PathPattern {
     PathPattern {
         variable: None,
         subpath_variable: None,
+        length_variable: None,
         elements,
         nodes: Vec::new(),
         rels: Vec::new(),
@@ -272,7 +274,9 @@ pub(crate) fn decide<R>(
     let stats = GraphStats::new(graph, &params);
     let consumer = if probe {
         // The probe arm's wiring constructs the verdict shape directly.
-        Consumer::Exists
+        Consumer::Exists {
+            pair: crate::exec::frontier::frontier_match::BoundaryPair::Unconstrained,
+        }
     } else {
         match decode_consumer(suffix, &patterns[0], &view, &params) {
             Ok(consumer) => consumer,
@@ -291,6 +295,7 @@ pub(crate) fn decide<R>(
         std::slice::from_ref(row),
         consumer,
         &stats,
+        &params,
     ))
 }
 

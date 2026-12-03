@@ -13,7 +13,7 @@ use relate_storage::{
     memory_store_with_codec, parse_uri_opening_with_config, parse_uri_with_options,
     CodecOpenConfig, MarkdownBodyProperties, SnapshotCodecKind,
 };
-use vault_support::{copy_dir, copy_dir_into_vfs, fixture_dir, vault_signature};
+use vault_support::{assert_idempotent_recheckpoint, copy_dir, copy_dir_into_vfs, fixture_dir};
 
 #[test]
 fn odyssey_vault_loads_checkpoints_and_reloads_stably() {
@@ -51,9 +51,7 @@ fn odyssey_vault_loads_checkpoints_and_reloads_stably() {
     );
 
     // Idempotent re-checkpoint: no guarded file changes.
-    let before = vault_signature(&store);
-    relate_storage::checkpoint(&store, &reloaded, None).unwrap();
-    assert_eq!(before, vault_signature(&store));
+    assert_idempotent_recheckpoint(&store, &reloaded, "the odyssey vault");
 }
 
 #[test]

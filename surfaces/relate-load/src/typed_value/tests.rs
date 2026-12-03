@@ -1,12 +1,12 @@
 use std::collections::BTreeMap;
 
-use relate::{Database, Temporal, Value};
+use relate::{typed_response_value, Database, Temporal, TypedValueError, Value};
 use relate_core::bare_type_name;
-use relate_core::PointValue;
+use relate_core::{PointValue, VectorCoordKind};
 use relate_model::point::{EwktError, PointDomainError};
+use relate_model::VectorCoords;
 use serde_json::json;
-
-use super::*;
+use serde_json::Value as Json;
 
 /// The verbatim captured typed Query API v2 responses (ADR-0181).
 const FIXTURE: &str = include_str!("../../tests/fixtures/typed_wire.json");
@@ -21,8 +21,8 @@ fn tagged(tag: &str, value: Json) -> Json {
     json!({ "$type": tag, "_value": value })
 }
 
-fn decode(tag: &str, value: Json) -> Result<Value, DecodeError> {
-    decode_value(&tagged(tag, value))
+fn decode(tag: &str, value: Json) -> Result<Value, TypedValueError> {
+    typed_response_value(&tagged(tag, value))
 }
 
 /// The `expected a <kind>, got <type>` wrong-variant panic-message
@@ -49,7 +49,7 @@ fn mappable_properties() -> BTreeMap<String, Value> {
                     .as_object()
                     .expect("properties object");
                 for (key, value) in properties {
-                    let decoded = decode_value(value)
+                    let decoded = typed_response_value(value)
                         .unwrap_or_else(|error| panic!("{image} property {key:?}: {error}"));
                     out.entry(key.clone()).or_insert(decoded);
                 }
@@ -118,10 +118,10 @@ fn mappable_property_cells_decode_to_engine_values() {
     );
     assert_eq!(
         properties["vector"],
-        Value::Vector {
-            coord: VectorCoordKind::Float64,
-            values: vec![Value::Float(1.0), Value::Float(2.0)].into(),
-        }
+        Value::vector(
+            VectorCoordKind::Float64,
+            VectorCoords::from_f64(vec![1.0, 2.0]),
+        )
     );
     assert_eq!(
         properties["list_integer"],
@@ -365,66 +365,6 @@ fn null_and_map_are_decoded_defensively() {
     );
 }
 
-/// The tags the engine cannot represent, and an unknown tag, error
-/// naming the offending `$type` (ADR-0181 item 7).
-#[test]
-fn unsupported_tags_error_with_the_tag() {
-    for tag in [
-        "Base64",
-        "Unsupported",
-        "Bogus",
-        "Node",
-        "Relationship",
-        "Path",
-    ] {
-        let err = decode(tag, json!("payload")).unwrap_err();
-        assert!(
-            matches!(&err, DecodeError::Unsupported { tag: t } if t == tag),
-            "{tag}: {err:?}"
-        );
-        assert!(err.to_string().contains(tag), "{tag}: {err}");
-    }
-}
-
-/// A known tag with a missing or mis-shaped payload errors naming the
-/// tag (ADR-0181 items 3-6).
-#[test]
-fn malformed_payloads_error_with_the_tag() {
-    for (tag, payload) in [
-        ("Integer", json!("abc")),
-        ("Integer", json!(123)),
-        ("Float", json!("abc")),
-        ("Float", json!(3.2)),
-        ("Boolean", json!("true")),
-        ("String", json!(7)),
-        ("Date", json!("not a date")),
-        ("UUID", json!("not-a-uuid")),
-        ("List", json!({"not": "an array"})),
-        ("Map", json!(["not", "an object"])),
-        (
-            "Vector",
-            json!({"coordinatesType": "FLOAT64", "coordinates": [1.0]}),
-        ),
-        (
-            "Vector",
-            json!({"coordinatesType": "NOPE", "coordinates": ["1.0"]}),
-        ),
-        ("Vector", json!({"coordinatesType": "FLOAT64"})),
-        ("Integer", json!(null)),
-    ] {
-        let err = decode(tag, payload.clone()).unwrap_err();
-        assert!(
-            matches!(&err, DecodeError::Malformed { tag: t, .. } if t == tag),
-            "{tag} {payload}: {err:?}"
-        );
-        assert!(err.to_string().contains(tag), "{tag} {payload}: {err}");
-    }
-    // A missing `_value` is malformed even for a tag with no payload
-    // shape of its own.
-    let err = decode_value(&json!({"$type": "Date"})).unwrap_err();
-    assert!(matches!(&err, DecodeError::Malformed { tag, .. } if tag == "Date"));
-}
-
 /// The point grammar rejects every other shape, including a missing
 /// `SRID=` prefix (ADR-0181 item 5).
 #[test]
@@ -440,7 +380,7 @@ fn point_payloads_outside_the_grammar_error() {
     ] {
         let err = decode("Point", json!(payload)).unwrap_err();
         assert!(
-            matches!(&err, DecodeError::Malformed { tag, .. } if tag == "Point"),
+            matches!(&err, TypedValueError::Malformed { tag, .. } if tag == "Point"),
             "{payload}: {err:?}"
         );
         assert!(err.to_string().contains("Point"), "{payload}: {err}");
@@ -461,7 +401,7 @@ fn non_finite_point_coordinates_error() {
     ] {
         let err = decode("Point", json!(payload)).unwrap_err();
         assert!(
-            matches!(&err, DecodeError::Malformed { tag, .. } if tag == "Point"),
+            matches!(&err, TypedValueError::Malformed { tag, .. } if tag == "Point"),
             "{payload}: {err:?}"
         );
         assert!(
@@ -480,7 +420,7 @@ fn an_out_of_range_latitude_errors() {
     let err = decode("Point", json!("SRID=4326;POINT (10 91)")).unwrap_err();
     assert_eq!(
         err,
-        malformed(
+        TypedValueError::malformed(
             "Point",
             EwktError::Domain(PointDomainError::InvalidLatitude).to_string()
         )
@@ -497,16 +437,15 @@ fn an_out_of_range_latitude_errors() {
 /// surface's raw `SRID=`).
 #[test]
 fn a_coordinate_count_that_disagrees_with_the_srid_errors() {
-    for payload in [
-        "SRID=7203;POINT Z (1 2 3)",
-        "SRID=9157;POINT (1 2)",
-        "SRID=4979;POINT (1 2)",
+    for (payload, srid) in [
+        ("SRID=7203;POINT Z (1 2 3)", 7203),
+        ("SRID=9157;POINT (1 2)", 9157),
+        ("SRID=4979;POINT (1 2)", 4979),
     ] {
         let err = decode("Point", json!(payload)).unwrap_err();
-        let srid = payload[5..9].parse().unwrap();
         assert_eq!(
             err,
-            malformed(
+            TypedValueError::malformed(
                 "Point",
                 EwktError::Domain(PointDomainError::InvalidDimension { srid }).to_string()
             ),
@@ -535,8 +474,8 @@ fn untagged_values_error() {
         json!({"elementId": "4:x:0"}),
         json!([1, 2]),
     ] {
-        let err = decode_value(&value).unwrap_err();
-        assert!(matches!(err, DecodeError::Untagged), "{value}: {err:?}");
+        let err = typed_response_value(&value).unwrap_err();
+        assert!(matches!(err, TypedValueError::Untagged), "{value}: {err:?}");
         assert!(err.to_string().contains("untagged"), "{value}: {err}");
     }
 }
@@ -554,7 +493,7 @@ fn list_errors_name_the_failing_element_tag() {
     )
     .unwrap_err();
     assert!(
-        matches!(&err, DecodeError::Malformed { tag, .. } if tag == "Integer"),
+        matches!(&err, TypedValueError::Malformed { tag, .. } if tag == "Integer"),
         "{err:?}"
     );
     assert!(err.to_string().contains("Integer"), "{err}");
@@ -569,22 +508,22 @@ fn captured_unrepresentable_properties_error() {
     let fixture = fixture();
     let properties = &fixture["servers"]["neo4j:2026.09-enterprise"]["mappable_v1_1"]["data"]
         ["values"][0][0]["_value"]["_properties"];
-    let err = decode_value(&properties["uuid"]).unwrap_err();
+    let err = typed_response_value(&properties["uuid"]).unwrap_err();
     assert!(
-        matches!(&err, DecodeError::Unsupported { tag } if tag == "Unsupported"),
+        matches!(&err, TypedValueError::Unsupported { tag } if tag == "Unsupported"),
         "{err:?}"
     );
 
     for image in IMAGES {
         let properties = &fixture["servers"][image]["unmappable"]["data"]["values"][0][0]["_value"]
             ["_properties"];
-        let err = decode_value(&properties["blob"]).unwrap_err();
+        let err = typed_response_value(&properties["blob"]).unwrap_err();
         assert!(
-            matches!(&err, DecodeError::Unsupported { tag } if tag == "Base64"),
+            matches!(&err, TypedValueError::Unsupported { tag } if tag == "Base64"),
             "{image}: {err:?}"
         );
         assert_eq!(
-            decode_value(&properties["name"]).unwrap(),
+            typed_response_value(&properties["name"]).unwrap(),
             Value::String("unmappable".into())
         );
     }

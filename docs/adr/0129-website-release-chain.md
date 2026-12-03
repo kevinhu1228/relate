@@ -4,7 +4,8 @@ area: infra
 date: 2026-09-29
 deciders: CypherLite maintainers (agreed in conversation)
 name: 0129-website-release-chain
-status: accepted
+status: superseded
+status_note: by [ADR-0546](./0546-release-discovery-via-relate-web.md)
 tags:
   - release
 title: Trigger the website update via the explicit release.yml chain

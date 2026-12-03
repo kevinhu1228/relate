@@ -9,6 +9,7 @@ use relate_engine_api::{OntologyOp, SnapshotGraph};
 
 use crate::codec::codec_ops;
 use crate::snapshot::{self, LoadedSnapshot};
+use crate::store_config::StoreConfig;
 use crate::wal::Wal;
 use crate::{codec, version, SnapshotCodecKind, StoreTarget};
 
@@ -22,24 +23,36 @@ use crate::{codec, version, SnapshotCodecKind, StoreTarget};
 /// per path — `finish_restore` in the codec tail builds adjacency in one
 /// pass and emits its durable folded shape (ADR-0608).
 pub fn load<G: SnapshotGraph>(target: &StoreTarget) -> Result<G> {
-    let graph: G = load_snapshot_with_schema_guard(target)?.graph;
+    let graph: G = load_snapshot_with_schema_guard(target)?.0.graph;
     graph.rebuild_indexes();
     Ok(graph)
 }
 
 /// Load the snapshot and its checkpoint LSN from one manifest read
 /// (0 when no manifest exists yet), plus the version marker the codec
-/// loader decoded (ADR-0127 Decision 2: detection costs no extra I/O) and
-/// the ontology document the snapshot carries (ADR-0120; `None` when the
-/// store holds none).
-fn load_with_checkpoint_lsn<G: SnapshotGraph>(target: &StoreTarget) -> Result<LoadedSnapshot<G>> {
-    match target.codec {
+/// loader decoded (ADR-0127 Decision 2: detection costs no extra I/O)
+/// and the ontology document the snapshot carries (ADR-0120; `None`
+/// when the store holds none). The store-committed config reads once
+/// at the top, codec-agnostically (ADR-0719): the whole file validates
+/// in its one reader, the locator threads into the markdown arm's
+/// committed-ontology discovery, and the parsed config returns BESIDE
+/// the codec's snapshot — a fact about the store root, never a field a
+/// codec loader fills.
+fn load_with_checkpoint_lsn<G: SnapshotGraph>(
+    target: &StoreTarget,
+) -> Result<(LoadedSnapshot<G>, StoreConfig)> {
+    let config = crate::store_config::read(target)?;
+    let locator = config.markdown_ontology();
+    let loaded = match target.codec {
         SnapshotCodecKind::Parquet => snapshot::load_with_checkpoint_lsn::<G>(target),
         SnapshotCodecKind::Json => codec::json::load_with_checkpoint_lsn::<G>(target),
-        SnapshotCodecKind::Markdown => codec::markdown::load_with_checkpoint_lsn::<G>(target),
+        SnapshotCodecKind::Markdown => {
+            codec::markdown::load_with_checkpoint_lsn::<G>(target, locator)
+        }
         SnapshotCodecKind::Rkyv => codec::rkyv::load_with_checkpoint_lsn::<G>(target),
         SnapshotCodecKind::Vortex => codec::vortex::load_with_checkpoint_lsn::<G>(target),
-    }
+    }?;
+    Ok((loaded, config))
 }
 
 /// The guarded open preamble every fresh snapshot load shares — the two
@@ -53,14 +66,14 @@ fn load_with_checkpoint_lsn<G: SnapshotGraph>(target: &StoreTarget) -> Result<Lo
 /// a fresh open.
 fn load_snapshot_with_schema_guard<G: SnapshotGraph>(
     target: &StoreTarget,
-) -> Result<LoadedSnapshot<G>> {
-    let loaded = load_with_checkpoint_lsn::<G>(target)?;
+) -> Result<(LoadedSnapshot<G>, StoreConfig)> {
+    let (loaded, config) = load_with_checkpoint_lsn::<G>(target)?;
     crate::schema_files::verify_open_schema_files(
         target,
         &loaded.graph,
         loaded.ontology.as_deref(),
     )?;
-    Ok(loaded)
+    Ok((loaded, config))
 }
 
 /// The codec-owned open tail, through the codec's one ops table
@@ -207,13 +220,16 @@ fn open_store_readonly_once<G: SnapshotGraph>(
     target: &StoreTarget,
     payload_cap: u64,
 ) -> Result<ReadonlyStore<G>> {
-    let LoadedSnapshot {
-        graph,
-        checkpoint_lsn,
-        ontology,
-        committed,
-        ..
-    } = load_snapshot_with_schema_guard::<G>(target)?;
+    let (
+        LoadedSnapshot {
+            graph,
+            checkpoint_lsn,
+            ontology,
+            committed,
+            ..
+        },
+        config,
+    ) = load_snapshot_with_schema_guard::<G>(target)?;
     let (wal_vfs, wal_prefix) = target.wal_vfs();
     let wal = Wal::open_readonly(wal_vfs, wal_prefix, checkpoint_lsn, payload_cap)?;
     // The read-only open tail: the one call with no deferred action —
@@ -227,6 +243,7 @@ fn open_store_readonly_once<G: SnapshotGraph>(
         wal,
         ontology,
         committed,
+        config,
     })
 }
 
@@ -269,6 +286,13 @@ pub struct ReadonlyStore<G: SnapshotGraph> {
     pub wal: Wal,
     pub ontology: Option<String>,
     pub committed: Option<crate::snapshot::CommittedSchema>,
+    /// The store's committed config (ADR-0719), read once at the top
+    /// of the load — the default (empty) contract for every store whose
+    /// root carries no `relate.yaml`. The facade's open unions its preview
+    /// declaration into the resolved set; a Follow reload carries it
+    /// but does not re-consult it (the dialect set is the open's
+    /// own, frozen on the services bundle).
+    pub config: StoreConfig,
 }
 
 /// [`open_store`] plus the store's current ontology document (ADR-0120)
@@ -310,14 +334,17 @@ pub fn open_store_notifying<G: SnapshotGraph + relate_engine_api::CheckpointDirt
     payload_cap: u64,
     on_trim: &mut dyn FnMut(&crate::TrimmedTail),
 ) -> Result<OpenedStore<G>> {
-    let LoadedSnapshot::<G> {
-        graph,
-        checkpoint_lsn,
-        ontology,
-        marker,
-        deferred,
-        committed,
-    } = load_snapshot_with_schema_guard::<G>(target)?;
+    let (
+        LoadedSnapshot::<G> {
+            graph,
+            checkpoint_lsn,
+            ontology,
+            marker,
+            deferred,
+            committed,
+        },
+        config,
+    ) = load_snapshot_with_schema_guard::<G>(target)?;
     let (wal_vfs, wal_prefix) = target.wal_vfs();
     let (mut wal, trimmed_tails) =
         Wal::open_notifying(wal_vfs, wal_prefix, checkpoint_lsn, payload_cap, on_trim)?;
@@ -330,39 +357,16 @@ pub fn open_store_notifying<G: SnapshotGraph + relate_engine_api::CheckpointDirt
         migrations: version::MigrationReport::default(),
         trimmed_tails,
     };
-    if let version::SnapshotMarker::Legacy(subsystem, from) = marker {
+    if let version::SnapshotMarker::Legacy(legacy) = marker {
         if target.is_fully_durable() {
-            // The published version from the same codec/ontology facts
-            // the checkpoint below hands its codec — each subsystem's
-            // canonical derivation, never a per-subsystem constant.
-            let to = match subsystem {
-                version::Subsystem::Manifest => u64::from(version::manifest::published_with(
-                    target.codec,
-                    ontology.is_some(),
-                )),
-                version::Subsystem::ValueEncoding => {
-                    version::value_encoding::version_for_write(ontology.is_some())
-                }
-            };
-            report.migrations.record(subsystem, from, to);
-            // The migration checkpoint carries the loaded ontology document
-            // so a content-mismatched marker (ADR-0120 §8) is normalized,
-            // never dropped. It publishes at the graph's own commit
-            // timestamp, like every checkpoint.
-            crate::checkpoint_at(
+            migrate_legacy_marker(
                 target,
                 &graph,
-                wal.lsn,
-                graph.commit_ts(),
+                &mut wal,
+                legacy,
                 ontology.as_deref(),
+                &mut report,
             )?;
-            // Rotate to a fresh segment with the current magic and recycle
-            // every segment the checkpoint covers. A fully checkpointed
-            // tail leaves no commits on the open segment, so `rotate` is a
-            // no-op and the open segment — whose magic `Wal::open` already
-            // verified as readable — stays active.
-            let cut = wal.rotate()?;
-            wal.recycle(cut)?;
         }
     }
     sweep_after_open(target)?;
@@ -372,18 +376,56 @@ pub fn open_store_notifying<G: SnapshotGraph + relate_engine_api::CheckpointDirt
             wal,
             ontology,
             committed,
+            config,
         },
         report,
     })
 }
 
+/// Normalize a legacy marker on a fully-durable store (ADR-0127): the
+/// migration checkpoint carries the loaded ontology document so a
+/// content-mismatched marker (ADR-0120 §8) is normalized, never dropped;
+/// it publishes at the graph's own commit timestamp, like every
+/// checkpoint, and reports the marker it stamped — the record names the
+/// published fact for both subsystems, never a prediction over a second
+/// walk (ADR-0747). Then the WAL rotates to a fresh segment with the
+/// current magic and recycles every segment the checkpoint covers — a
+/// fully checkpointed tail leaves no commits on the open segment, so
+/// `rotate` is a no-op and the open segment, whose magic `Wal::open`
+/// already verified as readable, stays active.
+fn migrate_legacy_marker<G: SnapshotGraph + relate_engine_api::CheckpointDirtyMarks>(
+    target: &StoreTarget,
+    graph: &G,
+    wal: &mut Wal,
+    legacy: version::LegacyMarker,
+    ontology: Option<&str>,
+    report: &mut OpenReport,
+) -> Result<()> {
+    // The loaded marker arrives as the one value it is — the named
+    // legacy payload, its subsystem and `from` never independent scalars.
+    let version::LegacyMarker { subsystem, from } = legacy;
+    let published = crate::checkpoint_at(target, graph, wal.lsn, graph.commit_ts(), ontology)?;
+    // A codec's marker subsystem is a per-codec constant — the ops table
+    // fixes the dump and the load entry fixes the loader — so the
+    // published fact's subsystem is the loaded one by construction; the
+    // record takes each half from the value that owns it.
+    report
+        .migrations
+        .record(subsystem, from, published.version());
+    let cut = wal.rotate()?;
+    wal.recycle(cut)
+}
+
 /// Materialize the live graph: snapshot + streamed WAL records after `checkpoint_lsn`.
 pub fn load_with_wal<G: SnapshotGraph>(target: &StoreTarget, wal: &Wal) -> Result<G> {
-    let LoadedSnapshot::<G> {
-        graph,
-        checkpoint_lsn,
-        ..
-    } = load_with_checkpoint_lsn::<G>(target)?;
+    let (
+        LoadedSnapshot::<G> {
+            graph,
+            checkpoint_lsn,
+            ..
+        },
+        _config,
+    ) = load_with_checkpoint_lsn::<G>(target)?;
     replay_after(&graph, wal, checkpoint_lsn)?;
     Ok(graph)
 }

@@ -46,7 +46,7 @@ use super::count_fold_tail;
 use super::matcher::Hop;
 use super::memo::{Memo, MemoPolicy, MemoTable, Memoized};
 use super::node_map::NodeMap;
-use super::program::{Admission, NodePred};
+use super::program::{NodePred, NodeTarget};
 
 /// The tally memo's table: a middle node to its completion count.
 #[derive(Default)]
@@ -106,6 +106,17 @@ pub(crate) fn try_fold_two_hop_tally(ctx: &FoldCtx<'_>) -> Result<Option<FoldedR
     let [first, second] = contract.hops.as_slice() else {
         return Ok(None);
     };
+    if first.expand_into.is_some()
+        || second.expand_into.is_some()
+        || !contract.cross_filters.is_empty()
+    {
+        return Ok(None);
+    }
+    // ADR-0739: O(V) 2-hop degree-product when both outer endpoints are
+    // unfiltered and label-homogeneous (covers both same- and opposite-direction).
+    if let Some(count) = entry.try_two_hop_degree_count(&contract)? {
+        return Ok(count_fold_tail(ctx.graph, count, entry.item));
+    }
     if !same_directed(first, second) {
         return Ok(None);
     }
@@ -127,8 +138,8 @@ struct MiddleTallies<'a, 'g> {
     ctx: ExecCtx<'g>,
     second: &'a Hop<'a>,
     types2: crate::store::RelTypes,
-    end_pred: Memoized<Admission<'a>>,
-    end_prepared: Option<<Memoized<Admission<'a>> as NodePred>::Prepared>,
+    end_pred: Memoized<&'a NodeTarget<'a>>,
+    end_prepared: Option<<Memoized<&'a NodeTarget<'a>> as NodePred>::Prepared>,
     tallies: WalkTallies,
 }
 
@@ -140,9 +151,23 @@ impl MiddleTallies<'_, '_> {
         self.tallies.walk();
     }
 
-    /// The admitted second-hop arrivals of `middle`, skipping `skip` (the
-    /// first hop's rel in the self-loop case, `None` otherwise).
-    fn completions(&mut self, middle: NodeId, skip: Option<RelId>) -> Result<u128> {
+    /// The admitted second-hop arrivals of `middle`.
+    fn completions_all(&mut self, middle: NodeId) -> Result<u128> {
+        self.completions_where(middle, |_| true)
+    }
+
+    /// The admitted second-hop arrivals of `middle` other than through
+    /// `excluded` (the first hop's rel in the self-loop case).
+    fn completions_excluding(&mut self, middle: NodeId, excluded: RelId) -> Result<u128> {
+        self.completions_where(middle, |rid| rid != excluded)
+    }
+
+    /// The admitted second-hop arrivals of `middle` whose rel `counts`.
+    fn completions_where(
+        &mut self,
+        middle: NodeId,
+        counts: impl Fn(RelId) -> bool,
+    ) -> Result<u128> {
         let graph: &ExecGraph<'_> = self.ctx.graph;
         let (ctx, end_pred) = (self.ctx, self.end_pred);
         let (end_prepared, tallies) = (&mut self.end_prepared, &self.tallies);
@@ -153,7 +178,7 @@ impl MiddleTallies<'_, '_> {
             &self.types2,
             |rid, end| {
                 graph.cancel_tick()?;
-                if skip == Some(rid) || !end_pred.admits(end_prepared, ctx, end)? {
+                if !counts(rid) || !end_pred.admits(end_prepared, ctx, end)? {
                     return Ok::<(), Error>(());
                 }
                 tallies.walk();
@@ -170,30 +195,34 @@ impl MiddleTallies<'_, '_> {
 /// they are tallied, so no adjacency walk nests inside another; the
 /// buffer's high-water allocation is charged like the start list.
 fn tally(ctx: ExecCtx<'_>, first: &Hop<'_>, second: &Hop<'_>, starts: &[NodeId]) -> Result<u128> {
+    // ADR-0739: when the second hop's target is unfiltered and label-homogeneous,
+    // answer each middle node's completions in O(1) via typed adjacency length.
+    if let Some(proven2) = crate::exec::degree_count::ProvenHop::prove(
+        ctx,
+        second.rel,
+        second.traverse,
+        &second.target,
+    ) {
+        if let Some(total) = tally_with_terminal_degree(ctx, first, &proven2, starts)? {
+            return Ok(total);
+        }
+    }
+    tally_walk(ctx, first, second, starts)
+}
+
+fn tally_pass(
+    ctx: ExecCtx<'_>,
+    first: &Hop<'_>,
+    starts: &[NodeId],
+    mut complete: impl FnMut(NodeId, NodeId, RelId) -> Result<u128>,
+) -> Result<u128> {
     let graph = ctx.graph;
     // The start candidates are a retaining container: charged up front.
     let mut retained: RetainedTotal =
         graph.retain_bytes(byte_count(std::mem::size_of_val(starts)))?;
     let types1 = graph.rel_types_of(first.rel);
-    let mid_pred = Memoized(Admission::of(&first.target));
+    let mid_pred = Memoized(&first.target);
     let mut mid_prepared = None;
-    let mut run = MiddleTallies {
-        ctx,
-        second,
-        types2: graph.rel_types_of(second.rel),
-        end_pred: Memoized(Admission::of(&second.target)),
-        end_prepared: None,
-        tallies: WalkTallies::default(),
-    };
-    let live = graph.memo_live();
-    // The memoised function is a whole adjacency walk, far costlier than a
-    // probe, so the memo starts after a handful of inputs rather than the
-    // node-check policy's thousand (the break-even rule, ADR-0640).
-    let policy = MemoPolicy {
-        warm_up: TALLY_WARM_UP,
-        ..MemoPolicy::moderate(&live)
-    };
-    let mut memo = RecordedMemo(Memo::new(policy, live));
     let mut total: u128 = 0;
     let mut arrivals: Vec<(RelId, NodeId)> = Vec::new();
     let mut buffer_charged = 0usize;
@@ -220,15 +249,74 @@ fn tally(ctx: ExecCtx<'_>, first: &Hop<'_>, second: &Hop<'_>, starts: &[NodeId])
             if !mid_pred.admits(&mut mid_prepared, ctx, mid)? {
                 continue;
             }
-            run.first_hop_arrived();
-            total += if mid == start {
-                // The one lineage case: the first hop's rel is also a
-                // candidate of the second hop from `mid`.
-                run.completions(mid, Some(rid))?
-            } else {
-                memo.0.answer(graph, mid, || run.completions(mid, None))?
-            };
+            total += complete(start, mid, rid)?;
         }
     }
     Ok(total)
+}
+
+fn tally_with_terminal_degree(
+    ctx: ExecCtx<'_>,
+    first: &Hop<'_>,
+    proven2: &crate::exec::degree_count::ProvenHop,
+    starts: &[NodeId],
+) -> Result<Option<u128>> {
+    let graph = ctx.graph;
+    let tallies = WalkTallies::default();
+    let ts = graph.snapshot_ts();
+    let total = tally_pass(ctx, first, starts, |start, mid, rid| {
+        tallies.walk();
+        let deg = proven2.degree(graph, mid, &tallies);
+        let excl = if mid == start
+            && graph
+                .base()
+                .rel_identity_at(rid, ts)
+                .is_some_and(|(_, _, tid)| proven2.type_ids.contains(&tid))
+        {
+            1
+        } else {
+            0
+        };
+        Ok(u128::from(deg.saturating_sub(excl)))
+    })?;
+    if !proven2.is_still_valid(graph) {
+        return Ok(None);
+    }
+    Ok(Some(total))
+}
+
+fn tally_walk(
+    ctx: ExecCtx<'_>,
+    first: &Hop<'_>,
+    second: &Hop<'_>,
+    starts: &[NodeId],
+) -> Result<u128> {
+    let graph = ctx.graph;
+    let mut run = MiddleTallies {
+        ctx,
+        second,
+        types2: graph.rel_types_of(second.rel),
+        end_pred: Memoized(&second.target),
+        end_prepared: None,
+        tallies: WalkTallies::default(),
+    };
+    let live = graph.memo_live();
+    // The memoised function is a whole adjacency walk, far costlier than a
+    // probe, so the memo starts after a handful of inputs rather than the
+    // node-check policy's thousand (the break-even rule, ADR-0640).
+    let policy = MemoPolicy {
+        warm_up: TALLY_WARM_UP,
+        ..MemoPolicy::moderate(&live)
+    };
+    let mut memo = RecordedMemo(Memo::new(policy, live));
+    tally_pass(ctx, first, starts, |start, mid, rid| {
+        run.first_hop_arrived();
+        if mid == start {
+            // The one lineage case: the first hop's rel is also a
+            // candidate of the second hop from `mid`.
+            run.completions_excluding(mid, rid)
+        } else {
+            memo.0.answer(graph, mid, || run.completions_all(mid))
+        }
+    })
 }

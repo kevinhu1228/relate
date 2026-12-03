@@ -51,7 +51,7 @@ fn try_exec_lowered(
 /// reads with `None` and [`profiled`] with its recorder, so the scaffold
 /// (pin, schema, admission) is never re-spelled beside it. The caller
 /// plans: plain ([`plan`]) or token-resolved ([`plan_with_tokens`]).
-fn run_planned(
+pub(crate) fn run_planned(
     g: &Graph,
     p: &LogicalPlan,
     cypher: &str,
@@ -146,17 +146,31 @@ pub(crate) fn with_flag_disabled<R>(
 
 /// Run `cypher` — PROFILEd when a sink is given — through the one
 /// plan-and-run spelling the metered and PROFILEd harnesses share.
-fn run_cypher_with(g: &Graph, cypher: &str, sink: Option<&dyn PlanMetricsSink>) -> QueryResult {
+fn run_cypher_with(
+    g: &Graph,
+    cypher: &str,
+    params: &BTreeMap<String, Value>,
+    sink: Option<&dyn PlanMetricsSink>,
+) -> QueryResult {
     let planned = plan(parse_and_lower(cypher).unwrap(), &mut |_| false).unwrap();
-    run_planned(g, &planned, cypher, &BTreeMap::new(), sink).unwrap()
+    run_planned(g, &planned, cypher, params, sink).unwrap()
 }
 
 /// Run `cypher` PROFILEd, collecting the clause records the dispatch
 /// emits — the one PROFILE harness the exec tests read (the frontier
 /// rider's engagement pins, the store-read arm's save/restore pin).
 pub(crate) fn profiled(g: &Graph, cypher: &str) -> Vec<ClauseMetricsRecord> {
+    profiled_params(g, cypher, &BTreeMap::new())
+}
+
+/// Run `cypher` PROFILEd with statement parameters.
+pub(crate) fn profiled_params(
+    g: &Graph,
+    cypher: &str,
+    params: &BTreeMap<String, Value>,
+) -> Vec<ClauseMetricsRecord> {
     let recorder = super::ClauseRecords(RefCell::new(Vec::new()));
-    run_cypher_with(g, cypher, Some(&recorder));
+    run_cypher_with(g, cypher, params, Some(&recorder));
     recorder.0.take()
 }
 
@@ -191,7 +205,7 @@ pub(crate) fn profiled_memos(
         clauses: RefCell::new(Vec::new()),
         statement: Cell::new(StatementMemoRecord::default()),
     };
-    let result = run_cypher_with(g, cypher, Some(&sink));
+    let result = run_cypher_with(g, cypher, &BTreeMap::new(), Some(&sink));
     (result.rows, sink.clauses.take(), sink.statement.get())
 }
 
@@ -210,7 +224,7 @@ fn run_metered_with(
     assert!(relate_core::tokens::PeakPool::try_grow(pool.as_ref(), 1));
     let mut ledger = TokenLedger::new(u64::MAX / 4, 1, pool);
     let _guard = LedgerGuard::install(&mut ledger);
-    let result = run_cypher_with(g, cypher, sink);
+    let result = run_cypher_with(g, cypher, &BTreeMap::new(), sink);
     let (_, peak, _) = workspace_meter().expect("ledger installed");
     (result, peak)
 }

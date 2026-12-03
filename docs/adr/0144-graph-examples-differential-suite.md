@@ -4,7 +4,8 @@ area: cypher
 date: 2026-09-30
 deciders: CypherLite maintainers (agreed in conversation)
 name: 0144-graph-examples-differential-suite
-status: proposed
+status: superseded
+status_note: by [ADR-0158](./0158-streaming-single-process-pull.md) and [ADR-0176](./0176-graph-examples-report-only-nightly.md)
 tags:
   - conformance
 title: Graph-examples differential Cypher suite (Neo4j EE docker reference)

@@ -436,6 +436,19 @@ stub_argv_logger() { # $1 = name of the log variable the stub appends to
 EOF
 }
 
+# A package-managed install under the sandbox: the real binary and its
+# marker in a keg, exposed on the install path by a symlink (the shape a
+# package manager leaves). Sets pm_keg and pm_home for the case.
+# $1 = keg/home suffix, $2 = the marker's JSON text.
+package_managed_fixture() {
+	pm_keg="$sandbox/pm-keg$1"
+	pm_home="$sandbox/home-package-managed$1"
+	mkdir -p "$pm_keg" "$pm_home/.local/bin"
+	printf 'package-owned binary\n' >"$pm_keg/relate"
+	printf '%s\n' "$2" >"$pm_keg/.relate-package-managed"
+	ln -s "$pm_keg/relate" "$pm_home/.local/bin/relate"
+}
+
 # Reset the per-case knobs to their defaults. The case sets STUB_MODE,
 # STUB_UNAME_S/_M, STUB_GLIBC_VERSION / STUB_LDD_LINE (unset or empty = the
 # probe fails; reset_case_linux fixes the platform only, so a Linux case
@@ -512,6 +525,12 @@ install_run() { # $1 = case name
 	RUN_STATUS=$?
 }
 
+# What counts as a GitHub API request (ADR-0585), spelled once for every
+# grep -E over an installer source or a curl log: the API host, or the
+# per-tag, per-asset or latest release endpoints. The PowerShell suite
+# spells its own copy beside its harness (a different language).
+github_api_route_re='api\.github\.com|/releases/(tags|assets|latest)'
+
 # Log helpers over the stub curl argv log. The URL regex is awk's: it
 # matches any argument line, so anchor or escape it to the URL shape
 # ('api\.github\.com', '/releases/download/', 'releases\.json').
@@ -526,10 +545,32 @@ curl_call_args() {
 	' "$RUN_LOG"
 }
 
+# The 1-based position, among the stub curl calls in the log, of the first
+# call with an argument matching the awk regex $1; empty when none matches.
+# Reads the =CALL= framing, so it is correct whatever a call's argument count.
+call_index_of() {
+	awk -v pat="$1" '
+		/^=CALL=$/ { n++; next }
+		$0 ~ pat { print n; exit }
+	' "$RUN_LOG"
+}
+
+# True when both awk regexes $1 and $2 match a call and the first matches an
+# earlier call than the second.
+call_is_before() {
+	_first=$(call_index_of "$1")
+	_second=$(call_index_of "$2")
+	[ -n "$_first" ] && [ -n "$_second" ] && [ "$_first" -lt "$_second" ]
+}
+
 # How many direct-route download requests the case made.
 direct_call_count() {
 	grep -c '/releases/download/' "$RUN_LOG"
 }
+
+# The number of direct-route requests of a full success: the manifest, its
+# signature and the binary.
+ALL_ASSETS_DOWNLOADED=3
 
 # --- assertions -----------------------------------------------------------------
 #
@@ -577,6 +618,14 @@ assert_manifest_failure() { # $1 = case label, $2 = stderr needle
 	assert_download_failure "$1" "$2"
 	[ "$(direct_call_count)" -eq 1 ]
 	tap_check "$1: only the manifest was requested" $?
+}
+
+# A run that reached the binary request: all three direct-route assets
+# (manifest, signature, binary) were requested, in a success or a binary-stage
+# failure alike.
+assert_all_assets_downloaded() { # $1 = case label
+	[ "$(direct_call_count)" -eq "$ALL_ASSETS_DOWNLOADED" ]
+	tap_check "$1: all three direct-route assets (manifest, signature, binary) were requested" $?
 }
 
 # A verification-stage failure: the direct-route shape plus exactly two

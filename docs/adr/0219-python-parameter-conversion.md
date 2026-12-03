@@ -124,3 +124,6 @@ pyo3's internal conversion wording.
   keeps sending `bytes`/`bytearray` as `LIST<INTEGER>`, which is also how
   `value_to_cypher` renders an engine byte array; only Bolt carries real
   bytes.
+- [ADR-0747](./0747-cyphervalue-uuid-variant.md): `CypherValue` gains the Uuid variant, and this surface's
+  `uuid.UUID` parameters stop crossing as STRING — they bind the UUID kind
+  and results return `uuid.UUID`. Bytes keep their list crossing.

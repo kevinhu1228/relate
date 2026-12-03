@@ -25,8 +25,8 @@ use relate_names::SmallName;
 
 use relate_error::{EngineError, ErrorKind};
 use relate_parser::{
-    CallProcedureClause, CallSubqueryClause, Clause, CreateClause, Expr, ForeachClause,
-    LiteralValue, MatchClause, MergeClause, ReturnItem, Statement, WithClause, YieldMode,
+    CallSubqueryClause, Clause, CreateClause, Expr, ForeachClause, LiteralValue, MatchClause,
+    MergeClause, ReturnItem, Statement, WithClause,
 };
 
 // `pattern_usage` is the canonical pattern→kind walk's home — its own
@@ -154,15 +154,16 @@ fn validate_variable_types_in_clauses(
             }
             Clause::Create(cc) => apply_create(cc, bound_vars, shadowable)?,
             Clause::Merge(mc) => apply_merge(mc, bound_vars, shadowable)?,
+            // A `CALL proc() YIELD …`'s yielded names (alias-resolved) follow
+            // the one yield-binding policy; the standalone-only `YIELD *` is a
+            // call-site rule (`validate_statement_call_sites`).
             Clause::CallProcedure(cp) => {
-                // `YIELD *` is for a standalone CALL only: in-query means
-                // other clauses ride beside it.
-                apply_call_procedure(cp, clauses.len() > 1, bound_vars)?;
+                check_yield_names_not_bound(cp.yields.effective_names(), bound_vars)?
             }
             Clause::CallSubquery(csq) => apply_call_subquery(csq, bound_vars)?,
             // A SHOW/TERMINATE clause's output columns are new bindings,
             // exactly like a `CALL proc() YIELD ...`'s (see the
-            // `apply_call_procedure` policy, which this mirrors): a
+            // `CallProcedure` arm above, which this mirrors): a
             // name that's already bound by an earlier clause in this same
             // statement (a preceding
             // `MATCH`'s pattern variable colliding with a plain or
@@ -328,31 +329,6 @@ fn apply_merge(
     Ok(())
 }
 
-/// The CALL-procedure policy: `YIELD *` is standalone-only (`in_query`,
-/// resolved by the dispatcher that owns the clause list), and the yielded
-/// names (alias-resolved, decoded once) follow the one yield-binding policy.
-fn apply_call_procedure(
-    cp: &CallProcedureClause,
-    in_query: bool,
-    bound_vars: &mut IdentHashSet<SmallName>,
-) -> Result<(), EngineError> {
-    if cp.yields.mode() == YieldMode::Star && in_query {
-        return Err(EngineError::semantic(
-            ErrorKind::UnexpectedSyntax,
-            "YIELD * is not allowed in in-query CALL".to_string(),
-        ));
-    }
-
-    // The effective variable names (alias takes precedence) come
-    // from the one YieldList model, decoded once.
-    let effective_names: Vec<SmallName> = cp.yields.effective_names().collect();
-
-    // YIELD variables shadow already-bound names, and a
-    // duplicate alias is a collision too — one policy, shared
-    // with the SHOW family (`check_yield_names_not_bound`).
-    check_yield_names_not_bound(effective_names, bound_vars)
-}
-
 /// The CALL-subquery policy: the legacy-importing collision check, then
 /// the subquery's exported names (canonical lenient derivation) and an
 /// `IN TRANSACTIONS … REPORT STATUS` variable become bound.
@@ -370,12 +346,11 @@ fn apply_call_subquery(
 
     // `REPORT STATUS AS <var>` must bind a
     // NEW variable name -- one not already in scope when the
-    // CALL clause is reached.
-    if let Some(cit) = &csq.in_transactions {
-        if let Some(var) = &cit.report_status {
-            declare_new_name(var, |name| bound_vars.contains(name), |_| false, false)?;
-            bound_vars.insert(var.clone());
-        }
+    // CALL clause is reached. The extraction is the one shared
+    // `status_binding` (call_scope), the new-name policy this walk's.
+    if let Some(var) = crate::call_scope::status_binding(csq) {
+        declare_new_name(var, |name| bound_vars.contains(name), |_| false, false)?;
+        bound_vars.insert(var.clone());
     }
     Ok(())
 }

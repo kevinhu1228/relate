@@ -75,6 +75,20 @@ pub struct KeyStats {
 }
 
 impl KeyStats {
+    /// The sum of the numeric values, `None` when there are none: an exact
+    /// [`Value::Int`] when only integers were added and the total fits an
+    /// `i64`, otherwise (floats were added, or the integer total
+    /// overflows `i64`) the [`Value::Float`] sum.
+    pub fn sum(&self) -> Option<Value> {
+        if self.numeric_count == 0 {
+            return None;
+        }
+        Some(match i64::try_from(self.int_sum) {
+            Ok(int) if self.float_sum == 0.0 => Value::Int(int),
+            _ => Value::Float(self.int_sum as f64 + self.float_sum),
+        })
+    }
+
     /// The mean of the numeric values, `None` when there are none or the
     /// sum is not finite (a key holding an infinity, or `+inf` with `-inf`,
     /// has no meaningful mean).
@@ -163,6 +177,20 @@ mod tests {
         s.int_sum = 10;
         s.float_sum = 2.0;
         assert_eq!(s.mean(), Some(3.0));
+    }
+
+    #[test]
+    fn the_sum_is_an_integer_until_a_float_or_an_overflow() {
+        let mut s = stats(2, 2, Vec::new());
+        assert_eq!(s.sum(), None, "no numeric values");
+        s.numeric_count = 2;
+        s.int_sum = 7;
+        assert_eq!(s.sum(), Some(Value::Int(7)));
+        s.float_sum = 0.5;
+        assert_eq!(s.sum(), Some(Value::Float(7.5)));
+        s.float_sum = 0.0;
+        s.int_sum = i128::from(i64::MAX) + 1;
+        assert_eq!(s.sum(), Some(Value::Float(i64::MAX as f64 + 1.0)));
     }
 
     #[test]

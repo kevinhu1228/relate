@@ -13,7 +13,7 @@ use relate_ir::{Expr, Projection};
 
 use super::aggregate::{Aggregation, GroupSubclauses};
 use super::feed::RowStream;
-use super::hub_join::take_hub_join_engagements;
+use super::hash_join::take_hub_join_engagements;
 use super::order::OrderKeys;
 use super::test_support::{build, run_metered, Built};
 use crate::graph::Graph;

@@ -809,3 +809,78 @@ fn terminate_transactions_rejects_an_unknown_yield_column() {
         "SyntaxError",
     );
 }
+
+/// `SHOW DATABASES YIELD *` carries Neo4j's verbose id and polled columns
+/// with the single-primary standalone constants: no lag, no tracked
+/// transaction id, one primary, no secondaries, no requested topology;
+/// `databaseID` is the `db.info()` id and `serverID` the `dbms.info()` id.
+#[test]
+fn show_databases_yield_star_carries_the_verbose_columns() {
+    let result = connection()
+        .query("SHOW DATABASE neo4j YIELD *")
+        .expect("SHOW DATABASE neo4j YIELD *");
+    let cell = |name: &str| {
+        let col = result
+            .header
+            .columns
+            .iter()
+            .position(|c| c == name)
+            .unwrap_or_else(|| panic!("a {name} column in {:?}", result.header.columns));
+        result.rows[0][col].clone()
+    };
+    assert_eq!(cell("databaseID"), Value::String("neo4j".into()));
+    assert_eq!(cell("serverID"), Value::String("relate".into()));
+    assert_eq!(cell("lastCommittedTxn"), Value::Null);
+    assert_eq!(cell("replicationLag"), Value::Int(0));
+    assert_eq!(cell("currentPrimariesCount"), Value::Int(1));
+    assert_eq!(cell("currentSecondariesCount"), Value::Int(0));
+    assert_eq!(cell("requestedPrimariesCount"), Value::Null);
+    assert_eq!(cell("requestedSecondariesCount"), Value::Null);
+}
+
+/// The verbose columns are `YIELD`-only: a bare `SHOW DATABASES` stays the
+/// thirteen default columns.
+#[test]
+fn a_bare_show_databases_omits_the_verbose_columns() {
+    let result = connection().query("SHOW DATABASES").unwrap();
+    for hidden in relate_front::show_columns::NON_DEFAULT_DATABASE_COLUMNS {
+        assert!(
+            !result.header.columns.iter().any(|c| c == hidden),
+            "{hidden} must not be a default column: {:?}",
+            result.header.columns
+        );
+    }
+    assert_eq!(result.header.columns.len(), 13);
+}
+
+/// A statically negative `SKIP`/`LIMIT` after `YIELD` is the compile-time
+/// `SyntaxError`, the standalone page statement's rule.
+#[test]
+fn show_databases_negative_page_bounds_are_syntax_errors() {
+    let mut conn = connection();
+    for src in [
+        "SHOW DATABASES YIELD name ORDER BY name SKIP -1",
+        "SHOW DATABASES YIELD name ORDER BY name LIMIT -1",
+    ] {
+        assert_ce_rejection(
+            &mut conn,
+            src,
+            "NegativeIntegerArgument: SKIP/LIMIT must be non-negative",
+            "SyntaxError",
+        );
+    }
+}
+
+/// A non-string database-name parameter is an `ArgumentError`, not a
+/// runtime type error.
+#[test]
+fn show_database_non_string_name_parameter_is_an_argument_error() {
+    let mut conn = connection();
+    assert_ce_rejection_with_params(
+        &mut conn,
+        "SHOW DATABASE $db",
+        params(&[("db", Value::Int(7))]),
+        "Expected parameter $db to have type String but was Long(7)",
+        "ArgumentError",
+    );
+}

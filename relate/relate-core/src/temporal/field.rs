@@ -14,17 +14,32 @@ use super::exact;
 pub(super) const MONTHS_PER_YEAR: i128 = 12;
 pub(super) const MONTHS_PER_QUARTER: i128 = 3;
 
-/// The first month of `quarter` (1-4) — the one derivation of the
-/// quarter→month relation from [`MONTHS_PER_QUARTER`], shared by the
-/// quarter date form's parser and any consumer naming a quarter's start.
+/// The constant's u32 view, cast once like the f64 sites above; every
+/// quarter relation below reads it.
+const MPQ: u32 = MONTHS_PER_QUARTER as u32;
+
+/// The first month of the 1-based `quarter` — the one arithmetic of the
+/// quarter→month relation, no range gate.
+fn quarter_start(quarter: u32) -> u32 {
+    (quarter - 1) * MPQ + 1
+}
+
+/// The first month of `quarter` (1-4), `None` outside it — the quarter date
+/// form's parser and any consumer naming a quarter's start.
 pub(super) fn first_month_of_quarter(quarter: u32) -> Option<u32> {
-    if !(1..=4).contains(&quarter) {
-        return None;
-    }
-    // The constant's u32 view, cast once like the f64 sites above; the
-    // range gate above is the function's only `None`.
-    const MPQ: u32 = MONTHS_PER_QUARTER as u32;
-    Some((quarter - 1) * MPQ + 1)
+    (1..=4).contains(&quarter).then(|| quarter_start(quarter))
+}
+
+/// The quarter (1-4) a month (1-12) falls in — the inverse of
+/// [`first_month_of_quarter`].
+pub(super) fn quarter_of_month(month: u32) -> u32 {
+    (month - 1) / MPQ + 1
+}
+
+/// The first month of the quarter a month (1-12) falls in — total over every
+/// valid month, unlike [`first_month_of_quarter`], which names a quarter.
+pub(super) fn quarter_start_month(month: u32) -> u32 {
+    quarter_start(quarter_of_month(month))
 }
 
 pub(super) const DAYS_PER_WEEK: i128 = 7;
@@ -34,10 +49,12 @@ pub(super) const NANOS_PER_MINUTE: i128 = 60_000_000_000;
 pub(super) const NANOS_PER_SECOND: i128 = 1_000_000_000;
 pub(super) const NANOS_PER_MILLI: i128 = 1_000_000;
 pub(super) const NANOS_PER_MICRO: i128 = 1_000;
-/// Whole-second views of the minute/hour scales, derived from the nanosecond
-/// constants (the map constructor's and the formatter's lane arithmetic work
-/// in seconds and milliseconds).
+/// Whole-second and whole-minute views of the minute/hour scales, derived
+/// from the nanosecond constants (the map constructor's and the formatter's
+/// lane arithmetic works in seconds and milliseconds; the duration
+/// component accessors read the minutes-of-hour remainder).
 pub(super) const SECONDS_PER_MINUTE: i128 = NANOS_PER_MINUTE / NANOS_PER_SECOND;
+pub(super) const MINUTES_PER_HOUR: i128 = NANOS_PER_HOUR / NANOS_PER_MINUTE;
 pub(super) const SECONDS_PER_HOUR: i128 = NANOS_PER_HOUR / NANOS_PER_SECOND;
 
 /// Neo4j's average month length in nanoseconds, the constant its
@@ -52,6 +69,18 @@ pub(super) const AVG_NANOS_PER_MONTH: f64 = AVG_SECONDS_PER_MONTH as f64 * NANOS
 /// is its nanosecond image, a relation a test pins — so the fold and the
 /// guard cannot drift apart.
 pub(super) const AVG_SECONDS_PER_MONTH: i128 = 2_629_746;
+
+/// The months/days half of a duration's average length in seconds
+/// (`months * AVG_SECONDS_PER_MONTH + days * 86400`) — the one fold
+/// [`super::Temporal::duration_checked`]'s overflow guard and
+/// `relations::duration_order_nanos`'s ranking key both read, so the two
+/// never restate the months/days term with their own arithmetic. Each
+/// caller adds its own sub-day term (`duration_checked`'s clamped
+/// `seconds`, the ranking key's `nanos`) on top.
+pub(super) fn average_length_seconds(months: i64, days: i64) -> i128 {
+    i128::from(months) * AVG_SECONDS_PER_MONTH
+        + i128::from(days) * (NANOS_PER_DAY / NANOS_PER_SECOND)
+}
 
 /// The largest `seconds` magnitude a duration accepts. The sub-day part is a
 /// pair of `i64` `seconds` and `[0, 10^9)` `nanos` fields in Neo4j, but the

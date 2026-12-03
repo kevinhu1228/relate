@@ -28,6 +28,10 @@ fn rich() -> Graph {
                 ("active", Value::Bool(true)),
                 ("missing", Value::Null),
                 (
+                    "uid",
+                    Value::Uuid(0x550e_8400_e29b_41d4_a716_4466_5544_0000),
+                ),
+                (
                     "tags",
                     Value::List(Arc::new(vec![
                         Value::String("a".into()),
@@ -84,6 +88,27 @@ fn rkyv_roundtrips_every_row_and_property_type() {
     assert_eq!(signature(&reloaded), json_reference());
 }
 
+/// ADR-0747 for the payload codecs: a UUID-bearing checkpoint's payload
+/// marker follows the content (`value_encoding` 4 in the archive /
+/// payload manifest), and the property reloads as the UUID kind.
+#[cfg(rkyv_codec)]
+#[test]
+fn rkyv_uuid_checkpoint_stamps_the_payload_marker_4() {
+    let graph = rich();
+    let store = memory_store_with_codec(SnapshotCodecKind::Rkyv).unwrap();
+    let published = checkpoint(&store, &graph, None).unwrap();
+    assert_eq!(
+        published,
+        crate::version::PublishedMarker::ManifestVersion(crate::version::manifest::CURRENT_VERSION)
+    );
+    let reloaded: Graph = load(&store).unwrap();
+    let node = reloaded.node(1).unwrap();
+    assert_eq!(
+        node.properties.get("uid"),
+        Some(&Value::Uuid(0x550e_8400_e29b_41d4_a716_4466_5544_0000))
+    );
+}
+
 #[cfg(rkyv_codec)]
 #[test]
 fn rkyv_evidence_refuses_a_mixed_store() {
@@ -103,8 +128,10 @@ fn rkyv_evidence_refuses_a_mixed_store() {
     // one directory. (Opening an rkyv target *on* a JSON store is refused
     // earlier, by the codec-mismatch guard — that is the other half of
     // this policy, and it needs no directory.)
-    let cut = crate::CheckpointCut::take(&graph, 1, graph.commit_ts(), None).unwrap();
-    crate::codec::rkyv::dump(&json_target, &cut, crate::Rewrite::Coalesce).unwrap();
+    let cut =
+        crate::CheckpointCut::take(&graph, 1, graph.commit_ts(), None, crate::Rewrite::Coalesce)
+            .unwrap();
+    crate::codec::rkyv::dump(&json_target, &cut).unwrap();
     // Release the writer lock before resolving the directory afresh.
     drop(json_target);
     let error = crate::parse_uri(dir.path().join("db").to_str().unwrap())

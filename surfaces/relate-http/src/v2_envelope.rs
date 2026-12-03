@@ -15,11 +15,11 @@
 //! replaced in place, a missing key is appended. This module is the wire shape
 //! only — `crate::stream` owns the framing that carries it.
 
-use serde::ser::{SerializeMap, SerializeSeq};
+use serde::ser::SerializeMap;
 use serde::{Serialize, Serializer};
 use serde_json::Value as Json;
 
-use crate::v2_json::{v2_value_json, Form};
+use crate::v2_json::{Form, RowsView};
 
 /// One top-level member's value: an already-built JSON tree, or the success
 /// envelope's `data` block, whose rows stay the engine's own values and are
@@ -94,8 +94,8 @@ impl Serialize for DataBlock {
 pub(crate) mod streamed {
     use std::io::Write;
 
-    use super::{Member, RowView};
-    use crate::v2_json::Form;
+    use super::Member;
+    use crate::v2_json::{Form, RowView};
 
     /// `{"data":{"fields":[…],"values":[` — the envelope up to its first row.
     pub(crate) fn open(out: &mut impl Write, fields: &[String]) -> serde_json::Result<()> {
@@ -138,53 +138,6 @@ pub(crate) mod streamed {
             serde_json::to_writer(&mut *out, member)?;
         }
         out.write_all(b"}").map_err(serde_json::Error::io)
-    }
-}
-
-/// The `values` array: each row an array of its v2-encoded values.
-struct RowsView<'a> {
-    rows: &'a [Vec<relate::Value>],
-    form: Form,
-}
-
-impl Serialize for RowsView<'_> {
-    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        let mut rows = serializer.serialize_seq(Some(self.rows.len()))?;
-        for row in self.rows {
-            rows.serialize_element(&RowView {
-                row,
-                form: self.form,
-            })?;
-        }
-        rows.end()
-    }
-}
-
-/// One row as an array of its v2-encoded values — the element of the
-/// `values` array, and what the statement streamer writes per row.
-pub(crate) struct RowView<'a> {
-    row: &'a [relate::Value],
-    form: Form,
-}
-
-impl<'a> RowView<'a> {
-    pub(crate) fn new(row: &'a [relate::Value], form: Form) -> Self {
-        Self { row, form }
-    }
-}
-
-impl Serialize for RowView<'_> {
-    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        let mut values = serializer.serialize_seq(Some(self.row.len()))?;
-        for value in self.row {
-            // A value the wire cannot carry was refused before the writer
-            // started (`success_envelope`); reaching it here is a
-            // serialization failure, never a silent fallback.
-            let encoded = v2_value_json(&relate::value_to_cypher(value), self.form)
-                .map_err(serde::ser::Error::custom)?;
-            values.serialize_element(&encoded)?;
-        }
-        values.end()
     }
 }
 
@@ -249,7 +202,7 @@ pub(crate) mod tests {
     use serde_json::json;
 
     use super::*;
-    use crate::v2_json::ResponseMediaType;
+    use crate::v2_json::{v2_value_json, ResponseMediaType};
 
     /// The lazy `data` block writes the exact bytes the JSON tree it replaced
     /// did, in both encodings: `fields` first, rows as arrays of v2 values.

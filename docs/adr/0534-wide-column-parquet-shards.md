@@ -3,7 +3,8 @@ type: adr
 area: engine
 claim: f54d24e89c83b16438c1adbb9ea24847f98762b9
 name: 0534-wide-column-parquet-shards
-status: proposed
+status: superseded
+status_note: by [ADR-0553](./0553-wide-columns-are-the-parquet-checkpoint-format.md)
 tags:
   - checkpoint
   - parquet

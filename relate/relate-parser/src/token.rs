@@ -1,5 +1,11 @@
 use std::borrow::Cow;
 
+// The token-fact vocabulary (REL8-1423): the generic kind classification
+// (`ends_expression` / `introduces_operand`) the bracket classification
+// derives from — a submodule of the token module with the other kind
+// predicates (its file lives at `token/facts.rs`).
+mod facts;
+
 /// Token types for the Cypher lexer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum TokenType {
@@ -163,6 +169,25 @@ impl TokenType {
         matches!(self, Self::Dash | Self::ArrowLeft)
     }
 
+    /// The tokens that close a relationship pattern after its head and
+    /// optional bracket body: the tail `-` (a spaced `>` may follow it)
+    /// or the glued `->`. `Parser::read_relationship_heads` reads the
+    /// tail through this set.
+    pub(crate) fn is_relationship_tail(self) -> bool {
+        matches!(self, Self::Dash | Self::ArrowRight)
+    }
+
+    /// The tokens that can follow a relationship head (`-` or `<-`)
+    /// inside a relationship pattern: the bracket body's `[`, or a tail
+    /// ([`Self::is_relationship_tail`]). The expression-context gates
+    /// consult it after [`Self::is_relationship_start`], so a `-`
+    /// followed by anything else keeps its operator meaning:
+    /// `RETURN (x) - 3` and `RETURN (x) - (3)` are subtractions, never
+    /// the start of a relationship pattern.
+    pub(crate) fn continues_relationship_head(self) -> bool {
+        self == Self::LeftBracket || self.is_relationship_tail()
+    }
+
     /// The pattern-body superset of [`Self::is_relationship_start`]:
     /// every token that opens a relationship element arm inside a
     /// pattern body -- the fused pair (derived, so the superset holds by
@@ -193,6 +218,31 @@ impl TokenType {
     /// contract (`Parser::parse_quantifier`).
     pub(crate) fn is_quantifier_start(self) -> bool {
         matches!(self, Self::Star | Self::Plus | Self::LeftBrace)
+    }
+
+    /// The equality comparison's spelling — the one comparison with a
+    /// build site that has no token to read the table from: simple-CASE's
+    /// plain-value default (`parse_when_operand_element`). The table's
+    /// own `Equals` row reads this constant, so the text has one owner.
+    pub(crate) const EQUALS: &str = "=";
+
+    /// The dialect's six chainable simple comparison operators and their
+    /// ADR-0505 §2 spellings, ONE table at the lowest shared module (the
+    /// token layer owns text policy — `quote_identifier`,
+    /// `is_field_terminator_word`): the set and the spelling of every
+    /// simple comparison variant live together. `=~` is deliberately not
+    /// one of them — the grammar makes it an advanced comparison
+    /// operator, the class of the string predicates, spelled in the
+    /// parser's operator table and parsed as the comparison operand's
+    /// single optional suffix, never a chain link. Its readers:
+    /// `Parser::take_comparison_spelling` (the cursor's consuming read),
+    /// the tokenless simple-CASE default ([`Self::EQUALS`]), and the
+    /// token-fact pin, which iterates [`COMPARISON_SPELLINGS`].
+    pub(crate) fn comparison_spelling(self) -> Option<&'static str> {
+        COMPARISON_SPELLINGS
+            .iter()
+            .find(|(ty, _)| *ty == self)
+            .map(|(_, spelling)| *spelling)
     }
 
     /// Returns true if this token type is a keyword (MATCH..PROFILE range).
@@ -295,6 +345,23 @@ impl TokenType {
         self == TokenType::Identifier || self.is_keyword()
     }
 }
+
+/// The simple comparison family's six variants and their ADR-0505 §2
+/// spellings — the one enumerable home of the set:
+/// [`TokenType::comparison_spelling`] consults it, and the token-fact pin
+/// iterates it, so "every variant with a spelling introduces an operand"
+/// is asserted over the table itself, never over a hand-copied list. The
+/// regex match `=~` is deliberately absent: an advanced comparison
+/// operator (the string-predicate class), it parses as the operand's
+/// single optional suffix and never chains.
+pub(crate) const COMPARISON_SPELLINGS: [(TokenType, &str); 6] = [
+    (TokenType::Equals, TokenType::EQUALS),
+    (TokenType::NotEquals, "<>"),
+    (TokenType::LessThan, "<"),
+    (TokenType::GreaterThan, ">"),
+    (TokenType::LessEqual, "<="),
+    (TokenType::GreaterEqual, ">="),
+];
 
 /// The clause keywords: keyword tokens that start or continue a clause
 /// (`MATCH`, `ORDER BY`, `AS`, `DISTINCT`, ...). `is_ident_like()` rejects

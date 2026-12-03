@@ -4,7 +4,8 @@ area: infra
 date: 2026-09-21
 deciders: CypherLite maintainers
 name: 0071-ci-owned-loadtest-freeze-fingerprint
-status: accepted
+status: superseded
+status_note: by [ADR-0512](./0512-single-source-loadtest-runner-class.md)
 tags:
   - ci
   - loadtest

@@ -372,7 +372,7 @@ pub(crate) fn bind_path_names(
     rung: &RowRung,
     build: impl FnOnce() -> Value,
 ) {
-    if !path.has_path_name() {
+    if !path.binds_path_value() {
         return;
     }
     // Path names ride the IR's representation (cheap copies); the row
@@ -388,6 +388,14 @@ pub(crate) fn bind_path_names(
         return;
     }
     row.stamp(rung, std::iter::repeat_n(value.clone(), fresh.len()));
+}
+
+/// Bind the pattern's length-only synthetic variable (`length_variable`) to
+/// the traversed hop count, stamping `rung` (which already carries the name).
+pub(crate) fn bind_path_length(row: &mut Row, path: &PathPattern, rung: &RowRung, path_len: u32) {
+    if let Some(name) = path.length_variable.as_deref() {
+        name.with_str(|text| bind_rung_name(row, text, Value::Int(path_len as i64), rung));
+    }
 }
 
 /// The path-name bind's per-walk rung: the row's schema plus the
@@ -503,7 +511,7 @@ fn walk_rel_chunks(
                 &graph.seat_prefixes(),
                 rp,
                 i,
-                path.has_path_name(),
+                path.binds_path_value(),
                 |name| row.get(name),
             )
             .flatten(),
@@ -555,7 +563,7 @@ pub(crate) fn bind_reconstructed_path(
     mut on_empty: impl FnMut(usize, &Row, &mut Vec<Node>),
     last_node: impl FnOnce(&Row, &mut Vec<Node>),
 ) {
-    if !path.has_path_name() {
+    if !path.binds_path_value() {
         return;
     }
     let mut nodes = Vec::new();

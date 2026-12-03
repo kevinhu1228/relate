@@ -58,7 +58,11 @@ deciders live in the frontmatter alone.
 ### Status, superseding and immutability
 
 Status lives in the frontmatter `status:` key: starts `proposed`, set
-`accepted` only when agreed. A superseding ADR's `SUPERSEDES` entry
+`accepted` only when agreed. An ADR co-landing with the implementation
+it governs lands `accepted` — the PR's review is the agreement;
+`proposed` is the mint-ahead state of an ADR landing alone (the
+accepted-before-merge gate the `adr-numbers` check enforces). A
+superseding ADR's `SUPERSEDES` entry
 names the ADR it replaces; the replaced one's status becomes
 `superseded`, any remainder in `status_note`. Accepted ADRs immutable —
 later change = new ADR + **Later references** note on old one; the
@@ -77,6 +81,17 @@ again, format and content alike.
   one decision per file; cite others as `[ADR-NNNN](./NNNN-slug.md)` links
 - Template order: **Context**, **Decision**, **Alternatives considered**
   (each ends with rejection reason), **Consequences**
+- **Executor / fast-path gate:** any ADR proposing a new executor operator
+  or fast-path rung must explicitly answer in **Decision** /
+  **Alternatives considered**: (a) why existing composable physical
+  operators (`Scan`, `Filter`/`NodeBytecode`, `Expand`, `ExpandInto`,
+  `HashJoin`, `SemiMasker`, `Aggregate`) cannot express the query class;
+  (b) which existing bespoke rung(s) it subsumes or retires (or the ≥10×
+  class-wide speedup justifying a new rung); (c) confirmation that it
+  consumes `NodeBytecode` ([ADR-0720](./adr/0720-flat-bytecode-node-predicate-evaluator.md))
+  or the general evaluator rather than introducing a new predicate subset;
+  and (d) the perturbation / cliff invariants tested alongside the target
+  query
 
 ### Areas and tags
 

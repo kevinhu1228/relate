@@ -175,6 +175,18 @@ impl<'a> OrderKeys<'a> {
         self.plan.iter().map(|planned| &planned.key.expr)
     }
 
+    /// Whether every key can be evaluated against a scope row containing only
+    /// `allowed` (the projected item aliases): either the key resolves
+    /// verbatim from a projected column, or it is non-scope-bearing and every
+    /// variable it reads is in `allowed`.
+    pub(crate) fn all_keys_within(&self, allowed: &HashSet<String>) -> bool {
+        self.plan.iter().all(|planned| {
+            planned.verbatim.is_some()
+                || (!planned.key.expr.any(&mut relate_ir::Expr::is_scope_bearing)
+                    && crate::eval::expr_within(&planned.key.expr, allowed))
+        })
+    }
+
     fn iter(&self) -> impl Iterator<Item = &relate_ir::OrderItem> {
         self.plan.iter().map(|planned| planned.key)
     }

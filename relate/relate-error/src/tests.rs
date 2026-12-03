@@ -35,6 +35,7 @@ const SAMPLE_KINDS: &[ErrorKind] = &[
     ErrorKind::DatabaseNotFound,
     ErrorKind::UnsupportedAdministrationCommand,
     ErrorKind::WriteOnReadOnlyAccessDatabase,
+    ErrorKind::AccessMode,
     ErrorKind::TransactionError,
 ];
 
@@ -57,6 +58,20 @@ fn display_of_uncategorized_has_no_prefix() {
     assert_eq!(err.to_string(), "raw legacy text: with colon");
     let err = EngineError::semantic(ErrorKind::Uncategorized, "plain");
     assert_eq!(err.to_string(), "plain");
+}
+
+/// The READ access-mode refusal (ADR-0742) carries its own Neo4j code and
+/// Neo4j's access-rule GQLSTATUS — the same documented `42N02` the
+/// parameter-missing condition rides — through the engine's one
+/// classification, from the CE text the engine embeds.
+#[test]
+fn the_access_mode_refusal_carries_its_own_code_and_gqlstatus() {
+    let err = relate_core::ce_messages::write_in_read_access_mode("neo4j");
+    let info = error_info(&err);
+    assert_eq!(info.neo4j_code, "Neo.ClientError.Statement.AccessMode");
+    assert_eq!(info.gql_status, "42N02");
+    assert_eq!(info.stage, ErrorStage::Runtime);
+    assert!(!info.retryable);
 }
 
 /// The `ParameterMissing` kind keeps its canonical spelling in `Display`

@@ -4,7 +4,7 @@ area: engine
 date: 2026-09-23
 deciders: CypherLite maintainers
 name: 0092-manifest-bound-pull-identity
-status: proposed
+status: accepted
 tags:
   - load
   - storage

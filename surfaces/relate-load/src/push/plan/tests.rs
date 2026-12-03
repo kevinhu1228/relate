@@ -575,14 +575,15 @@ fn display_names_cover_every_kind() {
 /// group reads start, end, then rel keys; an unkeyed CREATE group and the
 /// counted buckets have none. A pair rel row's identity is its endpoints.
 #[test]
-fn identity_layout_is_one_derivation_for_pre_read_and_row_identity() {
+fn keyedness_is_one_derivation_for_the_classifier() {
     let g = graph(
         vec![person(1, "Ada"), event(3, "gql")],
         vec![spoke_at(1, 3)],
     );
     let plan = build_plan(&g, &keys(), &opts()).unwrap();
     let rel = &plan.entities[2];
-    let layout = rel.identity_layout().expect("a keyed rel group");
+    let keyed = rel.keyed().expect("a keyed rel group");
+    let layout = &keyed.layout;
     assert_eq!(layout.column_count(), 1 + 2 + 1);
     assert_eq!(layout.candidate_var, "r");
     let row = rel.rows().first().unwrap();
@@ -597,13 +598,19 @@ fn identity_layout_is_one_derivation_for_pre_read_and_row_identity() {
         ]
     );
     let node = &plan.entities[1];
-    assert_eq!(node.identity_layout().unwrap().column_count(), 1);
+    assert_eq!(
+        node.keyed()
+            .expect("a keyed node group")
+            .layout
+            .column_count(),
+        1
+    );
     // A structural pair group has an empty rel-key run: endpoints only.
     let mut o = opts();
     o.rel_mode = RelMode::Structural;
     let pair_plan = build_plan(&g, &keys(), &o).unwrap();
     let pair = &pair_plan.entities[2];
-    let pair_layout = pair.identity_layout().unwrap();
+    let pair_layout = &pair.keyed().expect("a structural pair group").layout;
     assert_eq!(pair_layout.column_count(), 3);
     assert_eq!(
         pair_layout
@@ -618,5 +625,5 @@ fn identity_layout_is_one_derivation_for_pre_read_and_row_identity() {
     let mut o = opts();
     o.unkeyed_labels = UnkeyedAction::Create;
     let created = build_plan(&graph(vec![bare], vec![]), &keys(), &o).unwrap();
-    assert!(created.entities[0].identity_layout().is_none());
+    assert!(created.entities[0].keyed().is_none());
 }

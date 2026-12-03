@@ -62,17 +62,17 @@ impl Shared {
             constraint_growth,
             reserved.spans,
         );
-        let bytes = self.check_capacity(reserved.bytes, limit, &estimate)?;
+        let growth = self.check_capacity(reserved.bytes, limit, &estimate)?;
         // The advance is kept only for a slot that actually reserved bytes
-        // (`check_capacity`'s `total > 0`): a net-freeing slot reserves
-        // nothing, so the rung it crossed was netted against its own frees
-        // and a mate must re-charge it rather than ride it free.
-        let spans = if estimate.total > 0 {
-            advanced
-        } else {
-            reserved.spans
-        };
-        Ok(Reserved { bytes, spans })
+        // (`growth > 0`, decided once in `check_capacity`): a net-freeing
+        // slot reserves nothing, so the rung it crossed was netted against
+        // its own frees and a mate must re-charge it rather than ride it
+        // free.
+        let spans = if growth > 0 { advanced } else { reserved.spans };
+        Ok(Reserved {
+            bytes: reserved.bytes.saturating_add(growth),
+            spans,
+        })
     }
 
     /// The store's logical size limit (ADR-0042): `None` is unlimited — the
@@ -96,14 +96,16 @@ impl Shared {
     /// commit. A net-freeing batch (`total <= 0`, e.g. a DROP INDEX that
     /// re-accounts retained versions at a smaller charge) reserves nothing:
     /// the max carries the sign into the reservation, so the cast is safe by
-    /// construction.
+    /// construction. Returns the slot's own reservation — the bytes it adds
+    /// on top of `reserved`, `0` for a net-freeing slot — the one place the
+    /// slot-reserved fact is decided.
     fn check_capacity(&self, reserved: u64, limit: u64, estimate: &RedoDelta) -> Result<u64> {
         let used = self.total_used_bytes().saturating_add(reserved);
         let refusable = estimate.refusable();
         if refusable > 0 && used.saturating_add(refusable as u64) > limit {
             return Err(Error::capacity(used, limit));
         }
-        Ok(reserved.saturating_add(estimate.total.max(0) as u64))
+        Ok(estimate.total.max(0) as u64)
     }
 }
 
@@ -111,7 +113,7 @@ impl Shared {
 /// because they move together: a slot that is accepted advances both, a slot
 /// refused at any stage leaves both where they were, so the walk carries one
 /// field and assigns it once. The spans advance only for a slot that
-/// reserved bytes ([`Shared::check_capacity`]'s `total > 0`): a net-freeing
+/// reserved bytes ([`Shared::check_capacity`]'s `growth > 0`): a net-freeing
 /// slot (`total <= 0`) reserves nothing, and the rung it may have crossed
 /// was netted against its own frees, so a mate must not ride it for free.
 #[derive(Clone, Copy)]

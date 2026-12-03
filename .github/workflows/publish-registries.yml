@@ -1,9 +1,12 @@
 name: Publish registries
 
 # One publisher for every package registry (ADR-0560, ADR-0278), kept out
-# of release.yml so it can also run by hand: release.yml calls it after
-# the GitHub release exists; a manual dispatch re-publishes (or dry-runs)
-# any subset of registries against an existing tag.
+# of release.yml so it can also run by hand: a manual dispatch re-publishes
+# (or dry-runs) any subset of registries against an existing tag, and
+# release.yml chains it after the GitHub release exists for the legs whose
+# registries accept the chained OIDC identity — everything except PyPI,
+# whose Trusted Publishing does not support reusable workflows and
+# publishes inline in release.yml instead (ADR-0710).
 #
 # Artifacts always come from the GitHub release's assets — never from
 # workflow artifacts — so the chained run and a manual re-publish a week
@@ -28,10 +31,15 @@ on:
         required: false
         type: boolean
         default: true
+      # Off by default on this path: PyPI's Trusted Publishing does not
+      # support reusable workflows, so a chained call's OIDC token names
+      # the caller (release.yml) and no PyPI registration can accept it.
+      # Release cuts publish PyPI inline (ADR-0710); this leg is the
+      # direct-dispatch recovery arm.
       pypi:
         required: false
         type: boolean
-        default: true
+        default: false
       crates-io:
         required: false
         type: boolean
@@ -256,11 +264,15 @@ jobs:
           TAG: ${{ inputs.tag }}
         run: echo "sha=$(git rev-parse "$TAG^{commit}")" >> "$GITHUB_OUTPUT"
 
-  # PyPI (ADR-0560): trusted publishing, id-token: write, no API token
-  # anywhere. The pending publisher for relate-db on PyPI — and on
-  # TestPyPI for dry runs — points at this workflow; docs/PUBLISHING.md
-  # is the runbook. Publishes the exact wheels and sdist attached to the
-  # release: five wheels plus one sdist.
+  # PyPI (ADR-0560, ADR-0710): trusted publishing, id-token: write, no
+  # API token anywhere. Direct dispatch only: the trusted publisher for
+  # relate-db on PyPI — and on TestPyPI for dry runs — points at this
+  # workflow, and a direct dispatch's OIDC token names it (the v1.3.0
+  # and v1.4.0 recoveries proved the arm). A chained call's token names
+  # release.yml instead, which PyPI structurally rejects — release cuts
+  # publish through release.yml's inline publish-pypi job. Publishes the
+  # exact wheels and sdist attached to the release: five wheels plus one
+  # sdist.
   pypi:
     name: Publish relate-db to PyPI
     needs: registry-owner
@@ -830,6 +842,31 @@ jobs:
           else
             mvn -B -f clients/java/pom.xml deploy -Pcentral-publish \
               -Drelate.natives.dir="$PWD/natives"
+          fi
+
+      # ADR-0750: the Android archive publishes beside the jars, from the
+      # same release assets (the two Android FFI archives were downloaded
+      # and attestation-verified with the rest). The classes, sources and
+      # javadoc are the Java jars' own build output from the step above.
+      # Order matters on a re-run: the jars are already on Central by now,
+      # so recover an AAR-only failure with a dispatch that skips them.
+      - name: Assemble and publish the Android archive
+        env:
+          MAVEN_GPG_PASSPHRASE: ${{ secrets.MAVEN_GPG_PASSPHRASE }}
+          MAVEN_CENTRAL_USERNAME: ${{ secrets.MAVEN_CENTRAL_USERNAME }}
+          MAVEN_CENTRAL_TOKEN: ${{ secrets.MAVEN_CENTRAL_TOKEN }}
+        run: |
+          set -euo pipefail
+          for pair in "aarch64-linux-android:arm64-v8a" "x86_64-linux-android:x86_64"; do
+            triple="${pair%%:*}"; abi="${pair##*:}"
+            mkdir -p "android-natives/$abi"
+            tar xzf "ffi/relate-ffi-$triple.tar.gz" -C "android-natives/$abi"
+          done
+          bash scripts/android-aar.sh assemble --natives android-natives --out android-aar
+          if [ "${{ inputs.maven-dry-run }}" = "true" ]; then
+            bash scripts/android-aar.sh publish --out android-aar --dry-run
+          else
+            bash scripts/android-aar.sh publish --out android-aar
           fi
 
   # A rehearsal for the APT/RPM signing lanes before they exist as

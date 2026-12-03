@@ -4,7 +4,8 @@ area: engine
 date: 2026-09-21
 deciders: CypherLite maintainers
 name: 0074-single-file-bundle-vfs
-status: accepted
+status: superseded
+status_note: by [ADR-0093](./0093-bundle-wal-page-ownership.md)
 tags:
   - storage
 title: Single-file bundle VFS selected by `.cl` path
@@ -14,6 +15,7 @@ REFERENCES:
   - "[[adr/0070-docker-baseline-loadtest-environment]]"
   - "[[adr/0072-virtual-filesystem]]"
   - "[[adr/0077-embedded-durability-boundary]]"
+  - "[[adr/0719-store-committed-config-file]]"
   - "[[adr/0091-bundle-generation-page-quarantine]]"
   - "[[adr/0093-bundle-wal-page-ownership]]"
   - "[[adr/0098-safe-atomic-replacement]]"
@@ -104,3 +106,5 @@ boundary. The bundle remains one host file with the same on-disk format.
 rewrite it, then publishing its v1 extent mapping with a new catalog and two
 host barriers. Once implemented, that remap supersedes this ADR's catalog-free
 WAL-tail shortcut; the one-host-file and format-v1 read contracts remain.
+
+[ADR-0719](./0719-store-committed-config-file.md) adds a root `relate.yaml` inode to the bundle's flat name space: the store-committed config file travels in-band, written by the publish/clone carry (the source's exact bytes, re-validated at the cut) and read by the store open exactly as a directory root's file is. The container's contract is unchanged — the catalog validates name shape and page ownership, never object vocabulary, so an engine-written reader consumes the inode through the ordinary VFS paths; [ADR-0074](./0074-single-file-bundle-vfs.md)'s "codecs own their object names" rule stands, with the config file as the one cross-codec root object beside the WAL.

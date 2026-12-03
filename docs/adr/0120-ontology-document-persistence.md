@@ -4,7 +4,8 @@ area: engine
 date: 2026-09-27
 deciders: CypherLite maintainers
 name: 0120-ontology-document-persistence
-status: accepted
+status: superseded
+status_note: by [ADR-0229](./0229-remove-system-ontologies-cypher-surface.md)
 tags:
   - ontology
 title: Persist the ontology as a document and derive `system_ontologies`

@@ -295,20 +295,57 @@ fn decode_props(
 pub(crate) fn dump(
     target: &StoreTarget,
     cut: &crate::codec::cut::CheckpointCut<'_>,
-    _rewrite: crate::codec::cut::Rewrite,
-) -> Result<()> {
+) -> Result<crate::version::PublishedMarker> {
     let ontology = cut.ontology_document();
     let contents = SnapshotContents::from_graph(cut, cut.snapshot_ts())?;
     let theater = cut.checkpoint_theater_for_write()?;
     let wire = catalog::to_json(&contents, &theater);
+    let bytes = archive_bytes(&snapshot_from_contents(&contents, cut)?)?;
+    drop(contents);
+    // The one staged-payload publication both fixed-name payload codecs
+    // share: staging write, envelope capture, rename swap, envelope
+    // publish, the rollback pair — the rkyv archive's three names bound
+    // to it. The store-level marker this codec's loader classifies is the
+    // shared manifest's `format_version` (read_codec_manifest), so the
+    // dump reports the manifest marker it just stamped — never the
+    // payload's own `value_encoding` (ADR-0747).
+    let published = super::publish_staged_payload(
+        target,
+        &super::StagedNames {
+            what: "rkyv archive",
+            live: super::GRAPH_RKYV,
+            staging: super::GRAPH_RKYV_STAGING,
+            backup: super::GRAPH_RKYV_BACKUP,
+        },
+        &bytes,
+        cut,
+        wire,
+    )?;
+    crate::schema_files::finish_checkpoint(target, cut, ontology)?;
+    Ok(published)
+}
+
+/// The archive struct from one checkpoint's rows: every column field and
+/// both push loops owned beside the struct they fill — the columnar
+/// layout, the interning dictionaries and the property table built in
+/// one place.
+fn snapshot_from_contents(
+    contents: &SnapshotContents,
+    cut: &crate::codec::cut::CheckpointCut<'_>,
+) -> Result<Snapshot> {
+    let checkpoint_lsn = cut.lsn();
+    let ontology = cut.ontology_document();
     let mut keys = Dict::default();
     let mut labels = Dict::default();
     let mut values = ValueTable::default();
-    // The columns are accumulated straight into the archive struct, so the
-    // pushes and the layout read by the same field names.
+    // The columns are accumulated straight into the archive struct, so
+    // the pushes and the layout read by the same field names. The
+    // payload's own value-encoding marker is derived here, beside the
+    // rows it reads (ADR-0747) — the store-level marker the loader
+    // classifies is the manifest's, reported by the dump.
     let mut snapshot = Snapshot {
-        value_encoding: crate::version::value_encoding::version_for_write(ontology.is_some()),
-        checkpoint_lsn: cut.lsn(),
+        value_encoding: contents.write_version(ontology.is_some()),
+        checkpoint_lsn,
         next_node_id: contents.next_node_id,
         next_rel_id: contents.next_rel_id,
         ontology: ontology.map(str::to_owned),
@@ -348,54 +385,30 @@ pub(crate) fn dump(
     snapshot.key_dict = keys.into_names();
     snapshot.label_dict = labels.into_names();
     snapshot.values = values.values;
+    Ok(snapshot)
+}
 
-    // The encode is scoped so nothing the publication no longer needs
-    // outlives it: the archive struct and the row models drop with the
-    // block, and the uncompressed archive drops before the compressed one
-    // exists — the checkpoint path's peak is the graph plus the compressed
-    // archive, never several copies of it.
-    let bytes = {
-        let bytes = rkyv::to_bytes::<rkyv::rancor::Error>(&snapshot)
-            .map_err(|e| Error::storage(format!("rkyv snapshot encode failed: {e}")))?;
-        // One lz4 block for the whole archive: the columnar layout alone
-        // does not compress (v1 has no per-column encodings), so the codec
-        // relies on the same class of shard compression parquet (snappy)
-        // uses. Pure Rust, no C toolchain.
-        // The lz4 block's size prefix is a u32: refuse an archive it
-        // cannot describe rather than publishing one every later load
-        // fails to read.
-        if u32::try_from(bytes.len()).is_err() {
-            return Err(Error::storage(format!(
-                "rkyv snapshot of {} bytes exceeds the lz4 block's u32 size prefix",
-                bytes.len()
-            )));
-        }
-        lz4_flex::compress_prepend_size(&bytes)
-    };
-    drop(snapshot);
-    drop(contents);
-    // The one staged-payload publication both fixed-name payload codecs
-    // share (ADR-0703's round of the reviewer's finding): staging write,
-    // envelope capture, rename swap, envelope publish, the rollback
-    // pair — the rkyv archive's three names bound to it.
-    super::publish_staged_payload(
-        target,
-        &super::StagedNames {
-            what: "rkyv archive",
-            live: super::GRAPH_RKYV,
-            staging: super::GRAPH_RKYV_STAGING,
-            backup: super::GRAPH_RKYV_BACKUP,
-        },
-        &bytes,
-        SnapshotCodecKind::Rkyv,
-        cut,
-        wire,
-    )?;
-    crate::schema_files::finish_checkpoint(target, cut, ontology)?;
-    // The retired backup is dropped best-effort: a cleanup failure leaves
-    // residue, never a wrongly reported checkpoint.
-    let _ = target.vfs.remove_file(super::GRAPH_RKYV_BACKUP);
-    Ok(())
+/// The archive's compressed bytes — the encode and the bounded lz4 block
+/// in one place. The uncompressed archive drops before the compressed
+/// one exists, so the checkpoint path's peak is the graph plus the
+/// compressed archive, never several copies of it.
+fn archive_bytes(snapshot: &Snapshot) -> Result<Vec<u8>> {
+    let bytes = rkyv::to_bytes::<rkyv::rancor::Error>(snapshot)
+        .map_err(|e| Error::storage(format!("rkyv snapshot encode failed: {e}")))?;
+    // One lz4 block for the whole archive: the columnar layout alone
+    // does not compress (v1 has no per-column encodings), so the codec
+    // relies on the same class of shard compression parquet (snappy)
+    // uses. Pure Rust, no C toolchain.
+    // The lz4 block's size prefix is a u32: refuse an archive it
+    // cannot describe rather than publishing one every later load
+    // fails to read.
+    if u32::try_from(bytes.len()).is_err() {
+        return Err(Error::storage(format!(
+            "rkyv snapshot of {} bytes exceeds the lz4 block's u32 size prefix",
+            bytes.len()
+        )));
+    }
+    Ok(lz4_flex::compress_prepend_size(&bytes))
 }
 
 /// LZ4's per-sequence expansion ceiling: a match copies at most 255 bytes
@@ -466,7 +479,10 @@ pub(crate) fn load_with_checkpoint_lsn<G: relate_engine_api::SnapshotGraph>(
     let has_ontology = archived.ontology.is_some();
     // The content gate: the payload's own value-encoding marker (the
     // shared experimental policy).
-    let encoding = super::content_encoding(archived.value_encoding.to_native(), has_ontology)?;
+    // The payload's own marker, classified against the payload's own
+    // content fact — bound once, gated once (the vortex sibling's rule).
+    let encoding = archived.value_encoding.to_native();
+    super::check_payload_encoding(encoding, has_ontology)?;
     // Decoded straight from the archived form: deserializing into an owned
     // `Snapshot` first would hold the compressed bytes, the decompressed
     // bytes and the copy at peak, for no benefit.

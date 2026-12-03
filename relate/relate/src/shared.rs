@@ -253,7 +253,7 @@ pub(crate) struct Shared {
     /// role change finishes, including its follow-thread repair, before
     /// the next begins.
     pub(crate) role: Mutex<()>,
-    /// The one `.cypherlite.writer` lease (ADR-0136). A writable native
+    /// The one `.relate.writer` lease (ADR-0136, ADR-0738). A writable native
     /// open installs it here; [`Database::promote`] installs the same
     /// type; [`Database::demote`] drops it. `None` while this handle is a
     /// follower. Independent of the shared identity lock the store's

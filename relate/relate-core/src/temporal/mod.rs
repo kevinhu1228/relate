@@ -11,6 +11,7 @@ mod between;
 mod clock;
 mod component;
 mod construct;
+mod constructor_name;
 mod duration;
 mod duration_pattern;
 mod duration_tokens;
@@ -34,11 +35,15 @@ mod tests_civil_zoned;
 #[cfg(test)]
 mod tests_clock;
 #[cfg(test)]
+mod tests_component;
+#[cfg(test)]
 mod tests_construct;
 #[cfg(test)]
 mod tests_duration;
 #[cfg(test)]
 mod tests_fields;
+#[cfg(test)]
+mod tests_parse;
 #[cfg(test)]
 mod tests_pattern;
 #[cfg(test)]
@@ -60,10 +65,10 @@ pub use clock::{
     now_epoch_millis, now_utc_dt, ClockKind, ClockMode, QueryClockGuard, TransactionClock,
 };
 pub use construct::{
-    accepts_pattern, clock_kind, construct_date, construct_datetime, construct_duration,
-    construct_localdatetime, construct_localtime, construct_named, construct_time, is_constructor,
-    samples_clock,
+    construct_date, construct_datetime, construct_duration, construct_localdatetime,
+    construct_localtime, construct_named, construct_time, samples_clock,
 };
+pub use constructor_name::{accepts_pattern, clock_kind, constructor_kind, is_constructor};
 pub use format::format_pattern;
 pub use parse::{
     datetime_from_epoch, datetime_from_epoch_millis, padded_iso_date_value, parse_iso,
@@ -160,18 +165,40 @@ pub enum TemporalKind {
 }
 
 impl TemporalKind {
+    /// The kind's two spellings — the lowercase name [`Self::name`]
+    /// answers (the `Temporal::kind_name` spelling the temporal module's
+    /// own paths read: the ISO parse, the constructor errors, the
+    /// truncate procedure names) and the CamelCase name
+    /// [`Self::camel_name`] answers (`typename.rs::camel_value_name`
+    /// reads it for live's `Type mismatch: … but was <Type>` sentences)
+    /// — from one table, so a variant is named once. The `valueType()`
+    /// UPPER wire names are a third vocabulary of their own (`ZONED
+    /// DATETIME`, not this table's `datetime`/`DateTime`) and stay in
+    /// `typename.rs::value_type_name`.
+    fn spellings(self) -> (&'static str, &'static str) {
+        match self {
+            TemporalKind::DateTime => ("datetime", "DateTime"),
+            TemporalKind::LocalDateTime => ("localdatetime", "LocalDateTime"),
+            TemporalKind::Date => ("date", "Date"),
+            TemporalKind::Time => ("time", "Time"),
+            TemporalKind::LocalTime => ("localtime", "LocalTime"),
+            TemporalKind::Duration => ("duration", "Duration"),
+        }
+    }
+
     /// The kind's lowercase wire name — the `Temporal::kind_name`
     /// spelling, owned by the kind so the variant partition has one
     /// owner.
     pub(crate) fn name(self) -> &'static str {
-        match self {
-            TemporalKind::DateTime => "datetime",
-            TemporalKind::LocalDateTime => "localdatetime",
-            TemporalKind::Date => "date",
-            TemporalKind::Time => "time",
-            TemporalKind::LocalTime => "localtime",
-            TemporalKind::Duration => "duration",
-        }
+        self.spellings().0
+    }
+
+    /// The kind's CamelCase sentence name — the spelling live's
+    /// `Type mismatch: … but was <Type>` sentences render for the kind,
+    /// which `typename.rs::camel_value_name` and the static validation
+    /// layer's operand-mismatch sentences read.
+    pub fn camel_name(self) -> &'static str {
+        self.spellings().1
     }
 }
 
@@ -247,8 +274,8 @@ impl Temporal {
     /// sub-day part must fit Neo4j's `i64` seconds field (inclusive of
     /// `2^63`, the `f64` image of `i64::MAX` that the scaling path still
     /// casts back), and the duration's average length in seconds
-    /// (`months * AVG_SECONDS_PER_MONTH + days * 86400 + seconds`) must fit
-    /// an `i64` (`DurationValue.assertNoOverflow`). Every producer — the ISO
+    /// ([`average_length_seconds`] plus `seconds`) must fit an `i64`
+    /// (`DurationValue.assertNoOverflow`). Every producer — the ISO
     /// numeral parser, the pattern parser, the map constructor, scaling and
     /// duration addition — builds through this seam, so one value is
     /// accepted or rejected regardless of how it was spelled; a value past
@@ -265,9 +292,7 @@ impl Temporal {
         // stays in i128 and the final `i64::try_from` rejects an out-of-range
         // total, so the clamp only keeps the sum's own arithmetic in range.
         let seconds = seconds.clamp(i128::from(i64::MIN), i128::from(i64::MAX));
-        let average = i128::from(months) * AVG_SECONDS_PER_MONTH
-            + i128::from(days) * (NANOS_PER_DAY / NANOS_PER_SECOND)
-            + seconds;
+        let average = average_length_seconds(months, days) + seconds;
         i64::try_from(average).map_err(|_| range_err())?;
         Ok(Temporal::Duration {
             months,
@@ -495,7 +520,8 @@ fn weekday_from_i(i: i64) -> Weekday {
 /// average-month/overflow facts — lives in [`field`]; these names are the
 /// facade the sibling modules read through `super::`.
 use field::{
-    DurationField, AVG_NANOS_PER_MONTH, AVG_SECONDS_PER_MONTH, MAX_DURATION_SECONDS,
-    MONTHS_PER_QUARTER, MONTHS_PER_YEAR, NANOS_PER_DAY, NANOS_PER_HOUR, NANOS_PER_MICRO,
-    NANOS_PER_MILLI, NANOS_PER_MINUTE, NANOS_PER_SECOND, SECONDS_PER_HOUR, SECONDS_PER_MINUTE,
+    average_length_seconds, DurationField, AVG_NANOS_PER_MONTH, DAYS_PER_WEEK,
+    MAX_DURATION_SECONDS, MINUTES_PER_HOUR, MONTHS_PER_QUARTER, MONTHS_PER_YEAR, NANOS_PER_DAY,
+    NANOS_PER_HOUR, NANOS_PER_MICRO, NANOS_PER_MILLI, NANOS_PER_MINUTE, NANOS_PER_SECOND,
+    SECONDS_PER_HOUR, SECONDS_PER_MINUTE,
 };

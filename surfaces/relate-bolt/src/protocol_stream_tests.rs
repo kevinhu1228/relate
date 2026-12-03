@@ -13,8 +13,8 @@ use crate::packstream::Pack;
 use crate::protocol::{ConnConfig, ConnLimits};
 use crate::requests::Message;
 use crate::testutil::{
-    connected_client_with, failure_map, field, pull_ending, read_msg, read_records, send_pull,
-    send_run, success_map,
+    connected_client_with, failure_map, field, int_column, pull_ending, read_msg, read_records,
+    send_pull, send_run, success_map,
 };
 
 fn has_more(m: &Pack) -> bool {
@@ -34,14 +34,6 @@ fn small_pool_db() -> Arc<Database> {
         )
         .unwrap(),
     )
-}
-
-/// The first Int of each record.
-fn ints(records: &[Vec<Pack>]) -> Vec<i64> {
-    records
-        .iter()
-        .map(|record| record[0].as_int().expect("an Int column"))
-        .collect()
 }
 
 /// A two-million-row result is paged out in PULLs under the small pool:
@@ -65,8 +57,11 @@ fn a_two_million_row_pull_sequence_passes_under_a_small_pool() {
     for pulled in 1..=20 {
         let (records, end) = pull_ending(&mut client, Message::Pull, vec![("n", Pack::Int(page))]);
         assert_eq!(records.len(), page as usize, "PULL {pulled}");
-        assert_eq!(ints(&records[..1]), vec![next]);
-        assert_eq!(ints(&records[records.len() - 1..]), vec![next + page - 1]);
+        assert_eq!(int_column(&records[..1]), vec![next]);
+        assert_eq!(
+            int_column(&records[records.len() - 1..]),
+            vec![next + page - 1]
+        );
         next += page;
         assert_eq!(has_more(&end), pulled < 20, "PULL {pulled}: {end:?}");
         if pulled == 20 {
@@ -85,7 +80,7 @@ fn discard_drops_the_rest_of_a_streamed_result() {
     send_run(&mut client, "UNWIND range(1, 200000) AS i RETURN i");
     success_map(read_msg(&mut client));
     let (records, end) = pull_ending(&mut client, Message::Pull, vec![("n", Pack::Int(5))]);
-    assert_eq!(ints(&records), vec![1, 2, 3, 4, 5]);
+    assert_eq!(int_column(&records), vec![1, 2, 3, 4, 5]);
     assert!(has_more(&end));
     let (records, end) = pull_ending(&mut client, Message::Discard, vec![("n", Pack::Int(-1))]);
     assert!(records.is_empty());
@@ -109,7 +104,7 @@ fn a_new_run_replaces_an_unfinished_streamed_result() {
     send_run(&mut client, "UNWIND range(1, 4) AS j RETURN j");
     success_map(read_msg(&mut client));
     let (records, end) = pull_ending(&mut client, Message::Pull, vec![("n", Pack::Int(-1))]);
-    assert_eq!(ints(&records), vec![1, 2, 3, 4]);
+    assert_eq!(int_column(&records), vec![1, 2, 3, 4]);
     assert!(!has_more(&end));
 }
 

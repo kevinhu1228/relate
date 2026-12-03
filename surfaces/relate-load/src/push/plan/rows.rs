@@ -93,6 +93,14 @@ pub(crate) enum IdentityField {
     End,
 }
 
+impl IdentityField {
+    /// Every identity field, in the row body's wire order — the one
+    /// enumeration of the vocabulary, so no consumer re-spells the
+    /// variant list beside the enum itself.
+    pub(crate) const ALL: [IdentityField; 3] =
+        [IdentityField::Start, IdentityField::End, IdentityField::Key];
+}
+
 /// One run of identity columns: every property of `props`, read from one
 /// row field and selected under one pre-read variable and alias prefix.
 #[derive(Debug, Clone, Copy)]

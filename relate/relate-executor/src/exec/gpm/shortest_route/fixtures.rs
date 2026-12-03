@@ -7,14 +7,13 @@ use std::collections::BTreeMap;
 use relate_core::Value;
 use relate_ir::Direction;
 
-use crate::exec::test_support::{
-    build, exec_autocommit, try_exec_cypher, try_exec_cypher_params, Builder,
-};
+use crate::exec::test_support::{build, exec_autocommit, try_exec_cypher_params, Builder};
 use crate::graph::Graph;
 use crate::shortest::test_support::counting_expands;
 
 use super::anchor::{take_anchor_arms, AnchorArm};
-use super::{take_route_runs, with_forced_gpm};
+pub(super) use super::guard::InnerPlanKind;
+use super::{take_qpp_plans, take_route_runs, with_forced_gpm};
 
 /// Relationships shortest-path searches followed, (pattern, input row)
 /// evaluations the shortest-path route accepted, and the anchor arms those
@@ -26,17 +25,21 @@ pub(super) struct Counts {
     pub route_runs: u64,
     /// The [`AnchorArm`] each anchored route run took, in order.
     pub arms: Vec<AnchorArm>,
+    /// The [`InnerPlanKind`] of each 1-hop QPP boundary node filter prepared.
+    pub qpp_plans: Vec<InnerPlanKind>,
 }
 
 /// `f`'s result and the [`Counts`] it caused.
 pub(super) fn counting<T>(f: impl FnOnce() -> T) -> (T, Counts) {
     let _ = take_route_runs();
     let _ = take_anchor_arms();
+    let _ = take_qpp_plans();
     let (out, expands) = counting_expands(f);
     let counts = Counts {
         expands,
         route_runs: take_route_runs(),
         arms: take_anchor_arms(),
+        qpp_plans: take_qpp_plans(),
     };
     (out, counts)
 }
@@ -148,8 +151,14 @@ pub(super) fn gpm_params(g: &Graph, q: &str, params: &BTreeMap<String, Value>) -
 /// The route's answer to `q` is the GPM walk's — rows, or the same error —
 /// and returns the run's [`Counts`].
 pub(super) fn parity(g: &Graph, q: &str) -> Counts {
-    let (routed, counts) = counting(|| try_exec_cypher(g, q));
-    let (oracle, oracle_counts) = counting(|| with_forced_gpm(|| try_exec_cypher(g, q)));
+    parity_params(g, q, &BTreeMap::new())
+}
+
+/// [`parity`] with statement parameters.
+pub(super) fn parity_params(g: &Graph, q: &str, params: &BTreeMap<String, Value>) -> Counts {
+    let (routed, counts) = counting(|| try_exec_cypher_params(g, q, params));
+    let (oracle, oracle_counts) =
+        counting(|| with_forced_gpm(|| try_exec_cypher_params(g, q, params)));
     assert_eq!(
         oracle_counts.route_runs, 0,
         "the oracle must bypass the route for {q}"

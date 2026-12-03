@@ -123,7 +123,7 @@ fn node_implied_labels_identify(body: &GraphTypeBody, node: &GraphTypeNodeTypeSp
 #[cfg(test)]
 mod tests {
     use super::*;
-    use relate_core::{Error, PreviewFeature, PreviewFeatures};
+    use relate_core::{PreviewFeature, PreviewFeatures};
     use relate_parser::parse;
 
     fn gates_of(query: &str) -> GraphTypeGates {
@@ -198,9 +198,11 @@ mod tests {
 
     #[test]
     fn admission_fails_closed_for_the_show_variants_ungated() {
-        // The authored error, never a parse error leaking the syntax; the
-        // plain forms are unaffected, and each variant runs behind its gate.
-        let name = "graph-type-show-variants";
+        // The row is hidden (ADR-0756). The shared closed-then-enabled
+        // pair: the row's own sentence
+        // (which only a semantic admission error renders — never a parse
+        // error naming the syntax, never the opt-in error), then the same
+        // query lowering behind the registry's fixture set.
         for query in [
             "SHOW CURRENT GRAPH TYPE AS CONSOLIDATED",
             "SHOW CURRENT GRAPH TYPE AS FLATTENED",
@@ -208,23 +210,10 @@ mod tests {
             "SHOW CURRENT GRAPH TYPE AS FLATTENED AS GRAPH SEPARATE",
             "SHOW CURRENT GRAPH TYPE AS FLATTENED YIELD specification WHERE true",
         ] {
-            let error =
-                match crate::parse_and_lower_statement_with_preview(query, PreviewFeatures::none())
-                {
-                    Ok(_) => panic!("{query}: the variant must fail closed ungated"),
-                    Err(error) => error,
-                };
-            let rendered = error.to_string();
-            assert!(
-                rendered.contains(&format!(
-                    "preview feature '{name}' is not enabled: set RELATE_PREVIEW={name}"
-                )),
-                "{query}: {rendered}"
+            crate::test_gates::assert_closed_then_enabled(
+                query,
+                PreviewFeature::GraphTypeShowVariants,
             );
-            assert!(matches!(error, Error::Semantic(_)), "{rendered}");
-            let enabled = PreviewFeatures::parse(name).expect("a registered feature name");
-            crate::parse_and_lower_statement_with_preview(query, enabled)
-                .unwrap_or_else(|e| panic!("{query}: {e}"));
         }
         for query in [
             "SHOW CURRENT GRAPH TYPE",
@@ -237,47 +226,28 @@ mod tests {
 
     #[test]
     fn admission_fails_closed_with_the_authored_error_ungated() {
-        // The ADR-0371 authored error, one gate at a time: each construct
-        // requires its own feature before anything of it lowers.
+        // The trio's rows are hidden (ADR-0756): each construct fails
+        // closed with its row's own authored sentence — never the opt-in
+        // error, which would teach a scope no source can name — and the
+        // enabled set comes from the registry's own fixture constructor,
+        // so the enabled path stays tested for the reopening.
         let cases = [
             (
                 "ALTER CURRENT GRAPH TYPE SET { (:L => {p :: ANY}) }",
                 PreviewFeature::GraphTypeOptProps,
-                "graph-type-opt-props",
             ),
             (
                 "ALTER CURRENT GRAPH TYPE SET { \
                  (:L => {p :: STRING DEFAULT ON COMMIT 'x'}) }",
                 PreviewFeature::GraphTypeDefaultValues,
-                "graph-type-default-values",
             ),
             (
                 "ALTER CURRENT GRAPH TYPE SET { (:A => {p :: STRING}), (:B => :A) }",
                 PreviewFeature::GraphTypeImpliedLabels,
-                "graph-type-implied-labels",
             ),
         ];
-        for (query, feature, name) in cases {
-            let error =
-                match crate::parse_and_lower_statement_with_preview(query, PreviewFeatures::none())
-                {
-                    Ok(_) => panic!("the gated construct must fail closed ungated"),
-                    Err(error) => error,
-                };
-            let rendered = error.to_string();
-            assert!(
-                rendered.contains(&format!(
-                    "preview feature '{name}' is not enabled: \
-                     set RELATE_PREVIEW={name}"
-                )),
-                "{rendered}"
-            );
-            assert!(matches!(error, Error::Semantic(_)), "{rendered}");
-            // Enabled, the statement lowers past the gate.
-            let enabled = PreviewFeatures::parse(name).expect("a registered feature name");
-            crate::parse_and_lower_statement_with_preview(query, enabled)
-                .expect("lowers behind its gate");
-            let _ = feature;
+        for (query, feature) in cases {
+            crate::test_gates::assert_closed_then_enabled(query, feature);
         }
     }
 }

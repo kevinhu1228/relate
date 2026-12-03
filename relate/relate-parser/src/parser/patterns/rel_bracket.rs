@@ -90,6 +90,7 @@ impl<'a> Parser<'a> {
                 "InvalidRelationshipPattern: the semantics of using colon in the separation of alternative relationship types in conjunction with the use of variable binding, inlined property predicates, or variable length is no longer supported. Please separate the relationship types with a single bar between them instead",
             ));
         }
+        rel.legacy_type_separator = legacy_pipe_colon;
 
         // A malformed relationship bracket (a stray `..`/`-`/token where the
         // closing `]` is expected — Match4 [9] `[:LIKES..]`, [10]

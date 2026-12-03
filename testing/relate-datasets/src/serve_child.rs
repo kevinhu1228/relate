@@ -290,7 +290,7 @@ mod tests {
         };
         let dir = tempfile::tempdir().unwrap();
         let server = ServeChild::spawn_bolt(&bin, &dir.path().join("store"), limit).unwrap();
-        let session = relate_test_support::bolt::client::Session::connect(&server.addr).unwrap();
+        let session = crate::memory_controls::harness::connect_addr(&server.addr).unwrap();
         Some((
             session,
             LiveServe {
@@ -298,6 +298,18 @@ mod tests {
                 _dir: dir,
             },
         ))
+    }
+
+    /// One pipelined batch: every pair queued, one flush, one drain.
+    fn run_batch(
+        session: &mut relate_test_support::bolt::client::Session,
+        pairs: &[(&str, &[(&str, i64)])],
+    ) -> relate_test_support::bolt::client::BatchDrain {
+        for (cypher, params) in pairs {
+            session.enqueue_run_pull(cypher, params).unwrap();
+        }
+        session.flush().unwrap();
+        session.drain_batch().unwrap()
     }
 
     /// A live session against a spawned `relate serve`: the 5.4
@@ -339,13 +351,14 @@ mod tests {
         );
 
         // One batch: every pair queued, one flush, one drain.
-        for id in 0..3 {
-            session
-                .enqueue_run_pull("CREATE (:BatchProbe {id: $id})", &[("id", id)])
-                .unwrap();
-        }
-        session.flush().unwrap();
-        let batch = session.drain_batch().unwrap();
+        let batch = run_batch(
+            &mut session,
+            &[
+                ("CREATE (:BatchProbe {id: $id})", &[("id", 0)]),
+                ("CREATE (:BatchProbe {id: $id})", &[("id", 1)]),
+                ("CREATE (:BatchProbe {id: $id})", &[("id", 2)]),
+            ],
+        );
         assert_eq!(batch.errors, 0);
         assert!(batch.failure.is_none());
         assert_eq!(batch.applied(), 3);
@@ -361,15 +374,14 @@ mod tests {
 
         // The middle pair's RUN fails: its PULL and the pair queued behind it
         // answer IGNORED, and the drain's RESET leaves the session usable.
-        session
-            .enqueue_run_pull("CREATE (:BatchProbe {id: $id})", &[("id", 99)])
-            .unwrap();
-        session.enqueue_run_pull("NOT A STATEMENT", &[]).unwrap();
-        session
-            .enqueue_run_pull("CREATE (:BatchProbe {id: $id})", &[("id", 100)])
-            .unwrap();
-        session.flush().unwrap();
-        let drained = session.drain_batch().unwrap();
+        let drained = run_batch(
+            &mut session,
+            &[
+                ("CREATE (:BatchProbe {id: $id})", &[("id", 99)]),
+                ("NOT A STATEMENT", &[]),
+                ("CREATE (:BatchProbe {id: $id})", &[("id", 100)]),
+            ],
+        );
         assert_eq!(drained.applied(), 1);
         assert_eq!(drained.errors, 2);
         assert!(!drained.failure.unwrap().is_empty());
@@ -395,32 +407,25 @@ mod tests {
         };
         // A MERGE is not CREATE-only: it commits alone, and its bookmark is
         // the reference point.
-        session
-            .enqueue_run_pull("MERGE (:Before {id: 0})", &[])
-            .unwrap();
-        session.flush().unwrap();
-        let probe = session.drain_batch().unwrap();
+        let probe = run_batch(&mut session, &[("MERGE (:Before {id: 0})", &[])]);
         let first = relate_test_support::bolt::client::bookmark_sequence(
             probe.bookmarks()[0]
                 .as_deref()
                 .expect("the probe statements commit writes"),
         );
 
-        for id in 0..3 {
-            session
-                .enqueue_run_pull("CREATE (:BatchCommit {id: $id})", &[("id", id)])
-                .unwrap();
-        }
-        session.flush().unwrap();
-        let batch = session.drain_batch().unwrap();
+        let batch = run_batch(
+            &mut session,
+            &[
+                ("CREATE (:BatchCommit {id: $id})", &[("id", 0)]),
+                ("CREATE (:BatchCommit {id: $id})", &[("id", 1)]),
+                ("CREATE (:BatchCommit {id: $id})", &[("id", 2)]),
+            ],
+        );
         assert_eq!(batch.applied(), 3);
         assert_eq!(batch.bookmarks(), &[None, None, None]);
 
-        session
-            .enqueue_run_pull("MERGE (:After {id: 0})", &[])
-            .unwrap();
-        session.flush().unwrap();
-        let after = session.drain_batch().unwrap();
+        let after = run_batch(&mut session, &[("MERGE (:After {id: 0})", &[])]);
         let last = relate_test_support::bolt::client::bookmark_sequence(
             after.bookmarks()[0]
                 .as_deref()

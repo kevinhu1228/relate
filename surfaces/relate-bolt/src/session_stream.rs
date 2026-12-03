@@ -12,9 +12,9 @@ use std::time::Instant;
 use relate::Executed;
 
 use crate::results::fails_run;
-use crate::stream::{Event, Finished, StreamBody, StreamHandle};
+use crate::stream::{Ending, Finished, StreamBody, StreamHandle, Wait};
 
-use super::session_consume::Consume;
+use super::session_consume::{write_rows, Consume};
 use super::*;
 
 /// What one PULL or DISCARD asks of a streamed result: the request, the
@@ -35,9 +35,7 @@ impl Session {
     /// auto-commit RUN replaces the previous result; RESET, BEGIN and the
     /// transaction verbs drop it).
     pub(super) fn conn(&mut self) -> &mut Connection {
-        if self.conn.is_none() {
-            self.reclaim_conn();
-        }
+        self.ensure_conn();
         self.conn
             .as_mut()
             .expect("the session owns its connection between statements")
@@ -53,9 +51,7 @@ impl Session {
     /// Drop every open result, taking the connection back from a live
     /// worker first so it is never lost with the result.
     pub(super) fn clear_results(&mut self) {
-        if self.conn.is_none() {
-            self.reclaim_conn();
-        }
+        self.ensure_conn();
         self.results.clear();
     }
 
@@ -69,12 +65,16 @@ impl Session {
         ));
     }
 
-    fn reclaim_conn(&mut self) {
-        let handle = self
-            .results
-            .take_stream_handle()
-            .expect("a lent connection belongs to one open streamed result");
-        self.take_back(handle);
+    /// Take the connection back from a live worker if one holds it: the one
+    /// lent-connection guard.
+    fn ensure_conn(&mut self) {
+        if self.conn.is_none() {
+            let handle = self
+                .results
+                .take_stream_handle()
+                .expect("a lent connection belongs to one open streamed result");
+            self.take_back(handle);
+        }
     }
 
     /// Stage a RUN's statement (ADR-0319): an auto-commit statement outside
@@ -101,31 +101,10 @@ impl Session {
             Ok(staged) => staged,
             Err(e) => return Ok(Err(e)),
         };
-        Ok(match staged {
-            Executed::Rows(result) => {
-                let headline = RunHeadline {
-                    columns: result.header.columns.clone(),
-                    column_types: result.header.column_types.clone(),
-                    t_first: result.header.elapsed,
-                };
-                Ok((
-                    Body::Rows {
-                        result: Box::new(result),
-                        cursor: 0,
-                    },
-                    headline,
-                ))
-            }
-            Executed::Failed(failure) if fails_run(&failure.error) => Err(failure.error),
-            Executed::Failed(failure) => Ok((
-                Body::Failed(failure.error),
-                RunHeadline {
-                    columns: failure.header.columns,
-                    column_types: failure.header.column_types,
-                    t_first: failure.header.elapsed,
-                },
-            )),
-        })
+        Ok(into_body(staged, |result| Body::Rows {
+            result: Box::new(result),
+            cursor: 0,
+        }))
     }
 
     /// Start the worker and wait for what the RUN SUCCESS reports: the
@@ -148,70 +127,56 @@ impl Session {
             params,
             config.limits.pull_idle_timeout,
         )?;
-        let mut columns = Vec::new();
-        loop {
-            let event = handle.wait(stream, config.limits.keep_alive_interval)?;
-            match event {
-                Event::Columns(announced) => columns = announced,
-                Event::Batch(rows) => {
-                    // ADR-0224: the first row stamps each column's type, the
-                    // way a buffered result's header does.
-                    let column_types = (0..columns.len())
-                        .map(|i| {
-                            let cell = rows.first().map(|row| {
-                                row.get(i)
-                                    .expect("engine rows are rectangular: one value per column")
-                            });
-                            relate_core::column_type_name(cell.unwrap_or(&Value::Null)).to_string()
-                        })
-                        .collect();
-                    let headline = RunHeadline {
-                        columns,
-                        column_types,
-                        t_first: started.elapsed(),
-                    };
-                    let body = Body::Stream(Box::new(StreamBody {
-                        handle: Some(handle),
-                        rows,
-                        cursor: 0,
-                        namespace,
-                        finished: None,
-                    }));
-                    return Ok(Ok((body, headline)));
-                }
-                Event::Done(done) => {
-                    let Finished { conn, result, .. } = *done;
-                    self.conn = Some(conn);
-                    return Ok(match result {
+        match handle.wait(stream, config.limits.keep_alive_interval)? {
+            Wait::Batch(rows) => {
+                let columns = handle.take_columns();
+                // ADR-0224: the first row stamps each column's type, the
+                // way a buffered result's header does. A delivered batch is
+                // never empty.
+                let first = rows.first().expect("a delivered batch is never empty");
+                let column_types = (0..columns.len())
+                    .map(|i| {
+                        let cell = first
+                            .get(i)
+                            .expect("engine rows are rectangular: one value per column");
+                        relate_core::column_type_name(cell).to_string()
+                    })
+                    .collect();
+                let headline = RunHeadline {
+                    columns,
+                    column_types,
+                    t_first: started.elapsed(),
+                };
+                let body = Body::Stream(Box::new(StreamBody {
+                    handle: Some(handle),
+                    rows,
+                    cursor: 0,
+                    namespace,
+                    finished: None,
+                }));
+                Ok(Ok((body, headline)))
+            }
+            Wait::Done(done) => {
+                let Finished { conn, ending } = *done;
+                self.conn = Some(conn);
+                Ok(match ending {
+                    Ending::Completed(result) => match *result {
                         Err(e) => Err(e),
-                        Ok(Executed::Rows(result)) => {
-                            let headline = RunHeadline {
-                                columns: result.header.columns.clone(),
-                                column_types: result.header.column_types.clone(),
-                                t_first: result.header.elapsed,
-                            };
-                            let body = Body::Stream(Box::new(StreamBody {
+                        Ok(executed) => into_body(executed, |result| {
+                            Body::Stream(Box::new(StreamBody {
                                 handle: None,
                                 rows: Vec::new(),
                                 cursor: 0,
                                 namespace: result.header.namespace,
                                 finished: Some(Box::new(result)),
-                            }));
-                            Ok((body, headline))
-                        }
-                        Ok(Executed::Failed(failure)) if fails_run(&failure.error) => {
-                            Err(failure.error)
-                        }
-                        Ok(Executed::Failed(failure)) => Ok((
-                            Body::Failed(failure.error),
-                            RunHeadline {
-                                columns: failure.header.columns,
-                                column_types: failure.header.column_types,
-                                t_first: failure.header.elapsed,
-                            },
-                        )),
-                    });
-                }
+                            }))
+                        }),
+                    },
+                    // No demand has been due before the first batch, so the
+                    // worker cannot stall here; the ending it would carry
+                    // is the cancellation.
+                    Ending::Stalled => Err(relate::Error::Cancelled),
+                })
             }
         }
     }
@@ -247,87 +212,12 @@ impl Session {
         } = step;
         let started = Instant::now();
         let codec = ValueCodec::new(self.dialect, body.namespace);
-        let mut left = ConsumeRequest {
-            qid: request.qid,
-            cap: request.cap,
-        };
-        loop {
-            let take = left.take(body.rows.len() - body.cursor);
-            let written = match mode {
-                Consume::Pull => {
-                    write_page(stream, &body.rows[body.cursor..body.cursor + take], codec)
-                }
-                Consume::Discard => Ok(()),
-            };
-            match written {
-                Err(RecordError::Fatal(e)) => return Err(e),
-                Err(RecordError::DepthExceeded) => {
-                    *streamed += started.elapsed();
-                    return Ok(Page::DepthExceeded);
-                }
-                Ok(()) => {}
-            }
-            body.cursor += take;
-            left.cap = left.cap.map(|cap| cap - take);
-            if body.cursor < body.rows.len() {
-                break;
-            }
-            let Some(handle) = body.handle.as_mut() else {
-                break;
-            };
-            if mode == Consume::Discard && left.cap.is_none() {
-                handle.skip();
-            } else {
-                handle.resume();
-            }
-            let next = loop {
-                match handle.wait(stream, config.limits.keep_alive_interval)? {
-                    Event::Columns(_) => {}
-                    event => break event,
-                }
-            };
-            match next {
-                Event::Batch(rows) => {
-                    // The cap bounds what one streamed batch retains
-                    // (ADR-0110): the statement ran on, but the result is
-                    // never held whole.
-                    if exceeds_cap(&rows, config.limits.max_result_bytes) {
-                        // The result closes with the FAILURE, so the lent
-                        // connection comes back first: dropping the live
-                        // handle would discard it with the worker.
-                        if let Some(handle) = body.handle.take() {
-                            self.take_back(handle);
-                        }
-                        return Ok(Page::OverCap);
-                    }
-                    body.rows = rows;
-                    body.cursor = 0;
-                }
-                Event::Done(done) => {
-                    body.handle = None;
-                    let Finished {
-                        conn,
-                        result,
-                        stalled,
-                    } = *done;
-                    self.conn = Some(conn);
-                    match result {
-                        Ok(Executed::Rows(result)) => body.finished = Some(Box::new(result)),
-                        Err(_) if stalled => return Ok(Page::Stalled),
-                        Ok(Executed::Failed(_)) if stalled => return Ok(Page::Stalled),
-                        Err(e)
-                        | Ok(Executed::Failed(relate::ExecutionFailure { error: e, .. })) => {
-                            return Ok(Page::Failed(e))
-                        }
-                    }
-                    body.rows.clear();
-                    body.cursor = 0;
-                    break;
-                }
-                Event::Columns(_) => unreachable!("columns are skipped above"),
-            }
-        }
+        let served = self.serve(stream, body, request, mode, codec, config);
+        // ADR-0309: this step's share of t_last, whatever way it ends.
         *streamed += started.elapsed();
+        if let Served::Early(page) = served? {
+            return Ok(page);
+        }
         match &body.finished {
             Some(result) if body.cursor == body.rows.len() => Ok(Page::Ending(summary::ending(
                 result,
@@ -337,6 +227,152 @@ impl Session {
             )?)),
             _ => Ok(Page::HasMore),
         }
+    }
+
+    /// Write what the request takes of the batch in hand and, while it
+    /// wants more, advance the worker to the next batch.
+    fn serve<W: Write>(
+        &mut self,
+        stream: &mut W,
+        body: &mut StreamBody,
+        request: &ConsumeRequest,
+        mode: Consume,
+        codec: ValueCodec,
+        config: &ConnConfig,
+    ) -> std::io::Result<Served> {
+        let mut left = ConsumeRequest {
+            qid: request.qid,
+            cap: request.cap,
+        };
+        loop {
+            let take = left.take(body.rows.len() - body.cursor);
+            match write_rows(
+                stream,
+                mode,
+                &body.rows[body.cursor..body.cursor + take],
+                codec,
+            ) {
+                Err(RecordError::Fatal(e)) => return Err(e),
+                Err(RecordError::DepthExceeded) => return Ok(Served::Early(Page::DepthExceeded)),
+                Ok(()) => {}
+            }
+            body.cursor += take;
+            left.cap = left.cap.map(|cap| cap - take);
+            if body.cursor < body.rows.len() || body.handle.is_none() {
+                return Ok(Served::Settled);
+            }
+            let skip = mode == Consume::Discard && left.cap.is_none();
+            match self.advance(stream, body, skip, config)? {
+                Advance::Batch => {}
+                Advance::Ended => return Ok(Served::Settled),
+                Advance::Stop(page) => return Ok(Served::Early(page)),
+            }
+        }
+    }
+
+    /// Demand the worker's next batch (or, `skip`, the rest of the
+    /// statement) and take what it answers into `body`.
+    fn advance<W: Write>(
+        &mut self,
+        stream: &mut W,
+        body: &mut StreamBody,
+        skip: bool,
+        config: &ConnConfig,
+    ) -> std::io::Result<Advance> {
+        let handle = body
+            .handle
+            .as_mut()
+            .expect("advance runs only on a live worker");
+        if skip {
+            handle.skip();
+        } else {
+            handle.resume();
+        }
+        match handle.wait(stream, config.limits.keep_alive_interval)? {
+            Wait::Batch(rows) => {
+                // The cap bounds what one streamed batch retains
+                // (ADR-0110): the statement ran on, but the result is
+                // never held whole.
+                if exceeds_cap(&rows, config.limits.max_result_bytes) {
+                    // The result closes with the FAILURE, so the lent
+                    // connection comes back first: dropping the live
+                    // handle would discard it with the worker.
+                    if let Some(handle) = body.handle.take() {
+                        self.take_back(handle);
+                    }
+                    return Ok(Advance::Stop(Page::OverCap));
+                }
+                body.rows = rows;
+                body.cursor = 0;
+                Ok(Advance::Batch)
+            }
+            Wait::Done(done) => {
+                body.handle = None;
+                let Finished { conn, ending } = *done;
+                self.conn = Some(conn);
+                match ending {
+                    Ending::Stalled => Ok(Advance::Stop(Page::Stalled)),
+                    Ending::Completed(result) => match *result {
+                        Ok(Executed::Rows(result)) => {
+                            body.finished = Some(Box::new(result));
+                            body.rows.clear();
+                            body.cursor = 0;
+                            Ok(Advance::Ended)
+                        }
+                        Err(e)
+                        | Ok(Executed::Failed(relate::ExecutionFailure { error: e, .. })) => {
+                            Ok(Advance::Stop(Page::Failed(e)))
+                        }
+                    },
+                }
+            }
+        }
+    }
+}
+
+/// How one serve of a streamed result stopped.
+enum Served {
+    /// The batch in hand (or the result's end) settles the page.
+    Settled,
+    /// The page is already decided: a failure, over-cap, stall or depth.
+    Early(Page),
+}
+
+/// What advancing the worker produced.
+enum Advance {
+    /// The next batch is installed in the body.
+    Batch,
+    /// The statement ended successfully; the summary is in the body.
+    Ended,
+    /// The result closes with this page.
+    Stop(Page),
+}
+
+/// Map an executed statement to its RUN body and headline (ADR-0319): rows
+/// become the body `rows` builds, a failure that fails the RUN is the error,
+/// and any other failure is a body that answers at its PULL.
+fn into_body(
+    executed: Executed,
+    rows: impl FnOnce(relate::QueryResult) -> Body,
+) -> relate::Result<(Body, RunHeadline)> {
+    match executed {
+        Executed::Rows(result) => {
+            let headline = RunHeadline {
+                columns: result.header.columns.clone(),
+                column_types: result.header.column_types.clone(),
+                t_first: result.header.elapsed,
+            };
+            Ok((rows(result), headline))
+        }
+        Executed::Failed(failure) if fails_run(&failure.error) => Err(failure.error),
+        Executed::Failed(failure) => Ok((
+            Body::Failed(failure.error),
+            RunHeadline {
+                columns: failure.header.columns,
+                column_types: failure.header.column_types,
+                t_first: failure.header.elapsed,
+            },
+        )),
     }
 }
 

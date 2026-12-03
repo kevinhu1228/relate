@@ -4,7 +4,8 @@ area: engine
 date: 2026-10-05
 deciders: CypherLite maintainers
 name: 0162-query-type-on-result-and-bolt
-status: accepted
+status: superseded
+status_note: by [ADR-0332](./0332-query-type-w-rw-by-returned-columns.md)
 tags:
   - result-metadata
 title: Query type on QueryResult and the Bolt RUN summary

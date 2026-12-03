@@ -2,7 +2,8 @@
 type: adr
 area: surface
 name: 0232-network-surfaces-charter
-status: accepted
+status: superseded
+status_note: by [ADR-0237](./0237-query-api-tx-routes.md)
 tags:
   - auth
   - serve

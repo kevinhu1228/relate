@@ -5,9 +5,12 @@
 //! mutated together with this ledger under its lock).
 
 use std::collections::HashMap;
+use std::sync::Arc;
+
+use relate_planner::KeyStats;
 
 use super::gate::KeyClass;
-use super::BUDGET_BYTES;
+use super::{Published, BUDGET_BYTES};
 
 #[derive(Debug)]
 struct Charge {
@@ -82,9 +85,39 @@ impl Ledger {
         Some(evicted)
     }
 
-    /// Release every key of `label`; the keys, for the caller to drop from
-    /// the consult map. Membership is read from the entries themselves, so
-    /// a key an earlier eviction removed is never listed.
+    /// Charge `stats` for `key` and, when it fits, publish it into the
+    /// consult map, removing the text keys that made room: the one apply of
+    /// the ledger's decision to the map. Whether `key` was published.
+    pub(super) fn publish(
+        &mut self,
+        published: &Published,
+        key: (u32, u32),
+        class: KeyClass,
+        stats: KeyStats,
+    ) -> bool {
+        let Some(evicted) = self.admit(key, super::approx_bytes(&stats), class) else {
+            return false;
+        };
+        for victim in evicted {
+            published.remove(&victim);
+        }
+        published.insert(key, Arc::new(stats));
+        true
+    }
+
+    /// Release every key of `label` and drop each from the consult map:
+    /// whether any was published.
+    pub(super) fn evict_label(&mut self, label: u32, published: &Published) -> bool {
+        let released = self.release_label(label);
+        for key in &released {
+            published.remove(key);
+        }
+        !released.is_empty()
+    }
+
+    /// Release every key of `label`; the keys released. Membership is read
+    /// from the entries themselves, so a key an earlier eviction removed is
+    /// never listed.
     pub(super) fn release_label(&mut self, label: u32) -> Vec<(u32, u32)> {
         let keys: Vec<(u32, u32)> = self
             .entries

@@ -3,7 +3,8 @@ type: adr
 area: cli
 claim: 3da31eeb8266d64db2f36842612d9fa923a641bd
 name: 0377-import-resource-bounds
-status: accepted
+status: superseded
+status_note: by [ADR-0392](./0392-git-import-per-batch-commit.md) and [ADR-0597](./0597-git-to-graph-closed-import-window.md)
 tags:
   - load
   - security

@@ -110,6 +110,7 @@ python3 surfaces/relate-bolt/tests/python_driver_smoke.py
 # depends on.
 (cd surfaces/relate-bolt/tests/java_driver_smoke && mvn -q -B compile exec:java)
 python3 docs/api/bolt/examples/namespace.py
+python3 docs/api/bolt/examples/access_mode.py
 python3 docs/api/bolt/examples/query_type.py
 python3 docs/api/bolt/examples/temporal_params.py
 python3 docs/api/bolt/examples/logon.py

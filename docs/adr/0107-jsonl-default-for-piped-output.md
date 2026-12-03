@@ -4,7 +4,8 @@ area: cli
 date: 2026-09-26
 deciders: CypherLite maintainers
 name: 0107-jsonl-default-for-piped-output
-status: proposed
+status: superseded
+status_note: by [ADR-0426](./0426-toon-piped-default-for-agent-runs.md)
 tags:
   - output
 title: JSONL default output when stdout is not a terminal

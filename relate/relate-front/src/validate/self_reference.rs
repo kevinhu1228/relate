@@ -107,6 +107,13 @@ impl SelfReferenceTier<'_> {
             SelfReferenceTier::Conservative => false,
         }
     }
+
+    /// Whether `name` is not bound before this clause: neither bound before
+    /// the clause list nor among the names earlier clauses of the list
+    /// `introduced`.
+    fn is_fresh(self, name: &SmallName, introduced: &IdentHashSet<SmallName>) -> bool {
+        !self.bound_before(name) && !introduced.contains(name)
+    }
 }
 
 /// The exact-scope tier over one clause's patterns: `enclosing` is every
@@ -204,10 +211,7 @@ fn collect_new_element_vars(
     match element {
         PatternElement::Node(node) => {
             if let Some(name) = &node.variable {
-                if tier.declares_node(node)
-                    && !tier.bound_before(name)
-                    && !introduced.contains(name)
-                {
+                if tier.declares_node(node) && tier.is_fresh(name, introduced) {
                     out.insert(name.clone());
                 }
             }
@@ -216,7 +220,7 @@ fn collect_new_element_vars(
             // A relationship variable in CREATE is always a declaration: a
             // bound one is `VariableAlreadyBound`.
             if let Some(name) = &rel.variable {
-                if !tier.bound_before(name) && !introduced.contains(name) {
+                if tier.is_fresh(name, introduced) {
                     out.insert(name.clone());
                 }
             }

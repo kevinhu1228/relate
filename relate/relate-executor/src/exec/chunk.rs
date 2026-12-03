@@ -33,8 +33,9 @@ use relate_core::Value;
 
 use crate::row::{Row, RowNames};
 
-/// Rows per chunk (ADR-0468): the one batch-size knob, mid way in the
-/// ADR's 256–1024 band. The conversion entry points accept any length, because the batch a
+/// Rows per chunk (ADR-0468): the one batch-size knob, bounded by
+/// [`crate::eval::bytecode::BATCH_ROWS`] (1024) within ADR-0468's 256–1024 band.
+/// The conversion entry points accept any length, because the batch a
 /// pipeline breaker hands over is whatever the clause produced.
 pub(crate) const CHUNK_ROWS: usize = 512;
 

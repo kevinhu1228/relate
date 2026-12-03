@@ -4,7 +4,8 @@ area: engine
 date: 2026-08-28
 deciders: MemoryDB maintainers
 name: 0018-concurrent-snapshot-reads
-status: accepted
+status: superseded
+status_note: by [ADR-0023](./0023-incremental-version-gc.md)
 tags:
   - transactions
 title: Snapshot reads do not exclude apply_redo

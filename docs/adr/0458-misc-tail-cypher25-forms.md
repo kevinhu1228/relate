@@ -3,7 +3,8 @@ type: adr
 area: cypher
 claim: af42c9bd863190b06795b80903c498a854c6d873
 name: 0458-misc-tail-cypher25-forms
-status: proposed
+status: superseded
+status_note: by [ADR-0472](./0472-repin-order-by-scenarios.md)
 tags:
   - dialect
   - semantics

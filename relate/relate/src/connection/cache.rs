@@ -80,6 +80,12 @@ pub(super) struct InsertSeed {
     pub(super) template: String,
     pub(super) rewritten: String,
     pub(super) values: Vec<(String, Value)>,
+    /// The `(placeholder, authored spelling)` pairs, parallel to `values`
+    /// (ADR-0718): the insert's raw record remembers them so its raw hits
+    /// never normalize. Shared: the compiled plan this seed produces runs
+    /// with them too (its columns carry the placeholders), so the
+    /// admission and the pending insert clone one Arc, not the Vec.
+    pub(super) spellings: Arc<relate_parser::AuthoredSpellings>,
 }
 
 /// What a cache hit resolved to (stage 3's outcome): the shared plan,
@@ -122,6 +128,9 @@ pub(super) struct PendingCache {
     pub(super) handles: EntryHandles,
     pub(super) text: String,
     pub(super) values: Vec<(String, Value)>,
+    /// Parallel to `values` (ADR-0718): the raw record the publish
+    /// builds remembers the authored spellings — the seed's Arc, moved.
+    pub(super) spellings: Arc<relate_parser::AuthoredSpellings>,
     pub(super) bytes: u64,
 }
 
@@ -215,6 +224,11 @@ impl Connection {
         else {
             return Lookup::Skip;
         };
+        // The authored spellings, zipped once from the normalization's
+        // two parallel vectors (ADR-0718): both lookup arms share them.
+        // Zipped before the values move out of the normalization below.
+        let spellings =
+            relate_parser::authored_spellings(&normalized.values, &normalized.spellings);
         let Some(values) = crate::plan_cache::engine_values(normalized.values) else {
             return Lookup::Skip;
         };
@@ -222,12 +236,14 @@ impl Connection {
             Some(handles) => Lookup::Hit(HitPayload {
                 handles,
                 values: Arc::new(values),
+                spellings: Arc::new(spellings),
                 stage: crate::PlanCacheOutcome::HitTemplate,
             }),
             None => Lookup::Miss(InsertSeed {
                 template: normalized.template,
                 rewritten: normalized.rewritten,
                 values,
+                spellings: Arc::new(spellings),
             }),
         }
     }
@@ -257,6 +273,7 @@ impl Connection {
         handles: EntryHandles,
         stage: crate::PlanCacheOutcome,
         values: &[(String, Value)],
+        spellings: &relate_parser::AuthoredSpellings,
         params: &BTreeMap<String, Value>,
     ) -> Result<CacheHit> {
         let _read = self.inner.read_guard()?;
@@ -279,6 +296,7 @@ impl Connection {
             stamps: entry_stamps,
             dirty,
             grade,
+            churn,
             // The statistics stamp is decided by `stats_fresh` above, on
             // the whole bundle, before it is taken apart.
             ..
@@ -305,7 +323,18 @@ impl Connection {
         // another connection lands between the lookup and here is decided
         // on the next hit, which is the same one-hit window the stamps
         // already have.
-        let admission = if entry_stamps.epoch != epoch_now || !stats_fresh {
+        // ADR-0712 decision 2: a plan priced from values is served only
+        // while those values' selectivity buckets still hold for this hit's
+        // values — arithmetic against the published statistics, no scan and
+        // no planning. Checked after the two unconditional causes (they
+        // re-plan whatever the buckets say) and never for a value-volatile
+        // entry (decision 5: it was priced for no value in particular).
+        let stats = crate::stats::GraphPatternStats::new(&self.inner.graph, &effective);
+        let values_moved = entry_stamps.epoch == epoch_now
+            && stats_fresh
+            && !churn.volatile()
+            && footprint.values_moved(&plan, &stats);
+        let admission = if entry_stamps.epoch != epoch_now || !stats_fresh || values_moved {
             HitAdmission::Replan
         } else if footprint.absent {
             if entry_stamps.generation == current {
@@ -316,7 +345,6 @@ impl Connection {
         } else if dirty && grade.degraded() {
             HitAdmission::Replan
         } else if newest_change > entry_stamps.generation {
-            let stats = crate::stats::GraphPatternStats::new(&self.inner.graph, &effective);
             if footprint.drift_past_threshold(&stats) {
                 HitAdmission::MarkDirty
             } else {
@@ -353,10 +381,24 @@ impl Connection {
                 // re-plan was priced with, and the statistics stamp rides
                 // out of that same planning call (a re-plan that read no
                 // statistics records `None`, ADR-0700 decision 2).
+                // A re-plan for moved values spends the template's budget;
+                // the one that exhausts it plans from the distribution and
+                // records no buckets (ADR-0712 decision 5).
+                let churn = if values_moved {
+                    churn.spent_one()
+                } else {
+                    churn
+                };
+                let pricing = if churn.volatile() {
+                    crate::stats::ValuePricing::Distribution
+                } else {
+                    crate::stats::ValuePricing::FromValues
+                };
                 let (replanned, key_stats_epoch) =
-                    self.plan_stamped_under_guard((*query).clone(), &effective)?;
+                    self.plan_stamped_under_guard((*query).clone(), &effective, pricing)?;
                 let replanned = Arc::new(replanned);
-                let footprint = Arc::new(self.footprint_under_guard(&replanned, &effective));
+                let footprint =
+                    Arc::new(self.footprint_under_guard(&replanned, &effective, pricing));
                 crate::plan_cache::lock(&self.inner).update_plan(
                     &template,
                     Arc::clone(&replanned),
@@ -366,6 +408,7 @@ impl Connection {
                     // the entry and re-plans it once more.
                     stamps,
                     key_stats_epoch,
+                    churn,
                 );
                 plan = replanned;
                 outcome = crate::PlanCacheOutcome::Replan;
@@ -376,7 +419,7 @@ impl Connection {
         // helper is idempotent — a stage-1 hit's entry already carries
         // exactly this text and these values, so its re-record is a
         // compare-and-skip, never an allocation.
-        crate::plan_cache::lock(&self.inner).note_raw(&template, cypher, values);
+        crate::plan_cache::lock(&self.inner).note_raw(&template, cypher, values, spellings);
         let stamp = self.gates_classify_under_guard(&plan, &effective)?;
         // The effective map rides out with the plan: the caller merges
         // nothing, clones nothing — the one derivation happened here. The
@@ -408,6 +451,7 @@ impl Connection {
             template,
             rewritten,
             values,
+            spellings,
         } = seed;
         let effective = effective_params(params, &values);
         // ADR-0699: the guarded front-end parse, the same helper the
@@ -428,9 +472,11 @@ impl Connection {
         // statistics stamp comes out of the same planning call, read under
         // that guard before the plan is built.
         let stamps = self.stamps_under_guard();
-        let Ok((plan, key_stats_epoch)) =
-            self.plan_stamped_under_guard(parsed.query.clone(), &effective)
-        else {
+        let Ok((plan, key_stats_epoch)) = self.plan_stamped_under_guard(
+            parsed.query.clone(),
+            &effective,
+            crate::stats::ValuePricing::FromValues,
+        ) else {
             return Ok(None);
         };
         let Ok(stamp) = self.gates_classify_under_guard(&plan, &effective) else {
@@ -438,7 +484,11 @@ impl Connection {
         };
         // ADR-0687: the footprint is captured under the same guard the
         // plan was compiled under, so its counts are the plan's own.
-        let footprint = Arc::new(self.footprint_under_guard(&plan, &effective));
+        let footprint = Arc::new(self.footprint_under_guard(
+            &plan,
+            &effective,
+            crate::stats::ValuePricing::FromValues,
+        ));
         let plan_dur = plan_started.elapsed();
         // The entry's handles, built once here: the template converted, a
         // fresh plan's dirty/grade defaults set (a re-plan or an insert
@@ -453,6 +503,7 @@ impl Connection {
             key_stats_epoch,
             dirty: false,
             grade: crate::plan_grade::PlanGrade::default(),
+            churn: crate::plan_cache::ValueChurn::default(),
         };
         let bytes = entry_bytes(
             &handles.template,
@@ -460,6 +511,7 @@ impl Connection {
             &handles.plan,
             cypher,
             &values,
+            &spellings,
             &handles.footprint,
         );
         Ok(Some(ParameterizedCompile {
@@ -474,6 +526,7 @@ impl Connection {
                 handles,
                 text: cypher.to_owned(),
                 values,
+                spellings,
                 bytes,
             },
         }))
@@ -498,6 +551,7 @@ impl Connection {
             handles,
             text,
             values,
+            spellings,
             bytes: _,
         } = pending;
         let mut cache = crate::plan_cache::lock(&self.inner);
@@ -506,6 +560,7 @@ impl Connection {
             raw: crate::plan_cache::RawStatement {
                 text: text.into(),
                 values: Arc::new(values),
+                spellings,
             },
             hold,
         });

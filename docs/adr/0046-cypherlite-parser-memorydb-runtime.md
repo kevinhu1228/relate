@@ -4,7 +4,8 @@ area: cypher
 date: 2026-09-16
 deciders: CypherLite / MemoryDB merge
 name: 0046-cypherlite-parser-memorydb-runtime
-status: accepted
+status: superseded
+status_note: by [ADR-0047](./0047-memorydb-cip-parity.md) and [ADR-0070](./0070-docker-baseline-loadtest-environment.md) and [ADR-0116](./0116-fixed-namespaces-community-edition-semantics.md)
 tags:
   - parser
 title: CypherLite parser in front of the MemoryDB runtime

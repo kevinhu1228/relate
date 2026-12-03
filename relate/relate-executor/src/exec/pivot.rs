@@ -22,6 +22,7 @@ use crate::pattern_walk::{
 use crate::row::{row_bound, Row};
 
 use super::expand::{admit_candidate, admit_far_node_at, match_node, PathMatch};
+use super::graph_stats::element_estimate;
 use super::predicate_spec;
 use super::pushdown::residual_ok_skipping;
 use super::rel_seek::RelSeek;
@@ -99,6 +100,21 @@ pub(super) fn cheapest_start_expansion(
     used: UsedRels,
     sink: &mut dyn BindingSink,
 ) -> Result<()> {
+    let np = &pm.path.nodes[k];
+    let candidates = node_candidates(pm.graph, np, &row, pm.params, pm.residual.conjuncts)?;
+    forced_pivot_expansion(pm, k, &row, &used, candidates, sink)
+}
+
+/// Bind each forced candidate at pivot node `k` (running gate, node admission,
+/// binding, and ready-conjunct checks) and drive the backward walker into `sink`.
+pub(super) fn forced_pivot_expansion(
+    pm: &PathMatch<'_, '_>,
+    k: usize,
+    row: &Row,
+    used: &UsedRels,
+    candidates: impl IntoIterator<Item = NodeId>,
+    sink: &mut dyn BindingSink,
+) -> Result<()> {
     let PathMatch {
         graph,
         path,
@@ -107,7 +123,6 @@ pub(super) fn cheapest_start_expansion(
         ..
     } = *pm;
     let np = &path.nodes[k];
-    let candidates = node_candidates(graph, np, &row, params, residual.conjuncts)?;
     // The residual's ready conjuncts, derived once for the whole candidate
     // loop (every candidate binds the same names before the residual
     // runs), not re-derived per scanned node — with the gate-settled
@@ -115,14 +130,14 @@ pub(super) fn cheapest_start_expansion(
     // them under the candidate's own read, so the re-run is redundant).
     let ready = super::pushdown::ready_conjuncts(
         residual,
-        &row,
+        row,
         np.variable.as_ref(),
         pm.spec.settled_conjuncts(),
     );
     // The scan-predicate gate, hoisted out of the loop (predicate_spec.rs);
     // the admission pair below (`candidate_ok` + `admit`) owns what it
     // settles.
-    let gate = pm.spec.gate_spec(np, &row);
+    let gate = pm.spec.gate_spec(np, row);
     // The start bind's rung — the schema after the walk binds node k from
     // the entry row.
     let node_rung = &pm.ladder.node[k];
@@ -137,52 +152,31 @@ pub(super) fn cheapest_start_expansion(
         // The admission's second half (predicate_spec.rs): a gated
         // candidate's one store read already covered `node_ok`'s
         // checks, so the pattern's own check runs only ungated.
-        if !predicate_spec::admit(graph, gate, id, np, &row, params)? {
+        if !predicate_spec::admit(graph, gate, id, np, row, params)? {
             continue;
         }
         let mut row2 = row.clone();
-        if !bind_pattern_node(graph, &mut row2, np, id, k, path.has_path_name(), node_rung) {
+        if !bind_pattern_node(
+            graph,
+            &mut row2,
+            np,
+            id,
+            k,
+            path.binds_path_value(),
+            node_rung,
+        ) {
             continue;
         }
         if !super::pushdown::conjuncts_hold(graph, &row2, &ready, params)? {
             continue;
         }
-        // LABS-448: the walk phase, through the one wrapper — inclusive
-        // of its nested phases.
+        // The walk phase, through the one wrapper — inclusive of its nested phases.
         crate::ctx::phase_walk(|| match_backward(pm, k, k, id, row2, used.clone(), sink))?;
         if sink.halted() {
             break;
         }
     }
     Ok(())
-}
-
-/// One element's degree-scaled start estimate with its adjacent first
-/// hop — the comparison both start selections run, spelled once
-/// (stellar F-1-1/F-1-2/F-1-4): the bound-pivot gate and
-/// `cheapest_start` rank candidates with the same numbers. Element 0's
-/// first hop is the path's first rel; element k walks `rels[k - 1]`
-/// backward. Element 0 is the start node the parsed-pattern invariant
-/// guarantees (F-8-4's boundary, stated once here). `choose_start` and `cheapest_start` are
-/// its callers, and the hub join's cost gate prices a pair's side B with it.
-pub(super) fn element_estimate<'g, 'a>(
-    stats: &crate::exec::graph_stats::GraphStats<'g>,
-    path: &'a PathPattern,
-    bound: relate_planner::Bound<'_>,
-    conjuncts: impl Iterator<Item = &'a relate_ir::Expr> + Clone,
-    k: usize,
-) -> u64 {
-    // The walk, derived once (round 2, F-2-1: one branch on `k == 0`, not
-    // three spellings of it): k == 0 is the forward walker (seed
-    // nodes[0], hop rels[0]); k > 0 is the backward walker's pivot
-    // candidate — the walk from nodes[k] back through rels[k-1], the
-    // reversed evaluation of the planned spelling (LABS-426).
-    // `nodes[k]` exists for every k the callers pass (the parsed-pattern
-    // invariant: one more node than rels, index 0 the start node).
-    let np = &path.nodes[k];
-    let first_hop = path.rels.get(k.saturating_sub(1));
-    let reversed = k > 0;
-    stats.estimate(np, bound, conjuncts, first_hop, reversed)
 }
 
 /// The walk's start selection, orchestrated in one place — the
@@ -244,12 +238,9 @@ pub(super) fn choose_start(
     // once per row and are shared by both — the estimate can descend
     // indexes, so a dead derivation per row is not a small cost
     // (stellar F-8-x; q19 measured the unconditional form at 2x).
-    // `est0` derives once, for the bound pivot's beats-element-0 gate
-    // and the cheapest arm's per-element comparison alike.
-    let stats = crate::exec::graph_stats::GraphStats::new(graph.base(), params);
+    let stats = crate::exec::graph_stats::GraphStats::with_row(graph, row, params);
     let bound = row_bound(row);
-    let est0 = element_estimate(&stats, path, &bound, conjuncts.iter(), 0);
-    select_start(path, row, &stats, &bound, conjuncts, est0)
+    select_start(path, row, &stats, &bound, conjuncts)
 }
 
 /// The one start-selection ranker (ADR-0351/LABS-351, ADR-0350): every
@@ -267,8 +258,9 @@ pub(super) fn choose_start(
 /// variable are eligible: the start element's row binding is what
 /// short-circuits the suffix walk's re-enumeration (`match_node`'s bound
 /// arm), and an anonymous element cannot provide it. The compound inputs
-/// — stats, the bound view, `est0`, the residual conjuncts — arrive
-/// derived once per row from [`choose_start`]. `None` keeps today's
+/// — stats, the bound view, the residual conjuncts — arrive derived once
+/// per row from [`choose_start`]; element 0's price (`est0`) derives here,
+/// once. `None` keeps today's
 /// index-0 start: index 0 is already (or ties as) cheapest, or every
 /// alternative element's prefix is variable-length or quantified (the
 /// backward walker is single-hop only).
@@ -278,13 +270,17 @@ fn select_start(
     stats: &crate::exec::graph_stats::GraphStats<'_>,
     bound: relate_planner::Bound<'_>,
     conjuncts: &[Expr],
-    est0: u64,
 ) -> Option<Selection> {
+    // Element 0's price derives once, here, for the beats-element-0 gate
+    // of the bound pivot and the cheapest arm alike.
+    let est0 = element_estimate(stats, path, bound, conjuncts.iter(), 0);
     let (k, _) = (1..path.nodes.len())
         .filter(|&k| path.nodes[k].variable.is_some() && prefix_plain(path, k))
         .map(|k| (k, element_estimate(stats, path, bound, conjuncts.iter(), k)))
-        .filter(|&(_, est)| est < est0)
-        .min_by_key(|&(k, est)| (est, k))?;
+        // Strictly fewer rows than element 0: the basis only orders
+        // candidates priced alike (R1), it never admits a dearer one.
+        .filter(|&(_, est)| est.rows < est0.rows)
+        .min_by_key(|&(k, est)| (est.key(), k))?;
     Some(match bound_node(&path.nodes[k], row) {
         Some(id) => Selection::Pivot((k, id)),
         None => Selection::Cheapest(k),
@@ -406,6 +402,30 @@ pub(super) fn match_backward(
     if !admit_far_node_at(pm, idx - 1, idx - 1, back, from) {
         return Ok(());
     }
+    match crate::pattern_walk::binding(&path.nodes[idx - 1], &row) {
+        crate::pattern_walk::Binding::Mismatch => return Ok(()),
+        crate::pattern_walk::Binding::Bound(target) => {
+            let np = &path.nodes[idx - 1];
+            let gate = pm.spec.gate_spec(np, &row);
+            if !predicate_spec::candidate_ok(graph, gate, target)? {
+                return Ok(());
+            }
+            return super::expand_into::expand_into_hop(
+                pm,
+                idx - 1,
+                from,
+                target,
+                back,
+                row,
+                used,
+                &mut |row2, used2| {
+                    backward_continue(pm, idx, pivot, target, row2, used2, sink)?;
+                    Ok(sink.halted())
+                },
+            );
+        }
+        crate::pattern_walk::Binding::Unbound(_) | crate::pattern_walk::Binding::Anonymous => {}
+    }
     graph.try_for_each_neighbor_resolved(from, back, &pm.rel_filters[idx - 1].types, |rid| {
         backward_candidate(pm, idx, pivot, rp, back, from, &row, &used, rid, sink)
     })
@@ -436,7 +456,6 @@ fn backward_candidate(
         graph,
         path,
         params,
-        residual,
         ..
     } = *pm;
     graph.cancel_tick()?;
@@ -462,33 +481,14 @@ fn backward_candidate(
     else {
         return Ok(());
     };
-    // The scan-predicate gate over the reached node, before any of the
-    // binding work below (predicate_spec.rs). The pre-clone `row` is the
-    // right one: the node's variable is unbound in it. What a gated
-    // candidate's one store read settles is `admit`'s policy
-    // (predicate_spec.rs), stated once there.
     let np = &path.nodes[idx - 1];
     let gate = pm.spec.gate_spec(np, row);
     if !predicate_spec::candidate_ok(graph, gate, prev)? {
         return Ok(());
     }
-    #[cfg(test)]
-    PIVOT_BACKWARD_HOPS.with(|count| count.set(count.get() + 1));
     let rel_idx = idx - 1;
-    // The two binds' rungs — the schemas after rel j's and node j's
-    // backward binds (the rel's stamp lands before `node_ok` reads the
-    // row, preserving the bind/check order both walk directions share).
     let rel_rung = &pm.ladder.rel[rel_idx];
-    let node_rung = &pm.ladder.node[rel_idx];
     let mut row2 = row.clone();
-    // The one commit step (reconcile → bind → consume, stamping the
-    // walk's precomputed rel rung) — the same spelling the forward
-    // walk's `walk` and both engines' exact-trail walks read; the
-    // used-set clone is hoisted above the commit (commit_trail consumes
-    // into it in place), so a candidate the reconciliation rejects pays
-    // one clone it does not use. The original (unflipped) rel pattern
-    // carries the variable, `bind_trail`'s policy for both walk
-    // directions.
     let mut used2 = used.clone();
     if !commit_trail(
         &mut row2,
@@ -497,19 +497,36 @@ fn backward_candidate(
         std::slice::from_ref(&rid),
         graph,
         rel_idx,
-        path.has_path_name(),
+        path.binds_path_value(),
         rel_rung,
     ) {
         return Ok(());
     }
-    // `node_ok` runs BEFORE the node's own binding, matching
-    // `match_node`'s order — a self-referencing property map
-    // (`(a {p: a.q})`) must evaluate identically in both walk
-    // directions, and binding first would let the backward walk see
-    // the candidate's own value where the forward walk sees unbound.
-    // The admission's second half (predicate_spec.rs): a gated
-    // candidate's one store read already covered `node_ok`'s checks,
-    // so the pattern's own check runs only ungated.
+    backward_continue(pm, idx, pivot, prev, row2, used2, sink)
+}
+
+fn backward_continue(
+    pm: &PathMatch<'_, '_>,
+    idx: usize,
+    pivot: usize,
+    prev: NodeId,
+    mut row2: Row,
+    used2: UsedRels,
+    sink: &mut dyn BindingSink,
+) -> Result<()> {
+    let PathMatch {
+        graph,
+        path,
+        params,
+        residual,
+        ..
+    } = *pm;
+    let np = &path.nodes[idx - 1];
+    let gate = pm.spec.gate_spec(np, &row2);
+    #[cfg(test)]
+    PIVOT_BACKWARD_HOPS.with(|count| count.set(count.get() + 1));
+    let rel_idx = idx - 1;
+    let node_rung = &pm.ladder.node[rel_idx];
     if !predicate_spec::admit(graph, gate, prev, np, &row2, params)? {
         return Ok(());
     }
@@ -519,20 +536,16 @@ fn backward_candidate(
         np,
         prev,
         rel_idx,
-        path.has_path_name(),
+        path.binds_path_value(),
         node_rung,
     ) {
         return Ok(());
     }
-    // The gate-settled conjuncts skip the re-run (predicate_spec.rs): the
-    // gate evaluated them under the candidate's own read.
     if !residual_ok_skipping(graph, &row2, params, residual, pm.spec.settled_conjuncts())? {
         return Ok(());
     }
     if rel_idx == 0 {
-        // Prefix complete: the suffix forward walk from the pivot finishes
-        // the path (`bind_named_path` fires at its end as today).
-        match_node(pm, pivot, row2, used2, None, sink)
+        match_node(pm, pivot, row2, used2, None, pivot as u32, sink)
     } else {
         match_backward(pm, rel_idx, pivot, prev, row2, used2, sink)
     }

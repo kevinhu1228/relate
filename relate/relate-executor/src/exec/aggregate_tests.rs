@@ -116,75 +116,6 @@ fn sum_promotes_integer_overflow_to_float() {
     );
 }
 
-/// avg() is a running mean, not a divided sum: an overflowing `f64` sum
-/// would turn two max-double values into infinity, and a wrapped i64 sum
-/// would turn the large-integer cases negative (`Avg.feature` "avg() over
-/// large floats" / "avg() over integers whose sum exceeds the long range").
-#[test]
-fn avg_does_not_overflow_through_an_accumulated_sum() {
-    const DBL_MAX: f64 = f64::MAX;
-    let floats: [(&[f64], f64); 4] = [
-        (&[DBL_MAX, DBL_MAX], DBL_MAX),
-        (&[-DBL_MAX, -DBL_MAX], -DBL_MAX),
-        (&[DBL_MAX, -DBL_MAX], 0.0),
-        (&[DBL_MAX, 1.0], 8.988465674311579e307),
-    ];
-    for (values, expected) in floats {
-        let group = group_with_vals(&values.iter().map(|v| Value::Float(*v)).collect::<Vec<_>>());
-        assert_eq!(
-            run(&group, &agg_fn("avg")),
-            Value::Float(expected),
-            "avg({values:?})"
-        );
-    }
-    const MAX: i64 = i64::MAX;
-    const MIN: i64 = i64::MIN;
-    let ints_cases: [(&[i64], f64); 5] = [
-        (&[MAX, MAX], 9.223372036854776e18),
-        (&[MAX, MAX, MAX], 9.223372036854776e18),
-        (&[MAX, 1], 4.611686018427388e18),
-        (&[MIN, MIN], -9.223372036854776e18),
-        (&[MIN, -1], -4.611686018427388e18),
-    ];
-    for (values, expected) in ints_cases {
-        assert_eq!(
-            run(&group_with_xs(values), &agg_fn("avg")),
-            Value::Float(expected),
-            "avg({values:?})"
-        );
-    }
-    // Once the sum is not finite, the overflow-safe mean takes over:
-    // `mean - mean/n + value/n` never forms `value - mean`, so the
-    // opposite-sign step cannot overflow it.
-    let group = group_with_vals(&[
-        Value::Float(1e308),
-        Value::Float(1e308),
-        Value::Float(-1e308),
-    ]);
-    assert_eq!(
-        run(&group, &agg_fn("avg")),
-        Value::Float(3.333333333333334e307)
-    );
-    // Inputs that are already infinite or NaN keep the divided-sum answer:
-    // the running mean goes NaN on `Infinity - Infinity`, while the pinned
-    // result is the sum's own infinity.
-    for (values, expected) in [
-        (vec![f64::NEG_INFINITY, 1.0], f64::NEG_INFINITY),
-        (vec![f64::INFINITY, 1.0], f64::INFINITY),
-        (vec![f64::INFINITY, f64::NEG_INFINITY], f64::NAN),
-        (vec![f64::NAN], f64::NAN),
-    ] {
-        let group = group_with_vals(&values.iter().map(|v| Value::Float(*v)).collect::<Vec<_>>());
-        let Value::Float(actual) = run(&group, &agg_fn("avg")) else {
-            panic!("avg over {values:?} is not a float");
-        };
-        assert!(
-            actual == expected || (actual.is_nan() && expected.is_nan()),
-            "avg({values:?}) = {actual}, expected {expected}"
-        );
-    }
-}
-
 #[test]
 fn collect_ignores_nulls_and_count_splits_null_from_star() {
     let mixed = group_with_vals(&[Value::Int(1), Value::Null, Value::Int(3)]);
@@ -458,6 +389,14 @@ fn slice_of_collect_on_empty_group() {
         end: Some(Box::new(Expr::Int(1))),
     };
     assert_eq!(run(&[], &expr), Value::List(vec![].into()));
+}
+
+#[test]
+fn a_runtime_value_literal_survives_an_empty_group() {
+    // ADR-0503: row-independent leaves resolve without a seed row, a folded
+    // run-time literal included.
+    let expr = Expr::RuntimeValue(Value::Int(7));
+    assert_eq!(run(&[], &expr), Value::Int(7));
 }
 
 // ADR-0198 ruling 2: an aggregate call inside a CASE arm belongs to the

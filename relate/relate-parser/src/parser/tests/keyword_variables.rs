@@ -515,6 +515,77 @@ fn test_is_label_starter_lookahead_is_shared_and_offset_aware() {
     }
 }
 
+/// A doubled `IS` in a pattern element: the second `IS` can start a label
+/// spec, yet the first still binds the element variable — the
+/// introducer-first reading of `IS IS` needs the second `IS` alone to be
+/// the whole label body (a label named `IS`), viable only when the token
+/// after it cannot continue a label expression. Live Neo4j 2026.11
+/// accepts `MATCH (a:Movie)<-[ IS IS !DIRECTED]-(b:Person)` — the
+/// variable `IS` beside the label expression `IS !DIRECTED` — so the
+/// doubled form reads variable-then-introducer while `[ IS IS]` keeps the
+/// introducer + label-named-`IS` reading.
+#[test]
+fn test_doubled_is_binds_the_variable_then_introduces_the_label_spec() {
+    // The reported shape: the first `IS` the relationship variable,
+    // `!DIRECTED` the type expression.
+    let stmt = parse_ok("MATCH (a:Movie)<-[ IS IS !DIRECTED]-(b:Person) RETURN count(*) AS c");
+    let rel = second_rel(&stmt);
+    assert_eq!(rel.variable.as_ref(), Some(&SmallName::from_name("IS")));
+    assert_eq!(
+        rel.type_expr,
+        Some(LabelExpr::Not(Box::new(LabelExpr::Label(
+            "DIRECTED".into()
+        )))),
+        "{rel:?}"
+    );
+    assert_eq!(rel.direction, Direction::Left);
+
+    // A plain type name after the doubled `IS`.
+    let stmt = parse_ok("MATCH ()-[ IS IS KNOWS]->() RETURN 1 AS r");
+    let rel = second_rel(&stmt);
+    assert_eq!(rel.variable.as_ref(), Some(&SmallName::from_name("IS")));
+    assert_eq!(rel.type_expr, Some(LabelExpr::Label("KNOWS".into())));
+
+    // Node patterns share the lookahead: same variable-then-introducer.
+    let stmt = parse_ok("MATCH ( IS IS !A) RETURN 1 AS r");
+    let node = first_node(&stmt);
+    assert_eq!(node.variable.as_ref(), Some(&SmallName::from_name("IS")));
+    assert_eq!(
+        node.label_expr,
+        Some(LabelExpr::Not(Box::new(LabelExpr::Label("A".into())))),
+        "{node:?}"
+    );
+
+    // `[ IS IS]`: the token after the second `IS` cannot continue a label
+    // expression, so the introducer-first reading stands — a type named
+    // `IS`, no variable.
+    let stmt = parse_ok("MATCH ()-[ IS IS]->() RETURN 1 AS r");
+    let rel = second_rel(&stmt);
+    assert_eq!(rel.variable, None, "{rel:?}");
+    assert_eq!(
+        rel.type_expr,
+        Some(LabelExpr::Label("IS".into())),
+        "{rel:?}"
+    );
+
+    // The single-`IS` and colon spellings keep their readings: the
+    // introducer-only form, the colon with a variable.
+    let stmt = parse_ok("MATCH ()-[ IS !DIRECTED]->() RETURN 1 AS r");
+    let rel = second_rel(&stmt);
+    assert_eq!(rel.variable, None, "{rel:?}");
+    assert_eq!(
+        rel.type_expr,
+        Some(LabelExpr::Not(Box::new(LabelExpr::Label(
+            "DIRECTED".into()
+        )))),
+        "{rel:?}"
+    );
+    let stmt = parse_ok("MATCH ()-[IS:KNOWS]->() RETURN count(IS) AS c");
+    let rel = second_rel(&stmt);
+    assert_eq!(rel.variable.as_ref(), Some(&SmallName::from_name("IS")));
+    assert_eq!(rel.type_expr, Some(LabelExpr::Label("KNOWS".into())));
+}
+
 /// ADR-0191 Consequences: `[true IN [1]]` (no `|`) becomes a list
 /// comprehension returning `[1]`, because the comprehension variable check
 /// now accepts the keyword spelling `true` and the next token is `IN`. A

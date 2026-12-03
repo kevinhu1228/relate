@@ -21,17 +21,11 @@ GATE="$ROOT/scripts/check-linux-isa.sh"
 tap_sandbox check-linux-isa
 
 stubbin="$sandbox/bin"
-tap_stub_readelf "$stubbin" -n notes
-
-run_gate() { # gate arguments
-  PATH="$stubbin:$PATH" tap_run_capture "$sandbox/out" "$sandbox/err" -- bash "$GATE" "$@"
-}
+gate_stub_readelf "$stubbin" -n notes
 
 # One fixture writer: every property-note case shares this readelf -n
 # preamble; only the Properties line differs.
 notes_fixture() { # $1 = tag, $2 = the value after "Properties: "
-	fixture=$sandbox/$1
-	: >"$fixture"
 	{
 		cat <<'PREAMBLE'
 ELF Header:
@@ -41,31 +35,7 @@ Displaying notes found in: .note.gnu.property
   GNU                  0x00000010	NT_GNU_PROPERTY_TYPE_0
 PREAMBLE
 		printf '      Properties: %s\n' "$2"
-	} >"$fixture.notes"
-}
-
-# One case runner: the gate over a fixture, with the expected outcome and
-# the exact expected line stated once — an empty line asserts the status
-# only.
-gate_case() { # $1 = description, $2 = pass|refusal, $3 = expected line (empty = status only); rest = gate arguments
-	gc_desc=$1
-	gc_want=$2
-	gc_line=$3
-	shift 3
-	run_gate "$@"
-	case "$gc_want" in
-		pass) gc_assert=tap_check; gc_stream=out ;;
-		refusal) gc_assert=tap_check_refusal; gc_stream=err ;;
-		*)
-			echo "gate_case: unknown outcome: $gc_want" >&2
-			exit 2
-			;;
-	esac
-	"$gc_assert" "$gc_desc" "$tap_status"
-	if [ -n "$gc_line" ]; then
-		assert_same "the $gc_want line is exact: $gc_desc" \
-			"$(cat "$sandbox/$gc_stream")" "$gc_line"
-	fi
+	} | gate_stub_fixture "$sandbox/$1" notes
 }
 
 # --- pass: the note lists the baseline ISA only ------------------------
@@ -103,8 +73,7 @@ gate_case "the gate passes a note-less binary under --pinned-toolchain" pass \
 # --- no .note.gnu.property section at all (the pinned container) -------
 
 no_section="$sandbox/no-section"
-: >"$no_section"
-cat >"$no_section.notes" <<'REPORT'
+gate_stub_fixture "$no_section" notes <<'REPORT'
 ELF Header:
   Class:                             ELF64
 Displaying notes found in: .note.ABI-tag
@@ -146,17 +115,10 @@ gate_case "the gate names every higher ISA level in one refusal" refusal \
 
 # --- readelf preflight --------------------------------------------------
 
-# An empty PATH hides readelf; bash is invoked by absolute path so the
-# gate itself still starts.
-bash_bin=$(command -v bash)
+# An empty PATH hides readelf; gate_run keeps bash absolute so the gate
+# itself still starts.
 mkdir -p "$sandbox/empty"
-# A subshell: a PATH prefix on a function call can persist in sh.
-(
-	PATH="$sandbox/empty"
-	tap_run_capture "$sandbox/out" "$sandbox/err" -- "$bash_bin" "$GATE" "$sandbox/baseline"
-	exit "$tap_status"
-)
-tap_status=$?
+gate_run "$sandbox/empty" "$sandbox/baseline"
 assert_same "the gate exits 2 when readelf is not installed" "$tap_status" 2
 assert_same "the refusal names the missing readelf" \
 	"$(cat "$sandbox/err")" "check-linux-isa: readelf not found (install binutils)"

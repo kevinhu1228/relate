@@ -281,17 +281,39 @@ struct PreparedGraphType {
     purge: Vec<String>,
     derived: Vec<crate::graph_type::DerivedConstraint>,
     spec: crate::graph_type::GraphTypeSpec,
-    /// The live constraints under the statement's one captured snapshot:
-    /// the uncovered-independent and added-equivalent gates read it inside
+    /// The statement's one captured constraint pair (live and derived).
+    constraints: StatementConstraints,
+}
+
+/// The two constraint lists one `ALTER CURRENT GRAPH TYPE` statement
+/// compares, with opposite meaning, captured once under its one snapshot
+/// and read only through the named gates below -- never as two adjacent
+/// bare slices a caller could swap.
+struct StatementConstraints {
+    /// The live constraints under the captured snapshot: the
+    /// uncovered-independent and added-equivalent gates read it inside
     /// prepare, and `db.ontology.apply`'s rename gate and rule-level
-    /// delta read it from here — one derivation per statement, never a
+    /// delta read it from here -- one derivation per statement, never a
     /// re-taken snapshot or a re-derived list between views.
     live: Vec<ConstraintDef>,
     /// The derived rules mapped to their catalog comparison shape: the
     /// uncovered-independent gate's coverage check reads it inside
-    /// prepare, and `db.ontology.apply`'s rename gate and rule-level
-    /// delta read it from here — one mapping per statement.
-    defs: Vec<ConstraintDef>,
+    /// prepare, and the rename gate and rule-level delta read it from
+    /// here -- one mapping per statement.
+    derived: Vec<ConstraintDef>,
+}
+
+impl StatementConstraints {
+    /// `db.ontology.apply`'s equivalent-constraint rename gate.
+    fn reject_renamed_equivalents(&self) -> Result<()> {
+        reject_renamed_equivalent_constraints(&self.live, &self.derived)
+    }
+
+    /// The rule-level delta: derived rules the live set lacks (created)
+    /// and live rules the derivation retires (dropped).
+    fn delta(&self) -> GraphTypeDelta {
+        graph_type_delta(&self.live, &self.derived)
+    }
 }
 
 /// The plain DDL `ALTER CURRENT GRAPH TYPE` pipeline tail: prepare, then
@@ -327,13 +349,13 @@ pub(crate) fn set_current_graph_type_apply(
     body: &relate_parser::GraphTypeBody,
 ) -> Result<GraphTypeDelta> {
     let prepared = prepare_current_graph_type(graph, verb, body)?;
-    reject_renamed_equivalent_constraints(&prepared.live, &prepared.defs)?;
+    prepared.constraints.reject_renamed_equivalents()?;
     super::constraint_validation::validate_derived_constraints(graph, &prepared.derived)?;
     // The rule-level delta (ADR-0667) derives from the one captured
     // pair, matched by rule identity: the statement's mechanical
     // purge-and-resync of unchanged rules counts as neither created
     // nor dropped.
-    let delta = graph_type_delta(&prepared.live, &prepared.defs);
+    let delta = prepared.constraints.delta();
     commit_current_graph_type(graph, prepared)?;
     Ok(delta)
 }
@@ -394,8 +416,10 @@ fn prepare_current_graph_type(
         // already rejected -- never a lossy capture.
         spec: crate::graph_type::GraphTypeSpec::from_body(&merged)
             .map_err(|e| Error::semantic(e.to_string()))?,
-        live,
-        defs,
+        constraints: StatementConstraints {
+            live,
+            derived: defs,
+        },
     })
 }
 

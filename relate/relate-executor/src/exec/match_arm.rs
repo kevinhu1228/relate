@@ -3,18 +3,16 @@
 //! `dispatch.rs` owns the loop; this owns what one `MATCH` clause does and
 //! hands the loop back one [`MatchArm`] for its loop-carried state.
 
-use std::cell::OnceCell;
-
 use relate_core::Result;
 use relate_ir::Clause;
+use relate_planner::MatchStrategy;
 
 use crate::ctx::ExecCtx;
 use crate::metrics::{ParkedRecord, PlanMetricsSite};
 use crate::row::Row;
 
 use super::aggregate::Aggregation;
-use super::classification::ProjectionClass;
-use super::match_chain::{open_match_consumer, Landing, LandingKind, MatchConsumer};
+use super::match_chain::{open_match_consumer, ClassSlots, Landing, LandingKind, MatchConsumer};
 use super::match_clause::{
     charge_finished_container, run_match_operator_ladder, LadderFacts, LadderRun, MatchClauseInputs,
 };
@@ -56,19 +54,16 @@ pub(super) struct MatchArm<'a> {
 /// consumed stage records its own facts, and the tick observes the head
 /// clause through [`MatchArm::streamed`] instead of the clause holding
 /// its output for attribution.
-// The two classification slots are distinct cells (a sink must never claim
-// the fold's), so the arm takes both beside its clause/scope arguments.
-#[allow(clippy::too_many_arguments)]
 pub(super) fn exec_match_arm<'a>(
     ctx: ExecCtx<'a>,
     mut rows: Vec<Row>,
     clauses: &'a [Clause],
     i: usize,
-    fold_class: &'a OnceCell<ProjectionClass<'a>>,
-    sink_class: &'a OnceCell<ProjectionClass<'a>>,
+    slots: &'a ClassSlots<'a>,
     scope: Option<&'a Row>,
     profile: Option<PlanMetricsSite<'a>>,
 ) -> Result<MatchArm<'a>> {
+    let planned_strategy = ctx.strategy(i);
     let ExecCtx { graph, params, .. } = ctx;
     let Clause::Match {
         optional,
@@ -104,10 +99,9 @@ pub(super) fn exec_match_arm<'a>(
             None
         } else {
             open_match_consumer(
-                ctx,
+                ctx.at_clause_offset(i),
                 &clauses[i..],
-                fold_class,
-                sink_class,
+                slots,
                 scope,
                 profile.map(|site| ParkedRecord::at(site, i)),
             )?
@@ -167,16 +161,43 @@ pub(super) fn exec_match_arm<'a>(
             charge_finished_container(graph, &rows)?;
         }
     } else {
-        let folded = if !optional {
+        // ADR-0749: when the planner selected WcojIntersect, try its zero-row
+        // counting fold first; if declined (non-count RETURN, grouped agg, LIMIT),
+        // skip the single-pattern aggregate folds so execution enters
+        // `try_wcoj_intersect` in the operator ladder directly.
+        let wcoj_planned = planned_strategy == Some(MatchStrategy::WcojIntersect)
+            && !super::join::intersect::wcoj_disabled();
+        let wcoj_folded = if !optional && wcoj_planned {
+            super::join::intersect::try_fold_wcoj_count(ctx, &rows, &clauses[i..])?
+        } else {
+            None
+        };
+        // ADR-0737: when the planner selected HashJoinCrossClause, skip the
+        // aggregate-fold shortcuts (such as morsel_agg) so execution enters
+        // try_cross_clause_hash_join directly. Do NOT skip `try_match_folds`
+        // for WcojIntersect when `try_fold_wcoj_count` declined: existence
+        // folds like `COUNT(DISTINCT c.ID) > 0` short-circuit on the first
+        // match in O(1), whereas full WCOJ enumeration would walk the whole graph.
+        let skip_folds_for_join =
+            planned_strategy == Some(MatchStrategy::HashJoinCrossClause) && !hash_join_disabled();
+        let folded = if let Some(folded) = wcoj_folded {
+            Some((folded, None))
+        } else if !optional && !skip_folds_for_join {
             try_match_folds(graph, &rows, &clauses[i..], params)?
         } else {
             None
         };
         match folded {
-            Some(folded) => {
+            Some((folded, rung)) => {
                 rows = folded.rows;
                 out.last_result = Some(folded.result);
                 out.skip = folded.consumed_after;
+                if let Some(rung) = rung {
+                    out.ladder = Some(LadderFacts {
+                        operator: super::match_clause::MatchOperator::Rung(rung),
+                        frontier_decline: None,
+                    });
+                }
             }
             None => {
                 // The MATCH's own WHERE no longer disarms the
@@ -200,12 +221,11 @@ pub(super) fn exec_match_arm<'a>(
                 // aggregation of a following aggregating clause,
                 // or the stages after this MATCH that map rows
                 // to rows (ADR-0555, `match_chain.rs`).
-                let consumer = if cap.is_none() && !optional {
+                let consumer = if cap.is_none() {
                     open_match_consumer(
-                        ctx,
+                        ctx.at_clause_offset(i),
                         &clauses[i..],
-                        fold_class,
-                        sink_class,
+                        slots,
                         scope,
                         profile.map(|site| ParkedRecord::at(site, i)),
                     )?
@@ -240,6 +260,7 @@ pub(super) fn exec_match_arm<'a>(
                     projection.as_ref(),
                     &clauses[i + 1..],
                     consumer.as_ref().map(MatchConsumer::as_fold),
+                    planned_strategy,
                 )?;
                 rows = ladder_rows;
                 let streamed = consumer.is_some();
@@ -310,4 +331,15 @@ pub(super) fn exec_match_arm<'a>(
     }
     out.rows = rows;
     Ok(out)
+}
+
+pub(super) fn hash_join_disabled() -> bool {
+    #[cfg(test)]
+    {
+        super::join::HASH_JOIN_DISABLED.with(std::cell::Cell::get)
+    }
+    #[cfg(not(test))]
+    {
+        false
+    }
 }

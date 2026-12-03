@@ -18,6 +18,7 @@ mod label_expressions;
 mod let_filter;
 mod literals;
 mod match_mode;
+mod merge;
 mod next;
 mod patterns;
 mod qpp;
@@ -106,6 +107,26 @@ fn call_subquery_of(s: &Statement) -> &CallSubqueryClause {
             _ => None,
         })
         .expect("no CALL subquery clause")
+}
+
+/// The shared rejection assertion of the map-key tests: `q` fails the
+/// parse with the key-position `UnexpectedSyntax` detail and the
+/// `expected map key (identifier)` message — the digit-leading and
+/// pure-number keys (literals.rs) and the quoted string-literal key in
+/// an expression position (literals.rs, schema.rs) all share it.
+fn assert_map_key_rejected(q: &str) {
+    let err = parse(q).unwrap_err();
+    assert_eq!(
+        err.detail,
+        Some("UnexpectedSyntax"),
+        "expected UnexpectedSyntax detail for {q:?}, got {:?}",
+        err.detail
+    );
+    assert!(
+        err.message.starts_with("expected map key (identifier)"),
+        "message drifted for {q:?}: {}",
+        err.message
+    );
 }
 
 /// One row of the keyword-symbolic-names probe fixture

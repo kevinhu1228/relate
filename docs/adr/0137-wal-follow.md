@@ -4,7 +4,7 @@ area: engine
 date: 2026-09-29
 deciders: CypherLite maintainers
 name: 0137-wal-follow
-status: proposed
+status: accepted
 tags:
   - wal
 title: Follow a native WAL and reload across a checkpoint gap

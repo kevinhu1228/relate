@@ -5,11 +5,11 @@
 
 use relate_core::integer_args;
 use relate_core::{Error, Result};
-use relate_ir::{Expr, InTransactions, UnaryOp};
+use relate_ir::InTransactions;
 
 use crate::binding::Env;
 use crate::expr_check::{check_expr, expr_non_static};
-use crate::literal::check_positive_int_arg;
+use crate::literal::{check_modifier_literal, ModifierGate};
 
 use super::write::ClausePosition;
 
@@ -32,10 +32,10 @@ pub(super) fn check_in_transactions_modifiers(
         check_expr(env, is_write_procedure, expr)?;
     }
     if let Some(n) = &tx.batch_size {
-        check_positive_int_arg(n, &integer_args::TX_BATCH_SIZE)?;
+        check_modifier_literal(n, &integer_args::TX_BATCH_SIZE, ModifierGate::POSITIVE)?;
     }
     if let relate_ir::Concurrency::Value(n) = &tx.concurrency {
-        check_positive_int_arg(n, &integer_args::TX_CONCURRENCY)?;
+        check_modifier_literal(n, &integer_args::TX_CONCURRENCY, ModifierGate::POSITIVE)?;
         if expr_non_static(n) {
             return Err(Error::syntax(
                 "NonStaticConcurrency: concurrency cannot reference row variables",
@@ -52,25 +52,11 @@ pub(super) fn check_in_transactions_modifiers(
                 "InvalidArgumentExpression: retry duration must be static",
             ));
         }
-        match duration {
-            Expr::Int(value) if *value >= 0 => {}
-            Expr::Float(value) if *value >= 0.0 => {}
-            Expr::Unary {
-                op: UnaryOp::Minus, ..
-            } => {
-                return Err(Error::syntax(format!(
-                    "NumberOutOfRange: {}",
-                    integer_args::range_text(&integer_args::TX_RETRY_DURATION)
-                )))
-            }
-            Expr::Null | Expr::Bool(_) | Expr::String(_) | Expr::List(_) | Expr::Map(_) => {
-                return Err(Error::invalid_argument_type(
-                    integer_args::TX_RETRY_DURATION.type_error,
-                )
-                .into_syntax())
-            }
-            _ => {}
-        }
+        check_modifier_literal(
+            duration,
+            &integer_args::TX_RETRY_DURATION,
+            ModifierGate::NON_NEGATIVE,
+        )?;
     }
     if tx.report_status.is_some() {
         // A failing batch aborts before any status row can be produced:

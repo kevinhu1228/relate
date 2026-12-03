@@ -166,3 +166,30 @@ fn far_year_zoned_values_bucket_by_their_instant_identity() {
         Value::Int(2)
     );
 }
+
+/// REL8-2289: a far-year value answers the accessors of its kind exactly as
+/// live Neo4j does (the corpus row reads `date('-999999999-01-01').month`;
+/// week/weekYear probed live).
+#[test]
+fn far_year_values_answer_their_kinds_accessors() {
+    let mut c = connection();
+    assert_eq!(
+        scalar(&mut c, "RETURN date('-999999999-01-01').month AS v"),
+        Value::Int(1)
+    );
+    assert_eq!(
+        scalar(&mut c, "RETURN date('-999999999-01-01').year AS v"),
+        Value::Int(-999_999_999)
+    );
+    assert_eq!(
+        scalar(
+            &mut c,
+            "RETURN datetime('+999999999-12-31T23:59:58+01:00').hour AS v"
+        ),
+        Value::Int(23)
+    );
+    assert_eq!(
+        scalar(&mut c, "RETURN date('+999999999-01-01').weekYear AS v"),
+        Value::Int(999_999_998)
+    );
+}

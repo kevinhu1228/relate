@@ -35,7 +35,11 @@ Console.WriteLine(answer.Scalar<long>()); // 42
 - Async schedules synchronous native work. Cancellation stops queued calls,
   not a statement already executing. BCL temporals have 100 ns precision and
   years 1–9999; durations retain their original components.
-- Inspect `RelateException.Code`, `GqlStatus`, `Stage`, `IsRetryable`.
+- Inspect `RelateException.Code`, `GqlStatus`, `Stage`, `IsRetryable` and
+  `Kind` (the machine binding kind, ADR-0745: `"StorageError"`,
+  `"SyntaxError"`, `"WriteConflict"` — branch on it; the message is the
+  engine's own text for every engine error but the engine-internal
+  variant, ADR-0745).
   Commit can fail and must be included in retry handling.
 - **Statement timeout (ADR-0692):** `connection.SetStatementTimeout(TimeSpan)` bounds each statement on the connection (`TimeSpan.Zero` clears; the default is none). A statement past it throws `RelateException` with code `…TransactionTimedOutClientConfiguration`; the connection stays usable.
 

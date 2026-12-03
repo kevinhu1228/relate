@@ -277,9 +277,10 @@ pub(crate) fn vector_call_source<'a>(
         let limit = match eval(s.ctx.graph, input, &s.args[1], s.ctx.params)? {
             Value::Int(value) if (1..=i32::MAX as i64).contains(&value) => value as usize,
             _ => {
-                return Err(Error::invalid_argument_value(
-                    "numberOfNearestNeighbours must be a positive INTEGER",
-                ))
+                return Err(Error::invalid_argument_value(format!(
+                    "{} must be a positive INTEGER",
+                    signature.args[1].name
+                )))
             }
         };
         let query = eval(s.ctx.graph, input, &s.args[2], s.ctx.params)?;
@@ -292,6 +293,8 @@ pub(crate) fn vector_call_source<'a>(
         // counterpart's exact shape.
         let scan = resolve_vector_index(s.ctx.graph, &s.index_name, &query)?;
         entity_kind_mismatch(s.kind, scan.detail.entity_kind(), "vector")?;
+        // `s.kind` equals the resolved index's kind: the mismatch check
+        // above rejected the other case.
         let candidates = scan_candidates(s.ctx, &scan, &query, limit, s.kind, &[])?;
         Ok(candidates)
     })

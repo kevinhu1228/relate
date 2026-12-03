@@ -2,7 +2,8 @@
 type: adr
 area: surface
 name: 0237-query-api-tx-routes
-status: accepted
+status: superseded
+status_note: by [ADR-0435](./0435-managed-tx-lifecycle.md)
 tags:
   - http
   - transactions

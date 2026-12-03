@@ -240,14 +240,23 @@ fn check_nested_scope_refs(
     let leaves = collect_nested_scope_leaves(item);
     for leaf in &leaves {
         let root = leaf_root_name(leaf);
-        if root.is_none_or(|name| name.with_str(|text| outer_names.contains_key(text)))
-            && !leaf_allowed_as_group(leaf, group_keys, imports)
+        if leaf_is_offending(root, outer_names) && !leaf_allowed_as_group(leaf, group_keys, imports)
         {
             let offending: Vec<String> = root.map(ToString::to_string).into_iter().collect();
             return Err(non_grouping_ref(&offending));
         }
     }
     Ok(())
+}
+
+/// The rootless-leaf rule of [`check_nested_scope_refs`]: a leaf whose
+/// base name no extractor finds (a chained or computed target) is
+/// offending unless a group key covers it, exactly like a leaf whose
+/// root is an enclosing-row name; a leaf rooted at a name the subquery
+/// bodies bound themselves (absent from `outer_names`) is never
+/// offending.
+fn leaf_is_offending(root: Option<&SmallName>, outer_names: &crate::binding::Env) -> bool {
+    root.is_none_or(|name| name.with_str(|text| outer_names.contains_key(text)))
 }
 
 /// The variable name a leaf reads from (a bare variable, or a property's
@@ -355,10 +364,10 @@ fn nested_scope_leaves(
     match expr.bearing() {
         Some(Bearing::Subquery(query)) => {
             if matches!(bodies, SubqueryBodies::Merged) {
-                let mut names = std::collections::HashSet::new();
+                let mut names = std::collections::BTreeSet::new();
                 relate_ir::exists_outer_vars(query, &mut names);
                 for name in &names {
-                    read(&SmallName::from(name.as_str()), bound, out);
+                    read(name, bound, out);
                 }
             }
             return;

@@ -8,16 +8,13 @@ name: 0637-path-construction-and-concatenation-preview
 status: proposed
 tags:
   - cypher
-title: Path values: PATH [ ... ] construction and path || concatenation behind preview gates
+title: "Path values: PATH [ ... ] construction and path || concatenation behind preview gates"
 REFERENCES:
   - "[[adr/0371-preview-feature-gating]]"
+  - "[[adr/0756-hidden-preview-rows]]"
 ---
 
 # 0637: Path values: PATH [ ... ] construction and path || concatenation behind preview gates
-
-Status: Proposed
-
-Claim: c71fc14511315657532d8f98af3cef7ba0f6267e
 
 ## Context
 
@@ -84,3 +81,10 @@ Assumptions for the maintainers to rule on:
 - Each numbered assumption stays open until the maintainers accept or
   amend this ADR; a changed ruling is a new ADR plus a **Later
   references** note here.
+
+## Later references
+
+- [ADR-0756](./0756-hidden-preview-rows.md) hides both rows: their scope names resolve
+  through no preview source. The constructor fails closed with the row's
+  own authored sentence; `||` on paths keeps the existing operand type
+  error. The gates and the enabled paths stay for a later reopening.

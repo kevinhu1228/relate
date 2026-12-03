@@ -38,6 +38,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering as AtomicOrdering};
 use std::sync::{Arc, OnceLock, RwLock};
 
 use relate_core::{Error, NodeId, Result, Value};
+use relate_ir::BinaryOp;
 use rustc_hash::FxHashMap;
 
 use vortex::array::VortexSessionExecute;
@@ -512,6 +513,118 @@ impl PropStore for VortexStore {
         self.value_at(kid, id as usize)
     }
 
+    fn point_batch(&self, ts: u64, ids: &[NodeId], kid: u32, out: &mut [Option<Value>]) {
+        assert_eq!(
+            ids.len(),
+            out.len(),
+            "ids and out lengths must match for point_batch"
+        );
+        let Some(col) = self.column_values(kid) else {
+            out.fill(None);
+            return;
+        };
+        if let Some(delta) = self.delta() {
+            for (i, &id) in ids.iter().enumerate() {
+                if let Some(version) = Self::delta_version(&delta, id, ts) {
+                    out[i] = if version.deleted {
+                        None
+                    } else {
+                        version.props.get(&kid).cloned().flatten()
+                    };
+                } else {
+                    let row = id as usize;
+                    out[i] = if row < self.row_count {
+                        col.get(row).cloned().flatten()
+                    } else {
+                        None
+                    };
+                }
+            }
+        } else {
+            for (i, &id) in ids.iter().enumerate() {
+                let row = id as usize;
+                out[i] = if row < self.row_count {
+                    col.get(row).cloned().flatten()
+                } else {
+                    None
+                };
+            }
+        }
+    }
+
+    fn filter_range(
+        &self,
+        ts: u64,
+        ids: &[NodeId],
+        kid: u32,
+        op: BinaryOp,
+        lit: &Value,
+        mask: &mut [u64],
+    ) -> Option<()> {
+        if !relate_ir::is_pred_op(op) {
+            return None;
+        }
+        if lit.is_null() {
+            let full_words = ids.len() / 64;
+            for item in mask.iter_mut().take(full_words) {
+                *item = 0;
+            }
+            let rem = ids.len() % 64;
+            if rem > 0 {
+                mask[full_words] &= !((1u64 << rem) - 1);
+            }
+            return Some(());
+        }
+        let col = self.column_values(kid)?;
+        let delta = self.delta();
+
+        // Atomic None semantics: write into local copy, only commit to mask on success.
+        let mut working = mask.to_vec();
+
+        for (i, &id) in ids.iter().enumerate() {
+            let word_idx = i / 64;
+            let bit = i % 64;
+            if word_idx >= working.len() || (working[word_idx] & (1u64 << bit)) == 0 {
+                continue;
+            }
+            let val = if let Some(ref delta) = delta {
+                if let Some(version) = Self::delta_version(delta, id, ts) {
+                    if version.deleted {
+                        None
+                    } else {
+                        version.props.get(&kid).and_then(|v| v.as_ref())
+                    }
+                } else {
+                    let row = id as usize;
+                    if row < self.row_count {
+                        col.get(row).and_then(|v| v.as_ref())
+                    } else {
+                        None
+                    }
+                }
+            } else {
+                let row = id as usize;
+                if row < self.row_count {
+                    col.get(row).and_then(|v| v.as_ref())
+                } else {
+                    None
+                }
+            };
+            let matches = match val {
+                Some(v) => {
+                    let result = crate::eval::binary_pure(op, v.clone(), lit.clone()).ok()?;
+                    crate::eval::predicate_value_holds(&result).ok()?
+                }
+                None => false,
+            };
+            if !matches {
+                working[word_idx] &= !(1u64 << bit);
+            }
+        }
+        mask.copy_from_slice(&working);
+        Some(())
+    }
+
     fn carries(&self, kid: u32) -> bool {
         // Lock-free, from the one cell that holds the fact: an unpopulated
         // cell is carried (nothing has failed yet), a cached `Ok` is
@@ -562,73 +675,54 @@ impl PropStore for VortexStore {
     }
 
     fn folds(&self, labels: &[u32], kid: u32, wants: &[PropFold]) -> Option<Vec<Value>> {
-        // The aggregate arms decline behind step 1's one gate (the
-        // one-pass fold would need the delta's contributions merged).
         if self.declines_step_one() {
             return None;
         }
         let (values, rows) = self.fold_inputs(labels, kid)?;
-        // Bumped where the arm commits to an answer — a decline (the
-        // step-one gate or a key the store does not carry) never counts
-        // as served.
         self.served.folds.fetch_add(1, AtomicOrdering::Relaxed);
-        // One pass: the label's rows over the flat column — count the
-        // present values, track both extrema. The extrema use the ORDER BY
-        // order, the engine's own min/max policy (`order_by_cmp`), never
-        // the three-valued comparison-operator order — a null is the only
-        // value skipped; an empty column answers null, the postings
-        // extremum's own empty answer.
-        let mut count = 0u64;
-        let mut min: Option<&Value> = None;
-        let mut max: Option<&Value> = None;
-        for value in present_values(values, &rows) {
-            count += 1;
-            if min.is_none_or(|m| value.order_by_cmp(m) == std::cmp::Ordering::Less) {
-                min = Some(value);
-            }
-            if max.is_none_or(|m| value.order_by_cmp(m) == std::cmp::Ordering::Greater) {
-                max = Some(value);
-            }
-        }
-        Some(
-            wants
-                .iter()
-                .map(|want| match want {
-                    PropFold::Count => Value::Int(count as i64),
-                    PropFold::Min => min.cloned().unwrap_or(Value::Null),
-                    PropFold::Max => max.cloned().unwrap_or(Value::Null),
-                })
-                .collect(),
-        )
+        Some(compute_folds(present_values(values, &rows), wants))
     }
 
     fn grouped_counts(&self, labels: &[u32], kid: u32) -> Option<Vec<(Value, u64)>> {
-        // The grouped arm declines behind the same gate (see `folds`).
         if self.declines_step_one() {
             return None;
         }
         let (values, rows) = self.fold_inputs(labels, kid)?;
-        // Bumped where the arm commits to an answer (see `folds`).
         self.served.grouped.fetch_add(1, AtomicOrdering::Relaxed);
-        // The dict-native distinct: one pass, the counts landing per
-        // distinct value (keyed by the store's own `Val`, the first
-        // carried `Value` kept for the answer) — the absent-value group
-        // stays the engine's.
-        let mut counts: FxHashMap<Val, (Value, u64)> = FxHashMap::default();
-        for value in present_values(values, &rows) {
-            // The decoded column carries only the promoted kinds (the
-            // gather drops poisoned keys), so the re-promote is total —
-            // an invariant, not a filter that could drop rows silently.
-            let key = promoted_val(value).expect("a decoded column value is always promoted");
-            let entry = counts.entry(key).or_insert_with(|| (value.clone(), 0));
-            entry.1 += 1;
+        Some(compute_grouped_counts(present_values(values, &rows)))
+    }
+
+    fn folds_masked(
+        &self,
+        _ts: u64,
+        ids: &[NodeId],
+        mask: &[u64],
+        kid: u32,
+        wants: &[PropFold],
+    ) -> Option<Vec<Value>> {
+        if self.declines_step_one() {
+            return None;
         }
-        Some(
-            counts
-                .into_iter()
-                .map(|(_, (value, count))| (value, count))
-                .collect(),
-        )
+        let values = self.column_values(kid)?.as_slice();
+        self.served.folds.fetch_add(1, AtomicOrdering::Relaxed);
+        let iter = masked_values(values, ids, mask, self.row_count);
+        Some(compute_folds(iter, wants))
+    }
+
+    fn grouped_counts_masked(
+        &self,
+        _ts: u64,
+        ids: &[NodeId],
+        mask: &[u64],
+        kid: u32,
+    ) -> Option<Vec<(Value, u64)>> {
+        if self.declines_step_one() {
+            return None;
+        }
+        let values = self.column_values(kid)?.as_slice();
+        self.served.grouped.fetch_add(1, AtomicOrdering::Relaxed);
+        let iter = masked_values(values, ids, mask, self.row_count);
+        Some(compute_grouped_counts(iter))
     }
 
     fn on_publication(&self, ts: u64, rows: &[PublishedRow]) {
@@ -695,6 +789,62 @@ fn present_values<'a>(
         .enumerate()
         .filter(move |(row, _)| rows.get(*row))
         .filter_map(|(_, value)| value.as_ref())
+}
+
+fn masked_values<'a>(
+    values: &'a [Option<Value>],
+    ids: &'a [NodeId],
+    mask: &'a [u64],
+    row_count: usize,
+) -> impl Iterator<Item = &'a Value> + 'a {
+    ids.iter().enumerate().filter_map(move |(i, &id)| {
+        let word_idx = i / 64;
+        let bit = i % 64;
+        if word_idx >= mask.len() || (mask[word_idx] & (1u64 << bit)) == 0 {
+            return None;
+        }
+        let row = id as usize;
+        if row >= row_count {
+            return None;
+        }
+        values.get(row).and_then(|v| v.as_ref())
+    })
+}
+
+fn compute_folds<'a>(values: impl Iterator<Item = &'a Value>, wants: &[PropFold]) -> Vec<Value> {
+    let mut count = 0u64;
+    let mut min: Option<&Value> = None;
+    let mut max: Option<&Value> = None;
+    for value in values {
+        count += 1;
+        if min.is_none_or(|m| value.order_by_cmp(m) == std::cmp::Ordering::Less) {
+            min = Some(value);
+        }
+        if max.is_none_or(|m| value.order_by_cmp(m) == std::cmp::Ordering::Greater) {
+            max = Some(value);
+        }
+    }
+    wants
+        .iter()
+        .map(|want| match want {
+            PropFold::Count => Value::Int(count as i64),
+            PropFold::Min => min.cloned().unwrap_or(Value::Null),
+            PropFold::Max => max.cloned().unwrap_or(Value::Null),
+        })
+        .collect()
+}
+
+fn compute_grouped_counts<'a>(values: impl Iterator<Item = &'a Value>) -> Vec<(Value, u64)> {
+    let mut counts: FxHashMap<Val, (Value, u64)> = FxHashMap::default();
+    for value in values {
+        let key = promoted_val(value).expect("a decoded column value is always promoted");
+        let entry = counts.entry(key).or_insert_with(|| (value.clone(), 0));
+        entry.1 += 1;
+    }
+    counts
+        .into_iter()
+        .map(|(_, (value, count))| (value, count))
+        .collect()
 }
 
 /// The wire name of one key's column (`k{kid}`) — the one file-schema

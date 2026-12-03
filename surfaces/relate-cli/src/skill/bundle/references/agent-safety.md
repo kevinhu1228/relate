@@ -24,27 +24,27 @@ transaction. `--read-only` is the fence for that.
 ## Resource limits
 
 - `LIMIT` every exploratory return; use `SKIP`/`LIMIT` windows to page.
-- Preview Cypher features are opt-in only with
-  `RELATE_PREVIEW=<feature>[,...]` (ADR-0371): unset means the pinned
-  dialect floor, no preview syntax; an unknown feature name fails closed
-  naming the known features instead of being silently ignored. Live gates:
-  `hybrid-search` (CIP-278 `COMBINE`), `local-callables` (CIP-231
-  `DEFINE PROCEDURE`/`DEFINE FUNCTION`), the CIP graph-type trio
-  (`graph-type-opt-props`, `graph-type-default-values`,
-  `graph-type-implied-labels`), `graph-type-show-variants` (`SHOW CURRENT
-  GRAPH TYPE AS CONSOLIDATED` / `AS FLATTENED` — ADR-0638), `obfuscated-literals` (the `******` dummy literal, lexer-gated —
-  ADR-0454), `mixed-label-syntax` (colon-conjunction, GQL label symbols and
-  `IS` may mix within a clause's label expressions — ADR-0456),
-  `float16-coordinate-types` (FLOAT16/BFLOAT16 vector coordinates —
-  ADR-0464), `chronological-comparisons` (the four chronological operators —
-  `IS [NOT] BEFORE`, `AFTER`, `SAME INSTANT`, `SAME REPRESENTATION` —
-  ADR-0467),
-  `cypher-annotations` (CIP-281 clause-level `@name(params)` annotations, parsed
-  and discarded; lexer-gated, so the disabled form is a syntax error), and
+- Preview Cypher features are opt-in only through the preview sources
+  (ADR-0371, ADR-0719): `RELATE_PREVIEW=<feature>[,...]`, the CLI's
+  `--preview NAME[,NAME]` flag / the embedder's `OpenOptions.preview`
+  (the same grammar), or the store-committed `relate.yaml` `preview:`
+  list — additive, resolved once at open. Unset and absent means the
+  pinned dialect floor, no preview syntax; an unknown feature name
+  fails closed naming the known features instead of being silently
+  ignored — the known-features listing is the complete set of togglable
+  scopes, because a registry row may also be hidden (ADR-0756): its
+  constructs fail closed with plain not-supported errors and no preview
+  source names it; `SHOW SETTINGS` reports the resolved rows
+  (`relate.preview.<name>`, enabled features only, each row's
+  description naming the sources that enabled it). Live gates:
+  `local-callables` (`DEFINE PROCEDURE`/`DEFINE FUNCTION`),
+  `mixed-label-syntax` (colon-conjunction, GQL label symbols and
+  `IS` may mix within a clause's label expressions — ADR-0456), and
   `ontology` — the four `db.ontology.*` procedures (ADR-0378); while it is
   disabled they fail with
-  `preview feature 'ontology' is not enabled` and `SHOW PROCEDURES` omits
-  them.
+  `preview feature 'ontology' is not enabled`, `SHOW PROCEDURES` omits
+  them, and `dbms.listCapabilities` lists no `ontology.supported.version`
+  row (ADR-0741).
 - The engine caps the live graph and indexes with
   `RELATE_LOGICAL_GRAPH_SIZE_LIMIT` / `--logical-graph-size-limit`
   (logical bytes; 0/unset = unlimited) — set it for untrusted

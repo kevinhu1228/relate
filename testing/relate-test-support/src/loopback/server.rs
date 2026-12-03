@@ -30,7 +30,7 @@ pub fn spawn_scripted_responses(
     status_line: &'static str,
     bodies: Vec<impl Into<Cow<'static, str>>>,
 ) -> (std::thread::JoinHandle<Vec<String>>, u16) {
-    spawn_scripted(status_line, bodies, serve_head)
+    spawn_bodies(status_line, bodies, serve_head)
 }
 
 /// Serve one raw HTTP response on loopback. The server thread's join value
@@ -42,6 +42,53 @@ pub fn spawn_single_response(
     spawn_scripted_responses(status_line, vec![body])
 }
 
+/// One scripted answer of [`spawn_scripted_answers`]: a status line, a media
+/// type, extra response headers (`Location` for a redirect,
+/// `Content-Encoding` for a compressed body) and a body.
+pub struct ScriptedAnswer {
+    pub status_line: &'static str,
+    pub content_type: &'static str,
+    pub headers: Vec<(&'static str, &'static str)>,
+    pub body: Vec<u8>,
+}
+
+impl ScriptedAnswer {
+    /// The common shape: a status line, a media type and a body, with no
+    /// extra headers.
+    pub fn new(
+        status_line: &'static str,
+        content_type: &'static str,
+        body: impl Into<Vec<u8>>,
+    ) -> Self {
+        Self {
+            status_line,
+            content_type,
+            headers: Vec::new(),
+            body: body.into(),
+        }
+    }
+
+    /// One more response header (a redirect's `Location`, a compressed
+    /// body's `Content-Encoding`).
+    #[must_use]
+    pub fn with_header(mut self, name: &'static str, value: &'static str) -> Self {
+        self.headers.push((name, value));
+        self
+    }
+}
+
+/// Serve `answers` in order, one per connection, on loopback — the shape
+/// whose answers differ in status or headers ("redirect, then the file"),
+/// which the one-status-line [`spawn_scripted_responses`] cannot script. The
+/// server thread's join value is the captured request head of every
+/// connection it served, in arrival order; it reaps itself at the accept
+/// deadline when the client never connects.
+pub fn spawn_scripted_answers(
+    answers: Vec<ScriptedAnswer>,
+) -> (std::thread::JoinHandle<Vec<String>>, u16) {
+    spawn_scripted(answers, serve_answer)
+}
+
 /// Like [`spawn_scripted_responses`], but the returned [`CapturingFixture`]
 /// exposes the request head of every connection served, so tests can assert
 /// wire-level request details (ADR-0181).
@@ -49,7 +96,7 @@ pub fn spawn_scripted_responses_capturing(
     status_line: &'static str,
     bodies: Vec<impl Into<Cow<'static, str>>>,
 ) -> (CapturingFixture, u16) {
-    let (thread, port) = spawn_scripted(status_line, bodies, serve_head);
+    let (thread, port) = spawn_bodies(status_line, bodies, serve_head);
     (CapturingFixture { thread }, port)
 }
 
@@ -61,7 +108,7 @@ pub fn spawn_scripted_responses_capturing_requests(
     status_line: &'static str,
     bodies: Vec<impl Into<Cow<'static, str>>>,
 ) -> (CapturedRequests, u16) {
-    let (thread, port) = spawn_scripted(status_line, bodies, serve_request);
+    let (thread, port) = spawn_bodies(status_line, bodies, serve_request);
     (CapturedRequests { thread }, port)
 }
 
@@ -101,21 +148,11 @@ pub fn spawn_single_response_bytes_capturing(
     status_line: &'static str,
     body: Vec<u8>,
 ) -> (CapturingFixture, u16) {
-    let (listener, port) = bound_listener();
-    let thread = std::thread::spawn(move || {
-        let Some(stream) = accept_one(&listener) else {
-            return Vec::new();
-        };
-        serve_connection(
-            &stream,
-            status_line,
-            "application/octet-stream",
-            &body,
-            None,
-        )
-        .map(|served| vec![served.head])
-        .unwrap_or_default()
-    });
+    let (thread, port) = spawn_scripted_answers(vec![ScriptedAnswer::new(
+        status_line,
+        "application/octet-stream",
+        body,
+    )]);
     (CapturingFixture { thread }, port)
 }
 
@@ -159,9 +196,12 @@ pub fn spawn_capture_server_with_delay(
                         let bodies = &bodies;
                         let _ = serve_connection(
                             &stream,
-                            status_line,
-                            JSON_CONTENT_TYPE,
-                            body.as_bytes(),
+                            &Response {
+                                status_line,
+                                content_type: JSON_CONTENT_TYPE,
+                                headers: &[],
+                                body: body.as_bytes(),
+                            },
                             // Record before the response bytes go out.
                             // `push` samples the sink the moment the client
                             // finishes, and the record used to happen after
@@ -279,20 +319,42 @@ fn bound_listener() -> (TcpListener, u16) {
 /// is what `serve` returns for every connection it reads, in arrival
 /// order — the one scripted-spawn skeleton every scripted shape rides,
 /// with the per-connection projection as its only variable.
-fn spawn_scripted<T: Send + 'static>(
-    status_line: &'static str,
-    bodies: Vec<impl Into<Cow<'static, str>>>,
-    serve: fn(&TcpListener, &'static str, &str) -> Option<T>,
+fn spawn_scripted<A: Send + 'static, T: Send + 'static>(
+    answers: Vec<A>,
+    serve: impl Fn(&TcpListener, &A) -> Option<T> + Send + 'static,
 ) -> (std::thread::JoinHandle<Vec<T>>, u16) {
-    let bodies: Vec<Cow<'static, str>> = bodies.into_iter().map(Into::into).collect();
     let (listener, port) = bound_listener();
     let handle = std::thread::spawn(move || {
-        bodies
+        answers
             .iter()
-            .map_while(|body| serve(&listener, status_line, body))
+            .map_while(|answer| serve(&listener, answer))
             .collect()
     });
     (handle, port)
+}
+
+/// The skeleton over the fixed-status shapes: one status line, one body per
+/// connection, and `serve` the per-connection projection.
+fn spawn_bodies<T: Send + 'static>(
+    status_line: &'static str,
+    bodies: Vec<impl Into<Cow<'static, str>>>,
+    serve: fn(&TcpListener, &str, &str) -> Option<T>,
+) -> (std::thread::JoinHandle<Vec<T>>, u16) {
+    let bodies: Vec<Cow<'static, str>> = bodies.into_iter().map(Into::into).collect();
+    spawn_scripted(bodies, move |listener, body| {
+        serve(listener, status_line, body)
+    })
+}
+
+/// One fixed HTTP response: its status line and media type, any extra headers
+/// (a redirect's `Location`) and the exact body bytes, their length declared.
+/// One value, so two adjacent text arguments cannot be swapped at a call site.
+#[derive(Clone, Copy)]
+struct Response<'a> {
+    status_line: &'a str,
+    content_type: &'a str,
+    headers: &'a [(&'a str, &'a str)],
+    body: &'a [u8],
 }
 
 /// One served request: the captured head (request line + headers,
@@ -315,12 +377,32 @@ fn serve_request(
     let stream = accept_one(listener)?;
     serve_connection(
         &stream,
-        status_line,
-        JSON_CONTENT_TYPE,
-        body.as_bytes(),
+        &Response {
+            status_line,
+            content_type: JSON_CONTENT_TYPE,
+            headers: &[],
+            body: body.as_bytes(),
+        },
         None,
     )
     .map(|served| (served.head, served.body))
+}
+
+/// Serve one [`ScriptedAnswer`] of [`spawn_scripted_answers`]: accept a
+/// connection, answer it, and return the captured request head.
+fn serve_answer(listener: &TcpListener, answer: &ScriptedAnswer) -> Option<String> {
+    let stream = accept_one(listener)?;
+    serve_connection(
+        &stream,
+        &Response {
+            status_line: answer.status_line,
+            content_type: answer.content_type,
+            headers: &answer.headers,
+            body: &answer.body,
+        },
+        None,
+    )
+    .map(|served| served.head)
 }
 
 /// The head-only projection of [`serve_request`], for the scripted shapes
@@ -339,15 +421,20 @@ fn serve_head(listener: &TcpListener, status_line: &str, body: &str) -> Option<S
 /// string fixtures (JSON content type, the body's UTF-8 bytes) and the
 /// binary fixture (octet-stream, the body served verbatim, no string
 /// conversion in transit) — so the response shape cannot drift between
-/// them: `content_type` names the response's media type and `body` is the
-/// exact bytes written after the head, their length declared.
+/// them: `content_type` names the response's media type, `headers` are
+/// extra response headers written before it (a redirect's `Location`), and
+/// `body` is the exact bytes written after the head, their length declared.
 fn serve_connection(
     stream: &TcpStream,
-    status_line: &str,
-    content_type: &str,
-    body: &[u8],
+    response: &Response<'_>,
     before_write: Option<&dyn Fn(&ServedRequest)>,
 ) -> Option<ServedRequest> {
+    let Response {
+        status_line,
+        content_type,
+        headers,
+        body,
+    } = *response;
     stream
         .set_nonblocking(false)
         .expect("blocking accepted socket");
@@ -361,8 +448,12 @@ fn serve_connection(
     if let Some(before_write) = before_write {
         before_write(&served);
     }
+    let extra: String = headers
+        .iter()
+        .map(|(name, value)| format!("{name}: {value}\r\n"))
+        .collect();
     let head = format!(
-        "HTTP/1.1 {status_line}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        "HTTP/1.1 {status_line}\r\n{extra}Content-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
         body.len(),
     );
     let mut write_half = stream;
@@ -424,6 +515,25 @@ mod tests {
     use super::*;
     use crate::loopback::{exchange, exchange_bytes, split_response};
     use crate::loopback::{header_value, header_values};
+
+    #[test]
+    fn scripted_answers_vary_status_and_headers_per_connection() {
+        let (_thread, port) = spawn_scripted_answers(vec![
+            ScriptedAnswer::new("302 Found", "text/plain", "").with_header("Location", "/moved"),
+            ScriptedAnswer::new("200 OK", "text/csv", "rows")
+                .with_header("Content-Encoding", "identity"),
+        ]);
+        let request = b"GET / HTTP/1.1\r\nhost: localhost\r\n\r\n";
+        let (status, raw) = exchange_bytes(port, request);
+        assert_eq!(status, 302);
+        let (head, _) = split_response(&raw);
+        assert_eq!(header_value(head, "location"), Some("/moved"));
+        let (status, raw) = exchange_bytes(port, request);
+        assert_eq!(status, 200);
+        let (head, body) = split_response(&raw);
+        assert_eq!(header_value(head, "content-encoding"), Some("identity"));
+        assert_eq!(body, b"rows");
+    }
 
     #[test]
     fn capturing_fixture_propagates_a_server_panic() {

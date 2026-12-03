@@ -14,12 +14,12 @@ use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 use relate_ir::{
     expr_vars, is_agg_call, is_agg_expr, walk_pattern_payloads, CallScope, DynamicLabelQuantifier,
-    Expr, LabelExpr, OrderItem, PathPattern, PatternPayload, Projection,
+    Expr, LabelExpr, OrderItem, PathPattern, PatternPayload, Projection, QuantifierKind,
 };
-use relate_model::wire::{Notification, NotificationKind};
+use relate_model::wire::{Notification, NotificationKind, PlanWarning};
+use relate_names::SmallName;
 
 use super::collect_label_names;
-use crate::plan_node::patterns_share_an_anchor;
 
 /// The statement-shape checks' work budget, in pair comparisons.
 ///
@@ -95,22 +95,41 @@ impl<'a> ShapeCtx<'a> {
 }
 
 /// The `MATCH`-shape notifications: a nested multi-pattern cartesian (the
-/// top-level form is the operator-scoped warning), repeated relationship
-/// variables, unsatisfiable relationship type expressions, and the
-/// exhaustive-shortest-path predicate.
+/// top-level form is the operator-scoped warning), the per-relationship
+/// facts, and the exhaustive-shortest-path predicate — one named detector
+/// each, in the order their notifications are raised.
 pub(super) fn observe_match(
     ctx: &mut ShapeCtx<'_>,
     patterns: &[PathPattern],
     where_clause: Option<&Expr>,
     nested: bool,
 ) {
-    let (notifications, meter) = (&mut *ctx.notifications, &mut *ctx.meter);
-    if nested && patterns.len() > 1 && !patterns_share_an_anchor(patterns) {
-        notifications.push(Notification::new(
+    if nested {
+        observe_nested_cartesian(ctx, patterns);
+    }
+    observe_relationship_facts(ctx, patterns);
+    if let Some(where_clause) = where_clause {
+        observe_exhaustive_shortest_path(ctx, patterns, where_clause);
+    }
+}
+
+/// A nested multi-pattern `MATCH` whose patterns are not one join-connected
+/// whole.
+fn observe_nested_cartesian(ctx: &mut ShapeCtx<'_>, patterns: &[PathPattern]) {
+    if !relate_ir::patterns_share_an_anchor(patterns) {
+        // The kind's one description lives on the typed plan warning.
+        ctx.notifications.push(Notification::new(
             NotificationKind::CartesianProduct,
-            "The MATCH patterns share no join anchor.",
+            PlanWarning::CartesianProduct.message(),
         ));
     }
+}
+
+/// The facts one walk of the relationship payloads yields: the deprecated
+/// `|:` type separator and the unsatisfiable type expression per
+/// relationship, then one notification per repeated relationship variable.
+fn observe_relationship_facts(ctx: &mut ShapeCtx<'_>, patterns: &[PathPattern]) {
+    let (notifications, meter) = (&mut *ctx.notifications, &mut *ctx.meter);
     let mut repeated: BTreeMap<String, usize> = BTreeMap::new();
     for pattern in patterns {
         walk_pattern_payloads(pattern, &mut |payload| {
@@ -121,6 +140,9 @@ pub(super) fn observe_match(
                 // Text render: the repeated-rel counter is the String
                 // notification domain.
                 *repeated.entry(variable.to_string()).or_default() += 1;
+            }
+            if rel.legacy_type_separator {
+                notifications.extend(legacy_separator_notification(rel));
             }
             if let Some(expression) = &rel.type_expr {
                 if type_expression_unsatisfiable(expression, meter) {
@@ -144,72 +166,120 @@ pub(super) fn observe_match(
             ));
         }
     }
-    if let Some(where_clause) = where_clause {
-        // One walk of the predicate, then a constant-time check per
-        // pattern: the detector used to re-walk the whole `WHERE` for
-        // every shortest-path pattern in the MATCH.
-        let forcing = ExhaustivePredicateVars::collect(where_clause);
-        if patterns.iter().any(|pattern| forcing.matches(pattern)) {
-            notifications.push(Notification::new(
-                NotificationKind::ExhaustiveShortestPath,
-                "The query runs with exhaustive shortest path due to an existential \
-                 predicate; separate the predicate from the MATCH with WITH where possible.",
-            ));
-        }
+}
+
+/// A `shortestPath` pattern whose `WHERE` holds an existential predicate:
+/// one walk of the predicate, then a constant-time check per pattern (the
+/// detector used to re-walk the whole `WHERE` for every shortest-path
+/// pattern in the MATCH).
+fn observe_exhaustive_shortest_path(
+    ctx: &mut ShapeCtx<'_>,
+    patterns: &[PathPattern],
+    where_clause: &Expr,
+) {
+    let forcing = ExhaustivePredicateVars::collect(where_clause);
+    if patterns.iter().any(|pattern| forcing.matches(pattern)) {
+        ctx.notifications.push(Notification::new(
+            NotificationKind::ExhaustiveShortestPath,
+            "The query runs with exhaustive shortest path due to an existential predicate.",
+        ));
     }
 }
 
-/// The variables a `WHERE` clause names in the two positions that force an
+/// The deprecation for a `[:R|:T]` type list: the written spelling and its
+/// plain-bar replacement, both rendered from the lowered type names. A
+/// type expression that is not a plain list (`[:A&B|:C]`) lowers no type
+/// names, so there is no spelling to name and no notification.
+fn legacy_separator_notification(rel: &relate_ir::RelPattern) -> Option<Notification> {
+    let names: Vec<String> = rel.type_names().map(ToString::to_string).collect();
+    if names.is_empty() {
+        return None;
+    }
+    Some(Notification::new(
+        NotificationKind::DeprecatedRelationshipTypeSeparator,
+        format!(
+            "':{}' is deprecated. It is replaced by ':{}'.",
+            names.join("|:"),
+            names.join("|")
+        ),
+    ))
+}
+
+/// The variables a `WHERE` clause names in the positions that force an
 /// exhaustive shortest-path evaluation: the list of a quantifier over the
-/// relationship variable, and the first argument of a `length(…)` call over
-/// the path variable. Collected in one walk so each pattern's check is a
-/// pair of set lookups rather than a re-walk of the predicate. The names are
-/// owned because `Expr::visit` hands the callback borrows that cannot escape
-/// it; only the two forcing positions are copied.
+/// relationship variable (`quantifier_lists`), and the path variable
+/// (`path_vars`) read as the first argument of a `length(…)` call or as the
+/// path argument of `nodes(…)`/`relationships(…)` serving as the list of an
+/// `ANY`/`SINGLE` quantifier (an existential predicate over the path's
+/// elements; `NONE`/`ALL` push into the algorithm). Collected in one walk so
+/// each pattern's check is a pair of set lookups rather than a re-walk of
+/// the predicate.
 #[derive(Default)]
 struct ExhaustivePredicateVars {
-    quantifier_lists: HashSet<String>,
-    length_arguments: HashSet<String>,
+    quantifier_lists: HashSet<SmallName>,
+    path_vars: HashSet<SmallName>,
+}
+
+/// The variable a call reads as its first argument, when `expr` is a call
+/// to one of `names` over a plain variable — the one recognition both the
+/// `length(p)` position and the `nodes(p)`/`relationships(p)` list use.
+fn path_variable_call<'a>(expr: &'a Expr, names: &[&str]) -> Option<&'a SmallName> {
+    let Expr::Function { name, args, .. } = expr else {
+        return None;
+    };
+    match args.first() {
+        Some(Expr::Variable(path))
+            if name.with_str(|n| names.iter().any(|want| n.eq_ignore_ascii_case(want))) =>
+        {
+            Some(path)
+        }
+        _ => None,
+    }
 }
 
 impl ExhaustivePredicateVars {
     fn collect(expr: &Expr) -> Self {
         let mut facts = Self::default();
         expr.visit(&mut |node| match node {
-            Expr::Quantifier { list, .. } => {
-                if let Expr::Variable(variable) = list.as_ref() {
-                    // Text render: the fact sets are the String sink the
-                    // pattern probes read.
-                    facts.quantifier_lists.insert(variable.to_string());
+            Expr::Quantifier { kind, list, .. } => match list.as_ref() {
+                // Every kind over the relationship variable forces the
+                // evaluation: the harness pins `ALL(r IN rs WHERE
+                // type(rs[0]) = type(r))` (a predicate reading the whole
+                // list, which no algorithm answers) as 03N92.
+                Expr::Variable(variable) => {
+                    facts.quantifier_lists.insert(variable.clone());
+                }
+                // Over a path's element list only the existential kinds
+                // force it; `NONE`/`ALL` there are element-local and push
+                // into the algorithm (pinned silent in `shape_tests.rs`).
+                list if matches!(kind, QuantifierKind::Any | QuantifierKind::Single) => {
+                    if let Some(path) = path_variable_call(list, &["nodes", "relationships"]) {
+                        facts.path_vars.insert(path.clone());
+                    }
+                }
+                _ => {}
+            },
+            call => {
+                if let Some(path) = path_variable_call(call, &["length"]) {
+                    facts.path_vars.insert(path.clone());
                 }
             }
-            Expr::Function { name, args, .. }
-                if name.with_str(|n| n.eq_ignore_ascii_case("length")) =>
-            {
-                if let Some(Expr::Variable(variable)) = args.first() {
-                    facts.length_arguments.insert(variable.to_string());
-                }
-            }
-            _ => {}
         });
         facts
     }
 
     /// Whether this pattern's predicates force the exhaustive evaluation: a
-    /// quantifier over its relationship variable, or a `length(…)` over one
-    /// of its path names. Only a `shortestPath` pattern can be forced.
+    /// quantifier over its relationship variable, or one of the path-variable
+    /// positions over one of its path names. Only a `shortestPath` pattern
+    /// can be forced.
     fn matches(&self, pattern: &PathPattern) -> bool {
-        if !pattern.is_shortest_path_function {
-            return false;
-        }
-        pattern
-            .rels
-            .iter()
-            .filter_map(|rel| rel.variable.as_ref())
-            .any(|rel| rel.with_str(|text| self.quantifier_lists.contains(text)))
-            || pattern
-                .path_names()
-                .any(|path| path.with_str(|text| self.length_arguments.contains(text)))
+        pattern.is_shortest_path_function
+            && (pattern
+                .relationship_variables()
+                .any(|rel| self.quantifier_lists.contains(rel))
+                || pattern
+                    .path_names()
+                    .any(|path| self.path_vars.contains(path)))
     }
 }
 

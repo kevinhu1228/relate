@@ -74,6 +74,9 @@ pub(crate) fn clause_record(
         // arm's parked facts stamp its accumulated cell onto the record at
         // the one reporting site that runs for that arm.
         intx: InTxBatches::default(),
+        expand_into: own.expand_into,
+        hash_join: own.hash_join,
+        vector_scan: own.vector_scan,
     }
 }
 

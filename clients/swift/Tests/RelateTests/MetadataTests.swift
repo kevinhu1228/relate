@@ -161,7 +161,10 @@ private enum HostileDecodable: String, Decodable {
             #expect(!error.message.contains(String(repeating: "a", count: 65)))
         }
         // An unknown error stage and a non-shape error payload echo sanitized too.
-        let stage = "{\"code\":\"c\",\"gql_status\":\"g\",\"stage\":\"x\\u000ay\",\"retryable\":false,\"message\":\"m\"}"
+        // The hostile stage rides a shape carrying every required key (ADR-0745's
+        // `kind` included) so the decode reaches the stage, the payload the test
+        // means to exercise.
+        let stage = "{\"code\":\"c\",\"gql_status\":\"g\",\"stage\":\"x\\u000ay\",\"retryable\":false,\"kind\":\"k\",\"message\":\"m\"}"
         let err = stage.withCString { engineError(from: $0, what: "error") }
         assertSanitized(err.message)
         #expect(err.message.contains("unknown error stage"))

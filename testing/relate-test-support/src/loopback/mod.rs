@@ -45,10 +45,11 @@ mod server;
 
 pub use response::{dechunk, gunzip, header_value, header_values, max_frame_size, split_response};
 pub use server::{
-    spawn_capture_server, spawn_capture_server_with_delay, spawn_scripted_responses,
-    spawn_scripted_responses_capturing, spawn_scripted_responses_capturing_requests,
-    spawn_single_response, spawn_single_response_bytes_capturing, spawn_single_response_capturing,
-    CaptureSink, CapturedRequests, CapturingFixture,
+    spawn_capture_server, spawn_capture_server_with_delay, spawn_scripted_answers,
+    spawn_scripted_responses, spawn_scripted_responses_capturing,
+    spawn_scripted_responses_capturing_requests, spawn_single_response,
+    spawn_single_response_bytes_capturing, spawn_single_response_capturing, CaptureSink,
+    CapturedRequests, CapturingFixture, ScriptedAnswer,
 };
 
 /// The raw loopback exchange primitive: connect, send `request`, read the

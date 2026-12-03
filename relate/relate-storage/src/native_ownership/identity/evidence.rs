@@ -10,7 +10,7 @@ use crate::vfs::NativeVfs;
 use relate_core::file_identity::nofollow;
 use relate_core::{Error, Result};
 
-use super::super::LOCK_MARKER;
+use super::super::{LOCK_MARKER, LOCK_SPELLINGS};
 use super::is_same_dir;
 
 /// Whether an entry exists by lstat: `NotFound` means absent, every other
@@ -32,13 +32,37 @@ pub(crate) fn lstat_meta(path: &Path) -> Result<Option<std::fs::Metadata>> {
     }
 }
 
-pub(crate) fn empty_except_lock(path: &Path) -> Result<bool> {
+/// Whether every entry of `path` is a lock marker (either spelling,
+/// ADR-0738) or one of `also` — the one walk behind both emptiness
+/// checks below, each deriving its allowed set from [`LOCK_SPELLINGS`].
+fn holds_only(path: &Path, also: &[&str]) -> Result<bool> {
     for entry in fs::read_dir(path)? {
-        if entry?.file_name() != LOCK_MARKER {
+        let name = entry?.file_name();
+        if !LOCK_SPELLINGS
+            .iter()
+            .chain(also)
+            .any(|allowed| name.as_encoded_bytes() == allowed.as_bytes())
+        {
             return Ok(false);
         }
     }
     Ok(true)
+}
+
+/// A directory whose only entries are lock markers (either spelling,
+/// ADR-0738 — an un-adopted store's legacy marker names the same
+/// emptiness) counts as empty: the WAL directory's emptiness, where no
+/// other entry is ever expected.
+pub(crate) fn empty_except_lock(path: &Path) -> Result<bool> {
+    holds_only(path, &[])
+}
+
+/// Whether a store root holds no store data — only lock markers and the
+/// store-committed config file (ADR-0719), engine-known content and
+/// never legacy residue, so a store's declaration can be committed
+/// before its first open: a fresh root, adoptable as a new store.
+pub(crate) fn root_holds_no_store_data(path: &Path) -> Result<bool> {
+    holds_only(path, &[relate_core::STORE_CONFIG_FILE])
 }
 
 /// Lock `path`'s marker (unless a lease on it is already held) and read it.

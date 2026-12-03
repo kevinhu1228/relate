@@ -234,6 +234,19 @@ impl ResetPlan {
     // every recursively deleted tree have passed the ownership checks.
     fn preflight(path: &Path, wal_override: Option<&Path>) -> Result<Self> {
         let targets = ResetTargets::resolve(path, wal_override)?;
+        // ADR-0738: adopt the legacy marker spelling before any marker
+        // is read or created — reset creates markers, and creating the
+        // adopted spelling beside an un-adopted legacy one would leave
+        // the store refusing every later open with the both-spellings
+        // hand repair. Both identities are adopted unconditionally: the
+        // callee no-ops on fresh and already-adopted directories, so
+        // the call sites never re-derive existence or same-dir facts —
+        // the same call-unconditionally contract the open path and the
+        // offline adoption rely on. The guard's failure mode for a
+        // store a pre-rename writer still holds is `Locked`, the same
+        // typed contention a second opener reports.
+        super::adopt_legacy_markers(&targets.root_identity)?;
+        super::adopt_legacy_markers(&targets.wal_identity)?;
         preflight_target_roles(&targets)?;
         let locked = lock_reset_targets(&targets)?;
         let moves = plan_reset_moves(

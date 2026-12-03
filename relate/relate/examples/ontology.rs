@@ -33,10 +33,14 @@ nodes:
 fn main() -> relate::Result<()> {
     // The `db.ontology.*` family is gated behind the preview opt-in
     // (ADR-0378). This in-process mutation is example-only: a library must
-    // not set the process environment. Library callers instead have the
-    // process owner set RELATE_PREVIEW=ontology before open — the
-    // documented deployment path. The variable is read once, at open, so
-    // it must be set before the call below.
+    // not set the process environment. Library callers have two forms
+    // (ADR-0719): the process owner sets RELATE_PREVIEW=ontology before
+    // open, or the caller itself passes the typed opt-in —
+    // `OpenOptions { preview: PreviewFeatures::parse_named("my opt-in",
+    // "ontology")?, ..Default::default() }` — the same grammar, unioned
+    // with the variable and the store's relate.yaml. The
+    // variable is read once, at open, so it must be set before the call
+    // below; the preview_opt_in example drives the typed form.
     std::env::set_var("RELATE_PREVIEW", "ontology");
     let db = Database::open(":memory:")?;
     let mut conn = db.connect()?;

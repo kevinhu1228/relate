@@ -9,7 +9,7 @@ package ai.relatedb;
 public class ClientException extends RelateException {
     private static final long serialVersionUID = 1L;
 
-    ClientException(String message, String code, String gqlStatus, Stage stage) {
-        super(message, code, gqlStatus, stage, false, null);
+    ClientException(String message, String code, String gqlStatus, Stage stage, String kind) {
+        super(message, code, gqlStatus, stage, false, kind, null);
     }
 }

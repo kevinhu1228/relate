@@ -13,10 +13,10 @@ title: A generator seeding a per-row-independent tail runs batch-major inside on
 REFERENCES:
   - "[[adr/0013-tuple-mvcc]]"
   - "[[adr/0016-write-overlay]]"
-  - "[[adr/0209-batched-bulk-writes]]"
-  - "[[adr/0463-expression-memory-charge]]"
-  - "[[adr/0468-consumer-dispatch]]"
-  - "[[adr/0555-stream-rows-never-accumulate]]"
+  - "[[adr/0209-batched-global-bulk-writes]]"
+  - "[[adr/0463-expression-allocation-budget]]"
+  - "[[adr/0468-soa-batch-substrate]]"
+  - "[[adr/0555-operators-stream-rows-never-accumulate]]"
 ---
 
 # ADR-0641: A generator seeding a per-row-independent tail runs batch-major

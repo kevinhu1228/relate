@@ -361,6 +361,96 @@ fn datetime_from_epoch_millis_with_timezone() {
     );
 }
 
+/// REL8-2573: a present sub-second field names the whole sub-second part —
+/// the groups replace the base's part, they do not add to it. The
+/// reference engine assigns all sub-second groups in one step with an
+/// absent group reading as zero, so an `epochMillis` instant contributes
+/// only its whole seconds once a group is named (live Neo4j 2026.11:
+/// `datetime({epochMillis: 3, nanosecond: 2})` is `.000000002`, never the
+/// milliseconds-plus-nanoseconds `.003000002`). With no sub-second field
+/// the instant's own part carries, and an `epochSeconds` instant — no
+/// sub-second part of its own — is unchanged either way.
+#[test]
+fn subsecond_fields_replace_the_epoch_subsecond_part() {
+    let epoch_millis = |entries: &[(&str, Value)]| {
+        let mut all = vec![("epochMillis", Value::Int(3))];
+        all.extend_from_slice(entries);
+        construct_datetime(Some(&component_map(&all)))
+            .unwrap()
+            .iso_string()
+    };
+    assert_eq!(
+        epoch_millis(&[("nanosecond", Value::Int(2))]),
+        "1970-01-01T00:00:00.000000002Z"
+    );
+    assert_eq!(
+        epoch_millis(&[("microsecond", Value::Int(2))]),
+        "1970-01-01T00:00:00.000002Z"
+    );
+    assert_eq!(
+        epoch_millis(&[("millisecond", Value::Int(5))]),
+        "1970-01-01T00:00:00.005Z"
+    );
+    // All three groups sum as the whole part.
+    assert_eq!(
+        epoch_millis(&[
+            ("millisecond", Value::Int(1)),
+            ("microsecond", Value::Int(2)),
+            ("nanosecond", Value::Int(3)),
+        ]),
+        "1970-01-01T00:00:00.001002003Z"
+    );
+    // No sub-second field: the instant's own part carries.
+    assert_eq!(epoch_millis(&[]), "1970-01-01T00:00:00.003Z");
+    // The epochSeconds control: no sub-second part of its own, so the
+    // field's contribution is the same under either rule.
+    assert_eq!(
+        construct_datetime(Some(&component_map(&[
+            ("epochSeconds", Value::Int(1)),
+            ("nanosecond", Value::Int(5)),
+        ])))
+        .unwrap()
+        .iso_string(),
+        "1970-01-01T00:00:01.000000005Z"
+    );
+    // The replace rule holds on the converted wall clock of a named zone.
+    assert_eq!(
+        construct_datetime(Some(&component_map(&[
+            ("epochMillis", Value::Int(EPOCH_REF_MILLIS)),
+            ("nanosecond", Value::Int(2)),
+            ("timezone", Value::String("Europe/Stockholm".into())),
+        ])))
+        .unwrap()
+        .iso_string(),
+        "1984-11-11T12:31:14.000000002+01:00[Europe/Stockholm]"
+    );
+}
+
+/// The replace rule is the one sub-second policy, so it holds over an
+/// embedded source exactly as over an epoch instant (the epoch form's
+/// instant is only that form's source): the groups name the source's
+/// whole sub-second part, never an increment on it.
+#[test]
+fn subsecond_fields_replace_a_source_subsecond_part() {
+    let source = || Value::Temporal(parse_iso("localdatetime", "2020-01-01T12:30:30.5").unwrap());
+    assert_eq!(
+        construct_localdatetime(Some(&component_map(&[
+            ("datetime", source()),
+            ("nanosecond", Value::Int(2)),
+        ])))
+        .unwrap()
+        .iso_string(),
+        "2020-01-01T12:30:30.000000002"
+    );
+    // No sub-second field: the source's part carries.
+    assert_eq!(
+        construct_localdatetime(Some(&component_map(&[("datetime", source())])))
+            .unwrap()
+            .iso_string(),
+        "2020-01-01T12:30:30.5"
+    );
+}
+
 /// Only `datetime` has the epoch-map form: every other constructor rejects
 /// an epoch field the way the reference engine does (`Not supported:
 /// epochMillis`), instead of reading the same instant at a coarser kind.

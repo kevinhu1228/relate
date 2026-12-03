@@ -1,7 +1,6 @@
 use super::*;
 use crate::convert::{
-    cypher_value_to_py, date_to_py, duration_to_py, py_params_to_cypher, py_to_cypher_value,
-    py_type_name,
+    cypher_value_to_py, duration_to_py, py_params_to_cypher, py_to_cypher_value, py_type_name,
 };
 use crate::walk::PY_VALUE_DEPTH_CAP;
 use indexmap::IndexMap;
@@ -32,7 +31,13 @@ fn new_database_ns(path: &str, namespace: &str) -> Database {
 /// Fallible twin of [`new_database_ns`] for tests that assert on a failed
 /// connect.
 fn try_new_database_ns(path: &str, namespace: &str) -> PyResult<Database> {
-    with_py(|py| Database::new(py, path.to_string(), namespace.to_string(), false))
+    try_new_database_mode(path, namespace, false)
+}
+
+/// The crate's one test-open policy, with the mode: every test database
+/// is constructed here (no preview opt-in).
+fn try_new_database_mode(path: &str, namespace: &str, read_only: bool) -> PyResult<Database> {
+    with_py(|py| Database::new(py, path.to_string(), namespace.to_string(), read_only, None))
 }
 
 /// The `match cv { Variant(x) => x, other => panic!(…) }` extraction,
@@ -44,15 +49,6 @@ fn expect_list(v: CypherValue) -> Vec<CypherValue> {
     match v {
         CypherValue::List(items) => items,
         other => panic!("expected List, got {}", other.type_name()),
-    }
-}
-
-/// See [`expect_list`].
-#[track_caller]
-fn expect_str(v: CypherValue) -> String {
-    match v {
-        CypherValue::Str(s) => s,
-        other => panic!("expected Str, got {}", other.type_name()),
     }
 }
 

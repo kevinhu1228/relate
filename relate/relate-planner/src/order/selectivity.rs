@@ -5,15 +5,18 @@
 //! prices those predicates: an equality of an unindexed key from the key's
 //! statistics (the heavy-value count or rows over distinct values, with the
 //! answer's provenance), a function-wrapped equality (`tolower(p.gender)`)
-//! from the raw distinct count, and everything else from one documented
-//! default table (an equality keeps a tenth of the rows, a one-sided range
-//! a third). The result says which: [`crate::Estimate::Statistic`] when
+//! from the raw distinct count, a range with a literal bound from the
+//! key's numeric extremes (values assumed uniform between them), and
+//! everything else from one documented default table (an equality keeps a
+//! tenth of the rows, a one-sided range a third). The result says which: [`crate::Estimate::Statistic`] when
 //! every term came from statistics, [`crate::Estimate::Defaulted`] when any
 //! term fell to the table — never a measurement.
 
-use relate_ir::{orient, pattern_prop_key, var_prop, BinaryOp, Expr, NodePattern};
+use relate_ir::{orient, pattern_prop_key, BinaryOp, Expr, NodePattern};
 use relate_names::{NamedToken, SmallName, Token};
 
+use super::estimate::{min_over_labels, var_key, Basis};
+use crate::literal::static_arg_value;
 use crate::stats::{PatternStats, Provenance};
 
 /// Equality (`=`) or a function-wrapped equality of one property.
@@ -24,6 +27,11 @@ const RANGE_ONE_SIDED: f64 = 0.3;
 /// multiplied (two independent thirds would claim 0.09 for a window the
 /// one property bounds at both ends).
 const RANGE_PAIR: f64 = 0.1;
+/// The expectation of a bound drawn uniformly from the key's extremes: half
+/// the rows for one side, a third for a window of two such bounds. What an
+/// unsupplied parameter prices at when the key has extremes.
+const EXPECTED_RANGE_ONE_SIDED: f64 = 0.5;
+const EXPECTED_RANGE_PAIR: f64 = 1.0 / 3.0;
 /// `<>` keeps nearly everything.
 const NOT_EQUAL: f64 = 0.9;
 /// `STARTS WITH` / `ENDS WITH` over a literal of length `len` keeps
@@ -62,22 +70,37 @@ impl Side {
     }
 }
 
-/// Where a selectivity came from, ordered by trust: the default table is
-/// the least trustworthy basis, then the statistics' provenance. A priced
-/// endpoint carries the least trustworthy basis of its terms.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub(crate) enum Basis {
-    Default,
-    Statistic(Provenance),
-}
-
 /// What one conjunct says about the start node's property: a fixed
 /// selectivity with its basis, or a one-sided range bound that may pair
-/// with its opposite on the same property.
-#[derive(Clone, Copy, Debug, PartialEq)]
+/// with its opposite on the same property. A bound carries its literal
+/// value when the plan can read one (a literal, or a parameter the
+/// statement supplied).
+#[derive(Clone, Copy, Debug)]
 enum Term<'a> {
     Scalar(f64, Basis),
-    Bound(&'a SmallName, Side),
+    Bound(Property<'a>, Side, BoundReading),
+}
+
+/// What the plan reads of a range bound's value.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum BoundReading {
+    /// A number: a literal, or a parameter the statement supplied.
+    Known(f64),
+    /// A parameter with no numeric value at plan time (an `EXPLAIN` run
+    /// without parameters): priced at its expectation over uniform bounds.
+    Unsupplied,
+    /// Any other constant (a string, a temporal, a function): no numeric
+    /// reading, so the default table prices it.
+    Opaque,
+}
+
+impl BoundReading {
+    fn value(self) -> Option<f64> {
+        match self {
+            BoundReading::Known(value) => Some(value),
+            BoundReading::Unsupplied | BoundReading::Opaque => None,
+        }
+    }
 }
 
 /// A selectivity and the least trustworthy basis of its terms.
@@ -104,7 +127,7 @@ fn comparison<'a>(expr: &'a Expr, var: &SmallName) -> Option<(Property<'a>, Bina
 /// The property a comparison targets: its key beside the plan-resolved
 /// token, and whether a function sits between the comparison and the
 /// property.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 struct Property<'a> {
     key: &'a SmallName,
     token: Token,
@@ -143,12 +166,11 @@ impl Context<'_> {
     /// as a fraction of the label's rows. `None` when no label's
     /// statistics are built.
     fn equality(&self, property: &NamedToken, value: &Expr) -> Option<(f64, Basis)> {
-        let best = self
-            .node
-            .labels
-            .iter()
-            .filter_map(|label| self.stats.equality_estimate(label, property, value))
-            .min_by_key(|estimate| estimate.rows)?;
+        let best = min_over_labels(
+            self.node,
+            |label| self.stats.equality_estimate(label, property, value),
+            |estimate| estimate.rows,
+        )?;
         Some((self.fraction(best.rows), Basis::Statistic(best.provenance)))
     }
 
@@ -157,18 +179,74 @@ impl Context<'_> {
     /// raw count under-estimates the selected rows — the answer is a
     /// sketch, not a bound).
     fn wrapped_equality(&self, property: &NamedToken) -> Option<(f64, Basis)> {
-        let distinct = self
-            .node
-            .labels
-            .iter()
-            .filter_map(|label| self.stats.key_stats(label, property))
-            .map(|key| key.distinct)
-            .filter(|distinct| *distinct > 0)
-            .min()?;
+        let distinct = min_over_labels(
+            self.node,
+            |label| {
+                self.stats
+                    .key_stats(label, property)
+                    .map(|key| key.distinct)
+                    .filter(|distinct| *distinct > 0)
+            },
+            |distinct| *distinct,
+        )?;
         Some((
             1.0 / distinct as f64,
             Basis::Statistic(Provenance::Sketched),
         ))
+    }
+
+    /// Selectivity of the window `lo..=hi` (either end open) over the
+    /// key's numeric `min..max`, assuming values spread uniformly between
+    /// them — the assumption that makes the answer a sketch whatever the
+    /// provenance of the extremes. The smallest per-label answer (a
+    /// multi-label node is the conjunction); `None` when no label's
+    /// statistics hold a non-degenerate numeric range.
+    fn range(
+        &self,
+        property: &NamedToken,
+        lo: Option<f64>,
+        hi: Option<f64>,
+    ) -> Option<(f64, Basis)> {
+        let fraction = self
+            .numeric_extremes(property)
+            .map(|(min, max)| {
+                let lo = lo.unwrap_or(min).max(min);
+                let hi = hi.unwrap_or(max).min(max);
+                ((hi - lo) / (max - min)).clamp(MIN_SELECTIVITY, 1.0)
+            })
+            .min_by(f64::total_cmp)?;
+        Some((fraction, Basis::Statistic(Provenance::Sketched)))
+    }
+
+    /// Selectivity of a range whose bounds are unknown, at its expectation
+    /// over bounds drawn uniformly from the key's extremes: one half for a
+    /// one-sided range, one third for a window. The same usable-extremes
+    /// gate and sketch basis as [`Context::range`]; `None` when no label
+    /// has them, so the default table prices it.
+    fn expected_range(&self, property: &NamedToken, fraction: f64) -> Option<(f64, Basis)> {
+        self.numeric_extremes(property)
+            .next()
+            .is_some()
+            .then_some((fraction, Basis::Statistic(Provenance::Sketched)))
+    }
+
+    /// The numeric `(min, max)` of the key under each label whose
+    /// statistics hold a usable spread: finite and non-degenerate (a key
+    /// holding an infinity has no meaningful spread to price over). The one
+    /// reading [`Context::range`] and the expectation share.
+    fn numeric_extremes(&self, property: &NamedToken) -> impl Iterator<Item = (f64, f64)> + '_ {
+        let property = property.clone();
+        self.node
+            .labels
+            .iter()
+            .filter_map(move |label| self.stats.key_stats(label, &property))
+            .filter_map(|key| {
+                Some((
+                    key.min.as_ref()?.as_number()?,
+                    key.max.as_ref()?.as_number()?,
+                ))
+            })
+            .filter(|(min, max)| min.is_finite() && max.is_finite() && max > min)
     }
 
     fn fraction(&self, rows: u64) -> f64 {
@@ -185,15 +263,20 @@ pub(crate) fn price<'a>(
     ctx: &Context<'_>,
     where_conjuncts: impl Iterator<Item = &'a Expr>,
 ) -> Option<Priced> {
-    let node = ctx.node;
     let mut terms = [Term::Scalar(1.0, Basis::Default); MAX_TERMS];
-    let mut len = 0;
-    let mut push = |term| {
-        if len < MAX_TERMS {
-            terms[len] = term;
-            len += 1;
-        }
-    };
+    let len = collect_capped(ctx, where_conjuncts, &mut terms);
+    (len > 0).then(|| combine(ctx, &terms[..len]))
+}
+
+/// Every predicate term the pricing reads, in written order: the one
+/// derivation [`price`] and [`value_buckets`] share, so a bucket recorded
+/// at plan time and re-derived on a cache hit read the same terms.
+fn collect_terms<'a>(
+    ctx: &Context<'_>,
+    where_conjuncts: impl Iterator<Item = &'a Expr>,
+    push: &mut impl FnMut(Term<'a>),
+) {
+    let node = ctx.node;
     if let Some(Expr::Map(pairs)) = node.properties.as_ref() {
         // like the where path, only a constant value is a filter: a map
         // value that reads another variable is a join key, not a narrowing
@@ -210,7 +293,131 @@ pub(crate) fn price<'a>(
             }
         }
     }
-    (len > 0).then(|| combine(&terms[..len]))
+}
+
+/// [`collect_terms`] into a fixed buffer, keeping the first `MAX_TERMS` in
+/// written order (the policy [`MAX_TERMS`] states): the one bounded
+/// collector [`price`] and [`value_buckets`] share. Returns how many
+/// terms the buffer holds.
+fn collect_capped<'a>(
+    ctx: &Context<'_>,
+    where_conjuncts: impl Iterator<Item = &'a Expr>,
+    terms: &mut [Term<'a>; MAX_TERMS],
+) -> usize {
+    let mut len = 0;
+    collect_terms(ctx, where_conjuncts, &mut |term| {
+        if len < MAX_TERMS {
+            terms[len] = term;
+            len += 1;
+        }
+    });
+    len
+}
+
+/// Price every term of `terms` (at most `MAX_TERMS`), a window's two
+/// bounds as one: the one walk [`combine`] folds and [`value_buckets`]
+/// maps, so the pairing and the order cannot drift between them.
+fn for_each_priced(ctx: &Context<'_>, terms: &[Term<'_>], visit: &mut impl FnMut(TermPrice)) {
+    let mut consumed = [false; MAX_TERMS];
+    for (i, term) in terms.iter().enumerate() {
+        if consumed[i] {
+            continue;
+        }
+        visit(match *term {
+            // an equality's fraction moves with the label's row count, which
+            // ADR-0687's drift check already watches; only a range bound
+            // prices from the key's extremes alone
+            Term::Scalar(selectivity, basis) => TermPrice {
+                selectivity,
+                basis,
+                from_value: false,
+            },
+            Term::Bound(property, side, bound) => {
+                price_window(ctx, terms, &mut consumed, i, (property, side, bound))
+            }
+        });
+    }
+}
+
+/// How a priced term's selectivity is remembered by a cached plan: the
+/// base-2 logarithm of the fraction, rounded, so one bucket spans a factor
+/// of two — a change the cost model could act on, never noise. The two
+/// ends the clamp produces are their own buckets, so an empty answer is
+/// never filed beside a small non-empty one, nor a full scan beside a half.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SelectivityBucket {
+    /// Nothing selected (the clamp's floor).
+    Empty,
+    /// Everything selected.
+    Full,
+    /// `round(log2(fraction))`, between the two.
+    Log2(i8),
+}
+
+impl SelectivityBucket {
+    fn of(fraction: f64) -> Self {
+        if fraction <= MIN_SELECTIVITY {
+            SelectivityBucket::Empty
+        } else if fraction >= 1.0 {
+            SelectivityBucket::Full
+        } else {
+            SelectivityBucket::Log2(fraction.log2().round() as i8)
+        }
+    }
+}
+
+/// The bucket of every priced term of the node, in the order [`price`]
+/// folds them (the collapsed window is one term): `Some` for a term priced
+/// from a value — a range bound the plan read as a number — and `None` for
+/// one the default table or the distribution priced (or an equality, whose
+/// fraction follows the label's row count, which the footprint's drift
+/// check owns), which no value change can move. Allocates; the plan
+/// cache calls it once per plan and once per hit, never the executor's
+/// per-row loop.
+pub(crate) fn value_buckets<'a>(
+    ctx: &Context<'_>,
+    where_conjuncts: impl Iterator<Item = &'a Expr>,
+) -> Vec<Option<SelectivityBucket>> {
+    let mut terms = [Term::Scalar(1.0, Basis::Default); MAX_TERMS];
+    let len = collect_capped(ctx, where_conjuncts, &mut terms);
+    let mut buckets = Vec::new();
+    for_each_priced(ctx, &terms[..len], &mut |priced| {
+        buckets.push(
+            priced
+                .from_value
+                .then(|| SelectivityBucket::of(priced.selectivity)),
+        );
+    });
+    buckets
+}
+
+/// A range bound as the plan can read it. A parameter — a plan-cache
+/// placeholder included — is read through the statistics' view of the
+/// statement's parameter map, the one gate that also decides when the
+/// source prices from the distribution instead; every other constant
+/// through the crate's one literal walk. No value is [`Unsupplied`]
+/// (a parameter) or [`Opaque`] (anything else); a value no number prices
+/// is `Opaque`, and a NaN, which orders against nothing, is `Unsupplied`
+/// rather than a window the arithmetic would read as the whole range.
+///
+/// [`Unsupplied`]: BoundReading::Unsupplied
+/// [`Opaque`]: BoundReading::Opaque
+fn bound_of(ctx: &Context<'_>, expr: &Expr) -> BoundReading {
+    let is_parameter = matches!(expr, Expr::Parameter(_));
+    let value = if is_parameter {
+        ctx.stats.bound_value(expr)
+    } else {
+        static_arg_value(expr)
+    };
+    match value {
+        None if is_parameter => BoundReading::Unsupplied,
+        None => BoundReading::Opaque,
+        Some(value) => match value.as_number() {
+            Some(number) if number.is_nan() => BoundReading::Unsupplied,
+            Some(number) => BoundReading::Known(number),
+            None => BoundReading::Opaque,
+        },
+    }
 }
 
 /// An equality of the property: from statistics when they speak (the
@@ -247,43 +454,92 @@ pub(crate) fn scale_rows(rows: u128, selectivity: f64) -> u128 {
 /// s3^(1/8)`. That sits between full independence (a product, which
 /// collapses a multi-property filter to near zero) and full correlation
 /// (the minimum).
-fn combine(terms: &[Term<'_>]) -> Priced {
+fn combine(ctx: &Context<'_>, terms: &[Term<'_>]) -> Priced {
     let mut selectivities = [1.0_f64; MAX_TERMS];
     let mut n = 0;
     let mut basis = Basis::Statistic(Provenance::Exact);
-    let mut consumed = [false; MAX_TERMS];
-    for (i, term) in terms.iter().enumerate() {
-        if consumed[i] {
-            continue;
-        }
-        let (selectivity, term_basis) = match *term {
-            Term::Scalar(s, term_basis) => (s, term_basis),
-            Term::Bound(key, side) => {
-                let partner = (i + 1..terms.len())
-                    .find(|&j| !consumed[j] && terms[j] == Term::Bound(key, side.opposite()));
-                match partner {
-                    Some(j) => {
-                        consumed[j] = true;
-                        (RANGE_PAIR, Basis::Default)
-                    }
-                    None => (RANGE_ONE_SIDED, Basis::Default),
-                }
-            }
-        };
-        selectivities[n] = selectivity;
-        basis = basis.min(term_basis);
+    for_each_priced(ctx, terms, &mut |priced| {
+        selectivities[n] = priced.selectivity;
+        basis = basis.min(priced.basis);
         n += 1;
-    }
+    });
     let selectivities = &mut selectivities[..n];
     selectivities.sort_by(f64::total_cmp);
     let selectivity = selectivities
         .iter()
         .take(BACKOFF_TERMS)
-        .zip([1.0, 0.5, 0.25, 0.125])
-        .map(|(s, exponent)| s.powf(exponent))
+        .zip(0..)
+        // each term is weighted by half the previous exponent: 1, 1/2, 1/4, ..
+        .map(|(s, k)| s.powf(0.5_f64.powi(k)))
         .product::<f64>()
         .clamp(MIN_SELECTIVITY, 1.0);
     Priced { selectivity, basis }
+}
+
+/// The selectivity of the window one bound opens: its opposite-side bound
+/// on the same property later in `terms`, when unconsumed, closes it (and
+/// is marked consumed). A window with a literal end prices from the key's
+/// extremes; anything else falls to the default table.
+fn price_window(
+    ctx: &Context<'_>,
+    terms: &[Term<'_>],
+    consumed: &mut [bool],
+    at: usize,
+    (property, side, bound): (Property<'_>, Side, BoundReading),
+) -> TermPrice {
+    let partner = (at + 1..terms.len()).find_map(|j| match terms[j] {
+        Term::Bound(other, other_side, other_bound)
+            if !consumed[j] && other.key == property.key && other_side == side.opposite() =>
+        {
+            Some((j, other_bound))
+        }
+        _ => None,
+    });
+    if let Some((j, _)) = partner {
+        consumed[j] = true;
+    }
+    let paired = partner.map(|(_, other_bound)| other_bound);
+    let (lo, hi) = match (side, paired) {
+        (Side::Lower, Some(other)) => (bound, other),
+        (Side::Upper, Some(other)) => (other, bound),
+        (Side::Lower, None) => (bound, BoundReading::Opaque),
+        (Side::Upper, None) => (BoundReading::Opaque, bound),
+    };
+    let key = property.named();
+    let has_value = lo.value().is_some() || hi.value().is_some();
+    let from_stats = if has_value {
+        ctx.range(&key, lo.value(), hi.value())
+    } else if lo == BoundReading::Unsupplied || hi == BoundReading::Unsupplied {
+        // no value to price from: the expectation over uniform bounds
+        ctx.expected_range(
+            &key,
+            if paired.is_some() {
+                EXPECTED_RANGE_PAIR
+            } else {
+                EXPECTED_RANGE_ONE_SIDED
+            },
+        )
+    } else {
+        None
+    };
+    let from_value = from_stats.is_some() && has_value;
+    let (selectivity, basis) = from_stats.unwrap_or(match paired {
+        Some(_) => (RANGE_PAIR, Basis::Default),
+        None => (RANGE_ONE_SIDED, Basis::Default),
+    });
+    TermPrice {
+        selectivity,
+        basis,
+        from_value,
+    }
+}
+
+/// One term's price (a window counts as one): its selectivity and basis, and whether a bound's
+/// value (not the distribution or the table) produced it.
+struct TermPrice {
+    selectivity: f64,
+    basis: Basis,
+    from_value: bool,
 }
 
 /// One conjunct as a term on `var`'s property, or `None` when it is not a
@@ -299,8 +555,8 @@ fn conjunct_term<'a>(ctx: &Context<'_>, expr: &'a Expr, var: &SmallName) -> Opti
         BinaryOp::Lt | BinaryOp::Lte | BinaryOp::Gt | BinaryOp::Gte if property.wrapped => {
             scalar(RANGE_ONE_SIDED)
         }
-        BinaryOp::Lt | BinaryOp::Lte => Term::Bound(property.key, Side::Upper),
-        BinaryOp::Gt | BinaryOp::Gte => Term::Bound(property.key, Side::Lower),
+        BinaryOp::Lt | BinaryOp::Lte => Term::Bound(property, Side::Upper, bound_of(ctx, constant)),
+        BinaryOp::Gt | BinaryOp::Gte => Term::Bound(property, Side::Lower, bound_of(ctx, constant)),
         BinaryOp::In => {
             let k = match constant {
                 Expr::List(items) => items.len() as f64,
@@ -322,8 +578,8 @@ fn conjunct_term<'a>(ctx: &Context<'_>, expr: &'a Expr, var: &SmallName) -> Opti
 /// The property when `expr` is `var.key` or a function of it with
 /// constant remaining arguments (`tolower(var.key)`).
 fn targeted_property<'a>(expr: &'a Expr, var: &SmallName) -> Option<Property<'a>> {
-    if let (Some((name, key)), Expr::Property { key_id, .. }) = (var_prop(expr), expr) {
-        return (name == var).then_some(Property::plain(key, *key_id));
+    if let Some((key, token)) = var_key(expr, var) {
+        return Some(Property::plain(key, token));
     }
     let Expr::Function { args, .. } = expr else {
         return None;

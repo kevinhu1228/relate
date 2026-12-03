@@ -47,19 +47,7 @@ fn test_map_key_starting_with_digit_is_unexpected_syntax() {
         "RETURN {1B2c3e67: 'x'}",
         "WITH {2ab: 1} AS m RETURN m",
     ] {
-        let err = parse(q).unwrap_err();
-        assert_eq!(
-            err.detail,
-            Some("UnexpectedSyntax"),
-            "expected UnexpectedSyntax detail for {q:?}, got {:?}",
-            err.detail
-        );
-        assert!(
-            err.message
-                .starts_with("expected map key (identifier or string)"),
-            "message drifted for {q:?}: {}",
-            err.message
-        );
+        assert_map_key_rejected(q);
     }
 }
 
@@ -68,21 +56,16 @@ fn test_map_key_pure_number_is_unexpected_syntax() {
     // A pure-digit key (`{123: 1}`) lexes as a plain Integer token (no
     // trailing ident), which is also rejected in key position with the
     // generic `UnexpectedSyntax` detail — matching the digit-leading case.
-    let err = parse("RETURN {123: 1} AS literal").unwrap_err();
-    assert_eq!(err.detail, Some("UnexpectedSyntax"));
-    assert!(err
-        .message
-        .starts_with("expected map key (identifier or string)"));
+    assert_map_key_rejected("RETURN {123: 1} AS literal");
 }
 
 #[test]
 fn test_valid_map_keys_still_parse() {
-    // Identifier, backtick-quoted, and single-quoted keys are all valid map
-    // keys and must keep parsing after the digit-leading-key fix.
+    // Identifier and backtick-quoted keys are the valid map keys and must
+    // keep parsing after the string-key rejection.
     for q in [
         "RETURN {valid_key: 1}",
         "RETURN {`123`: 1}",
-        "RETURN {'123': 1}",
         "RETURN {`1B2c3e67`: 1}",
     ] {
         let stmt = parse(q).unwrap_or_else(|e| panic!("{q:?} should parse: {e}"));
@@ -93,6 +76,26 @@ fn test_valid_map_keys_still_parse() {
             },
             _ => panic!("expected return for {q:?}"),
         }
+    }
+}
+
+/// A map-literal *expression* takes name keys only: a quoted
+/// string-literal key is a syntax error in Neo4j (`RETURN {'a': 1}`
+/// fails with `Invalid input ''a'': expected an expression`), so it fails
+/// the parse here too — at every position the expression production
+/// reaches, including a nested map and a `SET` right-hand side.
+#[test]
+fn test_map_literal_expression_string_key_is_rejected() {
+    for q in [
+        "RETURN {'a': 1} AS m",
+        "RETURN {'a': 1}.a AS v",
+        "RETURN {\"a\": 1} AS m",
+        "RETURN {a: 1, 'b': 2} AS m",
+        "RETURN {a: {'b': 1}} AS m",
+        "WITH {'k': 'v'} AS m RETURN m",
+        "CREATE (n) SET n = {'a': 1}",
+    ] {
+        assert_map_key_rejected(q);
     }
 }
 

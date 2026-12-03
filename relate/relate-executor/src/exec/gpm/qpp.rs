@@ -30,6 +30,9 @@ struct QppCursor<'a> {
     /// group's entry — the per-iteration re-entry into the elements walk
     /// reads it, never re-resolves.
     filters: &'a [super::ElementFilter],
+    /// The group's classified predicates: the eager ones gate each hop,
+    /// the deferred ones ride every accepted state.
+    predicates: &'a Arc<GroupPredicates>,
 }
 
 /// One inlined allReduce's running state down a DFS branch: the fold, or
@@ -149,23 +152,15 @@ pub(super) fn gpm_expand_quantified(
     gctx: &GpmCtx<'_>,
     mut state: GpmState,
     qpp: &QuantifiedPathPattern,
-    filters: &[super::ElementFilter],
+    group: &super::GroupFilter,
     target: Option<&NodePattern>,
     sink: &mut StateSink<'_>,
 ) -> Result<()> {
+    let filters = &group.elements;
     // The group's whole rebinding vocabulary — inner element names plus
     // the subpath variable — from the one spelling every consumer reads.
     let mut names = Vec::new();
     gpm_group_vocabulary(qpp, &mut names);
-    // A name a predicate of this quantification references that neither
-    // the entering row nor the quantification itself binds — a non-local
-    // singleton declared later in the pattern — reads as null inside the
-    // quantification (Neo4j-verified); binding it on the
-    // walk's base row states that once instead of the evaluator
-    // fabricating it (ADR-0335).
-    for name in qpp_unbound_predicate_names(qpp, &state.row, &names) {
-        state.row.insert(name, Value::Null);
-    }
     // The group accumulators, one entry per vocabulary name **in the
     // vocabulary's order** (`gpm_group_vocabulary`: inner element names
     // in pattern order, the subpath variable last) — the order the
@@ -223,55 +218,11 @@ pub(super) fn gpm_expand_quantified(
             reduces,
             prebound: &prebound,
             filters,
+            predicates: &group.predicates,
         },
         sink,
     )?;
     Ok(())
-}
-
-/// Every predicate a quantified pattern carries: each inner element's own
-/// `WHERE` in pattern order, then the pattern-level `WHERE` — the one
-/// policy both the iteration check and the unbound-name scan walk.
-fn qpp_predicates(qpp: &QuantifiedPathPattern) -> impl Iterator<Item = &Expr> {
-    qpp.elements
-        .iter()
-        .filter_map(|element| match element {
-            PatternElement::Node(node) => node.where_clause.as_ref(),
-            PatternElement::Relationship(rel) => rel.where_clause.as_ref(),
-            PatternElement::Quantified(_) => None,
-        })
-        .chain(qpp.where_clause.as_ref())
-}
-
-/// The predicate-referenced names of `qpp` that `row` does not bind and the
-/// quantification's own group `names` will not bind — the later-declared
-/// non-local singletons [`gpm_expand_quantified`] binds to null.
-fn qpp_unbound_predicate_names(
-    qpp: &QuantifiedPathPattern,
-    row: &Row,
-    names: &[String],
-) -> Vec<String> {
-    let mut vars = HashSet::new();
-    for predicate in qpp_predicates(qpp) {
-        relate_ir::expr_vars(predicate, &mut vars);
-    }
-    vars.into_iter()
-        .filter(|name| !row.contains_key(name) && !names.contains(name))
-        .collect()
-}
-
-fn gpm_qpp_iteration_predicates_ok(
-    graph: &ExecGraph<'_>,
-    qpp: &QuantifiedPathPattern,
-    row: &Row,
-    params: &BTreeMap<String, Value>,
-) -> Result<bool> {
-    for predicate in qpp_predicates(qpp) {
-        if !crate::eval::predicate_value_holds(&eval(graph, row, predicate, params)?)? {
-            return Ok(false);
-        }
-    }
-    Ok(true)
 }
 
 /// The quantification DFS over one in-place state, in the shape of
@@ -299,9 +250,13 @@ fn gpm_qpp_dfs(
         reduces,
         prebound,
         filters,
+        predicates,
     } = cursor;
     if count >= qpp.min && !target_rejects_before_clone(gctx, state, target)? {
         let mut accepted = state.clone();
+        if predicates.defers() {
+            accepted.deferred.push(DeferredQpp::new(predicates, count));
+        }
         // The pre-bound group lists gate the accept: a branch whose
         // accumulated list differs from the pinned binding is dropped —
         // the legacy exact-trail rule (see `gpm_expand_quantified`).
@@ -364,6 +319,7 @@ fn gpm_qpp_dfs(
         current: state.current,
         nodes: local_start,
         rels: Vec::new(),
+        deferred: Vec::new(),
     };
     // The quantified operand's own walk never offers to the rider (its
     // states are iteration rows, not complete bindings — the accepted
@@ -374,7 +330,10 @@ fn gpm_qpp_dfs(
         if gctx.halted() {
             return Ok(());
         }
-        if !gpm_qpp_iteration_predicates_ok(graph, qpp, &iteration.row, params)? {
+        // Quantifications never nest (the parser's Rule-4 reject), so the
+        // iteration walk accepts no deferred claim of its own.
+        debug_assert!(iteration.deferred.is_empty());
+        if !predicates.eager_hold(graph, &iteration.row, params)? {
             return Ok(());
         }
         // PROFILE: one quantification hop taken — the store-read tally
@@ -439,6 +398,7 @@ fn gpm_qpp_dfs(
                 reduces: next_reduces,
                 prebound,
                 filters,
+                predicates,
             },
             sink,
         );

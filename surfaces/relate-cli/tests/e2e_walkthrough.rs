@@ -435,8 +435,9 @@ fn line_diff<'a>(old: &[&'a str], new: &[&'a str]) -> (Vec<&'a str>, Vec<&'a str
 /// the `--durability-mode` row to carry its `RELATE_DURABILITY_MODE`
 /// default (ADR-0470), gaining the `--database` target-axis
 /// continuation and the `--load` entry (LABS-903, ADR-0500 — LABS-872's
-/// remote fetch folded into `--load`), and gaining the `--timings` row
-/// (ADR-0581) — every other line, byte for byte,
+/// remote fetch folded into `--load`), gaining the `--timings` row
+/// (ADR-0581), gaining the `--preview` row and re-rendering the
+/// `--namespace` row's opt-in sources (ADR-0719) — every other line, byte for byte,
 /// is the
 /// feature's untouched inheritance, so any other help change this
 /// feature made fails here. The full bundle only (the
@@ -473,6 +474,7 @@ fn the_top_level_help_differs_from_pre_feature_main_by_exactly_the_feature_rows(
     assert_eq!(
         added,
         vec![
+            "  import         Build a new database from CSV or Parquet files",
             "  feedback       File a GitHub issue about CLI friction, or manage the agent grant (enable, disable)",
             "  run            Run an installed extension action into a store the host owns",
             "  extension      Scaffold, install, check, list, or remove command extensions",
@@ -483,6 +485,9 @@ fn the_top_level_help_differs_from_pre_feature_main_by_exactly_the_feature_rows(
             "  --markdown-body-properties LIST  Markdown vault body properties (LIST or",
             "                       Label=LIST; entries separated by ';'; first bare, rest as",
             "                       ## sections; default: body)",
+            "  --preview NAME[,NAME]  Preview feature opt-in (same grammar as",
+            "                       RELATE_PREVIEW; additive with it and the store's",
+            "                       relate.yaml preview list; see SHOW SETTINGS)",
             "  --durability-mode MODE  WAL durability (full|everysecond|snapshot; default full,",
             "                       RELATE_DURABILITY_MODE)",
             "  --load SOURCE        Load a store's content from a .rl path, a directory, or an",
@@ -498,20 +503,25 @@ fn the_top_level_help_differs_from_pre_feature_main_by_exactly_the_feature_rows(
             "                       is not supported. Nothing is kept: the memory target releases",
             "                       the copy after the load, a path target removes it after the",
             "                       clone",
-            "                       system_ontologies is visible only under",
-            "                       RELATE_PREVIEW=ontology: without it the store",
-            "                       opens but the session connect fails with",
+            "  --load-csv-remote    Allow LOAD CSV to fetch http(s) URLs (default denied; redirects followed, an https URL never downgrades; read under the 8 MiB source limit)",
+            "                       system_ontologies is visible only under the",
+            "                       ontology preview opt-in (RELATE_PREVIEW,",
+            "                       --preview, or the store's relate.yaml):",
+            "                       without it the store opens but the session",
+            "                       connect fails with",
             "                       'Graph not found: system_ontologies' (exit 6) and",
             "                       SHOW DATABASES lists the two Community Edition",
             "                       rows; with it the namespace is visible but not",
             "                       queryable (only the administration commands run",
             "                       from there)",
         ],
-        "the final build's help must gain exactly the feedback (ADR-0588), run, \
+        "the final build's help must gain exactly the import (ADR-0724), feedback (ADR-0588), run, \
          extension, --database target-axis (LABS-903, ADR-0500), --timings \
          (ADR-0581), markdown-codec snapshot-format, \
          markdown body-properties, durability-mode variable (ADR-0470), \
          --load (LABS-903, ADR-0500; LABS-872's remote fetch folded into it), \
-         and --namespace system_ontologies visibility (ADR-0593) rows"
+         --load-csv-remote (ADR-0723), \
+         --preview (ADR-0719), and --namespace system_ontologies visibility \
+         (ADR-0593, its opt-in sources re-rendered by ADR-0719) rows"
     );
 }

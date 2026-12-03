@@ -10,7 +10,7 @@ package ai.relatedb;
 public class DatabaseException extends RelateException {
     private static final long serialVersionUID = 1L;
 
-    DatabaseException(String message, String code, String gqlStatus, Stage stage) {
-        super(message, code, gqlStatus, stage, false, null);
+    DatabaseException(String message, String code, String gqlStatus, Stage stage, String kind) {
+        super(message, code, gqlStatus, stage, false, kind, null);
     }
 }

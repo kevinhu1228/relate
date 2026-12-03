@@ -150,6 +150,16 @@ pub trait PatternStats {
         None
     }
 
+    /// The value a parameter range bound holds at plan time (resolved with
+    /// [`Expr::seek_value`]): `None` for a parameter the statement did not
+    /// supply, and for every bound when the source prices from the key's
+    /// distribution rather than from values (ADR-0712). The planner reads
+    /// the number from it and classifies a non-numeric value as one no
+    /// number prices.
+    fn bound_value(&self, _bound: &Expr) -> Option<relate_core::Value> {
+        None
+    }
+
     /// LABS-351: the tail of a (label, rel-type) out-degree distribution —
     /// the conservative floor of the highest observed degree (a log2-bucket
     /// histogram's top bucket). `None` when the stats keep no histogram.

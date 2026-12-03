@@ -395,7 +395,18 @@ pub(crate) fn probe_multi_pattern_exists(
     let Some(plain) = single_plain_match(clauses) else {
         return Ok(None);
     };
-    if plain.where_clause.is_some() {
+    if let Some(where_expr) = plain.where_clause {
+        if let Some(hit) = super::kernels::try_exists_kernel(
+            ExecCtx::new(graph, params),
+            plain.patterns,
+            std::slice::from_ref(where_expr),
+            row,
+            MatchMode::DifferentRelationships,
+            None,
+        )? {
+            graph.nested_evals().tick()?;
+            return Ok(Some(hit));
+        }
         return Ok(None);
     }
     // The LABS-193 endpoint rung. GPM eligibility is decided where it is

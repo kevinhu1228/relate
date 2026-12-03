@@ -98,6 +98,15 @@ pub(super) struct SearchEnv<'a> {
     corpora: fulltext::CorpusMemo,
 }
 
+/// What an un-deferred row source reads about its MATCH clause: the clause's
+/// own inputs (the one bundle the match ladder takes), the binding's kind
+/// resolved once, and the SEARCH clause itself.
+struct RowSourceCtx<'a> {
+    clause: MatchClauseInputs<'a>,
+    binding_kind: Option<EntityKind>,
+    search: &'a SearchClause,
+}
+
 /// What one fetch answers, from either producer — an index scan's ranked
 /// candidate list or a fused rank list: the entity kind the source
 /// served, the `(entity, score)` rows best-first, and whether a wider
@@ -195,6 +204,20 @@ impl SearchWindow {
             skip: 0,
             limit: usize::MAX,
         }
+    }
+
+    /// The window is satisfied once `survivors` entities have been kept:
+    /// the one spelling of "enough survivors", LIMIT 0 included (satisfied
+    /// before any candidate is seen).
+    fn satisfied(self, survivors: usize) -> bool {
+        survivors >= self.limit
+    }
+
+    /// The window a pre-bound entity can never fill: a SKIP window consumes
+    /// the one entity that could survive, and a LIMIT-0 window keeps
+    /// nothing, so the answer is empty without fetching.
+    fn empty_for_one_entity(self) -> bool {
+        self.skip > 0 || self.satisfied(0)
     }
 }
 
@@ -382,22 +405,28 @@ pub(crate) fn search_match_clause(
     let env = SearchEnv { ctx, corpora };
     let mut out = Vec::new();
     for input in rows {
-        let source = if reads_pattern {
-            deferred_search_rows
-        } else if input.get_name(&search.binding_var).is_some() {
-            pre_bound_search_rows
+        let mut matched = if reads_pattern {
+            deferred_search_rows(
+                &env,
+                &input,
+                binding_kind,
+                match_mode,
+                patterns,
+                where_clause,
+                search,
+            )?
         } else {
-            direct_search_rows
+            let source = RowSourceCtx {
+                clause,
+                binding_kind,
+                search,
+            };
+            if input.get_name(&search.binding_var).is_some() {
+                pre_bound_search_rows(&env, &input, &source)?
+            } else {
+                direct_search_rows(&env, &input, &source)?
+            }
         };
-        let mut matched = source(
-            &env,
-            &input,
-            binding_kind,
-            match_mode,
-            patterns,
-            where_clause,
-            search,
-        )?;
         // The outer WHERE's score-referencing half post-filters the kept
         // rows (ADR-0678's window split): it rides the SEARCH clause, the
         // score is on each row the paths attached, and the entity-side
@@ -457,6 +486,7 @@ mod tests {
             max_hops: None,
             where_clause: None,
             quantified: false,
+            legacy_type_separator: false,
         }
     }
 
@@ -464,6 +494,7 @@ mod tests {
         PathPattern {
             variable: None,
             subpath_variable: None,
+            length_variable: None,
             elements: Vec::new(),
             nodes,
             rels,
@@ -644,6 +675,32 @@ mod tests {
         let search = |limit: u32| {
             format!(
                 "MATCH ()-[r:KNOWS]->() WITH r MATCH ()-[r]->() \
+                 SEARCH r IN (VECTOR INDEX vidx FOR [1.0, 0.0] LIMIT {limit}) \
+                 RETURN count(*) AS c"
+            )
+        };
+        let rejected = try_exec_cypher(&g, &search(1))
+            .err()
+            .expect("a LIMIT-1 window reads the index and rejects the kind mismatch");
+        assert!(
+            rejected.to_string().contains("does not match index"),
+            "{rejected}"
+        );
+        let rows = exec_cypher(&g, &search(0)).rows;
+        assert_eq!(rows[0][0], Value::Int(0));
+    }
+
+    /// The direct twin of the pre-bound LIMIT-0 test: a LIMIT-0 window
+    /// ends in the growth loop before any fetch, so the entity-kind
+    /// rejection a fetch would raise is not reached; LIMIT 1 is the
+    /// control that reaches the index and is rejected.
+    #[test]
+    fn a_direct_limit_zero_window_answers_before_the_index_is_read() {
+        let g = vector_index_graph();
+        exec_autocommit(&g, "CREATE (:Person)-[:KNOWS]->(:Person)").unwrap();
+        let search = |limit: u32| {
+            format!(
+                "MATCH ()-[r:KNOWS]->() \
                  SEARCH r IN (VECTOR INDEX vidx FOR [1.0, 0.0] LIMIT {limit}) \
                  RETURN count(*) AS c"
             )

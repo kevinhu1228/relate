@@ -563,3 +563,32 @@ fn a_secondary_label_link_substitutes_and_a_miss_stubs_under_the_named_label() {
         "the stub gets a real file under the named label"
     );
 }
+
+#[test]
+fn an_unparseable_frontmatter_block_fails_the_open_naming_the_file_and_line() {
+    // ADR-0746: a present-but-unparseable frontmatter block refuses the
+    // open — the same fail-closed shape as the key-mismatch refusal —
+    // naming the file and the parser's message with its line. The
+    // unquoted `": "` in a title is the corpus's own break: before the
+    // refusal, such a file loaded body-only with every property and
+    // every outgoing edge silently absent while fulltext still found
+    // its body.
+    let dir = tempfile::tempdir().unwrap();
+    relate_test_support::write_file(
+        &dir.path().join("Person/Ada.md"),
+        b"---\ntype: Person\nname: Ada\ntitle: Broken: title\n---\nthe body\n",
+    );
+    let err = open_markdown(dir.path()).unwrap_err().to_string();
+    assert!(
+        err.contains("Person/Ada.md"),
+        "the refusal names the file: {err}"
+    );
+    assert!(
+        err.contains("line 3"),
+        "the refusal names the offending line (the unquoted ': ' title): {err}"
+    );
+    assert!(
+        err.contains("markdown frontmatter"),
+        "the refusal carries the parser's message: {err}"
+    );
+}

@@ -4,7 +4,8 @@ area: surface
 date: 2026-09-29
 deciders: CypherLite maintainers
 name: 0138-bolt-procedure-not-found-code
-status: accepted
+status: superseded
+status_note: by [ADR-0307](./0307-bolt-failure-carries-neo4j-status-codes.md)
 tags:
   - bolt
   - errors

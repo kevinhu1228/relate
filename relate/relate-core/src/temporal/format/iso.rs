@@ -4,7 +4,7 @@
 
 use chrono::{NaiveDateTime, NaiveTime, Timelike};
 
-use super::super::zone::{add_offset, zone_kind, ZoneSpec};
+use super::super::zone::{add_offset, zone_region};
 use super::super::Temporal;
 
 /// The one ISO renderer both public forms delegate to: identical
@@ -126,15 +126,13 @@ pub(in crate::temporal) fn format_offset(secs: i32) -> String {
 }
 
 pub(in crate::temporal) fn format_zone_suffix(offset: i32, zone: Option<&str>) -> String {
-    // One classification, one rule: the IANA arm brackets its region name
-    // over the offset-only spelling; `Z` is UTC; every offset spelling
-    // renders through the one zero-offset rule.
-    match zone.map(zone_kind) {
-        Some(ZoneSpec::Iana(name)) => format!("{}[{name}]", format_zone_offset(offset)),
-        Some(ZoneSpec::Utc) => "Z".into(),
-        Some(ZoneSpec::Fixed(_) | ZoneSpec::Prefixed(_) | ZoneSpec::Other(_)) | None => {
-            format_zone_offset(offset)
-        }
+    // One classification, one rule: an IANA region (the one fact
+    // [`zone_region`] extracts) brackets its name over the offset-only
+    // spelling; every other zone — `Z` included, whose values are offset 0
+    // by construction — renders through the one zero-offset rule.
+    match zone_region(zone) {
+        Some(name) => format!("{}[{name}]", format_zone_offset(offset)),
+        None => format_zone_offset(offset),
     }
 }
 

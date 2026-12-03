@@ -4,7 +4,7 @@ area: engine
 date: 2026-09-23
 deciders: CypherLite maintainers
 name: 0090-native-reset-role-and-durability
-status: proposed
+status: accepted
 tags:
   - storage
 title: Role-mark Native identities and durably stage reset

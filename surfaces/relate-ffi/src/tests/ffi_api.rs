@@ -181,9 +181,10 @@ fn ffi_database_open_failure_fills_the_error_json_out_param() {
         assert!(db.is_null(), "out-param must be NULL after a failed open");
         assert!(!error_json.is_null(), "the failure fills the out-param");
         let shape = take_error_json(error_json);
-        // The one shape, on this channel too: the five keys, the engine
-        // classification beside the engine message.
-        assert_eq!(shape.as_object().unwrap().len(), 5);
+        // The one shape, on this channel too: the six keys (ADR-0502 §2,
+        // ADR-0745), the engine classification and binding kind beside
+        // the engine message.
+        assert_eq!(shape.as_object().unwrap().len(), 6);
         assert!(
             shape["code"].as_str().is_some_and(|c| !c.is_empty()),
             "the Neo4j status code crosses: {shape}"
@@ -197,6 +198,10 @@ fn ffi_database_open_failure_fills_the_error_json_out_param() {
             "the stage crosses: {shape}"
         );
         assert!(shape["retryable"].is_boolean());
+        assert!(
+            shape["kind"].as_str().is_some_and(|k| !k.is_empty()),
+            "the binding kind crosses (ADR-0745): {shape}"
+        );
         assert!(
             shape["message"].as_str().is_some_and(|m| !m.is_empty()),
             "the engine message crosses: {shape}"

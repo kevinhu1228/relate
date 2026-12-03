@@ -270,7 +270,7 @@ impl RedoOp {
 
     /// The typed ontology classification of this op (ADR-0120 §3); `None`
     /// for every non-ontology op. One match — [`Self::is_ontology_op`],
-    /// the WAL's `MDBWAL02` segment-magic rule (ADR-0120 §4), the
+    /// the WAL's `MDBWAL04` segment-magic rule (ADR-0120 §4), the
     /// scanner's corruption check and the facade's commit scan all derive
     /// from it.
     pub fn ontology_op(&self) -> Option<OntologyOp<'_>> {
@@ -282,7 +282,7 @@ impl RedoOp {
     }
 
     /// Whether this is a store-level ontology document op (ADR-0120 §3).
-    /// The WAL uses it for the `MDBWAL02` segment-magic rule (ADR-0120 §4)
+    /// The WAL uses it for the `MDBWAL04` segment-magic rule (ADR-0120 §4)
     /// and the scanner for the corruption check; the commit-preflight seam
     /// uses it for the document-size gate.
     pub fn is_ontology_op(&self) -> bool {

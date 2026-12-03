@@ -4,7 +4,8 @@ area: infra
 date: 2026-09-19
 deciders: CypherLite maintainers
 name: 0068-cli-install-script-via-github-pages
-status: accepted
+status: superseded
+status_note: by [ADR-0585](./0585-installer-downloads-via-direct-route.md)
 tags:
   - release
 title: CLI install script distributed as a GitHub Pages static asset

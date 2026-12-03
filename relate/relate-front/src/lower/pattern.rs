@@ -64,6 +64,7 @@ pub(super) fn lower_path(p: &cl::PatternPath) -> Result<mdb::PathPattern> {
     Ok(mdb::PathPattern {
         variable: p.variable.clone(),
         subpath_variable: p.subpath_variable.clone(),
+        length_variable: None,
         elements,
         nodes,
         rels,
@@ -235,16 +236,21 @@ fn lower_element_properties(
 }
 
 pub(super) fn lower_node(n: &cl::NodePattern) -> Result<mdb::NodePattern> {
-    let labels = match &n.label_expr {
-        None => Vec::new(),
-        Some(le) => relate_names::unresolved_all(le.as_label_list().unwrap_or_default()),
-    };
+    let label_expr = n.label_expr.as_ref().map(lower_label_expr).transpose()?;
+    // The retained label list is derived from the lowered expression —
+    // the one derivation (`static_conjunction_labels`), so a grouped
+    // conjunction's operands land here exactly a flat chain's do.
+    let labels = label_expr
+        .as_ref()
+        .and_then(mdb::LabelExpr::static_conjunction_labels)
+        .map(relate_names::unresolved_all)
+        .unwrap_or_default();
     let properties =
         lower_element_properties(n.properties_param.as_ref(), n.has_properties, &n.properties)?;
     Ok(mdb::NodePattern {
         variable: n.variable.clone(),
         labels,
-        label_expr: n.label_expr.as_ref().map(lower_label_expr).transpose()?,
+        label_expr,
         properties,
         prop_keys: Vec::new(),
         where_clause: n.where_expr.as_ref().map(lower_expr).transpose()?,
@@ -279,6 +285,7 @@ pub(super) fn lower_rel(r: &cl::RelPattern) -> Result<mdb::RelPattern> {
         max_hops,
         where_clause: r.where_expr.as_ref().map(lower_expr).transpose()?,
         quantified: r.quantified,
+        legacy_type_separator: r.legacy_type_separator,
     })
 }
 

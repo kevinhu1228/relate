@@ -4,7 +4,8 @@ area: engine
 date: 2026-10-12
 deciders: CypherLite maintainers
 name: 0227-ontology-document-format
-status: accepted
+status: superseded
+status_note: by [ADR-0364](./0364-ontology-spec-main-gate.md)
 tags:
   - ontology
 title: "Ontology document format: JSON or YAML, stored verbatim"
@@ -233,3 +234,8 @@ heavy-dependency decision ([ADR-0103](./0103-engine-surfaces-testing-layout.md))
 - [ADR-0667](./0667-ontology-procedure-parity.md) supersedes §2/§3: the
   stored document's form is revised, and the revised contract's specifics
   live in the reference documentation, not in the ADR.
+- [ADR-0744](./0744-ontology-spec-read-range-gate.md) supersedes §7's one-exact-URI
+  reading of the gate: the canonical URI of every released spec version is accepted
+  ([ADR-0487](./0487-ontology-graph-spec-1-1-0-bump.md) §1's rule, widened), the tolerant
+  spellings the published spec library reads are normalized, and accepted older versions
+  are re-stamped to the latest in the canonical form.

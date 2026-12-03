@@ -12,6 +12,7 @@ REFERENCES:
   - "[[adr/0079-anonymous-usage-metrics]]"
   - "[[adr/0371-preview-feature-gating]]"
   - "[[adr/0379-hybrid-search-combine]]"
+  - "[[adr/0756-hidden-preview-rows]]"
 ---
 
 # ADR-0388: The graph-type trio (optional properties, default values, implied-label inheritance) behind three preview gates
@@ -190,3 +191,10 @@ semantic layer:
   the TCK stays 3892/3892).
 - A later closed-graph-type extension will build on the optional-property
   form (its stated motivation).
+
+## Later references
+
+- [ADR-0756](./0756-hidden-preview-rows.md) hides this trio's three rows: their scope names resolve
+  through no preview carrier, and each construct fails closed with its
+  row's own authored sentence instead of the opt-in error. The gates, the
+  admission walk and the rows stay in place for a later reopening.

@@ -4,7 +4,8 @@ area: engine
 date: 2026-08-28
 deciders: MemoryDB maintainers
 name: 0013-tuple-mvcc
-status: accepted
+status: superseded
+status_note: by [ADR-0015](./0015-optimistic-wal-commits.md)
 tags:
   - transactions
 title: Tuple-level MVCC for snapshot reads

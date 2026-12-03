@@ -1,5 +1,7 @@
 // MARK: - Accessors
 
+import Foundation
+
 extension CypherValue {
     /// This value's kind, per the ABI's structural discrimination.
     public var kind: CypherValueKind {
@@ -22,6 +24,7 @@ extension CypherValue {
         case .localDateTime: .localDateTime
         case .duration: .duration
         case .vector: .vector
+        case .uuid: .uuid
         }
     }
 
@@ -54,6 +57,8 @@ extension CypherValue {
     }
     public var durationValue: Duration? { if case .duration(let v) = self { v } else { nil } }
     public var vectorValue: Vector? { if case .vector(let v) = self { v } else { nil } }
+    /// The value as the stdlib `UUID` (Foundation); `nil` for any other value.
+    public var uuidValue: Foundation.UUID? { if case .uuid(let v) = self { v } else { nil } }
 
     /// Map key or node/relationship property lookup; `nil` for any other value.
     public subscript(key: String) -> CypherValue? { entries?[key] }

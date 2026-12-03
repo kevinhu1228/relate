@@ -1,9 +1,16 @@
-//! The point axis vocabulary: the two spellings of each coordinate
-//! (`x`/`longitude`, `y`/`latitude`, `z`/`height`) and the geographic-SRID
-//! predicate. One home for the alias fact, consulted by the `point()` input
-//! readers, the component accessors and the wire encoder.
+//! The point domain: the axis vocabulary — the two spellings of each
+//! coordinate (`x`/`longitude`, `y`/`latitude`, `z`/`height`), one home for
+//! the alias fact, consulted by the `point()` input readers, the component
+//! accessors and the wire encoder — the SRID facts and geographic-SRID
+//! predicate, the stored-domain rule, the EWKT grammar, and the point's
+//! frame decision ([`PointValue::frame`], composed from
+//! `PointValue::crs_name` in `value.rs`): the CRS name or the bare srid
+//! every describing surface reads, plus the per-axis
+//! [`PointValue::coordinate`] reader.
 
 use std::fmt;
+
+use crate::value::PointValue;
 
 /// One point axis with both of its spellings: the cartesian name and the
 /// geographic name denote the same coordinate (`x` is `longitude`). The one
@@ -66,6 +73,38 @@ pub fn point_axis_keys(geographic: bool) -> [&'static str; 3] {
         POINT_AXES[1].key(geographic),
         POINT_AXES[2].key(geographic),
     ]
+}
+
+/// [`PointValue::frame`]'s answer: a canonical CRS name, or the srid of a
+/// srid/dimensionality pair outside the four `point()` codes (only a
+/// decoder produces one).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PointFrame {
+    Crs(&'static str),
+    Srid(i32),
+}
+
+impl PointValue {
+    /// How this point names its coordinate space — the one decision every
+    /// describing surface reads (the text form, the `crs` component): the
+    /// CRS name when [`PointValue::crs_name`] gives one, otherwise the bare
+    /// srid, never a CRS name the srid/dimensionality pair does not have.
+    pub fn frame(&self) -> PointFrame {
+        match self.crs_name() {
+            Some(name) => PointFrame::Crs(name),
+            None => PointFrame::Srid(self.srid),
+        }
+    }
+
+    /// The coordinate on `axis`, read in the axis vocabulary's own x/y/z
+    /// order (`PointAxis::index`), or `None` for the third axis of a 2D
+    /// point and for an index outside the vocabulary.
+    pub fn coordinate(&self, axis: PointAxis) -> Option<f64> {
+        [Some(self.x), Some(self.y), self.z]
+            .get(axis.index)
+            .copied()
+            .flatten()
+    }
 }
 
 /// The four `point()` SRIDs' fixed facts — their dimension (2 or 3) and
@@ -348,5 +387,38 @@ mod tests {
                 "longitude {longitude} wrapped to {wrapped}"
             );
         }
+    }
+
+    #[test]
+    fn frame_names_the_crs_only_for_a_canonical_pair() {
+        assert_eq!(
+            PointValue::wgs84_3d(1.0, 2.0, 3.0).frame(),
+            PointFrame::Crs("wgs-84-3d")
+        );
+        let wrong_dimension = PointValue {
+            srid: 7203,
+            x: 1.0,
+            y: 2.0,
+            z: Some(3.0),
+        };
+        assert_eq!(wrong_dimension.frame(), PointFrame::Srid(7203));
+        let unknown = PointValue {
+            srid: 1234,
+            x: 1.0,
+            y: 2.0,
+            z: None,
+        };
+        assert_eq!(unknown.frame(), PointFrame::Srid(1234));
+    }
+
+    #[test]
+    fn coordinate_reads_each_axis_and_no_third_axis_on_a_2d_point() {
+        let p3 = PointValue::cartesian_3d(1.0, 2.0, 3.0);
+        let read = |p: &PointValue| POINT_AXES.map(|axis| p.coordinate(axis));
+        assert_eq!(read(&p3), [Some(1.0), Some(2.0), Some(3.0)]);
+        assert_eq!(
+            read(&PointValue::wgs84_2d(1.0, 2.0)),
+            [Some(1.0), Some(2.0), None]
+        );
     }
 }

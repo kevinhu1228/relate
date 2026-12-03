@@ -9,9 +9,10 @@ use relate_core::{temporal, ArithmeticFailure, Error, PreviewFeature, Result, Va
 use crate::overlay::ExecGraph;
 
 /// `+`'s string-concatenation arms: a STRING operand renders the other
-/// scalar through the one CIP-271 display policy (the same one `toString()`
-/// uses — a duration renders as its ISO form, a point as
-/// `point({x: …, crs: …})`) and joins, charging the result at the build
+/// scalar through the one CIP-271 display policy (the one `toString()`
+/// uses for every scalar but a FLOAT and a POINT's coordinates, which it
+/// renders Java-style, ADR-0759 — a duration renders as its ISO form, a
+/// point as `point({x: …, crs: …})`) and joins, charging the result at the build
 /// site once (ADR-0463). `string_first` distinguishes `'a' + 1` from
 /// `1 + 'a'`.
 fn concat_scalar_string(

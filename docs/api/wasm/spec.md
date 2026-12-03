@@ -72,8 +72,8 @@ to `surfaces/relate-wasm/pkg/`. In `--mode dev` it uses the workspace
 `release` profile and `wasm-opt -O2`. A host that serves the bundle
 itself copies `relate.js`, `relate.d.ts`, `relate_bg.wasm`,
 `relate_bg.wasm.d.ts`, every file in `js/` (`trap.js`, `trap.d.ts`,
-`opfs.js`, `opfs.d.ts` — the pair of `.d.ts` files is what keeps the
-`@relate/relate-wasm/trap.js` and `/opfs.js` subpath exports typed for
+`envelope.js`, `envelope.d.ts`, `opfs.js`, `opfs.d.ts` — the `.d.ts` files
+keep the `@relate/relate-wasm/trap.js`, `/envelope.js` and `/opfs.js` subpath exports typed for
 TypeScript consumers), and the `snippets/` directory the glue imports
 into `pkg/`, plus the stamped `package.json` and the package README.
 The npm manifest's `files` list, its `exports` map and the files the
@@ -115,14 +115,44 @@ const result = JSON.parse(wireJson);
 // result.error: string | null              // null on success
 ```
 
-`new RelateDb(readOnly?)` — opens `:memory:` and takes one
+`new RelateDb(readOnly?, preview?, options?)` — opens `:memory:` and takes one
 `Connection`. `readOnly` true loads once and refuses writes (ADR-0136);
 omitting it, or passing false, stays writable, so `new RelateDb()` is
-unchanged. Throws a JS `Error` if the underlying open fails.
+unchanged. `preview` is the typed preview opt-in (ADR-0719) — a
+comma-separated feature-name list, the same grammar as the CLI's
+`--preview`; wasm has no process environment, so this parameter and the
+store's own `relate.yaml` are the only preview sources a page has,
+unioned once at the open. A bad name throws. The opt-in survives
+`reset()`. Throws a JS `Error` if the underlying open fails.
 
-`await RelateDb.open(uri, readOnly?)` — opens a durable OPFS database
+`options` (both entry points) is a plain object of the engine knobs that
+are environment variables on other surfaces — a wasm host has no process
+environment, so this object is the only source. Every key is optional and
+keeps the meaning, range and validation of the matching `OpenOptions`
+field; an unknown key, a wrong type, or a value the engine refuses
+(e.g. `maxTraversalDepth: 0`) throws at the open. The object survives
+`reset()`.
+
+| Key | Environment equivalent | Meaning |
+| --- | --- | --- |
+| `maxTraversalDepth` | `RELATE_MAX_TRAVERSAL_DEPTH` | Largest explicit hop bound (`*1..N`) a statement may ask for; 1–2000, default 500 (ADR-0466) |
+| `expressionMemoryLimit` | `RELATE_EXPRESSION_MEMORY_LIMIT` | Per-allocation expression cap in bytes; 0 = no cap (ADR-0463) |
+| `expressionMemoBudget` | `RELATE_EXPRESSION_MEMO_BUDGET` | Memo-table budget in MiB; 0 = off (ADR-0657) |
+| `logicalGraphSizeLimit` | `RELATE_LOGICAL_GRAPH_SIZE_LIMIT` | Live graph + index cap in bytes; 0 = unlimited (ADR-0042) |
+| `concurrentLogicalWorkspaceLimit` | `RELATE_CONCURRENT_LOGICAL_WORKSPACE_LIMIT` | Concurrent workspace pool in bytes (ADR-0452) |
+| `safeMode` | — | Refuse agent-typical dangerous statement shapes (ADR-0477) |
+
+```js
+const db = new RelateDb(false, "ontology", { maxTraversalDepth: 1200 });
+```
+
+`await RelateDb.open(uri, readOnly?, preview?, options?)` — opens a durable OPFS
+database
 (ADR-0145). `readOnly` true loads once and refuses writes; omit it to stay
-writable. `uri` is `opfs://<name>` with `<name>` one segment of 1–64
+writable. `preview` is the typed preview opt-in (ADR-0719), as the
+constructor's — a store opened from many pages resolves the same
+surface when its OPFS root carries a `relate.yaml` declaring it. `uri`
+is `opfs://<name>` with `<name>` one segment of 1–64
 characters from `[A-Za-z0-9_-]`. The call must run in a dedicated
 worker: on the page thread it throws an error that says OPFS needs a
 dedicated worker. The worker prepares a catalog file and 64 slot files
@@ -197,6 +227,18 @@ if (last.error) throw new Error(last.error);
 No envelopes render as `(no rows)`. It is `relate_formatter::recording`.
 Throws on an envelope that is not wire JSON.
 
+`parseEnvelope(text: string): any` — exported by `envelope.js`, shipped
+next to `relate.js`. Parses an envelope's text without losing 64-bit
+integers. The envelope encodes a Cypher INTEGER as the exact JSON integer,
+and `JSON.parse` rounds one beyond ±(2^53 − 1) to a double. `parseEnvelope`
+returns an integer token as a `number` when it is exactly representable and
+as a `bigint` otherwise — the JavaScript client's policy, deterministic by
+value. Floats (a token with `.` or an exponent) stay `number`, and digits
+inside strings are untouched. Text with no 16-digit run goes straight to
+`JSON.parse`. Malformed text throws `SyntaxError`. The envelope itself is
+unchanged, so any other JSON reader still sees the lossy view. This is the
+read direction only: parameters are still passed as JSON text.
+
 `isWasmTrap(err: unknown): boolean` — exported by `trap.js`, which
 `scripts/build-wasm.sh` ships next to `relate.js`. True when `err`,
 thrown by a call into the bundle, means the instance trapped and must be
@@ -216,8 +258,9 @@ cookbook pages use it.
 
 Runnable examples live in [`examples/`](examples/): `return_one.js`
 (one round-trip), `execute_script.js` (a multi-statement script and a
-failing one), `render_result.js` (a recording), and `is_wasm_trap.js`
-(trap classification, per-engine wording). CI runs them against
+failing one), `render_result.js` (a recording), `is_wasm_trap.js`
+(trap classification, per-engine wording), `open_options.js` (engine knobs),
+and `parse_envelope.js` (exact 64-bit integers). CI runs them against
 the release bundle (the `wasm` job):
 
 ```sh

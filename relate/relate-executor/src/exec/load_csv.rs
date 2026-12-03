@@ -21,7 +21,10 @@ use relate_core::{Error, Result, Value};
 use relate_ir::Expr;
 use relate_names::SmallName;
 
-use crate::csv::{field_terminator_char, record_value, split_csv_line, RecordCursor};
+use crate::csv::{
+    field_terminator_char, record_value, split_csv_line, RecordCursor, FILE_KEY, LINE_KEY,
+    POSITION_KEYS,
+};
 use crate::ctx::ExecCtx;
 use crate::eval::eval;
 use crate::row::Row;
@@ -36,6 +39,32 @@ struct OpenRead {
     template: Row,
     cursor: RecordCursor<Arc<str>>,
     headers: Option<Vec<String>>,
+    /// The source as the query spelled it — the value `file()` reads.
+    source: Arc<str>,
+    /// Records consumed so far, the header record included: the next
+    /// record's `linenumber()` is this plus one.
+    line: i64,
+}
+
+/// How many hidden position columns a built row carries: the one count the
+/// charge width reads, and the length [`PositionCells`] is declared with, so
+/// `position_cells` cannot stamp more or fewer than the width prices.
+const POSITION_WIDTH: usize = POSITION_KEYS.len();
+
+/// The hidden position columns of one row, each key beside its value.
+type PositionCells = [(&'static str, Value); POSITION_WIDTH];
+
+impl OpenRead {
+    /// The hidden position columns the next row built from this read
+    /// carries, each key beside its value — the one place the stamped set
+    /// is spelled, so the row and its charge width (the array's length)
+    /// cannot disagree ([`POSITION_WIDTH`] is the array's declared length).
+    fn position_cells(&self) -> PositionCells {
+        [
+            (LINE_KEY, Value::Int(self.line)),
+            (FILE_KEY, Value::String(self.source.clone())),
+        ]
+    }
 }
 
 /// The blank-record policy, spelled once: a blank physical record yields
@@ -117,10 +146,15 @@ impl FeedSource for LoadCsvSource<'_> {
         } else {
             None
         };
+        // The header record is line 1: a headed read has consumed one
+        // record before its first data row.
+        let line = i64::from(headers.is_some());
         self.current = Some(OpenRead {
             template: row,
             cursor,
             headers,
+            source: path,
+            line,
         });
         Ok(true)
     }
@@ -137,7 +171,8 @@ impl FeedSource for LoadCsvSource<'_> {
             .expect("charge_facts is read on an open source");
         Ok((
             current.cursor.remaining_records(self.delim, yields_row),
-            current.template.len().saturating_add(1),
+            // The record column plus the hidden position columns.
+            current.template.len().saturating_add(1 + POSITION_WIDTH),
         ))
     }
 
@@ -149,6 +184,9 @@ impl FeedSource for LoadCsvSource<'_> {
             let Some(record) = current.cursor.next_record(self.delim) else {
                 return Ok(None);
             };
+            // Every record is a line, a blank one included, so the count
+            // advances before the blank skip.
+            current.line += 1;
             // The cancel sample sits at the loop head — before the skip —
             // so a run of blank physical lines stays cancellable.
             ctx.graph.cancel_tick()?;
@@ -169,6 +207,9 @@ impl FeedSource for LoadCsvSource<'_> {
             );
             let mut row = current.template.clone();
             row.insert(self.variable.to_string(), val);
+            for (key, cell) in current.position_cells() {
+                row.insert(key.to_string(), cell);
+            }
             return Ok(Some(row));
         }
     }
@@ -211,7 +252,9 @@ mod tests {
     use relate_ir::Expr;
     use relate_names::SmallName;
 
-    use super::super::test_support::{exec_cypher_on, profiled_write_routed, try_exec_cypher_on};
+    use super::super::test_support::{
+        column, exec_cypher_on, int_cell, profiled_write_routed, try_exec_cypher_on, value_cell,
+    };
     use super::{exec_load_csv, load_csv_feed, LoadCsvSource, LoadCsvSpec};
     use crate::csv::{local_file_url, test_root, CsvPolicy};
     use crate::ctx::ExecCtx;
@@ -325,6 +368,128 @@ mod tests {
                 row("1", "Neo4j, graph\nand \"Cypher\"", "42"),
                 row("2", "plain", "7"),
             ]
+        );
+    }
+
+    /// `linenumber()` is the 1-based record number: the header record is
+    /// line 1 under WITH HEADERS (Neo4j's rule), so the first data row is 2;
+    /// a headerless read starts at 1. A blank record is a line.
+    #[test]
+    fn linenumber_counts_the_header_and_blank_records() {
+        let dir = test_root();
+        let root = dir.path();
+        fs::write(root.join("headed.csv"), "a\n1\n\n3\n").unwrap();
+        fs::write(root.join("plain.csv"), "x\ny\n").unwrap();
+        let graph = csv_rooted_graph(root);
+        let view = ExecGraph::read(&graph);
+        let lines = |query: &str| column(&exec_cypher_on(&view, query), "n", int_cell);
+        assert_eq!(
+            lines("LOAD CSV WITH HEADERS FROM 'headed.csv' AS r RETURN linenumber() AS n"),
+            vec![2, 4]
+        );
+        assert_eq!(
+            lines("LOAD CSV FROM 'plain.csv' AS r RETURN linenumber() AS n"),
+            vec![1, 2]
+        );
+    }
+
+    /// The charge width is the columns `pull` really adds: the record
+    /// column plus every hidden position column, so a new stamped column
+    /// that skips `POSITION_WIDTH` fails here.
+    #[test]
+    fn the_charge_width_is_the_columns_a_built_row_adds() {
+        let dir = test_root();
+        fs::write(dir.path().join("rows.csv"), "a\n1\n").unwrap();
+        let graph = csv_rooted_graph(dir.path());
+        let view = ExecGraph::read(&graph);
+        let url = Expr::String("rows.csv".into());
+        let variable = SmallName::from("r");
+        let mut source = LoadCsvSource::new(LoadCsvSpec {
+            with_headers: false,
+            url: &url,
+            variable: &variable,
+            field_terminator: None,
+        })
+        .unwrap();
+        let params = BTreeMap::new();
+        let ctx = ExecCtx::new(&view, &params);
+        assert!(source.open(ctx, Row::new()).unwrap());
+        let (_, width) = source.charge_facts().unwrap();
+        let built = source.pull(ctx).unwrap().unwrap();
+        assert_eq!(width, built.len());
+    }
+
+    /// `file()` is the source as the query spelled it, never the resolved
+    /// host path (ADR-0081); both functions are `null` outside `LOAD CSV`
+    /// and after an aggregating `WITH`; a non-aggregating `WITH` carries
+    /// them (ADR-0731).
+    #[test]
+    fn file_is_the_spelled_source_and_both_are_null_outside_load_csv() {
+        let dir = test_root();
+        let root = dir.path();
+        fs::write(root.join("rows.csv"), "a\n1\n2\n3\n").unwrap();
+        let graph = csv_rooted_graph(root);
+        let view = ExecGraph::read(&graph);
+        // Null cells are part of the contract here, so read every cell as is.
+        let cells = |query: &str| column(&exec_cypher_on(&view, query), "v", value_cell);
+        assert_eq!(
+            cells("LOAD CSV FROM 'rows.csv' AS r RETURN file() AS v LIMIT 1"),
+            vec![Value::String("rows.csv".into())]
+        );
+        assert_eq!(cells("RETURN linenumber() AS v"), vec![Value::Null]);
+        assert_eq!(cells("RETURN file() AS v"), vec![Value::Null]);
+        // Computed in the WITH that follows the clause: kept.
+        assert_eq!(
+            cells("LOAD CSV WITH HEADERS FROM 'rows.csv' AS r WITH r, linenumber() AS n RETURN n AS v"),
+            vec![Value::Int(2), Value::Int(3), Value::Int(4)]
+        );
+        // A non-aggregating projection carries the position: plain, `*`,
+        // and one that drops the record variable.
+        for with in ["WITH r", "WITH *", "WITH r.a AS a"] {
+            assert_eq!(
+                cells(&format!(
+                    "LOAD CSV WITH HEADERS FROM 'rows.csv' AS r {with} RETURN linenumber() AS v"
+                )),
+                vec![Value::Int(2), Value::Int(3), Value::Int(4)],
+                "{with}"
+            );
+            assert_eq!(
+                cells(&format!(
+                    "LOAD CSV WITH HEADERS FROM 'rows.csv' AS r {with} RETURN file() AS v"
+                )),
+                vec![Value::String("rows.csv".into()); 3],
+                "{with}"
+            );
+        }
+        // An aggregating projection ends the per-record context: null.
+        assert_eq!(
+            cells("LOAD CSV WITH HEADERS FROM 'rows.csv' AS r WITH count(*) AS c RETURN linenumber() AS v"),
+            vec![Value::Null]
+        );
+    }
+
+    /// The call is per row, not row-stable: a filter on a
+    /// value computed from it and aggregates over
+    /// `linenumber()` see each record's own number.
+    #[test]
+    fn linenumber_is_evaluated_per_row_in_filters_and_aggregates() {
+        let dir = test_root();
+        let root = dir.path();
+        fs::write(root.join("rows.csv"), "a\n1\n2\n3\n").unwrap();
+        let graph = csv_rooted_graph(root);
+        let view = ExecGraph::read(&graph);
+        let one = |query: &str| column(&exec_cypher_on(&view, query), "v", int_cell)[0];
+        assert_eq!(
+            one("LOAD CSV WITH HEADERS FROM 'rows.csv' AS r WITH r, linenumber() AS n WHERE n > 2 RETURN count(*) AS v"),
+            2
+        );
+        assert_eq!(
+            one("LOAD CSV WITH HEADERS FROM 'rows.csv' AS r RETURN count(DISTINCT linenumber()) AS v"),
+            3
+        );
+        assert_eq!(
+            one("LOAD CSV WITH HEADERS FROM 'rows.csv' AS r RETURN max(linenumber()) AS v"),
+            4
         );
     }
 

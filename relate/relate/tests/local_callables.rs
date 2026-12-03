@@ -4,6 +4,8 @@
 //! expected table was recomputed by running these fixtures through
 //! this engine.
 
+#[path = "local_callables/call_sites.rs"]
+mod call_sites;
 mod common;
 
 use relate::Value;
@@ -184,11 +186,12 @@ fn union_arms_with_diverging_column_names_fail_with_a_typed_error() {
 }
 
 #[test]
-fn implicit_args_call_walls_pay_the_clone_budget() {
-    // Security round 11: each `CALL f` site (implicit args, a >=1-param
-    // procedure) deep-clones the callable body at the lookup; the charge
-    // runs at clone time (the lookup site), so a wall of fall-through
-    // call sites cannot accumulate un-budgeted clones.
+fn an_implicit_args_call_wall_is_rejected_before_any_clone() {
+    // Security round 11: a wall of `CALL p` sites (implicit args, a
+    // >=1-param procedure) must not accumulate un-budgeted body clones. The
+    // in-query implicit form is a call-site error (the parentheses are
+    // mandatory), judged on the written call before the lookup clones a
+    // body, so the wall is refused at its first site instead of expanding.
     let mut wall = String::from("DEFINE PROCEDURE p(x) :: (v INTEGER) { RETURN x AS v } ");
     for _ in 0..40_000 {
         wall.push_str("CALL p YIELD v WITH v AS keep ");
@@ -196,10 +199,7 @@ fn implicit_args_call_walls_pay_the_clone_budget() {
     wall.push_str("RETURN 1");
     let mut c = gated_connection();
     let err = c.query(&wall).unwrap_err().to_string();
-    assert!(
-        err.contains("expansion exceeds"),
-        "expected the expansion-budget error, got: {err}"
-    );
+    assert!(err.contains("missing parentheses"), "{err}");
 }
 
 #[test]
@@ -438,6 +438,31 @@ fn void_procedure_needs_no_yield() {
 }
 
 #[test]
+fn a_procedure_declared_void_is_a_unit_procedure() {
+    let mut c = gated_connection();
+    // `:: VOID` declares the same no-output procedure as omitting the list.
+    let r = c
+        .query("DEFINE PROCEDURE noop(i :: INTEGER) :: VOID { FINISH } CALL noop(1)")
+        .unwrap();
+    assert!(r.rows.is_empty());
+    let r = c
+        .query(
+            "DEFINE PROCEDURE noop(i :: INTEGER) :: VOID { FINISH } \
+             UNWIND [1, 2, 3] AS i CALL noop(i) RETURN count(*) AS n",
+        )
+        .unwrap();
+    assert_eq!(r.rows, vec![vec![Value::Int(3)]]);
+    // A void procedure has no column to yield.
+    let err = c
+        .query("DEFINE PROCEDURE noop() :: VOID { FINISH } CALL noop() YIELD x RETURN x")
+        .unwrap_err();
+    assert!(
+        err.to_string().contains("naming results implicitly"),
+        "{err}"
+    );
+}
+
+#[test]
 fn procedure_and_function_definitions_inside_a_subquery() {
     // An evens/odds split driven by a local function and a local
     // procedure defined inside the scoped CALL body.
@@ -628,5 +653,57 @@ fn a_user_function_of_a_compat_procedure_name_does_not_shadow_the_procedure() {
     assert_eq!(
         labels.iter().map(String::as_str).collect::<Vec<_>>(),
         vec!["Base", "UserFn"]
+    );
+}
+
+#[test]
+fn a_procedure_call_ending_a_subquery_body_leaks_no_yielded_name() {
+    let mut c = gated_connection();
+    let def = "DEFINE PROCEDURE y(i :: INTEGER) :: (out :: INTEGER) { RETURN i * 10 AS out } ";
+    // Sibling unit subqueries may yield the same name.
+    let r = c
+        .query(&format!(
+            "{def}CALL {{ CALL y(1) YIELD out }} CALL {{ CALL y(2) YIELD out }} RETURN 1 AS done"
+        ))
+        .unwrap();
+    assert_eq!(r.rows, vec![vec![Value::Int(1)]]);
+    // The yielded name does not collide with, or replace, an outer variable.
+    let r = c
+        .query(&format!(
+            "{def}WITH 1 AS out CALL {{ CALL y(1) YIELD out }} RETURN out"
+        ))
+        .unwrap();
+    assert_eq!(r.rows, vec![vec![Value::Int(1)]]);
+    // A unit subquery does not multiply the outer rows.
+    let r = c
+        .query(&format!(
+            "{def}UNWIND [1, 2, 3] AS i CALL (i) {{ CALL y(i) YIELD out }} RETURN count(*) AS n"
+        ))
+        .unwrap();
+    assert_eq!(r.rows, vec![vec![Value::Int(3)]]);
+    // A call that is not last still yields into its body.
+    let r = c
+        .query(&format!(
+            "{def}CALL {{ CALL y(1) YIELD out RETURN out AS v }} RETURN v"
+        ))
+        .unwrap();
+    assert_eq!(r.rows, vec![vec![Value::Int(10)]]);
+}
+
+#[test]
+fn a_call_continuing_into_a_next_stage_is_not_a_body_tail() {
+    let mut c = gated_connection();
+    let def = "DEFINE PROCEDURE y(i :: INTEGER) :: (out :: INTEGER) { RETURN i * 10 AS out } ";
+    // Only the call ending the body is a unit tail; a stage feeding a NEXT
+    // is a query part and refuses a concluding yielded call, as for a
+    // registered procedure.
+    let err = c
+        .query(&format!(
+            "{def}CALL {{ CALL y(1) YIELD out NEXT RETURN out AS v }} RETURN v"
+        ))
+        .unwrap_err();
+    assert!(
+        err.to_string().contains("cannot conclude with CALL"),
+        "{err}"
     );
 }

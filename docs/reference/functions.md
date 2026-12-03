@@ -276,7 +276,14 @@ a range fault (`[1,2,3][head([1.5, 'x'])..head([2.9, 'x'])]` → `[2]`,
 `[1,2,3][head([2147483648.0, 'x'])..]` → `[]`); negative bounds keep the
 usual negative-index semantics. A float *literal* in an index or slice
 bound is rejected before execution (`[1,2,3][1.0]` → error
-`InvalidArgumentType: list index must be an integer`).
+`InvalidArgumentType: list index must be an integer`). Slicing a STRING
+with a range subscript is a type error wherever the operand type is
+statically known — a string literal, or a constant string the type
+resolver decides (a `+` concatenation: `('a' + 'bc')[1..]`) —
+(`'abc'[1..]` →
+error `InvalidArgumentType: subscript requires a list or map`), the same
+rejection the single-index form (`'abc'[1]`) raises at runtime; a value
+whose type is only known per row keeps its runtime slice.
 
 ### UUID functions
 
@@ -436,8 +443,8 @@ Implemented beyond the openCypher function set (Neo4j Cypher 25 / GQL alignment)
 
 ### List
 
-- `coll.zip(list1, list2, ...)` — zip two or more lists into a list of per-index lists, to the length of the longest input, padding missing positions with `null`; a `null` argument returns `null`, fewer than two arguments or a non-list argument is an error. Gated by `RELATE_PREVIEW=coll-zip` (ADR-0497): without the opt-in the name is the ordinary unknown-function error (42N48) and `SHOW FUNCTIONS` lists no row
-- `coll.hasAnyOf(list, values)` / `coll.hasAllOf(list, subset)` / `coll.hasNoneOf(list, values)` — quantifiers over the `IN` membership predicate: `any(x IN values WHERE x IN list)`, `all(x IN subset WHERE x IN list)` (set logic — duplicates in the subset are not new elements; the direction is asymmetric), and `none(x IN values WHERE x IN list)`. Equality is Cypher's (`1 = 1.0`, structural lists/maps, `NaN <> NaN`); a `null` element is an unknown value, so an undecided outcome is `null`, never a fabricated boolean; a `null` argument returns `null`. All three are gated by `RELATE_PREVIEW=coll-has` (ADR-0497) with the same unknown-function disabled form
+- `coll.zip(list1, list2, ...)` — zip two or more lists into a list of per-index lists, to the length of the longest input, padding missing positions with `null`; a `null` argument returns `null`, fewer than two arguments or a non-list argument is an error. Not part of the dialect in this build (ADR-0497 §4, hidden with its scope, ADR-0756): the name answers as the ordinary unknown-function error (42N48) and `SHOW FUNCTIONS` lists no row
+- `coll.hasAnyOf(list, values)` / `coll.hasAllOf(list, subset)` / `coll.hasNoneOf(list, values)` — quantifiers over the `IN` membership predicate: `any(x IN values WHERE x IN list)`, `all(x IN subset WHERE x IN list)` (set logic — duplicates in the subset are not new elements; the direction is asymmetric), and `none(x IN values WHERE x IN list)`. Equality is Cypher's (`1 = 1.0`, structural lists/maps, `NaN <> NaN`); a `null` element is an unknown value, so an undecided outcome is `null`, never a fabricated boolean; a `null` argument returns `null`. All three are not part of the dialect in this build (ADR-0497 §4, hidden with their scope, ADR-0756), with the same unknown-function disabled form
 
 ### Type
 
@@ -449,7 +456,7 @@ Implemented beyond the openCypher function set (Neo4j Cypher 25 / GQL alignment)
 ### Aggregation
 
 - set-quantifiers on aggregates: `count(DISTINCT x)`, `count(ALL x)`, and the same for `sum`/`avg`/`collect`/`stDev`/`percentileCont`/`percentileDisc`
-- GQL aggregate name aliases (e.g. `collect_list`, `percentile_cont`, `stdev_samp`); the `stddev_samp`/`stddev_pop` spellings are also reachable, but only under `RELATE_PREVIEW=gql-stddev-aliases` (ADR-0497) — the default dialect advertises and dispatches the canonical `stdev_samp`/`stdev_pop` rows only
+- GQL aggregate name aliases (e.g. `collect_list`, `percentile_cont`, `stdev_samp`); the `stddev_samp`/`stddev_pop` spellings are not part of the dialect in this build (hidden with their scope, ADR-0497 §4 / ADR-0756) — the engine advertises and dispatches the canonical `stdev_samp`/`stdev_pop` rows only, and the GQL spellings answer as the ordinary unknown-function error
 
 ## Unlisted functions
 

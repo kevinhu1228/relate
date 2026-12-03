@@ -12,7 +12,7 @@ use relate_core::Value;
 use crate::metrics::KernelRung;
 
 use super::super::test_support::{line_graph, profiled, served, Builder};
-use super::frontier_rider_tests::ring_graph;
+use crate::exec::frontier::frontier_rider_tests::ring_graph;
 
 /// A 3-hop fixed chain in the chain kernel's closed vocabulary (typed
 /// hops, static label conjunctions, one terminal predicate) — the

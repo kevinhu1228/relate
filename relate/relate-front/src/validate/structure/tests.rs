@@ -282,6 +282,119 @@ fn the_resolved_limit_raises_and_lowers_the_admission_bound() {
     crate::parse_and_lower_statement_with_limits(query, relate_core::PreviewFeatures::none(), 600)
         .expect("600 hops is admissible under --max-traversal-depth 600");
 }
+/// A quantified path pattern's effective hop bound is
+/// `max * body_hops`, not `max` alone — a multi-hop body or nested QPP
+/// cannot bypass `max_traversal_depth`.
+#[test]
+fn qpp_bound_multiplier_enforces_effective_hop_depth() {
+    let check = |query: &str, limit: u32| {
+        crate::parse_and_lower_statement_with_limits(
+            query,
+            relate_core::PreviewFeatures::none(),
+            limit,
+        )
+    };
+    let expect_err = |query: &str, limit: u32| -> String {
+        match check(query, limit) {
+            Ok(_) => panic!("{query}: expected rejection under limit {limit}"),
+            Err(error) => error.to_string(),
+        }
+    };
+    // 2-hop QPP body repeated up to 60 times => 120 effective hops > 100.
+    let overflow = "MATCH ((a)-[:R]->(b)-[:R]->(c)){1,60} RETURN 1";
+    let err = expect_err(overflow, 100);
+    assert!(err.contains("TraversalDepthExceeded"), "{err}");
+    assert!(
+        err.contains("120 hops"),
+        "expected effective hop count 120 in error: {err}"
+    );
+
+    // Exact boundary: 2-hop body repeated up to 50 times => 100 <= 100.
+    let exact = "MATCH ((a)-[:R]->(b)-[:R]->(c)){1,50} RETURN 1";
+    check(exact, 100).expect("exact boundary 2 * 50 = 100 must pass at limit 100");
+
+    // Nested QPP multiplier (tested directly on the AST since the parser
+    // rejects nested quantification): inner 2 * 10 = 20 hops, outer 6 * 20 = 120 hops.
+    let mut clauses = relate_parser::parse("MATCH ((a)-[:R]->(b)-[:R]->(c)){1,10} RETURN 1")
+        .unwrap()
+        .clauses;
+    let relate_parser::Clause::Match(m) = &mut clauses[0] else {
+        panic!("expected MATCH clause");
+    };
+    let inner_qpp = m.pattern[0].elements.pop().unwrap();
+    m.pattern[0]
+        .elements
+        .push(relate_parser::PatternElement::Quantified(
+            relate_parser::QuantifiedPathPattern {
+                subpath_variable: None,
+                elements: vec![inner_qpp],
+                where_expr: None,
+                quantifier: relate_parser::PathQuantifier {
+                    min: 1,
+                    max: Some(6),
+                },
+            },
+        ));
+    let nested_err = crate::validate::structure::validate_traversal_bounds(&clauses, 100)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        nested_err.contains("TraversalDepthExceeded"),
+        "{nested_err}"
+    );
+    assert!(
+        nested_err.contains("120 hops"),
+        "expected nested effective hop count 120 in error: {nested_err}"
+    );
+    crate::validate::structure::validate_traversal_bounds(&clauses, 120)
+        .expect("nested QPP 6 * (10 * 2) = 120 must pass at limit 120");
+
+    // {0,0} edge case: 0 * 2 = 0 passes (tested via AST), while an inner rel exceeding
+    // the limit still fails.
+    let mut zero_clauses = relate_parser::parse("MATCH ((a)-[:R]->(b)-[:R]->(c)){1,2} RETURN 1")
+        .unwrap()
+        .clauses;
+    let relate_parser::Clause::Match(m) = &mut zero_clauses[0] else {
+        panic!("expected MATCH clause");
+    };
+    let relate_parser::PatternElement::Quantified(qpp) = &mut m.pattern[0].elements[0] else {
+        panic!("expected quantified element");
+    };
+    qpp.quantifier = relate_parser::PathQuantifier {
+        min: 0,
+        max: Some(0),
+    };
+    crate::validate::structure::validate_traversal_bounds(&zero_clauses, 100)
+        .expect("{0,0} quantifier has 0 effective hops and must pass");
+
+    let mut big_clauses = relate_parser::parse("MATCH (a)-[*1..101]->(b) RETURN 1")
+        .unwrap()
+        .clauses;
+    let relate_parser::Clause::Match(m) = &mut big_clauses[0] else {
+        panic!("expected MATCH clause");
+    };
+    let inner_elements = std::mem::take(&mut m.pattern[0].elements);
+    m.pattern[0]
+        .elements
+        .push(relate_parser::PatternElement::Quantified(
+            relate_parser::QuantifiedPathPattern {
+                subpath_variable: None,
+                elements: inner_elements,
+                where_expr: None,
+                quantifier: relate_parser::PathQuantifier {
+                    min: 0,
+                    max: Some(0),
+                },
+            },
+        ));
+    let inner_overflow = crate::validate::structure::validate_traversal_bounds(&big_clauses, 100)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        inner_overflow.contains("TraversalDepthExceeded"),
+        "{inner_overflow}"
+    );
+}
 /// LABS-1616: redundant parens around a lone variable are transparent
 /// to WITH's alias rule — `WITH (n)` is the bare variable `n` and needs
 /// no `AS`, DISTINCT or not, however deep the parens nest. The lowered

@@ -351,6 +351,52 @@ fn degree_tail_follows_label_mutation() {
     assert_eq!(g.pattern_degree_tail("Hub", "R"), None);
 }
 
+/// A node id re-created over a deleted rel's retained out-adjacency hops
+/// (a replayed re-create) enters its labels in the degree histograms at
+/// create, so the later label removal releases what the create bumped:
+/// it neither panics on a vacant key nor, when another node already owns
+/// the (label, type) entry, drains that node's bucket.
+#[test]
+fn a_recreate_over_retained_hops_pairs_its_histogram_bump_with_the_release() {
+    use relate_engine_api::RedoOp;
+    let no_props = || relate_core::PropertyMap::default();
+    let g = Graph::default();
+    let commits = [
+        vec![
+            RedoOp::create_node(0, vec!["T".to_string()], no_props()),
+            RedoOp::create_node(1, Vec::new(), no_props()),
+            RedoOp::create_node(2, Vec::new(), no_props()),
+            RedoOp::create_node(3, Vec::new(), no_props()),
+            RedoOp::create_rel(0, 0, 1, "A".into(), no_props()),
+            RedoOp::create_rel(1, 3, 2, "A".into(), no_props()),
+        ],
+        vec![
+            RedoOp::delete_node(3),
+            RedoOp::create_node(3, vec!["T".to_string()], no_props()),
+        ],
+        vec![RedoOp::remove_labels(3, vec!["T".to_string()])],
+    ];
+    for (index, ops) in commits.into_iter().enumerate() {
+        g.apply_redo(ops, (index + 1) as u64).unwrap();
+    }
+    // Node 0's degree-1 bucket survives node 3's create/remove pair.
+    assert_eq!(g.pattern_degree_tail("T", "A"), Some(1));
+}
+
+/// A fresh id takes no rebucket path: creating labeled nodes before any
+/// rel exists leaves the degree histograms empty (no entry minted, none
+/// charged), so the re-create pairing costs a fresh create nothing.
+#[test]
+fn a_fresh_create_leaves_the_degree_histograms_untouched() {
+    let g = Graph::default();
+    g.begin_write().unwrap();
+    g.create_node(vec!["T".into()], BTreeMap::new()).unwrap();
+    g.create_node(vec!["T".into(), "U".into()], BTreeMap::new())
+        .unwrap();
+    g.commit_write();
+    assert!(g.degree_histogram_keys().is_empty());
+}
+
 /// LABS-370: the (start-label, rel-type, end-label) pair counts are
 /// exact — creates add, deletes remove, and the counting operator can
 /// answer from them byte-identically to a scan.

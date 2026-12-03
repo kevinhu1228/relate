@@ -67,7 +67,25 @@ which runs from the opening quote to the closing one. Every other
 atom stops at the newline, so every other match is exactly the
 per-line one.
 
-    python3 scripts/check_adr_numbers.py [--base REF]
+The accepted-before-merge gate (AGENTS.md §1, enforced by
+``scripts/adr_merge_gate.py``): an implementation
+change — one touching any path outside the prose surface, that is
+outside ``docs/`` and ``.changes/`` and other than a root-level
+``.md`` file — merges only with its governing ADR agreed. Two forms
+are mechanically checkable. The co-land form: such a change that adds
+an ADR must add it already agreed — ``status: accepted`` or ``status:
+superseded``, the two statuses a decision reaches through maintainer
+agreement; ``proposed`` means not yet agreed and never rides to
+``main`` beside the code that implements it. The title form: with
+``--pr-title``, every ``ADR-NNNN`` the pull request title cites must
+name an ADR that exists in the tree under review and is agreed — the
+trailing-parenthetical tracking convention of docs/pr-descriptions.md.
+A prose-only change may still land a ``proposed`` ADR: the mint-ahead
+flow, where the ADR lands alone and the later implementation PR flips
+it to ``accepted`` — a flip that change must then carry, a review rule
+this check cannot map and so does not pretend to.
+
+    python3 scripts/check_adr_numbers.py [--base REF] [--pr-title TITLE]
 
 ``--base`` defaults to ``origin/main``. Added files are computed with
 the triple-dot merge-base form (``git diff --name-only --diff-filter=A
@@ -86,8 +104,9 @@ Exit codes: 0 when no conflict, every added number is proven and no
 internal reference is added; 1 on a conflict, a missing or unproven
 claim, an absent ledger, an internal reference on an added
 ``docs/adr/`` line (the number failures name the offending number and
-point at scripts/adr_mint.py to mint a fresh one), or a
-proposal-detail marker on any tracked line; 2 on a usage error
+point at scripts/adr_mint.py to mint a fresh one), a proposal-detail
+marker on any tracked line, or an unagreed ADR riding an
+implementation change; 2 on a usage error
 such as an unresolvable base ref.
 """
 
@@ -112,10 +131,13 @@ from adr_lib import (
     checked_git,
     claim_subject,
     die,
+    diff_path_names,
+    frontmatter_value,
     git,
     list_adr_paths,
     nul_split,
 )
+from adr_merge_gate import merge_gate_failures
 
 PROGRAM = "check_adr_numbers"
 MINT_HINT = "mint a fresh number with scripts/adr_mint.py"
@@ -258,30 +280,8 @@ def deleted_adrs(base: str) -> list[tuple[str, str]]:
 
 
 def diff_adr_paths(base: str, filter_: str) -> list[str]:
-    """Paths of docs/adr files the change touches, per --diff-filter.
-
-    The one changed-path query every ADR check reads (numbers, claims,
-    content). ``-z`` keeps the names exact — a tab or a glob character in
-    a filename survives verbatim. ``--no-renames`` is load-bearing: with
-    rename detection on, git reports a similarity-detected re-slot as one
-    ``R`` record that BOTH ``A`` and ``D`` filters drop, so the renamed
-    file would slip past the conflict check and the claim proof entirely.
-    Decomposing every rename into its A+D pair keeps the re-slot rule
-    deterministic — never a function of git's similarity threshold.
-    """
-    result = checked_git(
-        PROGRAM,
-        f"git diff against {base!r} failed",
-        "diff",
-        "--name-only",
-        "-z",
-        "--no-renames",
-        f"--diff-filter={filter_}",
-        f"{base}...HEAD",
-        "--",
-        ADR_DIR,
-    )
-    return nul_split(result.stdout)
+    """Paths of docs/adr files the change touches, per --diff-filter."""
+    return diff_path_names(PROGRAM, base, filter_, (ADR_DIR,))
 
 
 def changed_adrs(base: str, filter_: str) -> list[tuple[str, str]]:
@@ -308,41 +308,9 @@ def counter_tip() -> str | None:
     return result.stdout.strip()
 
 
-def frontmatter_lines(text: str) -> list[str]:
-    """The lines between the file's opening ``---`` fence and its close.
-
-    The vault frontmatter form (ADR-0406) every ADR carries: the fence
-    opens the file, the keys follow, the closing fence ends the block —
-    so a body line can never open it. A file with no opening fence, or
-    one whose fence never closes, has no frontmatter to read; the
-    caller reports the missing claim, never a crash.
-    """
-    lines = text.split("\n")
-    if not lines or lines[0] != "---":
-        return []
-    for index in range(1, len(lines)):
-        if lines[index] == "---":
-            return lines[1:index]
-    return []
-
-
 def claim_sha(path: str) -> str | None:
-    """The ``claim:`` sha from the added file's frontmatter, or None.
-
-    The file is read from the working tree — the copy under review. A
-    file with no frontmatter, an unclosed fence, or no claim key is
-    None (the caller reports it); an unreadable file is an
-    infrastructure failure.
-    """
-    try:
-        text = Path(path).read_text(encoding="utf-8")
-    except OSError as exc:
-        die(PROGRAM, f"cannot read added ADR {path}: {exc}")
-    for line in frontmatter_lines(text):
-        match = CLAIM_KEY.match(line)
-        if match is not None:
-            return match.group(1)
-    return None
+    """The ``claim:`` sha from the added file's frontmatter, or None."""
+    return frontmatter_value(PROGRAM, path, CLAIM_KEY, "added ADR")
 
 
 def missing_claim_failure(number: str, path: str) -> str:
@@ -625,6 +593,12 @@ def main() -> int:
         type=base_ref,
         help="base ref the change is diffed against (default: %(default)s)",
     )
+    parser.add_argument(
+        "--pr-title",
+        default=None,
+        help="the pull request's title when the check runs for one: every "
+        "ADR-NNNN it cites must name an accepted or superseded ADR",
+    )
     args = parser.parse_args()
 
     added = added_adrs(args.base)
@@ -681,6 +655,14 @@ def main() -> int:
     # The same principle, repo-wide: every tracked file, every line —
     # the proposal-detail markers fail wherever they sit.
     failures.extend(internal_marker_failures())
+
+    # The accepted-before-merge gate (AGENTS.md §1): an implementation
+    # change may co-land or cite an ADR only already agreed.
+    failures.extend(
+        merge_gate_failures(
+            PROGRAM, args.base, [path for _, path in added], args.pr_title
+        )
+    )
 
     if failures:
         for failure in failures:

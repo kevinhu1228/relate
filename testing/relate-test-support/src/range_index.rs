@@ -14,7 +14,8 @@ pub const RANGE_INDEX_SEED: [&str; 2] = [
 pub const RANGE_INDEX_MATCH: &str = "MATCH (n:User) WHERE n.age > 5 RETURN n";
 
 /// The seek line the plan carries in `Details`.
-pub const RANGE_INDEX_DETAILS: &str = "RANGE INDEX n:User(age) WHERE age > 5, WHERE filter";
+pub const RANGE_INDEX_DETAILS: &str =
+    "RANGE INDEX n:User(age) WHERE age > 5, WHERE filter, strategy: MorselPipeline";
 
 /// The posting window the seek carries in `EstimatedRows`.
 pub const RANGE_INDEX_ESTIMATED_ROWS: i64 = 5;

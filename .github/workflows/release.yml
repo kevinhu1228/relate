@@ -20,7 +20,7 @@ on:
         default: false
         type: boolean
       registries:
-        description: "Chain the registry publish (npm/PyPI/crates.io, via publish-registries.yml) after the GitHub release — off by default: the chained run's OIDC identity is release.yml's, which the OIDC registries' trusted publishers do not accept until release.yml is registered on each (docs/PUBLISHING.md). The Maven Central jars publish with every non-offline release through their own call below (ADR-0704), not through this input"
+        description: "Publish to the package registries after the GitHub release — off by default. npm, crates.io and Chocolatey ride the publish-registries.yml call (npm and crates.io are registered for this workflow's chained OIDC identity); PyPI publishes through the inline publish-pypi job below, because PyPI's Trusted Publishing does not support reusable workflows — no registration can make the chained call's token acceptable (ADR-0710, docs/PUBLISHING.md). The Maven Central jars publish with every non-offline release through their own call below (ADR-0704), not through this input"
         required: false
         default: false
         type: boolean
@@ -463,6 +463,77 @@ jobs:
           name: relate-linux-amd64
           path: relate-linux-amd64
 
+  # The Linux arm64 CLI, same pinned-container reasoning as
+  # cli-linux-amd64 above: a leg that builds on the ubuntu-latest runner
+  # links against the runner's moving glibc (2.39 when #1138 was filed),
+  # so relate-linux-arm64 demanded GLIBC_2.39 while the documented floor
+  # stayed 2.35 — and the arm64 APT lane stamped the amd64 leg's derived
+  # floor into its .deb metadata, a floor that binary never had. The
+  # pinned rust:1.99-bookworm container caps this leg's symbol floor the
+  # same way, cross-compiled with the distro's aarch64 toolchain. No ISA
+  # gate: the x86-64 baseline note is an x86 concern; the glibc floor gate
+  # below is this leg's artifact gate, and its derived floor feeds the
+  # arm64 APT lane (never the amd64 leg's value).
+  cli-linux-arm64:
+    name: CLI (aarch64-unknown-linux-gnu, baseline container)
+    needs: [release-owner, version, swift-stamp]
+    runs-on: ubuntu-latest
+    container: rust:1.99-bookworm
+    outputs:
+      glibc_floor: ${{ steps.glibc_floor.outputs.floor }}
+    steps:
+      - name: Patch CVE-2026-111943 (eMudhra CA compromise)
+        run: |
+          apt-get update
+          apt-get install --only-upgrade -y ca-certificates
+          update-ca-certificates --fresh
+          if find /usr/share/ca-certificates /etc/ssl/certs -iname '*emudhra*' -print -quit | grep -q .; then
+            echo "::error::eMudhra root still trusted after CA rebuild (CVE-2026-111943)"
+            exit 1
+          fi
+          dpkg-query -W -f='ca-certificates ${Version}' ca-certificates
+      # The installer runs from the default checkout — the workflow's own
+      # tree — never the stamped ref, so no repo script executes from a
+      # ref-overridden checkout.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Install cargo-auditable (pinned)
+        run: bash scripts/install-cargo-auditable.sh "$RUNNER_TEMP/cargo-auditable" >> "$GITHUB_PATH"
+
+      # Build from the stamped release commit (ADR-0572) — the one tree
+      # every artifact and the tag share — so artifacts carry the release
+      # version.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.swift-stamp.outputs.sha }}
+
+      # The image's rustup installs the cross target's standard library;
+      # the distro's cross gcc links it (the runner preamble's sccache
+      # does not apply in the pinned container — cli-linux-amd64 compiles
+      # cold for the same reason).
+      - name: Install the aarch64 cross toolchain
+        run: |
+          rustup target add aarch64-unknown-linux-gnu
+          apt-get update
+          apt-get install -y gcc-aarch64-linux-gnu
+
+      - name: Build (auditable)
+        env:
+          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER: aarch64-linux-gnu-gcc
+        run: cargo auditable build -p relate-cli --release --target aarch64-unknown-linux-gnu
+
+      - name: Rename binary
+        run: cp target/aarch64-unknown-linux-gnu/release/relate relate-linux-arm64
+
+      - name: Check the glibc floor
+        id: glibc_floor
+        run: echo "floor=$(bash scripts/check-glibc-floor.sh relate-linux-arm64)" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: relate-linux-arm64
+          path: relate-linux-arm64
+
   # The Debian/Ubuntu channel (ADR-0659): the .deb and the signed APT
   # repository tree that serves it, built from the release's own binaries
   # and attached as one tarball per architecture for relate-web to serve at
@@ -471,7 +542,10 @@ jobs:
   # trusts exactly that anchor.
   apt-repo:
     name: APT repository (${{ matrix.arch }}, signed)
-    needs: [release-owner, version, swift-stamp, cli-linux-amd64, cli]
+    # cli-linux-arm64 (not cli): both Linux CLI binaries come from the
+    # pinned-container jobs, each lane's .deb stamped with its own
+    # arch's derived floor.
+    needs: [release-owner, version, swift-stamp, cli-linux-amd64, cli-linux-arm64]
     # Like every secret-using publish job (ADR-0630): REPO_GPG_KEY is
     # environment-scoped, and the `release` environment's branch policy is
     # what gates a run dispatched from a non-main ref to it.
@@ -517,7 +591,8 @@ jobs:
           chmod +x "artifacts/${{ matrix.asset }}"
           scripts/build-apt-repo.sh "artifacts/${{ matrix.asset }}" "${{ matrix.arch }}" \
             "${{ needs.version.outputs.version }}" \
-            "${{ needs.cli-linux-amd64.outputs.glibc_floor }}" "$RUNNER_TEMP/apt-${{ matrix.arch }}"
+            "${{ matrix.arch == 'amd64' && needs.cli-linux-amd64.outputs.glibc_floor || needs.cli-linux-arm64.outputs.glibc_floor }}" \
+            "$RUNNER_TEMP/apt-${{ matrix.arch }}"
           tar -C "$RUNNER_TEMP/apt-${{ matrix.arch }}" \
             -czf "relate-apt-repo-${{ matrix.arch }}.tar.gz" .
 
@@ -588,29 +663,16 @@ jobs:
     needs: [release-owner, version, swift-stamp]
     runs-on: ${{ matrix.runner }}
     strategy:
+      # The Linux legs live in their own pinned-container jobs
+      # (cli-linux-amd64, cli-linux-arm64): a Linux leg here would link
+      # against the moving ubuntu-latest glibc, above the documented
+      # floor (cli-linux-amd64's header comment).
       matrix:
         include:
-          - { target: aarch64-unknown-linux-gnu,  runner: ubuntu-latest,  artifact: relate-linux-arm64 }
           - { target: x86_64-apple-darwin,        runner: macos-15-intel, artifact: relate-darwin-amd64 }
           - { target: aarch64-apple-darwin,       runner: macos-latest,   artifact: relate-darwin-arm64 }
           - { target: x86_64-pc-windows-msvc,     runner: windows-latest, artifact: relate-windows-amd64 }
     steps:
-      - name: Patch CVE-2026-111943 (eMudhra CA compromise)
-        if: runner.os == 'Linux'
-        run: |
-          sudo apt-get update
-          sudo apt-get install --only-upgrade -y ca-certificates
-          sudo update-ca-certificates --fresh
-          # Post-condition (remediation assurance): the compromised root
-          # must be absent from the rebuilt store -- an on-path attacker
-          # replaying validly-signed metadata could otherwise make the
-          # upgrade a silent no-op behind a green check. A fixed runner
-          # image satisfies this too, so it never false-fails the lane.
-          if find /usr/share/ca-certificates /etc/ssl/certs -iname '*emudhra*' -print -quit | grep -q .; then
-            echo "::error::eMudhra root still trusted after CA rebuild (CVE-2026-111943)"
-            exit 1
-          fi
-          dpkg-query -W -f='ca-certificates ${Version}' ca-certificates
       # The installer runs from the default checkout — the workflow's own
       # tree — never the stamped ref, so no repo script executes from a
       # ref-overridden checkout.
@@ -650,22 +712,12 @@ jobs:
           sccache: "true"
           toolchain-targets: ${{ matrix.target }}
 
-      - name: Install cross-compilation tools (Linux ARM64)
-        if: matrix.target == 'aarch64-unknown-linux-gnu'
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y gcc-aarch64-linux-gnu
-
       - name: Build (auditable)
         if: runner.os != 'Windows'
-        env:
-          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER: aarch64-linux-gnu-gcc
         run: cargo auditable build -p relate-cli --release --target ${{ matrix.target }}
 
       - name: Build
         if: runner.os == 'Windows'
-        env:
-          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER: aarch64-linux-gnu-gcc
         run: cargo build -p relate-cli --release --target ${{ matrix.target }}
 
       - name: Rename binary
@@ -704,7 +756,7 @@ jobs:
       # Sign and notarize the darwin binaries with the shared composite action
       # (ADR-0123) so Gatekeeper accepts the downloaded CLI. Runs after the
       # rename and before upload so only signed bytes leave the runner; this
-      # step is skipped on the linux and windows legs.
+      # step is skipped on the windows legs.
       - name: Sign and notarize (macOS)
         if: runner.os == 'macOS'
         uses: ./.github/actions/macos-notarize
@@ -731,7 +783,7 @@ jobs:
       # base64 secret decoded to the runner temp dir. The prepare and sign
       # steps below self-skip with a warning while WINDOWS_SIGN_API_KEY is
       # unset — the cleanup runs either way — and once the key is set the
-      # leg fails closed. They are skipped on the linux and darwin legs.
+      # leg fails closed. They are skipped on the darwin legs.
       - name: Prepare the DigiCert client certificate (Windows)
         if: runner.os == 'Windows'
         shell: bash
@@ -791,30 +843,17 @@ jobs:
     needs: [release-owner, swift-stamp]
     runs-on: ${{ matrix.runner }}
     strategy:
+      # The Linux legs live in the pinned-container ffi-linux job below:
+      # a Linux leg here would link against the moving ubuntu-latest
+      # glibc, above the documented floor (cli-linux-amd64's header
+      # comment — the shipped @relate/relate-linux-x64 library required
+      # GLIBC_2.39 while the floor stayed 2.35, #1138).
       matrix:
         include:
-          - { target: x86_64-unknown-linux-gnu,  runner: ubuntu-latest }
-          - { target: aarch64-unknown-linux-gnu,  runner: ubuntu-latest }
           - { target: x86_64-apple-darwin,        runner: macos-15-intel }
           - { target: aarch64-apple-darwin,       runner: macos-latest }
           - { target: x86_64-pc-windows-msvc,     runner: windows-latest }
     steps:
-      - name: Patch CVE-2026-111943 (eMudhra CA compromise)
-        if: runner.os == 'Linux'
-        run: |
-          sudo apt-get update
-          sudo apt-get install --only-upgrade -y ca-certificates
-          sudo update-ca-certificates --fresh
-          # Post-condition (remediation assurance): the compromised root
-          # must be absent from the rebuilt store -- an on-path attacker
-          # replaying validly-signed metadata could otherwise make the
-          # upgrade a silent no-op behind a green check. A fixed runner
-          # image satisfies this too, so it never false-fails the lane.
-          if find /usr/share/ca-certificates /etc/ssl/certs -iname '*emudhra*' -print -quit | grep -q .; then
-            echo "::error::eMudhra root still trusted after CA rebuild (CVE-2026-111943)"
-            exit 1
-          fi
-          dpkg-query -W -f='ca-certificates ${Version}' ca-certificates
       # The installer runs from the default checkout — the workflow's own
       # tree — never the stamped ref, so no repo script executes from a
       # ref-overridden checkout.
@@ -849,18 +888,97 @@ jobs:
       # macOS/Windows legs too — the release poles — where a rust-cache
       # restore alone is mtime-invalidated on a fresh checkout
       # (ADR-0331; docs/testing/build-caches.md, "Release workflow
-      # lanes"). free-disk and mold stay at their defaults (Linux-only
-      # effects inside the action).
+      # lanes").
       - uses: ./.github/actions/setup-rust-ci
         with:
           sccache: "true"
           toolchain-targets: ${{ matrix.target }}
 
-      - name: Install cross-compilation tools (Linux ARM64)
+      - name: Build FFI
+        run: cargo auditable build -p relate-ffi --release --target ${{ matrix.target }}
+
+      - name: Package FFI artifacts
+        shell: bash
+        run: |
+          mkdir -p ffi-package/include
+          cp surfaces/relate-ffi/include/relate.h ffi-package/include/
+          # Copy staticlib and cdylib
+          find target/${{ matrix.target }}/release -maxdepth 1 \
+            \( -name "librelate_ffi.*" -o -name "relate_ffi.*" \) \
+            ! -name "*.d" ! -name "*.rlib" \
+            -exec cp {} ffi-package/ \;
+          tar czf relate-ffi-${{ matrix.target }}.tar.gz -C ffi-package .
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: relate-ffi-${{ matrix.target }}
+          path: relate-ffi-${{ matrix.target }}.tar.gz
+
+  # The Linux FFI legs, same pinned-container reasoning as
+  # cli-linux-amd64: on the ubuntu-latest runner the x86-64 .so linked
+  # against the runner's glibc 2.39 and shipped symbol versions above the
+  # documented floor (#1138 — @relate/relate-linux-x64 1.4.0 and 1.5.0
+  # required GLIBC_2.39, above the 2.35 the CLI spec promises), and every
+  # Linux client repacks this job's artifact: the npm platform packages,
+  # the Java natives (ADR-0490) and the NuGet RIDs. The pinned
+  # rust:1.99-bookworm container's glibc caps the artifact's symbol floor;
+  # the cross leg uses the distro's aarch64 toolchain; and the gate below
+  # fails the release when the shipped .so exceeds GLIBC_2.35 — the same
+  # floor, script and container as the CLI lanes (docs/api/cli/spec.md,
+  # "Platform requirements"). The .a needs no separate gate: the same
+  # container link produced it.
+  ffi-linux:
+    name: FFI Linux (${{ matrix.target }}, baseline container)
+    needs: [release-owner, swift-stamp]
+    runs-on: ubuntu-latest
+    container: rust:1.99-bookworm
+    strategy:
+      matrix:
+        include:
+          - { target: x86_64-unknown-linux-gnu }
+          - { target: aarch64-unknown-linux-gnu }
+    steps:
+      - name: Patch CVE-2026-111943 (eMudhra CA compromise)
+        run: |
+          apt-get update
+          apt-get install --only-upgrade -y ca-certificates
+          update-ca-certificates --fresh
+          if find /usr/share/ca-certificates /etc/ssl/certs -iname '*emudhra*' -print -quit | grep -q .; then
+            echo "::error::eMudhra root still trusted after CA rebuild (CVE-2026-111943)"
+            exit 1
+          fi
+          dpkg-query -W -f='ca-certificates ${Version}' ca-certificates
+      # The installer runs from the default checkout — the workflow's own
+      # tree — never the stamped ref, so no repo script executes from a
+      # ref-overridden checkout.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      # Embedded dependency manifests, same contract as the ffi job's
+      # legs (RELEASING.md, "Embedded dependency manifests"): the cdylib
+      # carries its crate list in the `.dep-v0` section, which the
+      # `strip --strip-unneeded` below keeps.
+      - name: Install cargo-auditable (pinned)
+        shell: bash
+        run: bash scripts/install-cargo-auditable.sh "$RUNNER_TEMP/cargo-auditable" >> "$GITHUB_PATH"
+
+      # Build from the stamped release commit (ADR-0572) — the one tree
+      # every artifact and the tag share — so artifacts carry the release
+      # version.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.swift-stamp.outputs.sha }}
+
+      # The x86-64 leg builds on the image's own host target; the arm64
+      # leg cross-compiles: the image's rustup installs the cross
+      # target's standard library, the distro's cross gcc links it (the
+      # runner preamble's sccache does not apply in the pinned container
+      # — cli-linux-amd64 compiles cold for the same reason).
+      - name: Install the aarch64 cross toolchain
         if: matrix.target == 'aarch64-unknown-linux-gnu'
         run: |
-          sudo apt-get update
-          sudo apt-get install -y gcc-aarch64-linux-gnu
+          rustup target add aarch64-unknown-linux-gnu
+          apt-get update
+          apt-get install -y gcc-aarch64-linux-gnu
 
       - name: Build FFI
         env:
@@ -874,41 +992,78 @@ jobs:
           cp surfaces/relate-ffi/include/relate.h ffi-package/include/
           # Copy staticlib and cdylib
           find target/${{ matrix.target }}/release -maxdepth 1 \
-            \( -name "librelate_ffi.*" -o -name "relate_ffi.*" \) \
+            \( -name "librelate_ffi.*" \) \
             ! -name "*.d" ! -name "*.rlib" \
             -exec cp {} ffi-package/ \;
-          # Linux legs: trim the ELF artifacts at packaging. The cdylib loses
-          # its symbol table (`strip --strip-unneeded`) — the one piece
+          # Trim the ELF artifacts at packaging. The cdylib loses its
+          # symbol table (`strip --strip-unneeded`) — the one piece
           # `strip = "debuginfo"` (the macOS-safe level) keeps. The staticlib
           # loses each member's embedded thin-LTO bitcode (.llvmbc, ~104 MB
           # across the archive) — dead weight, since no external consumer
           # LTO-links the .a; plain ld/cc never reads it and the symbol
           # tables stay. Cross binutils for the arm64 ELF (installed with
-          # the cross gcc above); never a Mach-O/PE image (the
-          # llvm-objcopy __LINKEDIT misalignment).
-          if [[ "${{ matrix.target }}" == *unknown-linux-gnu ]]; then
-            PREFIX=""
-            if [[ "${{ matrix.target }}" == aarch64-unknown-linux-gnu ]]; then
-              PREFIX=aarch64-linux-gnu-
-            fi
-            if [[ -f ffi-package/librelate_ffi.so ]]; then
-              "${PREFIX}strip" --strip-unneeded ffi-package/librelate_ffi.so
-            fi
-            if [[ -f ffi-package/librelate_ffi.a ]]; then
-              mkdir -p ffi-package/a-members
-              ( cd ffi-package/a-members \
-                && ar x ../librelate_ffi.a \
-                && for m in *; do
-                  "${PREFIX}objcopy" --remove-section .llvmbc \
-                    --remove-section .llvm_addrsig "$m"
-                 done \
-                && rm ../librelate_ffi.a \
-                && "${PREFIX}ar" rcs ../librelate_ffi.a * )
-              rm -rf ffi-package/a-members
-            fi
+          # the cross gcc above).
+          PREFIX=""
+          if [[ "${{ matrix.target }}" == aarch64-unknown-linux-gnu ]]; then
+            PREFIX=aarch64-linux-gnu-
           fi
+          "${PREFIX}strip" --strip-unneeded ffi-package/librelate_ffi.so
+          mkdir -p ffi-package/a-members
+          ( cd ffi-package/a-members \
+            && ar x ../librelate_ffi.a \
+            && for m in *; do
+              "${PREFIX}objcopy" --remove-section .llvmbc \
+                --remove-section .llvm_addrsig "$m"
+             done \
+            && rm ../librelate_ffi.a \
+            && "${PREFIX}ar" rcs ../librelate_ffi.a * )
+          rm -rf ffi-package/a-members
           tar czf relate-ffi-${{ matrix.target }}.tar.gz -C ffi-package .
 
+      # The artifact gate (#1138): the .so every Linux client repacks —
+      # the npm platform packages, the Java natives, the NuGet RIDs —
+      # must not require symbol versions above the documented floor.
+      - name: Check the glibc floor
+        run: bash scripts/check-glibc-floor.sh ffi-package/librelate_ffi.so
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: relate-ffi-${{ matrix.target }}
+          path: relate-ffi-${{ matrix.target }}.tar.gz
+
+  # ADR-0750: the Android natives for the AAR (arm64-v8a devices, x86_64
+  # emulators), one leg per target on the pinned NDK. The leg builds through
+  # cargo-ndk, strips, and fails unless every load segment is 16 KB aligned
+  # (scripts/build-android.sh). The tarball carries the bare library and
+  # rides the release as relate-ffi-<triple>.tar.gz, so the attestation and
+  # the Maven Central job treat it like the other FFI archives.
+  android:
+    name: Android natives (${{ matrix.target }})
+    needs: [release-owner, swift-stamp]
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        target: [aarch64-linux-android, x86_64-linux-android]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.swift-stamp.outputs.sha }}
+      - uses: ./.github/actions/setup-rust-ci
+        with:
+          sccache: "true"
+          toolchain-targets: ${{ matrix.target }}
+          mold: "false"
+      - name: Install the pinned NDK and cargo-ndk
+        run: |
+          set -euo pipefail
+          ndk="$(bash scripts/build-android.sh --print-ndk-version)"
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "ndk;$ndk" < <(yes) >/dev/null
+          cargo install cargo-ndk --version "$(bash scripts/build-android.sh --print-cargo-ndk-version)" --locked
+      - name: Build, strip, and assert 16 KB alignment
+        id: build
+        run: echo "lib=$(bash scripts/build-android.sh ${{ matrix.target }})" >> "$GITHUB_OUTPUT"
+      - name: Package
+        run: tar czf relate-ffi-${{ matrix.target }}.tar.gz -C "$(dirname "${{ steps.build.outputs.lib }}")" librelate_ffi.so
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: relate-ffi-${{ matrix.target }}
@@ -978,12 +1133,12 @@ jobs:
             surfaces/relate-python/dist/*.tar.gz
 
   # Assemble the five @relate/relate-<platform>-<arch> packages
-  # (ADR-0278) from the ffi job's artifacts: each package is its checked-in
-  # package.json plus the target's dynamic library in lib/. Packing needs no
-  # target toolchain, so every leg runs on ubuntu-latest.
+  # (ADR-0278) from the ffi/ffi-linux jobs' artifacts: each package is its
+  # checked-in package.json plus the target's dynamic library in lib/.
+  # Packing needs no target toolchain, so every leg runs on ubuntu-latest.
   java:
     name: Java client jars (fat + the five platform classifiers, ADR-0490)
-    needs: [release-owner, swift-stamp, ffi]
+    needs: [release-owner, swift-stamp, ffi, ffi-linux]
     runs-on: ubuntu-latest
     steps:
       - name: Patch CVE-2026-111943 (eMudhra CA compromise)
@@ -1065,7 +1220,7 @@ jobs:
   # assets.
   dotnet-nupkg:
     name: NuGet package (Relate.Net)
-    needs: [release-owner, version, swift-stamp, ffi]
+    needs: [release-owner, version, swift-stamp, ffi, ffi-linux]
     runs-on: ubuntu-latest
     steps:
       - name: Patch CVE-2026-111943 (eMudhra CA compromise)
@@ -1156,7 +1311,7 @@ jobs:
 
   npm-platform:
     name: npm platform package (${{ matrix.npm_name }})
-    needs: [release-owner, swift-stamp, ffi]
+    needs: [release-owner, swift-stamp, ffi, ffi-linux]
     runs-on: ubuntu-latest
     strategy:
       matrix:
@@ -1363,7 +1518,7 @@ jobs:
     # published tag pointing at a release commit. The npm pack jobs are part
     # of the invariant: a broken npm package blocks the tag like every other
     # artifact, so the published npm version always equals the tag.
-    needs: [version, swift-stamp, cli, cli-linux-amd64, apt-repo, rpm-repo, ffi, python, java, dotnet-nupkg, npm-platform, npm-wasm, npm-main]
+    needs: [version, swift-stamp, cli, cli-linux-amd64, cli-linux-arm64, apt-repo, rpm-repo, ffi, ffi-linux, android, python, java, dotnet-nupkg, npm-platform, npm-wasm, npm-main]
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -1916,17 +2071,21 @@ jobs:
           test -f "$NPM_SMOKE_PLATFORM_TGZ"
           bash scripts/npm-smoke-test.sh
 
-  # Registry publishing (npm, PyPI, crates.io) lives in its own workflow
-  # (ADR-0560, ADR-0278): dispatchable by hand with a tag plus per-registry
-  # toggles for dry runs and partial-failure recovery, and callable here
-  # once the GitHub release and its assets exist. The call defaults OFF:
-  # the chained run's OIDC token names release.yml, and the registries'
-  # trusted publishers register publish-registries.yml — the v1.0.0 PyPI
-  # leg failed on exactly this mismatch (run 43065962701). Publish by
-  # direct dispatch against the tag; opt in with registries=true only
-  # after registering release.yml on every registry (docs/PUBLISHING.md).
-  # An offline release also skips the call; the website, Slack, and
-  # canary jobs are unaffected by this input.
+  # Registry publishing (npm, crates.io, Chocolatey) lives in its own
+  # workflow (ADR-0560, ADR-0278): dispatchable by hand with a tag plus
+  # per-registry toggles for dry runs and partial-failure recovery, and
+  # callable here once the GitHub release and its assets exist. The call
+  # sits behind the registries opt-in; npm and crates.io accept the
+  # chained OIDC identity (release.yml is registered as a trusted
+  # publisher on both — the v1.4.0 cut published both green through this
+  # call). PyPI does NOT ride the call: PyPI's Trusted Publishing does
+  # not support reusable workflows, so no PyPI registration can accept
+  # the chained token (the v1.0.0, v1.3.0 and v1.4.0 cuts each failed
+  # the leg — run 46014385599 the latest) — the release publishes PyPI
+  # through its own inline publish-pypi job below (ADR-0710), and
+  # publish-registries.yml keeps its PyPI leg for direct-dispatch
+  # recovery only. An offline release also skips the call; the website,
+  # Slack, and canary jobs are unaffected by this input.
   #
   # Maven Central does NOT ride this opt-in: it publishes through its own
   # call below (publish-maven-central) on every non-offline release
@@ -1963,8 +2122,94 @@ jobs:
     uses: ./.github/workflows/publish-registries.yml
     with:
       tag: ${{ needs.version.outputs.tag }}
+      # Off on the chained path by construction (the called workflow
+      # defaults it off too): a chained PyPI token names release.yml,
+      # which PyPI structurally rejects — publish-pypi below owns the
+      # leg, and the called workflow's PyPI job is the direct-dispatch
+      # recovery arm.
+      pypi: false
     secrets:
       CHOCOLATEY_API_KEY: ${{ secrets.CHOCOLATEY_API_KEY }}
+
+  # PyPI, inline in this workflow — NOT through the publish-registries
+  # call: PyPI's Trusted Publishing does not support reusable workflows,
+  # so a chained call's OIDC token names release.yml and no registration
+  # on publish-registries.yml can accept it (the v1.0.0, v1.3.0 and
+  # v1.4.0 cuts each failed the chained leg; ADR-0710). This job is the
+  # top-level workflow the token names, so the PyPI trusted publisher
+  # for relate-db registers release.yml (docs/PUBLISHING.md). Same steps
+  # as the publish-registries.yml PyPI leg — which stays the
+  # direct-dispatch recovery arm for tags this run did not publish:
+  # artifacts come from the release's assets, verified against this
+  # run's build attestations, and the publish is trusted publishing, no
+  # API token anywhere.
+  publish-pypi:
+    name: Publish relate-db to PyPI
+    needs: [version, create-release, npm-smoke-gate]
+    if: ${{ !inputs.offline && inputs.registries }}
+    # The `release` environment binds this job like every registry
+    # publish job: its main-only deployment branch rule is the
+    # repository-config half, and the PyPI publisher's environment field
+    # names it, so a token minted outside `release` is unusable. No
+    # required reviewers — the release must not block here.
+    environment: release
+    runs-on: ubuntu-latest
+    permissions:
+      id-token: write
+      contents: read
+      attestations: read
+    steps:
+      - name: Patch CVE-2026-111943 (eMudhra CA compromise)
+        run: |
+          sudo apt-get update
+          sudo apt-get install --only-upgrade -y ca-certificates
+          sudo update-ca-certificates --fresh
+          if find /usr/share/ca-certificates /etc/ssl/certs -iname '*emudhra*' -print -quit | grep -q .; then
+            echo "::error::eMudhra root still trusted after CA rebuild (CVE-2026-111943)"
+            exit 1
+          fi
+          dpkg-query -W -f='ca-certificates ${Version}' ca-certificates
+
+      - name: Download the release's wheels and sdist
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.version.outputs.tag }}
+        run: |
+          set -euo pipefail
+          gh release download "$TAG" --repo "$GITHUB_REPOSITORY" \
+            --pattern 'relate_db-*.whl' --pattern 'relate_db-*.tar.gz' \
+            --dir dist --clobber
+
+      - name: Check artifact count
+        shell: bash
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          wheels=(dist/*.whl)
+          sdists=(dist/*.tar.gz)
+          if [ "${#wheels[@]}" -ne 5 ] || [ "${#sdists[@]}" -ne 1 ]; then
+            echo "expected 5 wheels and 1 sdist, found ${#wheels[@]} wheel(s) and ${#sdists[@]} sdist(s)" >&2
+            exit 1
+          fi
+
+      # Count is not provenance: verify every asset against the release
+      # run's build attestation (created by this run's create-release
+      # job), so bytes attached to the release after the fact cannot
+      # ride the trusted publisher.
+      - name: Verify build provenance
+        shell: bash
+        run: |
+          set -euo pipefail
+          for f in dist/*.whl dist/*.tar.gz; do
+            gh attestation verify "$f" --repo "$GITHUB_REPOSITORY" \
+            --signer-workflow "$GITHUB_REPOSITORY/.github/workflows/release.yml" \
+            --source-ref refs/heads/main
+          done
+
+      - name: Publish to PyPI
+        uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # release/v1
+        with:
+          packages-dir: dist/
 
   # The Maven Central publish runs on every non-offline release
   # (ADR-0704, lifting ADR-0630 §2's shared opt-in): its own call because

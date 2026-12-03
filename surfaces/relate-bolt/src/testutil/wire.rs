@@ -264,6 +264,16 @@ pub(crate) fn drain_all<S: Read + Write>(
     pull_ending(client, message, vec![("n", Pack::Int(-1))])
 }
 
+/// The first Int column of each drained record — the one spelling every
+/// Int-column read over [`drain_all`]'s records uses (the protocol test
+/// modules' shared helper, moved beside the shape it reads).
+pub(crate) fn int_column(records: &[Vec<Pack>]) -> Vec<i64> {
+    records
+        .iter()
+        .map(|record| record[0].as_int().expect("an Int column"))
+        .collect()
+}
+
 /// Read RECORDs until the first other message: each RECORD's values, and
 /// that message.
 pub(crate) fn read_records<S: Read>(client: &mut S) -> (Vec<Vec<Pack>>, Pack) {

@@ -3,7 +3,8 @@
 //! [`put_group`]) and one emission helper per riding metric group —
 //! read kinds and phase times, the walk start, the kernel rung, the batch
 //! chain, the frontier family, the expression memo and the `IN
-//! TRANSACTIONS` batch facts.
+//! TRANSACTIONS` batch facts — plus the estimate's pair of keys
+//! ([`put_estimate`], ADR-0708), which rides every node, not only PROFILE.
 //!
 //! Split out of `serialize.rs`, which keeps the node/args assembly
 //! (`to_value`, `neo4j_args`, `base_args`, `node_map`) and the plan-wire
@@ -15,7 +16,7 @@ use std::collections::BTreeMap;
 use relate_model::wire;
 use relate_model::wire::plan_keys;
 
-use super::ClauseMetrics;
+use super::{ClauseMetrics, PlanEstimate};
 use crate::Value;
 
 /// One metric arg, through the wire's one width policy (`metric_i64`):
@@ -38,6 +39,18 @@ pub(super) fn put_optional_metric(
 ) {
     if let Some(value) = value {
         put_metric(args, key, value);
+    }
+}
+
+/// The estimate's emission (ADR-0708): `EstimatedRows` and
+/// `EstimateProvenance` from the one fact, both or neither.
+pub(super) fn put_estimate(args: &mut BTreeMap<String, Value>, estimate: Option<PlanEstimate>) {
+    if let Some(estimate) = estimate {
+        put_metric(args, plan_keys::ESTIMATED_ROWS, u128::from(estimate.rows));
+        args.insert(
+            plan_keys::ESTIMATE_PROVENANCE.to_string(),
+            Value::String(estimate.provenance.as_str().into()),
+        );
     }
 }
 
@@ -96,6 +109,9 @@ pub(super) fn put_metrics(args: &mut BTreeMap<String, Value>, metrics: &ClauseMe
     put_frontier(args, metrics);
     put_memo(args, metrics);
     put_intx(args, &metrics.intx);
+    put_expand_into(args, metrics);
+    put_hash_join(args, metrics);
+    put_vector_scan(args, metrics);
 }
 
 /// LABS-369: the read-kind mix behind the one `DbHits` total — the
@@ -220,5 +236,44 @@ fn put_memo(args: &mut BTreeMap<String, Value>, metrics: &ClauseMetrics) {
 fn put_intx(args: &mut BTreeMap<String, Value>, intx: &relate_executor::InTxBatches) {
     if intx.ran() {
         put_group_values(args, plan_keys::IN_TX_GROUP_KEYS, intx.counters());
+    }
+}
+
+/// Bound-both-ends ExpandInto probe metrics — emitted as a group only when nonzero.
+fn put_expand_into(args: &mut BTreeMap<String, Value>, metrics: &ClauseMetrics) {
+    if metrics.expand_into.probes > 0 {
+        put_group_values(
+            args,
+            plan_keys::EXPAND_INTO_GROUP_KEYS,
+            [metrics.expand_into.probes, metrics.expand_into.reversed],
+        );
+    }
+}
+
+/// Composable HashJoin and SemiMasker SIP metrics — emitted as a group only when build_rows > 0.
+fn put_hash_join(args: &mut BTreeMap<String, Value>, metrics: &ClauseMetrics) {
+    if metrics.hash_join.build_rows > 0 {
+        put_group_values(
+            args,
+            plan_keys::HASH_JOIN_GROUP_KEYS,
+            [
+                metrics.hash_join.build_rows,
+                metrics.hash_join.probe_rows,
+                metrics.hash_join.semi_mask_rejected,
+            ],
+        );
+    }
+}
+
+/// Vector scans by serving path (ADR-0705) — emitted as a group only when a
+/// scan ran on the clause, so a zero count of one path still names the other.
+fn put_vector_scan(args: &mut BTreeMap<String, Value>, metrics: &ClauseMetrics) {
+    let scans = metrics.vector_scan;
+    if scans.ran() {
+        put_group_values(
+            args,
+            plan_keys::VECTOR_SCAN_GROUP_KEYS,
+            [scans.matrix, scans.value_scan],
+        );
     }
 }

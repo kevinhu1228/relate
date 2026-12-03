@@ -14,7 +14,7 @@
 //! them. Every rejection here rides the front-end boundary, which reports the
 //! SyntaxError class.
 
-use relate_core::{builtin_arity, LiteralValueKind, Value};
+use relate_core::{builtin_arity, map_entity_mismatch_detail, LiteralValueKind, Value};
 use relate_error::{EngineError, ErrorKind};
 use relate_model::VectorCoordToken;
 use relate_parser::{Clause, Concurrency, Expr, FunctionCallExpr, PathCount, PathSelector};
@@ -23,11 +23,11 @@ use crate::ast::tree::{unparen, walk_clause_list_tree_with_clauses, SubqueryDesc
 
 use super::static_arithmetic::expr_is_bare_var;
 use super::static_literal::{
-    non_numeric_leaf_class, require_integer_argument, require_static_type, static_int_value,
-    static_literal_type, static_string_value, INTEGER_ONLY, INTEGER_OR_NULL, LIST_OR_NULL,
-    MAP_OR_NULL, STRING_OR_NULL,
+    boolean_operand_check, non_numeric_leaf_class, reject_temporal_list_operand,
+    require_integer_argument, require_list_operand, require_static_type, static_int_value,
+    static_literal_type, static_string_value, LiteralRule, INTEGER_ONLY, INTEGER_OR_NULL,
+    LIST_OR_NULL, MAP_OR_NULL, STRING_OR_NULL,
 };
-use super::static_types::is_statically_non_boolean;
 
 /// Apply this module's static argument checks to one statement node's
 /// clauses (the module contract above).
@@ -111,7 +111,7 @@ fn check_concurrency(concurrency: &Concurrency) -> Result<(), EngineError> {
 fn check_static_call(e: &Expr) -> Result<(), EngineError> {
     match e {
         Expr::FunctionCall(fc) => check_static_function_call(fc),
-        Expr::Quantifier(q) => require_list_operand(&q.list, "quantifier"),
+        Expr::Quantifier(q) => require_list_operand(&q.list, "quantifier needs a list"),
         Expr::AllReduce(r) => check_all_reduce(r),
         _ => Ok(()),
     }
@@ -162,14 +162,10 @@ fn check_properties_argument(args: &[Expr]) -> Result<(), EngineError> {
 /// relationship or a map. Live 2026.10.1 rejects a literal of any other
 /// kind at compile time (SyntaxError 22G03, `Type mismatch: expected Map,
 /// Node or Relationship but was String`); `keys(null)` stays null and a
-/// runtime-typed operand stays runtime-decided.
+/// runtime-typed operand stays runtime-decided — the executor's runtime
+/// arm refuses that one per row with the same sentence.
 fn check_keys_argument(args: &[Expr]) -> Result<(), EngineError> {
-    check_map_like_argument(args, |ty| {
-        format!(
-            "Type mismatch: expected Map, Node or Relationship but was {}",
-            ty.camel_name()
-        )
-    })
+    check_map_like_argument(args, |ty| map_entity_mismatch_detail(ty.camel_name()))
 }
 
 /// The one map-like-operand gate `properties()` and `keys()` share: the
@@ -284,6 +280,13 @@ fn require_vector_operand(arg: &Expr, what: &str) -> Result<(), EngineError> {
                  List<Number> but was {}",
             ty.name()
         )
+    })?;
+    // The temporal-constructor half of the list rule, the shared helper —
+    // the vector position's own authored sentence.
+    reject_temporal_list_operand(arg, || {
+        "Type mismatch: expected Vector, List<Float>, List<Integer> or List<Number> \
+         but was a temporal value"
+            .to_string()
     })
 }
 
@@ -358,7 +361,7 @@ fn check_temporal_call(args: &[Expr]) -> Result<(), EngineError> {
 /// error. The predicate may be the accumulator itself, whose static type is
 /// the init expression.
 fn check_all_reduce(r: &relate_parser::AllReduceExpr) -> Result<(), EngineError> {
-    require_list_operand(&r.list_expr, "allReduce()")?;
+    require_list_operand(&r.list_expr, "allReduce() needs a list")?;
     // A predicate that is the accumulator itself has the init expression's
     // static type: resolve the effective predicate once.
     let predicate_is_accumulator = expr_is_bare_var(&r.predicate, &r.accumulator);
@@ -367,18 +370,17 @@ fn check_all_reduce(r: &relate_parser::AllReduceExpr) -> Result<(), EngineError>
     } else {
         &r.predicate
     };
-    if is_statically_non_boolean(effective_predicate) {
-        return Err(EngineError::semantic(
+    // The boolean-position policy, the same classifier the operator arms
+    // and the predicate roots read; the dispatcher binds this position's
+    // own operand-mismatch sentence (the literal and temporal rules
+    // share it) and ADR-0715's shared coercion sentence for the list
+    // rule — one sentence per rule across every boolean position, no
+    // arm-by-arm restatement.
+    boolean_operand_check(effective_predicate).reject(LiteralRule::Reject, |_| {
+        EngineError::semantic(
             ErrorKind::InvalidArgumentType,
             "allReduce() predicate must be boolean".to_string(),
-        ));
-    }
-    Ok(())
-}
-
-fn require_list_operand(expr: &Expr, what: &str) -> Result<(), EngineError> {
-    require_static_type(expr, LIST_OR_NULL, |ty| {
-        format!("{what} needs a list, got {}", ty.name())
+        )
     })
 }
 
@@ -544,15 +546,49 @@ mod tests {
         assert_rejected(&[
             "RETURN any(x IN 5 WHERE x > 0) AS result",
             "RETURN allReduce(acc = 0, x IN 5 | acc + x, acc < 5) AS result",
-            // The predicate is the accumulator itself, whose static type is
-            // the integer init expression.
-            "RETURN allReduce(acc = 0, x IN [1, 2, 3] | acc + x, acc) AS result",
         ]);
         assert_accepted(&[
             "RETURN any(x IN [1, 2] WHERE x > 0) AS result",
             "RETURN allReduce(acc = 0, x IN [1, 2] | acc + x, acc < 5) AS result",
             "RETURN any(x IN $l WHERE x > 0) AS result",
         ]);
+    }
+
+    /// The boolean-position rules at the `allReduce()` predicate: one
+    /// row per rule, the rejection and its own sentence asserted
+    /// together — the literal and temporal operand-mismatch rules this
+    /// position's own sentence, the list rule ADR-0715's shared
+    /// coercion sentence. One sentence per rule across every boolean
+    /// position, and no query executed twice.
+    #[test]
+    fn all_reduce_predicate_shapes_reject_with_their_rules_sentences() {
+        for (query, sentence) in [
+            // The predicate is the accumulator itself, whose static type
+            // is the integer init expression — the literal rule.
+            (
+                "RETURN allReduce(acc = 0, x IN [1, 2, 3] | acc + x, acc) AS result",
+                "allReduce() predicate must be boolean",
+            ),
+            // ADR-0715's builtin rule reaches this position too: a
+            // list-returning call as the predicate is the same knowable
+            // violation, under the shared coercion sentence.
+            (
+                "RETURN allReduce(acc = true, x IN [1, 2] | acc, tail([1])) AS result",
+                "Cannot coerce LIST to BOOLEAN",
+            ),
+            // The temporal constructor's declared result domain is never
+            // a boolean either — the third rule, back at this position's
+            // own sentence.
+            (
+                "RETURN allReduce(acc = 0, x IN [1, 2] | acc + x, date('2024-01-01')) AS result",
+                "allReduce() predicate must be boolean",
+            ),
+        ] {
+            let err = parse_and_check_static_calls(query)
+                .expect_err(&format!("`{query}` must be rejected at compile time"));
+            let text = err.to_string();
+            assert!(text.contains(sentence), "`{query}`: {text}");
+        }
     }
 
     #[test]

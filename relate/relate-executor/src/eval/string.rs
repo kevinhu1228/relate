@@ -18,8 +18,23 @@ pub(crate) fn string_arg(vals: &[Value], i: usize) -> Result<Option<&str>> {
 /// The characters `r` of `s` (character indices, not bytes) as a slice of
 /// `s`, found in one walk without copying. Both bounds clamp to the end of
 /// the string, and an end before the start selects nothing.
+///
+/// A character index below the first non-ASCII character is its own byte
+/// offset, so the walk is replaced by one word-at-a-time `is_ascii` scan of
+/// the prefix (memory speed, no per-character decode): `substring(s, i, 1)`
+/// over a long ASCII string reads `i` bytes in bulk instead of decoding `i`
+/// characters.
 pub(crate) fn char_range(s: &str, r: Range<usize>) -> &str {
-    let byte = |s: &str, c: usize| s.char_indices().nth(c).map_or(s.len(), |(b, _)| b);
+    let byte = |s: &str, c: usize| {
+        // Past the byte length, no string has `c` characters: the end.
+        let Some(prefix) = s.as_bytes().get(..c) else {
+            return s.len();
+        };
+        if prefix.is_ascii() {
+            return c;
+        }
+        s.char_indices().nth(c).map_or(s.len(), |(b, _)| b)
+    };
     let rest = &s[byte(s, r.start)..];
     &rest[..byte(rest, r.end.saturating_sub(r.start))]
 }
@@ -206,6 +221,33 @@ mod tests {
         assert_eq!(char_range(s, usize::MAX..usize::MAX), "");
         assert_eq!(char_range(s, Range { start: 3, end: 1 }), "");
         assert_eq!(char_range("", 0..1), "");
+    }
+
+    #[test]
+    fn char_range_ascii_prefix_fast_path_agrees_with_the_character_walk() {
+        // Mixed strings put the first non-ASCII character at every offset, so
+        // the prefix check flips from the fast path to the walk mid-range.
+        for s in [
+            "",
+            "abcdef",
+            "añcdef",
+            "abñdef",
+            "abcdeñ",
+            "😀bcdef",
+            "abcd😀f",
+        ] {
+            let n = s.chars().count();
+            for start in 0..=n + 2 {
+                for end in 0..=n + 3 {
+                    let walked: String = s
+                        .chars()
+                        .skip(start)
+                        .take(end.saturating_sub(start))
+                        .collect();
+                    assert_eq!(char_range(s, start..end), walked, "{s:?} {start}..{end}");
+                }
+            }
+        }
     }
 
     #[test]

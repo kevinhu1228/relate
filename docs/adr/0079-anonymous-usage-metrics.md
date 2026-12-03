@@ -4,7 +4,7 @@ area: cli
 date: 2026-09-21
 deciders: CypherLite maintainers
 name: 0079-anonymous-usage-metrics
-status: proposed
+status: accepted
 tags:
   - telemetry
 title: Anonymous usage metrics in the CLI

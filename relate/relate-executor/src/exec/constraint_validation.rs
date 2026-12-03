@@ -17,7 +17,7 @@ use relate_ir::{Direction, TypeExpr};
 use relate_model::{ConstraintType, EnforcedLabelSite, EntityKind};
 
 use crate::group_key::GroupKey;
-use crate::overlay::{ExecGraph, ValidatedCatalog};
+use crate::overlay::{tuples_equal, ExecGraph, UniqueKey, ValidatedCatalog};
 use crate::redo::RedoOp;
 
 thread_local! {
@@ -406,12 +406,12 @@ impl<'c> ConstraintCheck<'c> {
                 }
             }
         }
-        for partners in self.partners(graph, &tuples) {
-            let (id, partners) = partners?;
+        for partner in self.partners(graph, &tuples) {
+            let (id, partner) = partner?;
             if first.settled_before(id) {
                 break;
             }
-            if let Some(position) = conflict_position(id, &partners) {
+            if let Some(position) = conflict_position(id, partner) {
                 first.offer(
                     position,
                     Rank::Conflict,
@@ -498,12 +498,6 @@ impl<'c> ConstraintCheck<'c> {
             .collect()
     }
 
-    /// The constrained values read through `prop`; `None` when one is
-    /// missing.
-    fn complete_values(&self, prop: impl Fn(&str) -> Option<Value>) -> Option<Vec<Value>> {
-        self.def.properties.iter().map(|key| prop(key)).collect()
-    }
-
     /// The required check, then the property-type check (on the first
     /// constrained property), in the full scan's order.
     fn check_values(&self, values: Vec<Value>) -> Visit {
@@ -526,7 +520,8 @@ impl<'c> ConstraintCheck<'c> {
         self.kind.enforces_uniqueness() && values.iter().all(|value| !value.is_null())
     }
 
-    /// The conflict partners of each touched tuple, in the tuples' order:
+    /// The smallest conflict partner of each touched tuple, in the tuples'
+    /// order:
     /// one probe per entity, run only once the caller asks for it. Nodes
     /// and relationships share the probe (ADR-0172 §3, ADR-0185); the loop
     /// samples the statement's cancellation token per candidate
@@ -535,100 +530,32 @@ impl<'c> ConstraintCheck<'c> {
         &'s self,
         graph: &'s ExecGraph<'_>,
         tuples: &'s [(i64, Vec<Value>)],
-    ) -> impl Iterator<Item = Result<(i64, Vec<i64>)>> + 's {
+    ) -> impl Iterator<Item = Result<(i64, Option<i64>)>> + 's {
         tuples
             .iter()
-            .map(|(x, values)| self.probe_partners(graph, *x, values).map(|p| (*x, p)))
+            .map(|(x, values)| self.smallest_partner(graph, *x, values).map(|p| (*x, p)))
     }
 
-    /// The constrained property whose committed-plus-scratch equality
-    /// bucket is smallest, ties to the lowest index; the composite-probe
-    /// choice of ADR-0184. `len_of` maps a property index to its bucket
-    /// size. A single-property constraint selects 0 without consulting the
-    /// lookup.
-    fn select_property(&self, len_of: impl Fn(usize) -> usize) -> usize {
-        let count = self.def.properties.len();
-        if count <= 1 {
-            return 0;
-        }
-        // `min_by_key` returns the first of equal minima — the
-        // ties-to-the-lowest-index contract.
-        (0..count).min_by_key(|&i| len_of(i)).unwrap_or(0)
-    }
-
-    /// Live entities other than `x` of the constraint's label or type whose
-    /// constrained tuple equals `values` (ADR-0172 §3, ADR-0185): candidates
-    /// from the equality postings of the constrained property with the
-    /// smallest committed-plus-scratch bucket (ADR-0184) — the same property
-    /// on both the committed and the scratch side — each verified with
-    /// [`tuples_equal`]. The entity kind picks the node or the relationship
-    /// pairs, one two-arm match per piece, mirroring `visit`/`visit_node`/
-    /// `visit_rel`.
-    fn probe_partners(&self, graph: &ExecGraph<'_>, x: i64, values: &[Value]) -> Result<Vec<i64>> {
-        let properties = &self.def.properties;
-        if properties.is_empty() || values.len() != properties.len() {
-            return Ok(Vec::new());
-        }
-        let i = self.select_property(|i| self.bucket_len(graph, i, values));
-        let mut partners = Vec::new();
-        for y in self.candidates(graph, i, values) {
+    /// The smallest live entity other than `x` of the constraint's label or
+    /// type whose constrained tuple equals `values` (ADR-0172 §3,
+    /// ADR-0185): the overlay's one uniqueness probe (ADR-0765), each
+    /// candidate counted and verified here.
+    fn smallest_partner(
+        &self,
+        graph: &ExecGraph<'_>,
+        x: i64,
+        values: &[Value],
+    ) -> Result<Option<i64>> {
+        let key = UniqueKey::of(self.def);
+        let mut smallest: Option<i64> = None;
+        for y in graph.unique_candidates(key, x, values) {
             graph.cancel_tick()?;
-            if y == x {
-                continue;
-            }
             note_inspect();
-            if self.verify(graph, y, values) {
-                partners.push(y);
+            if graph.holds_unique_tuple(key, y, values) {
+                smallest = Some(smallest.map_or(y, |s| s.min(y)));
             }
         }
-        Ok(partners)
-    }
-
-    /// The committed-plus-scratch equality bucket size of the i'th
-    /// constrained property: the node pairs or the lazy relationship pairs
-    /// (ADR-0185), by entity kind.
-    fn bucket_len(&self, graph: &ExecGraph<'_>, i: usize, values: &[Value]) -> usize {
-        match &self.target {
-            Target::Node { .. } => {
-                graph.equality_bucket_len(&self.def.label, &self.def.properties[i], &values[i])
-            }
-            Target::Rel { .. } => {
-                graph.rel_equality_bucket_len(&self.def.label, &self.def.properties[i], &values[i])
-            }
-        }
-    }
-
-    /// The candidate ids of the i'th constrained property, by entity kind.
-    fn candidates(&self, graph: &ExecGraph<'_>, i: usize, values: &[Value]) -> Vec<i64> {
-        match &self.target {
-            Target::Node { .. } => {
-                graph.equality_candidates(&self.def.label, &self.def.properties[i], &values[i])
-            }
-            Target::Rel { .. } => {
-                graph.rel_equality_candidates(&self.def.label, &self.def.properties[i], &values[i])
-            }
-        }
-    }
-
-    /// Candidate verification, by entity kind: `y` carries the constraint's
-    /// label or type and its complete constrained tuple equals `values`.
-    fn verify(&self, graph: &ExecGraph<'_>, y: i64, values: &[Value]) -> bool {
-        match &self.target {
-            Target::Node { .. } => {
-                graph.node_has_label(y, &self.def.label) == Some(true)
-                    && self
-                        .complete_values(|key| graph.node_prop(y, key))
-                        .is_some_and(|candidate| tuples_equal(values, &candidate))
-            }
-            Target::Rel { .. } => {
-                graph
-                    .rel_type(y)
-                    .is_some_and(|rel_type| rel_type == self.def.label)
-                    && self
-                        .complete_values(|key| graph.rel_prop(y, key))
-                        .is_some_and(|candidate| tuples_equal(values, &candidate))
-            }
-        }
+        Ok(smallest)
     }
 
     /// Full re-validation over every live entity of the label/type in
@@ -771,17 +698,11 @@ fn tuple_key(values: &[Value]) -> Option<Vec<GroupKey>> {
     values.iter().map(GroupKey::for_property_index).collect()
 }
 
-/// Uniqueness equality: every component `eq_non_null`, so `1` and `1.0`
-/// conflict and a NaN never does.
-fn tuples_equal(left: &[Value], right: &[Value]) -> bool {
-    left.len() == right.len() && left.iter().zip(right).all(|(l, r)| l.eq_non_null(r))
-}
-
 /// Where the full scan raises `x`'s uniqueness conflict: at the later id of
 /// a conflicting pair — `x` itself when a partner precedes it, otherwise
 /// its smallest partner (ADR-0172 §6).
-fn conflict_position(x: i64, partners: &[i64]) -> Option<i64> {
-    partners.iter().copied().min().map(|y| y.max(x))
+fn conflict_position(x: i64, smallest_partner: Option<i64>) -> Option<i64> {
+    smallest_partner.map(|y| y.max(x))
 }
 
 // The validation errors, byte-identical to the full scan's (ADR-0172 §6).

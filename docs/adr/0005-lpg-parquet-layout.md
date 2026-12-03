@@ -4,7 +4,8 @@ area: engine
 date: 2026-08-28
 deciders: MemoryDB maintainers
 name: 0005-lpg-parquet-layout
-status: accepted
+status: superseded
+status_note: by [ADR-0050](./0050-snapshot-codecs.md)
 tags:
   - parquet
   - storage

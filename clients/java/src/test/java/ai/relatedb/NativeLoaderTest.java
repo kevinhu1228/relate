@@ -141,6 +141,35 @@ public class NativeLoaderTest {
     }
 
     @Test
+    void androidResolvesTheLibraryByName() {
+        assertEquals("relate_ffi", NativeLoader.libraryPath(null, true));
+        assertEquals("relate_ffi", NativeLoader.libraryPath("", true));
+    }
+
+    @Test
+    void androidStillHonoursTheOverrideAndNeverTouchesTheDesktopTable() throws Exception {
+        Path lib = tmp.resolve("librelate_ffi.so");
+        Files.writeString(lib, "native bytes");
+        assertEquals(lib.toAbsolutePath().normalize().toString(),
+                NativeLoader.libraryPath(lib.toString(), true));
+        // No platform row is Android: detection on an Android os.name/arch still fails loud.
+        assertThrows(RelateException.class, () -> NativePlatform.detect("Android", "aarch64"));
+    }
+
+    @Test
+    void desktopPathIsUnchangedWhenNotAndroid() {
+        assertNotEquals("relate_ffi", NativeLoader.libraryPath(null, false));
+    }
+
+    @Test
+    void androidIsDetectedFromTheVmVendor() {
+        assertTrue(NativeLoader.isAndroidVendor("The Android Project"));
+        assertFalse(NativeLoader.isAndroidVendor("Eclipse Adoptium"));
+        assertFalse(NativeLoader.isAndroidVendor(null));
+        assertFalse(NativeLoader.isAndroid(), "the test JVM is a desktop JVM");
+    }
+
+    @Test
     void versionIsBuildStamped() {
         String version = NativeLoader.version();
         assertFalse(version.isEmpty());

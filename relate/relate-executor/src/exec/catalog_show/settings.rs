@@ -12,22 +12,25 @@ use crate::row::Row;
 
 use crate::exec::catalog::{catalog_row, project_catalog};
 
-/// One row of the [`SETTINGS`] table. The catalog is a fixed snapshot of
-/// the settings Neo4j 2026.09 declares (name, configured/default/startup
-/// value, the two flags, the valid-value text and the description), sorted
-/// by name -- `SHOW SETTINGS` reports the catalog in that order, and
-/// `ORDER BY name LIMIT 1` therefore answers the alphabetically first
-/// declared setting.
-struct Setting {
-    name: &'static str,
-    value: &'static str,
+/// One SHOW SETTINGS setting — the one row shape: a row of the static
+/// [`SETTINGS`] table, or one of the store's resolved preview rows
+/// (ADR-0719), both rendered by [`setting_row`]. The static catalog is a
+/// fixed snapshot of the settings Neo4j 2026.09 declares (name,
+/// configured/default/startup value, the two flags, the valid-value text
+/// and the description), sorted by name -- `SHOW SETTINGS` reports the
+/// catalog in that order, and `ORDER BY name LIMIT 1` therefore answers
+/// the alphabetically first declared setting.
+#[derive(Clone, Copy)]
+struct Setting<'a> {
+    name: &'a str,
+    value: &'a str,
     is_dynamic: bool,
-    default_value: &'static str,
-    startup_value: &'static str,
-    valid_values: &'static str,
+    default_value: &'a str,
+    startup_value: &'a str,
+    valid_values: &'a str,
     is_explicitly_set: bool,
     is_deprecated: bool,
-    description: &'static str,
+    description: &'a str,
 }
 
 /// The SHOW SETTINGS catalog, live-verified against
@@ -43,7 +46,7 @@ struct Setting {
 /// `ALTER DATABASE … SET DEFAULT LANGUAGE` rewrites. The two statements
 /// therefore agree rather than contradict: the setting governs new
 /// databases, the catalog column reports the existing one.
-const SETTINGS: &[Setting] = &[
+const SETTINGS: &[Setting<'static>] = &[
     Setting {
         name: "browser.allow_outgoing_connections",
         value: "true",
@@ -212,9 +215,9 @@ const SETTINGS: &[Setting] = &[
 ];
 
 /// One catalog setting rendered as its SHOW row, in the `YIELD *` column
-/// order. The one table both the bare form and the names-filtered form
-/// select from.
-fn setting_row(setting: &Setting) -> Row {
+/// order — the one place a row's columns are written, for the static
+/// table and the preview rows alike.
+fn setting_row(setting: &Setting<'_>) -> Row {
     catalog_row([
         ("name", Value::String(setting.name.into())),
         ("value", Value::String(setting.value.into())),
@@ -281,16 +284,23 @@ pub(crate) fn show_settings_rows(
     params: &BTreeMap<String, Value>,
 ) -> Result<Vec<Row>> {
     // The catalog is built once per statement; a composed SHOW SETTINGS may
-    // see many input rows beneath it.
-    let catalog: Vec<(&'static str, Row)> = SETTINGS
+    // see many input rows beneath it. The static snapshot is name-sorted;
+    // the store's resolved preview rows (ADR-0719) join it as settings of
+    // the same shape, and the one sort keeps the combined catalog in the
+    // name order the bare form reports — the static table's own order is
+    // already sorted, so the stable sort only places the added rows.
+    let preview_text = preview_setting_text(&graph.preview_sources());
+    let mut catalog: Vec<Setting<'_>> = SETTINGS
         .iter()
-        .map(|setting| (setting.name, setting_row(setting)))
+        .copied()
+        .chain(preview_text.iter().map(PreviewSettingText::setting))
         .collect();
+    catalog.sort_by(|a, b| a.name.cmp(b.name));
     let Some(names_expr) = &c.names else {
         return project_catalog(
             graph,
             rows,
-            catalog.into_iter().map(|(_, row)| row).collect(),
+            catalog.iter().map(setting_row).collect(),
             clause,
             params,
         );
@@ -304,10 +314,88 @@ pub(crate) fn show_settings_rows(
         let filter = setting_filter(value)?;
         Ok(catalog
             .iter()
-            .filter(|(name, _)| filter.admits(name))
-            .map(|(_, row)| row.clone())
+            .filter(|setting| filter.admits(setting.name))
+            .map(setting_row)
             .collect())
     })
+}
+
+/// The store's resolved preview surface as SHOW SETTINGS text (ADR-0719
+/// decision 6): one `(name, description)` per ENABLED feature, named
+/// `relate.preview.<kebab-name>` — a gated feature that is off is named
+/// by nothing (ADR-0593's rule: discovery agrees with callability), so a
+/// store with none enabled adds no rows. A hidden row is named by
+/// nothing either, even when the typed carrier enables it (ADR-0756:
+/// the fixture path is sanctioned for the enabled behavior, not for the
+/// listing — the same listed-rows-only filter the fail-closed
+/// known-names error renders through). The description carries the
+/// provenance — which of the three additive sources enabled the
+/// feature, every real open attributing each feature to at least one
+/// (the union derives from exactly these parts).
+fn preview_setting_text(sources: &relate_core::PreviewSources) -> Vec<PreviewSettingText> {
+    let union = sources.union();
+    // The registry's own listed partition (ADR-0756) — the same
+    // derivation the fail-closed known-names list renders through.
+    relate_core::PreviewFeature::iter_listed()
+        .filter(|feature| union.enabled(*feature))
+        .map(|feature| {
+            // The provenance, joined for the multi-source case.
+            let enabled_by = sources
+                .carriers(feature)
+                .map(provenance_label)
+                .collect::<Vec<_>>()
+                .join(" + ");
+            PreviewSettingText {
+                name: format!("relate.preview.{}", feature.kebab_name()),
+                description: format!(
+                    "The preview feature opt-in resolved at open; enabled by {enabled_by}."
+                ),
+            }
+        })
+        .collect()
+}
+
+/// One enabled preview feature's owned row text — the two columns a
+/// preview row computes; [`Self::setting`] lends it to the catalog.
+struct PreviewSettingText {
+    name: String,
+    description: String,
+}
+
+impl PreviewSettingText {
+    /// The feature as a setting: its metadata reports the resolution
+    /// honestly — `isDynamic` false (the set resolves once at open, the
+    /// one setting class this engine has), `isExplicitlySet` true (a
+    /// source declared it), default and startup values `false` (the
+    /// flag-off default the sources override).
+    fn setting(&self) -> Setting<'_> {
+        Setting {
+            name: &self.name,
+            value: "true",
+            is_dynamic: false,
+            default_value: "false",
+            startup_value: "false",
+            valid_values: "A boolean.",
+            is_explicitly_set: true,
+            is_deprecated: false,
+            description: &self.description,
+        }
+    }
+}
+
+/// How a `SHOW SETTINGS` description names one preview carrier — the
+/// report's own text, beside the rest of the row it completes. The
+/// typed carrier is named neutrally: every surface serves this catalog,
+/// and each spells its opt-in its own way (a flag, a keyword, a
+/// parameter).
+fn provenance_label(source: relate_core::PreviewSource) -> String {
+    match source {
+        relate_core::PreviewSource::Env => relate_core::PREVIEW_ENV_VAR.to_string(),
+        relate_core::PreviewSource::Config => {
+            format!("the store's {}", relate_core::STORE_CONFIG_FILE)
+        }
+        relate_core::PreviewSource::Option => "the typed opt-in".to_string(),
+    }
 }
 
 #[cfg(test)]
@@ -424,5 +512,181 @@ mod settings_tests {
             column(&result, "name", string_cell),
             vec!["browser.allow_outgoing_connections".to_string()]
         );
+    }
+
+    /// A graph whose resolved preview set enables `ontology` through
+    /// `RELATE_PREVIEW` alone.
+    fn ontology_by_env() -> Graph {
+        let mut enabled = Graph::default();
+        enabled.configure_preview(relate_core::PreviewSources {
+            env: relate_core::PreviewFeatures::none()
+                .with_feature(relate_core::PreviewFeature::Ontology),
+            ..relate_core::PreviewSources::default()
+        });
+        enabled
+    }
+
+    /// ADR-0719 decision 6: nothing while off — a gated feature that is
+    /// off is named by nothing (ADR-0593's rule, the SHOW PROCEDURES
+    /// shape).
+    #[test]
+    fn no_preview_row_while_off() {
+        assert!(
+            show("SHOW SETTINGS YIELD name WHERE name STARTS WITH 'relate.preview.'").is_empty()
+        );
+    }
+
+    /// ADR-0719 decision 6: one row per ENABLED feature —
+    /// `relate.preview.<kebab-name>` — with honest metadata, and a
+    /// description naming the source that enabled it.
+    #[test]
+    fn an_enabled_feature_has_one_row_naming_its_source() {
+        let enabled = ontology_by_env();
+        let rows = crate::exec::test_support::show_catalog_rows(
+            &enabled,
+            "SHOW SETTINGS YIELD name, value, isDynamic, isExplicitlySet, description \
+             WHERE name STARTS WITH 'relate.preview.'",
+        );
+        assert_eq!(rows.len(), 1, "exactly the enabled feature");
+        assert_eq!(
+            rows[0].get("name"),
+            Some(&Value::String("relate.preview.ontology".into()))
+        );
+        assert_eq!(rows[0].get("value"), Some(&Value::String("true".into())));
+        assert_eq!(rows[0].get("isDynamic"), Some(&Value::Bool(false)));
+        assert_eq!(rows[0].get("isExplicitlySet"), Some(&Value::Bool(true)));
+        // The provenance names the enabling source.
+        let description = rows[0]
+            .get("description")
+            .and_then(crate::exec::test_support::string_cell)
+            .expect("the description column");
+        assert_eq!(
+            description,
+            "The preview feature opt-in resolved at open; \
+             enabled by RELATE_PREVIEW."
+        );
+    }
+
+    /// A hidden row stays unnamed even when the typed carrier enables it
+    /// (ADR-0756): the fixture path serves the enabled behavior, never
+    /// the listing — a connected client reading `SHOW SETTINGS` must not
+    /// learn a scope no preview source can name.
+    #[test]
+    fn a_typed_enabled_hidden_row_adds_no_settings_row() {
+        let mut graph = Graph::default();
+        graph.configure_preview(relate_core::PreviewSources {
+            option: relate_core::PreviewFeatures::none()
+                .with_feature(relate_core::PreviewFeature::GraphTypeShowVariants)
+                .with_feature(relate_core::PreviewFeature::Ontology),
+            ..relate_core::PreviewSources::default()
+        });
+        let rows = crate::exec::test_support::show_catalog_rows(
+            &graph,
+            "SHOW SETTINGS YIELD name WHERE name STARTS WITH 'relate.preview.' RETURN name",
+        );
+        let names: Vec<String> = rows
+            .iter()
+            .map(|row| {
+                row.get("name")
+                    .and_then(crate::exec::test_support::string_cell)
+                    .expect("name")
+            })
+            .collect();
+        assert_eq!(names, vec!["relate.preview.ontology".to_string()]);
+    }
+
+    /// A multi-source open attributes each feature to its own carriers —
+    /// and a feature two sources carry names both, in order.
+    #[test]
+    fn a_stacked_feature_names_every_carrier_in_order() {
+        let mut stacked = Graph::default();
+        // Each carrier in its own shape: the variable parses its comma
+        // grammar, the store-committed list arrives as names, the typed
+        // option as an already-resolved set — and the name-resolved
+        // carriers carry listed rows only (ADR-0756).
+        stacked.configure_preview(relate_core::PreviewSources {
+            env: relate_core::PreviewFeatures::parse("ontology").unwrap(),
+            config: relate_core::PreviewFeatures::from_names(
+                relate_core::STORE_CONFIG_FILE,
+                ["mixed-label-syntax"],
+            )
+            .unwrap(),
+            option: relate_core::PreviewFeatures::none()
+                .with_feature(relate_core::PreviewFeature::Ontology),
+        });
+        let rows = crate::exec::test_support::show_catalog_rows(
+            &stacked,
+            "SHOW SETTINGS YIELD name, description \
+             WHERE name STARTS WITH 'relate.preview.' RETURN name, description",
+        );
+        let by_name: std::collections::BTreeMap<String, String> = rows
+            .iter()
+            .map(|row| {
+                (
+                    row.get("name")
+                        .and_then(crate::exec::test_support::string_cell)
+                        .expect("name"),
+                    row.get("description")
+                        .and_then(crate::exec::test_support::string_cell)
+                        .expect("description"),
+                )
+            })
+            .collect();
+        assert_eq!(
+            by_name
+                .get("relate.preview.mixed-label-syntax")
+                .map(String::as_str),
+            Some(
+                "The preview feature opt-in resolved at open; \
+                 enabled by the store's relate.yaml."
+            ),
+            "the single-source feature names its one source"
+        );
+        assert_eq!(
+            by_name.get("relate.preview.ontology").map(String::as_str),
+            Some(
+                "The preview feature opt-in resolved at open; \
+                 enabled by RELATE_PREVIEW + the typed opt-in."
+            ),
+            "the stacked feature names both its sources, in order"
+        );
+    }
+
+    /// The combined catalog keeps the name order: the added rows land by
+    /// name, never appended past a later static row.
+    #[test]
+    fn the_combined_catalog_stays_name_sorted() {
+        let enabled = ontology_by_env();
+        let names: Vec<String> =
+            crate::exec::test_support::show_catalog_rows(&enabled, "SHOW SETTINGS YIELD name")
+                .iter()
+                .map(|row| {
+                    row.get("name")
+                        .and_then(Value::as_string)
+                        .map(str::to_string)
+                })
+                .collect::<Option<_>>()
+                .expect("every row carries a name");
+        assert!(names.contains(&"relate.preview.ontology".to_string()));
+        assert!(
+            names.windows(2).all(|pair| pair[0] <= pair[1]),
+            "the catalog stays name-sorted: {names:?}"
+        );
+    }
+
+    /// The name-filtered form selects a preview row like any other
+    /// setting — and while the feature is off the name selects
+    /// nothing, the ordinary empty answer for a non-existing setting.
+    #[test]
+    fn the_names_form_selects_preview_rows() {
+        let enabled = ontology_by_env();
+        let rows = crate::exec::test_support::show_catalog_rows(
+            &enabled,
+            "SHOW SETTINGS 'relate.preview.ontology' YIELD name, value",
+        );
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].get("value"), Some(&Value::String("true".into())));
+        // Off: the row does not exist, the filter finds nothing.
+        assert!(show("SHOW SETTINGS 'relate.preview.ontology' YIELD name").is_empty());
     }
 }

@@ -56,6 +56,38 @@ fn test_bolt_surface_serves_a_session_and_is_advertised() {
     child.stop();
 }
 
+/// `SHOW DATABASES` on a `relate serve --bolt` store reports the Bolt
+/// listener's bound address (ADR-0729), `host:port` as bound.
+#[test]
+fn test_serve_show_databases_reports_the_bound_bolt_address() {
+    use relate_bolt::packstream::Pack;
+    use support::bolt::{connect_and_hello, read_msg, run_and_pull_rows, success_map};
+
+    let dir = tempdir();
+    let db = graph_db(&dir);
+    let http_port = free_port();
+    let mcp_port = free_port();
+    let bolt_port = free_port();
+    let bolt_arg = bolt_port.to_string();
+    let child = spawn_serve_with(&db, http_port, mcp_port, Some(AUTH), &["--bolt", &bolt_arg]);
+    wait_for_ports(&[http_port, mcp_port, bolt_port]);
+
+    let mut client = connect_and_hello(bolt_port, AUTH);
+    success_map(read_msg(&mut client));
+    let rows = run_and_pull_rows(&mut client, "SHOW DATABASES YIELD name, address");
+    assert_eq!(rows.len(), 2, "the two CE rows: {rows:?}");
+    let expected = format!("127.0.0.1:{bolt_port}");
+    for row in &rows {
+        assert_eq!(
+            row.get(1).and_then(Pack::as_str),
+            Some(expected.as_str()),
+            "address is the bound bolt endpoint: {row:?}"
+        );
+    }
+
+    child.stop();
+}
+
 /// `--bolt 0` (LABS-308): the discovery document's `bolt_direct` carries
 /// the **bound** port — the OS-assigned ephemeral one, never the
 /// requested `0` — and the advertised endpoint carries a real Bolt

@@ -81,3 +81,15 @@ probe from running even though the typed payload is supported.
   must use a typed request content type.
 - Response negotiation, authentication, and origin restrictions are
   unchanged. Accepting the alias does not add new parameter types.
+
+## Later references
+
+[ADR-0743](./0743-one-typed-value-decoder.md) moves the typed decoder this decision
+kept http-local ("today's decoder, unchanged") into the `relate` facade
+as one table shared with pull, and completes the fidelity this decision
+assumed: a typed request parameter now binds the engine value its tag
+names (a `Date` parameter is a DATE, not its ISO string; a `Vector`
+honors `coordinatesType`), with the payload shapes and non-finite
+spellings tightened to the ADR-0181 contract. The media-type split, the
+ambiguity rule, and the plain-value tolerance of the request dialect
+stand unchanged.

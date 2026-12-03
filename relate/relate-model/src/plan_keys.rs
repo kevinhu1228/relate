@@ -13,6 +13,10 @@ pub const CHILDREN: &str = "children";
 pub const ID: &str = "Id";
 pub const DETAILS: &str = "Details";
 pub const ESTIMATED_ROWS: &str = "EstimatedRows";
+/// Which planner ladder level produced `EstimatedRows` (ADR-0708): one of
+/// [`EstimateProvenance::NAMES`](crate::wire::EstimateProvenance::NAMES). Emitted exactly when `EstimatedRows` is, never
+/// alone. The one place the key (and its siblings in ADR-0708) are named.
+pub const ESTIMATE_PROVENANCE: &str = "EstimateProvenance";
 /// The fused parent operator's `Id` (virtual plan operators) — present
 /// exactly on a fused virtual child: a display-only breakdown step of its
 /// fused parent operator, never an executed one. The key's presence IS
@@ -87,7 +91,7 @@ pub const PATTERN_ENGINE: &str = "PatternEngine";
 /// constants, and the mapping is pinned by `relate`'s
 /// `decline_and_start_reason_names_match_the_wire_tables`, like the start
 /// reasons and the run-time declines.
-pub const KERNEL_RUNGS: [&str; 4] = KernelRungWire::NAMES;
+pub const KERNEL_RUNGS: [&str; 3] = KernelRungWire::NAMES;
 /// Whether the clause ran ADR-0468's batch scan/filter/project chain
 /// over `Chunk` (LABS-359) — emitted only when true (like the start
 /// trio's presence-only-when-walked), with the metric set.
@@ -97,6 +101,35 @@ pub const BATCHED: &str = "Batched";
 /// replaced with the correct empty survivor set — emitted only when
 /// nonzero (a count's presence-only shape), with the metric set.
 pub const ZONE_SKIPS: &str = "ZoneSkips";
+/// Bound-both-ends ExpandInto probe attempts. Emitted with the ExpandInto
+/// group only when nonzero.
+pub const EXPAND_INTO_PROBES: &str = "ExpandIntoProbes";
+/// ExpandInto probes that scanned from the smaller-degree destination side.
+/// Emitted as part of the ExpandInto group whenever `ExpandIntoProbes > 0`
+/// (including when 0).
+pub const EXPAND_INTO_REVERSED: &str = "ExpandIntoReversed";
+/// The ExpandInto group keys, in canonical wire order (probes, reversed).
+pub const EXPAND_INTO_GROUP_KEYS: [&str; 2] = [EXPAND_INTO_PROBES, EXPAND_INTO_REVERSED];
+/// Hash-join build table rows. Emitted with the HashJoin group only when nonzero.
+pub const HASH_JOIN_BUILD_ROWS: &str = "HashJoinBuildRows";
+/// Hash-join probe stream rows examined.
+pub const HASH_JOIN_PROBE_ROWS: &str = "HashJoinProbeRows";
+/// Candidates rejected by the semi-masker SIP bitset/set.
+pub const SEMI_MASK_REJECTED: &str = "SemiMaskRejected";
+/// The HashJoin group keys, in canonical wire order (build, probe, rejected).
+pub const HASH_JOIN_GROUP_KEYS: [&str; 3] = [
+    HASH_JOIN_BUILD_ROWS,
+    HASH_JOIN_PROBE_ROWS,
+    SEMI_MASK_REJECTED,
+];
+/// Vector scans the packed matrix answered (ADR-0705). Emitted with the
+/// vector-scan group only when a scan ran on the clause.
+pub const VECTOR_SCAN_MATRIX: &str = "VectorScanMatrix";
+/// Vector scans the `Value` sweep answered (the matrix declined). Emitted
+/// with the group whenever a scan ran (including when 0).
+pub const VECTOR_SCAN_VALUE: &str = "VectorScanValue";
+/// The vector-scan group keys, in canonical wire order (matrix, value).
+pub const VECTOR_SCAN_GROUP_KEYS: [&str; 2] = [VECTOR_SCAN_MATRIX, VECTOR_SCAN_VALUE];
 /// The frontier family's run counters (ADR-0478): the BFS's edge
 /// visits, completed levels, and accepted endpoints — emitted only
 /// when the family ran the clause (`levels > 0`), the three together

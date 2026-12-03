@@ -50,6 +50,14 @@ and for reading one file's full prose once a query has named it.
 - Status lives in the frontmatter `status:` key; accepted ADRs are
   immutable — a later change is a new ADR plus a **Later references**
   note on the old one
+- **An implementation change merges only with its governing ADR
+  `accepted`** — the flip to `accepted` (or `superseded`) rides the
+  implementation PR or an earlier one. A PR that co-lands code beside an
+  ADR it adds lands that ADR already `accepted`, and every `ADR-NNNN`
+  an implementation PR's title cites must name an accepted or
+  superseded ADR — the `adr-numbers` CI check enforces both forms
+  (`--pr-title` in CI); a `proposed` ADR lands alone, ahead of its
+  implementation
 - Mint a number via `python3 scripts/adr_mint.py` only once the ADR text
   is written and the file lands in the same change; every added ADR
   carries the frontmatter `claim:` mint proof the `adr-numbers` CI check
@@ -167,6 +175,14 @@ No behavior without tests.
   history and a pointer
 - The engine's TCK extension corpus and the CIP-derived eval suite live in
   the harness (ADR-0520); no in-repo allowlist, skip list, or pass claim
+- **Plan-shape assertions in `PROFILE` tests.** Every query-engine
+  optimization or operator capability ships `PROFILE` plan-shape assertions
+  (alongside differential correctness tests) proving that both the base
+  query and syntactic perturbations (inline `WHERE` vs clause `WHERE`,
+  `OR`/`NOT`/mirrored/2-property predicates, `$param` vs literal, reversed
+  direction, 1-hop QPP interior filter) land on the same operator /
+  `NodeBytecode` / `ExpandInto` plan and do not silently `Decline` to the
+  walker
 - Every public API example runs in CI
 
 ### Final gates (CI, `.github/workflows/ci.yml`)
@@ -336,6 +352,20 @@ rate.
   executed (e.g. `extensions/relate-dungeon/reference/`, LABS-884)
 - **Don't re-split a fact.** A centralized fact (alias table, constant) is
   consulted at every use site, never re-derived at one
+- **Generalize before specializing (no new executor fast-path rungs).**
+  Never add a new bespoke executor fast-path rung unless its ADR explicitly
+  answers: (a) why existing composable physical operators (`Scan`,
+  `Filter`/`NodeBytecode`, `Expand`, `ExpandInto`, `HashJoin`,
+  `SemiMasker`, `Aggregate`) cannot express the query class, and (b) which
+  existing bespoke rung(s) it subsumes or deletes. Never add a new
+  predicate/expression compiler — every operator consumes `NodeBytecode`
+  (ADR-0720) or the general evaluator, never a new `PropCmp`/`BatchPred`
+  subset. Adding a specialized kernel requires either retiring an existing
+  rung or demonstrating ≥10× speedup on a *class* of queries that
+  composable operators cannot express; as each general operator lands,
+  schedule a follow-up deletion PR for the bespoke rungs it supersedes
+  (driving pattern dispatch rungs down toward 3–4: general morsel pipeline,
+  frontier NFA for regular/QPP, shortest-path engine)
 - **Dedup refactors preserve semantics** (kill/reap on deadline, error
   text); doc comments stay attached to their item; `use` blocks ordered
 
@@ -402,6 +432,13 @@ Process, not code shape:
   `agent-dx`. Bug = its Area + `correctness`; speed = + `perf`. Missing
   label or project = invisible to night-shift queries and dashboards.
   `issue update --labels` REPLACES the label set (no add-label form)
+- **Frame performance tickets by capability/operator, never by benchmark
+  query ID.** Do not file tickets as "Optimize LDBC Q7" or "Make Pokec Q4
+  < 50ms" — frame them around the missing operator or planner capability
+  (e.g., "Support CSR adjacency intersection (`ExpandInto`) for
+  bound-both-ends hops (unblocks Pokec c07, LDBC Q7, cyclic joins)") with
+  acceptance criteria requiring both the target query and 3–4 syntactic
+  perturbations to stay on the same operator
 - **review-tasks issues: always file with status `Agent Backlog`** — the
   work-picking queries and backlog sweeps read that state; anything else
   is invisible to pickers until manually re-stated. `In Progress`/`Done`
@@ -506,7 +543,15 @@ Process, not code shape:
   override: `STELLAR_MODEL_*` env vars (ADR-0302)
 - **Run local gates in parallel — 8-16 cores.** fmt + clippy + per-crate
   suites as concurrent background shells; per-invocation `--target-dir`
-  or sequential retry resolves cargo lock contention
+  or sequential retry resolves cargo lock contention. Hint for long,
+  large one-shot runs (the full gate matrix, workspace clippy plus
+  every bundle lane, a fresh `--target-dir`): `CARGO_INCREMENTAL=0`
+  keeps `target/debug/incremental` from growing by tens of GiB, and
+  those runs reuse nothing from it anyway. It does not suit an
+  edit-compile loop, where incremental is what keeps rebuilds of a big
+  crate fast. Toggling it rebuilds the workspace crates once, and
+  `target/debug/incremental` is always safe to delete when disk runs
+  low
 - **Squash to one commit before opening a PR; re-squash fix rounds into
   it** — one squashed commit rebases once, multi-commit PRs re-conflict
   commit-by-commit. Fix on an unpushed single commit = `git commit
@@ -559,16 +604,19 @@ Process, not code shape:
   than any CI round. Run the stellar round through its one entry point,
   `.github/scripts/stellar-prep.sh local [--quick] [PR_NUMBER]` (no PR →
   round-1 against unpushed commits), plus the touched crates' test
-  suites **before every push**, not once per PR. **The full round
+  suites, **before the push that opens the PR**. **The full round
   (carried ledger + dependency expansion + sharded briefs) is
-  the mandatory pre-push gate, not optional** — it reviews approximately
+  the mandatory pre-PR gate, not optional** — it reviews approximately
   what CI's round will judge; fix what the passes find so CI's stellar
   round confirms instead of discovering. `--quick` (delta-only scope,
   one shard per pass) is a mid-work pre-filter, never a substitute: a
   clean quick round does NOT predict a clean CI round; a clean full
   round is the best local predictor of CI's verdict (still not
   identical — CI pins pass models via `STELLAR_MODEL_*` secrets; full
-  option table: stellar-review SKILL.md Step 0)
+  option table: stellar-review SKILL.md Step 0). **Once the PR is
+  open, skip local stellar rounds**: CI's round reviews every push, so
+  a fix round runs the touched crates' tests and the lint gates, pushes,
+  and answers CI's findings
 - **After pushing a draft, watch checks in ~10-minute loops**: read new
   review findings, fix in the same squashed commit, re-push, repeat
   until the fast gate is clean
@@ -639,14 +687,32 @@ profiler. Loop: [`docs/testing/query-latency.md`](docs/testing/query-latency.md)
 — `cargo run --release -p relate-query-latency -- run --qids N
 --min-time 5` for p50, `make query-latency-profile QID=N` for the
 profile, one hypothesis per change, and the full SF0.1 suite (+ SF1 when
-the effect grows with size) before the PR.
+the effect grows with size) before the PR. Always check syntactic
+perturbations and cliff ratios (inline `WHERE` vs clause `WHERE`,
+`OR`/`NOT`/mirrored/2-property predicates, `$param` vs literal, reversed
+direction) alongside headline p50 latency so an optimization never trades
+a 2× headline win for a 500× syntactic cliff.
 
 ## Cypher dialect
 
 Preview Cypher features (accepted into CIP, not yet in the pinned dialect
-floor) gate behind `RELATE_PREVIEW` (ADR-0371): comma-separated kebab-case
-names, read once at `Database::open`; unset/empty disables all; unknown
-name = loud fail-closed open error; a gated feature invoked while disabled
+floor) gate behind the preview opt-in, resolved once at `Database::open`
+as the union of three additive sources (ADR-0371, ADR-0719):
+`RELATE_PREVIEW` (comma-separated kebab-case names; the machine's local
+extra), the store-committed `relate.yaml` `preview:` list (the store's
+client contract — any directory store, or in-band inside a `.rl` bundle:
+every publish/clone carries the file's exact bytes into the destination
+it creates, and a writable open imports a `relate.yaml` beside the
+bundle in-band and renames it `relate.loaded.yaml` (an empty one
+clears); the engine never edits the file, and an unknown key, name,
+or format version refuses the open naming the file), and the typed
+`OpenOptions.preview` field, carried as the CLI `--preview NAME[,NAME]`
+flag, the Python `preview=` kwarg and the wasm open parameter (the only
+source a wasm host has). Unset, empty, or
+absent disables all; unknown name = loud fail-closed open error; no
+runtime surface reads or writes the set afterwards (`SHOW SETTINGS`
+reports the resolved rows, each preview row's description naming the
+sources that enabled it); a gated feature invoked while disabled
 fails with the authored `preview feature '<name>' is not enabled: set
 RELATE_PREVIEW=<name>` error. The registry (`relate-core/src/preview.rs`)
 is the single feature-name table — a feature PR adds its row there and
@@ -693,7 +759,8 @@ newly failing is a red regression like any other, ADR-0661).
 Database administration (ADR-0116): every store has three fixed namespaces
 — `neo4j`, `system`, `system_ontologies`; `USE` routes the statement,
 unknown name fails (42N00). Supported commands = `SHOW DATABASE[S]`, `SHOW
-DEFAULT/HOME DATABASE`, `ALTER DATABASE … SET DEFAULT LANGUAGE` only —
+DEFAULT/HOME DATABASE`, `SHOW SETTINGS`, `ALTER DATABASE … SET DEFAULT
+LANGUAGE` only —
 everything else (`CREATE`/`DROP`/`ALTER DATABASE` otherwise,
 `START`/`STOP`, aliases, composite forms) fails 51N27. `system_ontologies`
 is visible only under the `ontology` opt-in (ADR-0593): without it the

@@ -4,7 +4,8 @@ area: cli
 date: 2026-10-01
 deciders: CypherLite maintainers
 name: 0157-fs-to-graph-import
-status: accepted
+status: superseded
+status_note: by [ADR-0286](./0286-fs-to-graph-explicit-db-exits.md) and [ADR-0383](./0383-lab-database-flag.md) and [ADR-0602](./0602-fs-import-per-batch-commit.md)
 tags:
   - load
 title: "`fs-to-graph` import contract"

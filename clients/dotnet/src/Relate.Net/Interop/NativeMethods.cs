@@ -30,6 +30,7 @@ internal enum NativeValueKind
     LocalDateTime = 15,
     Duration = 16,
     Vector = 17,
+    Uuid = 18,
 }
 
 /// <summary>

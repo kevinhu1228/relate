@@ -5,11 +5,14 @@
 
 use std::sync::Arc;
 
-use relate::{execute_wire, run_script_wire, Connection, Database, OpenMode, OpenOptions};
+use relate::{
+    execute_wire, run_script_wire, Connection, Database, OpenMode, OpenOptions, PreviewFeatures,
+};
 use relate_formatter::recording;
 use relate_storage::Vfs;
 use wasm_bindgen::prelude::*;
 
+use crate::open_options::JsOpenOptions;
 use crate::opfs::OpfsVfs;
 
 #[wasm_bindgen(start)]
@@ -27,6 +30,12 @@ pub struct RelateDb {
     conn: Connection,
     db: Database,
     backing: Backing,
+    // The open request this handle was constructed with — the mode and
+    // the typed preview opt-in (ADR-0719), the only preview source a
+    // wasm host has, since there is no process environment. A reset
+    // reuses it: the fresh store keeps the dialect the page asked for,
+    // never silently narrows it.
+    options: OpenOptions,
 }
 
 /// The handle's backing store — the typed fact [`RelateDb::reset`]
@@ -35,6 +44,7 @@ pub struct RelateDb {
 /// reset parked read-only, where every later write fails closed with
 /// the read-only refusal instead of silently landing in a memory
 /// store the caller cannot see.
+#[derive(Clone)]
 enum Backing {
     /// `new`: the handle was built in-memory.
     Memory,
@@ -49,13 +59,28 @@ enum Backing {
 impl RelateDb {
     /// `readOnly` loads once and refuses writes (ADR-0136). Omit it, or pass
     /// false, to keep the writable open. `new RelateDb()` stays writable.
+    /// `preview` is the typed preview opt-in (ADR-0719) — a comma-separated
+    /// feature-name list, the same grammar as the CLI's `--preview`; the
+    /// only opt-in source a wasm host has, unioned at the open with the
+    /// store's own `relate.yaml`. A bad name fails the construction.
+    /// `options` is a plain object of the engine knobs that are environment
+    /// variables elsewhere (`maxTraversalDepth`, `expressionMemoryLimit`,
+    /// `expressionMemoBudget`, `logicalGraphSizeLimit`,
+    /// `concurrentLogicalWorkspaceLimit`, `safeMode`); an unknown key or a
+    /// value the engine refuses fails the construction.
     #[wasm_bindgen(constructor)]
-    pub fn new(read_only: Option<bool>) -> Result<RelateDb, JsError> {
-        let (conn, db) = memory_db(read_only.unwrap_or(false))?;
+    pub fn new(
+        read_only: Option<bool>,
+        preview: Option<String>,
+        options: Option<JsValue>,
+    ) -> Result<RelateDb, JsError> {
+        let options = open_options(read_only, preview, options)?;
+        let (conn, db) = memory_db(options.clone())?;
         Ok(RelateDb {
             conn,
             db,
             backing: Backing::Memory,
+            options,
         })
     }
 
@@ -64,20 +89,25 @@ impl RelateDb {
     /// `<name>` is one segment of 1–64 characters from `[A-Za-z0-9_-]`.
     /// On the page thread this rejects before touching OPFS. `readOnly`
     /// loads once and refuses writes (ADR-0136); omit it to stay writable.
-    pub async fn open(uri: &str, read_only: Option<bool>) -> Result<RelateDb, JsError> {
-        let read_only = read_only.unwrap_or(false);
+    /// `preview` is the typed preview opt-in (ADR-0719) — the same grammar
+    /// as the constructor's, the only opt-in source a wasm host has,
+    /// unioned at the open with the store's own `relate.yaml`. `options` is
+    /// the constructor's engine-knob object.
+    pub async fn open(
+        uri: &str,
+        read_only: Option<bool>,
+        preview: Option<String>,
+        options: Option<JsValue>,
+    ) -> Result<RelateDb, JsError> {
+        let options = open_options(read_only, preview, options)?;
         let name = opfs_name(uri)?;
         let vfs = OpfsVfs::prepare(&name).await.map_err(to_js_err)?;
-        let db = Database::open_vfs(
-            Arc::clone(&vfs) as Arc<dyn Vfs>,
-            OpenOptions::with_mode(open_mode(read_only)),
-        )
-        .map_err(to_js_err)?;
-        let conn = db.connect().map_err(to_js_err)?;
+        let (conn, db) = opfs_db(&vfs, options.clone()).map_err(to_js_err)?;
         Ok(RelateDb {
             conn,
             db,
             backing: Backing::Opfs(vfs),
+            options,
         })
     }
 
@@ -97,62 +127,68 @@ impl RelateDb {
             .collect()
     }
 
+    /// Reset to a fresh, empty store of the same backing, keeping the
+    /// handle's own open request (ADR-0719: a reset never silently
+    /// narrows the dialect). One dispatch on the typed backing: a parked
+    /// failed reset and a handle opened read-only both refuse.
     pub fn reset(&mut self) -> Result<(), JsError> {
-        // A failed reset parks the handle read-only, so this refusal is
-        // also the second-attempt verdict on it.
-        if self.db.is_read_only() {
-            return Err(JsError::new("database is read-only"));
+        match self.backing.clone() {
+            Backing::FailedReset => Err(read_only_refusal()),
+            _ if self.db.is_read_only() => Err(read_only_refusal()),
+            Backing::Memory => self.reset_memory(),
+            Backing::Opfs(vfs) => self.reset_opfs(vfs),
         }
-        // Park on a fresh READ-ONLY in-memory database before dropping
-        // the live handle, so the connection drops before the database
-        // on both paths — and so that if the OPFS wipe or reopen fails
-        // below, the handle stays on a database where every later write
-        // fails closed, never silently landing in a memory store the
-        // caller cannot see.
-        let parked = memory_db(true)?;
-        let old_conn = std::mem::replace(&mut self.conn, parked.0);
-        let old_db = std::mem::replace(&mut self.db, parked.1);
-        drop(old_conn);
-        drop(old_db);
-        let vfs = match std::mem::replace(&mut self.backing, Backing::FailedReset) {
-            // A memory database resets to a fresh writable one: the
-            // read-only park was only the drop scaffold.
-            Backing::Memory => {
-                let fresh = memory_db(false)?;
-                self.conn = fresh.0;
-                self.db = fresh.1;
-                self.backing = Backing::Memory;
-                return Ok(());
-            }
-            Backing::Opfs(vfs) => vfs,
-            // Unreachable past the read-only refusal above (a failed
-            // reset parks read-only); the arm carries the same verdict
-            // so the match needs no panic.
-            Backing::FailedReset => return Err(JsError::new("database is read-only")),
-        };
-        if let Err(err) = self.reopen_wiped(&vfs) {
-            // The handle stays parked read-only, on Backing::FailedReset.
-            return Err(to_js_err(err));
-        }
-        self.backing = Backing::Opfs(vfs);
-        Ok(())
     }
 }
 
 impl RelateDb {
-    /// Wipe the OPFS store behind `vfs` and reopen it writable, swapping the
-    /// fresh handles into `self` (the reset tail of [`RelateDb::reset`]).
-    fn reopen_wiped(&mut self, vfs: &Arc<OpfsVfs>) -> relate::Result<()> {
-        vfs.wipe()?;
-        let db = Database::open_vfs(
-            Arc::clone(vfs) as Arc<dyn Vfs>,
-            OpenOptions::with_mode(OpenMode::Writable),
-        )?;
-        let conn = db.connect()?;
-        self.db = db;
-        self.conn = conn;
+    /// Swap fresh handles in, dropping the old connection before the old
+    /// database — the struct's drop order, stated once for every swap.
+    fn install_handles(&mut self, conn: Connection, db: Database) {
+        let old_conn = std::mem::replace(&mut self.conn, conn);
+        let old_db = std::mem::replace(&mut self.db, db);
+        drop(old_conn);
+        drop(old_db);
+    }
+
+    /// The memory reset: the fresh writable store opens BEFORE the live
+    /// handle drops, so a failed open leaves the handle as it was.
+    fn reset_memory(&mut self) -> Result<(), JsError> {
+        let (conn, db) = memory_db(self.options.clone())?;
+        self.install_handles(conn, db);
         Ok(())
     }
+
+    /// The OPFS reset: the wipe needs the old handle closed first, so the
+    /// handle parks on a fresh READ-ONLY in-memory database, marked
+    /// [`Backing::FailedReset`], before the wipe and reopen. If either
+    /// fails it stays parked, where every later write fails closed —
+    /// never silently landing in a memory store the caller cannot see.
+    fn reset_opfs(&mut self, vfs: Arc<OpfsVfs>) -> Result<(), JsError> {
+        // The park is a throwaway sink whose one relevant fact is its
+        // read-only mode.
+        let (conn, db) = memory_db(OpenOptions::with_mode(OpenMode::ReadOnly))?;
+        self.install_handles(conn, db);
+        self.backing = Backing::FailedReset;
+        self.reopen_wiped(&vfs).map_err(to_js_err)?;
+        self.backing = Backing::Opfs(vfs);
+        Ok(())
+    }
+
+    /// Wipe the OPFS store behind `vfs` and reopen it with the handle's
+    /// own open request, swapping the fresh handles in.
+    fn reopen_wiped(&mut self, vfs: &Arc<OpfsVfs>) -> relate::Result<()> {
+        vfs.wipe()?;
+        let (conn, db) = opfs_db(vfs, self.options.clone())?;
+        self.install_handles(conn, db);
+        Ok(())
+    }
+}
+
+/// The one refusal a reset gives a read-only handle — opened read-only,
+/// or parked by a failed reset.
+fn read_only_refusal() -> JsError {
+    JsError::new("database is read-only")
 }
 
 fn open_mode(read_only: bool) -> OpenMode {
@@ -163,11 +199,49 @@ fn open_mode(read_only: bool) -> OpenMode {
     }
 }
 
-fn memory_db(read_only: bool) -> Result<(Connection, Database), JsError> {
-    let db = Database::open_with(":memory:", OpenOptions::with_mode(open_mode(read_only)))
-        .map_err(to_js_err)?;
-    let conn = db.connect().map_err(to_js_err)?;
+/// The page's open request, built once at the JS boundary: `readOnly`
+/// absent or false stays writable, and the preview parameter resolves
+/// with the one grammar (ADR-0719) — a bad name throws here, naming the
+/// known features; absent opts into nothing.
+fn open_options(
+    read_only: Option<bool>,
+    preview: Option<String>,
+    knobs: Option<JsValue>,
+) -> Result<OpenOptions, JsError> {
+    let preview =
+        PreviewFeatures::parse_optional("preview", preview.as_deref()).map_err(to_js_err)?;
+    // `undefined` and `null` both mean no options, decided here once.
+    let knobs = match knobs.filter(|v| !v.is_undefined() && !v.is_null()) {
+        None => None,
+        Some(object) => {
+            let text = js_sys::JSON::stringify(&object).map_err(|e| {
+                JsError::new(&format!(
+                    "RelateDb options must be JSON-serializable: {}",
+                    js_sys::Error::from(e).message()
+                ))
+            })?;
+            Some(serde_json::from_str(&String::from(text)).map_err(to_js_err)?)
+        }
+    };
+    Ok(JsOpenOptions::parse(knobs)
+        .map_err(to_js_err)?
+        .into_options(open_mode(read_only.unwrap_or(false)), preview))
+}
+
+/// Open a store and connect its one session — the pair every handle
+/// holds, assembled in one place.
+fn connected(db: relate::Result<Database>) -> relate::Result<(Connection, Database)> {
+    let db = db?;
+    let conn = db.connect()?;
     Ok((conn, db))
+}
+
+fn memory_db(options: OpenOptions) -> Result<(Connection, Database), JsError> {
+    connected(Database::open_with(":memory:", options)).map_err(to_js_err)
+}
+
+fn opfs_db(vfs: &Arc<OpfsVfs>, options: OpenOptions) -> relate::Result<(Connection, Database)> {
+    connected(Database::open_vfs(Arc::clone(vfs) as Arc<dyn Vfs>, options))
 }
 
 fn opfs_name(uri: &str) -> Result<String, JsError> {
@@ -240,6 +314,7 @@ mod tests {
             conn,
             db,
             backing: Backing::Opfs(Arc::clone(&vfs)),
+            options: OpenOptions::default(),
         };
         // The wipe fails: an untouched slot's flush refuses.
         pool.fail_wipe();
@@ -257,13 +332,14 @@ mod tests {
     #[wasm_bindgen_test]
     fn a_memory_database_reset_returns_a_fresh_writable_memory_database() {
         // The Memory arm of the same branch: a reset on an in-memory
-        // handle replaces it with a fresh writable one — the read-only
-        // park was only the drop scaffold.
-        let (conn, db) = super::memory_db(false).unwrap();
+        // handle replaces it with a fresh writable one, opened before
+        // the old one drops.
+        let (conn, db) = super::memory_db(OpenOptions::default()).unwrap();
         let mut handle = RelateDb {
             conn,
             db,
             backing: Backing::Memory,
+            options: OpenOptions::default(),
         };
         handle.reset().unwrap();
         let envelope = handle.execute("CREATE (:Landed)", None);

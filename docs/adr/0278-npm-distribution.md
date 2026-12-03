@@ -4,7 +4,8 @@ area: infra
 date: 2026-10-01
 deciders: CypherLite maintainers
 name: 0278-npm-distribution
-status: accepted
+status: superseded
+status_note: by [ADR-0562](./0562-npm-platform-package-names.md)
 tags:
   - release
 title: npm distribution

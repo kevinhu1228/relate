@@ -4,7 +4,8 @@ area: surface
 date: 2026-09-23
 deciders: CypherLite maintainers
 name: 0082-bound-bolt-decoded-value-count
-status: proposed
+status: superseded
+status_note: by [ADR-0579](./0579-bolt-decode-budget-counts-bytes.md)
 tags:
   - bolt
   - security

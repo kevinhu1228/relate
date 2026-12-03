@@ -58,7 +58,7 @@ fn test_still_set_cypherlite_env_name_fails_closed() {
     // arm for the limit and safety knobs), so the CLI fails closed naming
     // both spellings, and the new spelling alone keeps working.
     let (status, _, stderr) =
-        run_cli(Opts::new(&["--version"]).with_envs(&[("CYPHERLITE_PREVIEW", "hybrid-search")]));
+        run_cli(Opts::new(&["--version"]).with_envs(&[("CYPHERLITE_PREVIEW", "local-callables")]));
     assert!(
         !status.success(),
         "exited successfully with a set old name: {stderr}"
@@ -68,7 +68,7 @@ fn test_still_set_cypherlite_env_name_fails_closed() {
         "{stderr}"
     );
     let (status, stdout, stderr) =
-        run_cli(Opts::new(&["--version"]).with_envs(&[("RELATE_PREVIEW", "hybrid-search")]));
+        run_cli(Opts::new(&["--version"]).with_envs(&[("RELATE_PREVIEW", "local-callables")]));
     assert!(status.success(), "new spelling rejected: {stderr}");
     assert!(stdout.contains("Relate v"), "{stdout}");
 }
@@ -80,7 +80,7 @@ fn test_cypherlite_env_guard_casing_and_double_renames() {
     // the three knobs renamed twice are guided to their current spelling,
     // not the mechanical intermediate the engine also rejects.
     let (status, _, stderr) =
-        run_cli(Opts::new(&["--version"]).with_envs(&[("cYpHeRlItE_pReViEw", "hybrid-search")]));
+        run_cli(Opts::new(&["--version"]).with_envs(&[("cYpHeRlItE_pReViEw", "local-callables")]));
     assert!(!status.success(), "mixed-case old name ignored: {stderr}");
     assert!(
         stderr.contains("CYPHERLITE_PREVIEW is set but ignored; set RELATE_PREVIEW"),

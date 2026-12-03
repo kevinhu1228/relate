@@ -53,6 +53,23 @@ fn test_string_literal_escapes_backslash_and_quote() {
 }
 
 #[test]
+fn test_uuid_literal_round_trips_the_constructor() {
+    // ADR-0747: the Cypher literal of a UUID is the `uuid('…')`
+    // constructor call, like the temporals.
+    let lit = cypher_literal(&CypherValue::Uuid(0x550e8400_e29b_41d4_a716_446655440000));
+    assert_eq!(lit, "uuid('550e8400-e29b-41d4-a716-446655440000')");
+    // It parses back as the constructor call.
+    let parsed = relate_parser::parse(&format!("RETURN {lit} AS x")).unwrap();
+    match &parsed.clauses[..] {
+        [Clause::Return(ret)] => match &ret.items[0].expr {
+            Expr::FunctionCall(call) => assert_eq!(call.name.to_string(), "uuid"),
+            other => panic!("expected the uuid() constructor, got {other:?}"),
+        },
+        other => panic!("expected a single RETURN clause, got {other:?}"),
+    }
+}
+
+#[test]
 fn test_string_literal_escapes_control_chars() {
     let original = "line1\nline2\ttab\rcr";
     let lit = cypher_literal(&CypherValue::Str(original.into()));

@@ -63,6 +63,26 @@ fn test_execute_exposes_engine_column_types() {
     });
 }
 
+/// A returned UUID is the stdlib `uuid.UUID` (ADR-0747), and it re-binds
+/// as the UUID kind — the param/result mirror image.
+#[test]
+fn test_uuid_result_is_a_stdlib_uuid_and_rebinds() {
+    with_py(|py| {
+        let mut db = new_database(":memory:");
+        let bound = query_first_py(py, &mut db, "RETURN uuid() AS u", "u");
+        let uuid_cls = py.import("uuid").unwrap().getattr("UUID").unwrap();
+        assert!(
+            bound.is_instance(&uuid_cls).unwrap(),
+            "expected uuid.UUID, got {}",
+            bound
+        );
+        let text: String = bound.str().unwrap().extract().unwrap();
+        assert_eq!(text.len(), 36);
+        let cv = py_to_cypher_value(&bound).unwrap();
+        assert!(matches!(cv, CypherValue::Uuid(_)), "{cv:?}");
+    });
+}
+
 #[test]
 fn test_node_conversion_preserves_topology() {
     with_py(|py| {

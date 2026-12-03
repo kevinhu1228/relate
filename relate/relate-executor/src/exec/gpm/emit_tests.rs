@@ -19,7 +19,7 @@
 //! name carries, not any engine's enumeration order.
 
 use super::qpp_hops;
-use crate::exec::kernels::with_frontier_disabled;
+use crate::exec::frontier::with_frontier_disabled;
 use crate::exec::test_support::{column, exec_cypher, fan_in, path_value, Builder};
 use crate::graph::Graph;
 
@@ -318,4 +318,44 @@ fn selector_limit_stops_the_input_row_loop_on_the_gpm_path() {
         "the cap must stop the loop after the first row: \
          {limited_reads} reads vs eager {eager_reads}"
     );
+}
+
+/// Irrevocable folds (`RETURN count(*)`) mount `GpmEmit` directly on the
+/// GPM walk without a rider, streaming each complete state straight into the
+/// aggregation instead of buffering `Vec<GpmState>` (ADR-0555). On a dense
+/// 10-node graph under a tight 1 MiB expression pool, peak memory stays
+/// bounded and the count matches the frontier/walker answer.
+#[test]
+fn irrevocable_fold_streams_gpm_paths_under_tight_memory_budget() {
+    let build = || {
+        let b = Builder::new();
+        let nodes: Vec<_> = (0..10).map(|i| b.node(&format!("n{i}"), &["N"])).collect();
+        for i in 0..10 {
+            for j in 0..10 {
+                if i != j {
+                    b.rel(nodes[i], nodes[j], "E", &[]);
+                }
+            }
+        }
+        b.done()
+    };
+    let mut g = build();
+    g.configure_expression_memory_limit(Some(1024 * 1024));
+
+    // 10 * 9^3 = 7,290 paths under REPEATABLE ELEMENTS; 10 * 9 * 80 = 7,200
+    // distinct-rel 3-hop paths in default TRAIL mode.
+    let q_repeatable = "MATCH REPEATABLE ELEMENTS (a:N)((x)-[:E]->(y)){3,3}(b:N) RETURN count(*)";
+    let q_trail = "MATCH (a:N)((x)-[:E]->(y)){1,3}(b:N) RETURN count(*)";
+
+    let got_rep = with_frontier_disabled(|| exec_cypher(&g, q_repeatable));
+    assert_eq!(got_rep.rows, vec![vec![relate_core::Value::Int(7_290)]]);
+
+    let got_trail = with_frontier_disabled(|| exec_cypher(&g, q_trail));
+    let expected_trail = exec_cypher(&g, q_trail);
+    assert_eq!(
+        got_trail.rows, expected_trail.rows,
+        "streamed GPM fold must match frontier/walker on TRAIL QPP"
+    );
+    // 1-hop: 90, 2-hop: 810, 3-hop: 7,200 => 8,100 total paths.
+    assert_eq!(got_trail.rows, vec![vec![relate_core::Value::Int(8_100)]]);
 }

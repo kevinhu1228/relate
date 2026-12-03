@@ -3,19 +3,23 @@
 //! [`crate::vector_values`].
 //!
 //! `Value` and `CypherValue` cross only through `relate::value_to_cypher`
-//! and `relate::cypher_to_value`. UUIDs stay strings on this surface
-//! (CIP-246). This module does not convert `Value` itself.
+//! and `relate::cypher_to_value`. A UUID crosses as the stdlib
+//! `uuid.UUID` in both directions (ADR-0747) — the string crossing it
+//! replaces. This module does not convert `Value` itself.
 
 use crate::graph_values::{Node, Path, Point, Relationship};
-use crate::temporal_values::{Duration, Temporal, TemporalParts};
+use crate::temporal_values::{
+    date_to_py, datetime_to_py, localdatetime_to_py, stdlib_lossless, time_to_py, Duration,
+    Temporal, TemporalParts,
+};
 use crate::vector_values::Vector;
 use crate::walk::Walk;
-use chrono::{DateTime, Datelike, FixedOffset, NaiveDate, NaiveTime, TimeZone, Timelike};
+use chrono::{FixedOffset, NaiveDate, NaiveTime, TimeZone, Timelike};
 use indexmap::IndexMap;
 use pyo3::exceptions::{PyOverflowError, PyRuntimeError, PyTypeError};
 use pyo3::prelude::*;
 use pyo3::types::{
-    PyBool, PyByteArray, PyBytes, PyDict, PyFloat, PyInt, PyList, PyModule, PyString, PyTuple,
+    PyBool, PyByteArray, PyBytes, PyDict, PyFloat, PyInt, PyList, PyString, PyTuple,
 };
 use relate::{node_element_id, rel_element_id, Namespace};
 use relate_core::temporal::zone_region;
@@ -129,88 +133,6 @@ pub(super) fn rel_to_pyrel(
     }
 }
 
-/// Build a fixed-offset `datetime.timezone` (abi3-safe: goes through the Python
-/// `datetime` module rather than the datetime C API).
-pub(super) fn py_fixed_tz<'py>(
-    dtmod: &Bound<'py, PyModule>,
-    offset_secs: i32,
-) -> PyResult<Bound<'py, PyAny>> {
-    let td = dtmod.call_method1("timedelta", (0i32, offset_secs))?;
-    dtmod.call_method1("timezone", (td,))
-}
-
-pub(super) fn date_to_py(py: Python<'_>, d: &NaiveDate) -> PyResult<Py<PyAny>> {
-    let dtmod = py.import("datetime")?;
-    Ok(dtmod
-        .call_method1("date", (d.year(), d.month(), d.day()))?
-        .unbind())
-}
-
-pub(super) fn time_to_py(
-    py: Python<'_>,
-    t: &NaiveTime,
-    off: &Option<FixedOffset>,
-) -> PyResult<Py<PyAny>> {
-    let dtmod = py.import("datetime")?;
-    let micro = (t.nanosecond() / 1000).min(999_999);
-    let tzinfo: Py<PyAny> = match off {
-        Some(o) => py_fixed_tz(&dtmod, o.local_minus_utc())?.unbind(),
-        None => py.None(),
-    };
-    Ok(dtmod
-        .call_method1("time", (t.hour(), t.minute(), t.second(), micro, tzinfo))?
-        .unbind())
-}
-
-pub(super) fn datetime_to_py(py: Python<'_>, dt: &DateTime<FixedOffset>) -> PyResult<Py<PyAny>> {
-    let dtmod = py.import("datetime")?;
-    let tz = py_fixed_tz(&dtmod, dt.offset().local_minus_utc())?.unbind();
-    let micro = (dt.nanosecond() / 1000).min(999_999);
-    Ok(dtmod
-        .call_method1(
-            "datetime",
-            (
-                dt.year(),
-                dt.month(),
-                dt.day(),
-                dt.hour(),
-                dt.minute(),
-                dt.second(),
-                micro,
-                tz,
-            ),
-        )?
-        .unbind())
-}
-
-pub(super) fn localdatetime_to_py(
-    py: Python<'_>,
-    ndt: &chrono::NaiveDateTime,
-) -> PyResult<Py<PyAny>> {
-    let dtmod = py.import("datetime")?;
-    let micro = (ndt.nanosecond() / 1000).min(999_999);
-    Ok(dtmod
-        .call_method1(
-            "datetime",
-            (
-                ndt.year(),
-                ndt.month(),
-                ndt.day(),
-                ndt.hour(),
-                ndt.minute(),
-                ndt.second(),
-                micro,
-            ),
-        )?
-        .unbind())
-}
-
-/// Whether a stdlib temporal carries the value without loss on the
-/// sub-second axis: `datetime` and `time` hold whole microseconds.
-fn stdlib_lossless(nanos: u32) -> bool {
-    nanos.is_multiple_of(1_000)
-}
-
 /// The engine's canonical ISO-8601 text for a temporal value, plus the
 /// engine's kind name for it. Both come from the engine's one renderer
 /// (`Temporal::iso_string`, ADR-0448) through the inverse bridge, so the
@@ -284,6 +206,23 @@ fn temporal_to_py(py: Python<'_>, val: &CypherValue) -> PyResult<Py<PyAny>> {
             "temporal conversion reached a non-temporal value",
         )),
     }
+}
+
+/// The stdlib `uuid.UUID` class, resolved once — both directions of the
+/// UUID crossing go through this one lookup (ADR-0747).
+fn uuid_class(py: Python<'_>) -> PyResult<Bound<'_, PyAny>> {
+    py.import("uuid")?.getattr("UUID")
+}
+
+/// The stdlib `uuid.UUID` for one engine UUID (ADR-0747): the identity
+/// crosses as bits — `uuid.UUID(int=…)` from the u128 — so a returned
+/// value binds back as a parameter unchanged, with no text round-trip
+/// and no parse branch.
+fn uuid_to_py(py: Python<'_>, u: u128) -> PyResult<Py<PyAny>> {
+    let kwargs = pyo3::types::PyDict::new(py);
+    kwargs.set_item("int", u)?;
+    let uuid = uuid_class(py)?.call((), Some(&kwargs))?;
+    Ok(uuid.into_any().unbind())
 }
 
 /// A duration result: always the lossless [`Duration`] (ADR-0502 §1) —
@@ -360,6 +299,10 @@ pub(super) fn cypher_value_to_py(
         CypherValue::Int(i) => Ok(i.into_pyobject(py).unwrap().into_any().unbind()),
         CypherValue::Float(f) => Ok(f.into_pyobject(py).unwrap().into_any().unbind()),
         CypherValue::Str(s) => Ok(s.into_pyobject(py).unwrap().into_any().unbind()),
+        // A UUID crosses as the stdlib `uuid.UUID` object (ADR-0747) —
+        // the parameter side's mirror image, so a returned value binds
+        // back as a parameter unchanged.
+        CypherValue::Uuid(u) => uuid_to_py(py, *u),
         CypherValue::List(items) => {
             let mut py_items = Vec::with_capacity(items.len());
             for v in items {
@@ -405,8 +348,8 @@ pub(super) fn cypher_value_to_py(
         // The one construction site: `Vector::from_engine` selects the
         // coordinate family from the kind (private fields — a Vector can
         // never carry a kind/payload mismatch).
-        CypherValue::Vector { coord, values, .. } => {
-            Ok(Py::new(py, Vector::from_engine(*coord, values)?)?.into_any())
+        CypherValue::Vector { coord, coords, .. } => {
+            Ok(Py::new(py, Vector::from_engine(*coord, coords))?.into_any())
         }
         // Geometries surface as their canonical, self-describing wire shape
         // (a plain dict), reusing the shared encoder.
@@ -596,14 +539,16 @@ pub(super) fn optional_params_to_cypher(
 }
 
 /// Recognize a `uuid.UUID` (by `isinstance` against the stdlib `uuid`
-/// module) and render it as its canonical lowercase hyphenated string
-/// (CIP-246: UUIDs stay strings on this surface; ADR-0219). Returns
+/// module) and bind it as the UUID kind, read as bits — `uuid.UUID.int`,
+/// the u128 — so no text rendering or parse sits on the way in
+/// (ADR-0747; ADR-0219's earlier string crossing is retired). Returns
 /// `Ok(None)` for anything else.
 pub(super) fn try_uuid(obj: &Bound<'_, PyAny>) -> PyResult<Option<CypherValue>> {
-    let uuid_cls = obj.py().import("uuid")?.getattr("UUID")?;
-    if obj.is_instance(&uuid_cls)? {
-        let s: String = obj.str()?.extract()?;
-        return Ok(Some(CypherValue::Str(s)));
+    if obj.is_instance(&uuid_class(obj.py())?)? {
+        // The identity crosses as bits (ADR-0747): `uuid.UUID.int` is the
+        // u128 — no text round-trip, no parse branch.
+        let u: u128 = obj.getattr("int")?.extract()?;
+        return Ok(Some(CypherValue::Uuid(u)));
     }
     Ok(None)
 }

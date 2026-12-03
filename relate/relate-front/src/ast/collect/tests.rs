@@ -97,6 +97,45 @@ fn contains_aggregation_matches_historical_reach() {
 }
 
 #[test]
+fn an_unbound_variable_in_a_short_circuited_operand_fails_the_scope_check() {
+    // The scope check resolves every operand of a boolean connective —
+    // including the operand the lowering's constant fold later discards
+    // (`x OR true`, `x AND false`): the reference engine (2026.11)
+    // reports the unbound name at compile time, both operand orders and
+    // both connectives, and a parenthesized dead side is checked exactly
+    // like the bare spelling.
+    let err = |query: &str| {
+        check_expr_vars_defined(&return_expr_of(query), &IdentHashSet::default())
+            .unwrap_err()
+            .to_string()
+    };
+    for query in [
+        "RETURN true OR zz9.name = 1 AS x",
+        "RETURN zz9.name = 1 OR true AS x",
+        "RETURN false AND zz9.name = 1 AS x",
+        "RETURN zz9.name = 1 AND false AS x",
+        "RETURN true OR (zz9.name = 1) AS x",
+    ] {
+        let error = err(query);
+        assert!(
+            error.contains("UndefinedVariable: variable 'zz9' not defined"),
+            "{query}: {error}"
+        );
+    }
+    // The bound spelling passes: only the resolution gap closes, the
+    // fold keeps its optimization.
+    let mut bound = IdentHashSet::default();
+    bound.insert(SmallName::from_name("n"));
+    for query in [
+        "RETURN n.x IS NULL OR true AS x",
+        "RETURN n.x = 1 AND false AS x",
+    ] {
+        check_expr_vars_defined(&return_expr_of(query), &bound)
+            .unwrap_or_else(|e| panic!("{query}: {e}"));
+    }
+}
+
+#[test]
 fn expr_mentions_variable_sees_reads_through_bodies() {
     // The whole-tree reach: a correlated read inside a subquery or
     // comprehension body is a mention (the score-half classification

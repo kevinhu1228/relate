@@ -33,6 +33,23 @@ floor from its `readelf --version-info` symbol versions, fails the release
 when it exceeds `GLIBC_2.35`, and hands the derived value to the APT and
 RPM builders.
 
+`relate-linux-arm64` runs on any arm64 Linux with glibc 2.35 or newer
+(Debian 12+, Ubuntu 22.04+, Fedora 36+): it is cross-compiled in the same
+pinned `rust:1.99-bookworm` container — a Linux leg built on a moving
+runner links against that runner's glibc and ships above the floor, which
+is exactly what the arm64 binary once did — and the same
+`scripts/check-glibc-floor.sh relate-linux-arm64` gate fails the release
+above `GLIBC_2.35`, handing the arm64 APT lane its own derived floor,
+never the x86-64 leg's value.
+
+The shipped Linux natives carry the same floor: `librelate_ffi.so` —
+staged into `@relate/relate-linux-x64`/`@relate/relate-linux-arm64`, the
+Java natives and the NuGet RIDs — is built in that same pinned container
+and gated by the same script, so every glibc-linked Linux artifact the
+release ships, not only the CLI binaries, honors the floor. The Python
+wheel builds separately under manylinux (its own, older floor), and the
+Android natives link bionic, not glibc.
+
 The installers carry the same requirement: on a Linux whose glibc is below
 that floor — or that is not glibc-based (musl, where no glibc version can
 be determined) — `install.sh` refuses before downloading anything, printing
@@ -42,7 +59,8 @@ refuses to start. The floor value is one literal in the installer, the
 release gate, and this section — held together by the installer harness's
 drift guard.
 
-The Debian/Ubuntu package declares that derived floor — `Depends: libc6
+The Debian/Ubuntu package declares the derived floor of its own
+architecture's binary — `Depends: libc6
 (>= <the derived floor>)` — and is served from the signed APT repository at
 <https://relatedb.ai/apt> ([ADR-0659](../../adr/0659-package-manager-distribution-channels.md),
 install steps in the README).
@@ -128,9 +146,10 @@ relate feedback [TEXT | enable | disable] [--category NAME] [--expected TEXT] [-
 relate agent-feedback [--category NAME] --expected TEXT --observed TEXT [--command PATH] [--error-code CODE] [--model MODEL] [--request-id UUID]
 relate pull [--from FILE] --query Q [--param N=V] [--allow-plaintext] --database PATH  # Q: statement, `;`-list, file, or `-`
 relate push --to CREDS --database PATH [--query Q | --labels L1,L2 | --types T1,T2] [--batch-size N] [--nodes-update POLICY] [--rels-update POLICY] [--updated-at NAME[,NAME]] [--rel-mode MODE] [--merge-key LABEL:PROP[,PROP]] [--rel-key TYPE:PROP[,PROP]] [--unkeyed-labels ACTION] [--dry-run] [--json] [--allow-plaintext]
+relate import --database PATH --nodes TAG=FILE[,FILE...] [--relationships TYPE=FILE[,FILE...]] [--on-error fail|skip] [--null TEXT] [--graph-type] [--check] [--json] [--pretty] [--max-rows N]
 relate run <name> [flags]
 relate extension init <name> [--lang sh|py|ts|rust]
-relate extension install <name> [--github REPO@TAG|@SHA] [--url URL | --from DIR] [--version V] [--force] [--re-approve | --approve SHA]
+relate extension install <name> [--github REPO@TAG|@SHA] [--url URL | --from DIR|URL] [--version V] [--force] [--re-approve | --approve SHA]
 relate extension list [--available | --trust]
 relate extension remove <name> [--forget-pin]
 relate extension check <dir>
@@ -345,10 +364,12 @@ require a compiled-in capability: `--snapshot-format parquet` needs the
 | `repl` | rustyline line editor for the interactive shell (history, editing) | `rustyline` | Interactive mode reads plain stdin lines (same prompts, no cursor-key editing or history); `--help` omits the readline note |
 | `pull` | `relate pull` | `relate-load` | `pull` is a not-included command |
 | `push` | `relate push` (ADR-0401): pull's mirror — push a scoped subgraph of `--database` into a Neo4j/Aura remote over the same Query API v2 client | `relate-load` | `push` is a not-included command |
+| `import` | `relate import` (ADR-0724): build a new store from CSV or Parquet files in one streaming pass | `relate-import` (`ureq`, `parquet`) | `import` is a not-included command |
 | `skill` | `relate skill install\|remove\|list\|check` and the embedded skill bundle | none | `skill` is a not-included command |
 | `upgrade` | `relate upgrade` and its `update` alias | `ureq`, `sha2`, `ssh-key` | `upgrade` / `update` are not-included commands |
 | `telemetry` | `relate telemetry on\|off\|status` and all usage-metrics emission | none | `telemetry` is a not-included command; no events are recorded or sent, no first-run notice, no config/state files, no network |
 | `fetch-params` | the `--fetch-params NAME=SOURCE` fetch (http(s) URL or file, parse JSON, bind as the parameter `NAME`; ADR-0267) | `ureq` | The flag still parses in every build (ADR-0270); a `--fetch-params` value fails closed at resolution (exit 1) with `--fetch-params is not compiled into this build (enable the "fetch-params" feature)`; `--help` omits the flag |
+| `load-csv-remote` | the `--load-csv-remote` fetch for `LOAD CSV` (http(s) sources, ADR-0723) | `ureq` | The flag still parses in every build (ADR-0270); passing it exits 1 with `--load-csv-remote is not compiled into this build (enable the "load-csv-remote" feature)`; `--help` omits it |
 | `remote-database` | the remote `--load SOURCE` fetch (LABS-872): an `http(s)` URL naming a `.rl` bundle is downloaded to a scratch copy and loaded into `--database` (ADR-0500) | `ureq` | A URL source still parses in every build (ADR-0104) and every policy refusal still applies (safe mode, `--read-only=live`, unsupported URL shapes); the fetch fails closed (exit 1) with `<url>: the remote bundle fetch is not compiled into this build (enable the "remote-database" feature)`, and `--help` omits the URL lines |
 | `parquet` | Parquet snapshot codec (`relate/parquet`, ADR-0105) | `arrow`, `parquet` (through `relate`) | New directories and `.rl` bundles default to JSON; `--snapshot-format parquet`, `RELATE_SNAPSHOT_FORMAT=parquet`, or opening an existing Parquet store fails at open (exit 1) with `parquet snapshot codec is not compiled into this build (enable the "parquet" feature)`; `--help` lists `(json, markdown)` only |
 | `vortex-store` | EXPERIMENTAL, default off (ADR-0703): the `--vortex-store` flag (query and serve) and the `RELATE_PREVIEW=vortex-store` row attach the Vortex columnar property store (ADR-0665) at open | `vortex` (through `relate`) | No bundle enables it: `--vortex-store` is an unknown flag and `--help` omits it; `RELATE_PREVIEW=vortex-store` fails the open (exit 1) with `vortex property store is not compiled into this build (enable the "vortex-store" cargo feature)` |
@@ -360,12 +381,12 @@ require a compiled-in capability: `--snapshot-format parquet` needs the
 | `agent-context` | `relate agent-context [COMMAND]` (ADR-0242) | none | `agent-context` is a not-included command |
 | `eggs` | Hidden client-side REPL dot commands, the Archie first-run banner and the opt-in `RELATE_PROMPT=archie` prompt glyph ([Hidden commands](#hidden-repl-commands)) | `relate-eggs` | The hidden command names are unknown commands; no banner art, and `RELATE_BANNER` / `RELATE_PROMPT` have no effect |
 | `extensions` | `relate run <name> [flags]` (ADR-0429): dispatch an installed command-kind extension — the wire host (ADR-0430), the XDG registry, the `run` mount — and the dependency-free lifecycle half, `relate extension init` (the language scaffolds), `relate extension list`, `relate extension remove` and `relate extension check <dir>`, with the provenance marker (ADR-0431). The first-party importers `fs-to-graph` and `git-to-graph` are extension packages now (ADR-0431 §11); the `lab` command retired with them (ADR-0431 §12: no stub, nothing recognizes `lab` after) | `relate-wire` (the extension group's shared kit, ADR-0431 §11) | `run` and `extension` are not-included commands |
-| `extension-install` | `relate extension install <name> [--github REPO@TAG\|@SHA] [--url URL] [--from DIR] [--version V] [--force] [--re-approve \| --approve SHA]` and `extension list --available` — the signed channel index fetch and SSHSIG verification (the one release signing root `upgrade` verifies against), the GitHub pin resolution (ADR-0449), the tarball SHA256 check, the probe-then-fallback download route (ADR-0358), and the closed-contract tarball unpacker (ADR-0431). Implies `extensions` | `ureq`, `sha2`, `ssh-key`, `flate2` | `extension install` and `extension list --available` parse in every build (ADR-0137) and answer with the not-included error, exit 2, in this one; `init`, `list`, `remove` and `check` keep working (the network dependencies gate the install verbs only) |
+| `extension-install` | `relate extension install <name> [--github REPO@TAG\|@SHA] [--url URL] [--from DIR\|URL] [--version V] [--force] [--re-approve \| --approve SHA]` and `extension list --available` — the signed channel index fetch and SSHSIG verification (the one release signing root `upgrade` verifies against), the GitHub pin resolution (ADR-0449), the tarball SHA256 check, the probe-then-fallback download route (ADR-0358), the closed-contract tarball unpacker (ADR-0431), and the remote `--from URL` loose-files fetch (ADR-0431 §5). Implies `extensions` | `ureq`, `sha2`, `ssh-key`, `flate2` | `extension install` and `extension list --available` parse in every build (ADR-0137) and answer with the not-included error, exit 2, in this one; `init`, `list`, `remove` and `check` keep working (the network dependencies gate the install verbs only) |
 
 | Bundle | Features | Intended use |
 | --- | --- | --- |
-| `full` (**default**) | `repl`, `pull`, `push`, `skill`, `upgrade`, `telemetry`, `fetch-params`, `remote-database`, `parquet`, `extensions`, `extension-install`, `info`, `http`, `mcp`, `bolt`, `agent-context`, `eggs` | Release binary (GitHub releases, install script, Homebrew); developer workstations |
-| `agent` | `skill`, `pull`, `push`, `fetch-params`, `remote-database`, `info`, `agent-context`, `extensions`, `extension-install` | Sandbox/Docker images for AI agents: one-shot/stdin queries, JSON output, remote/file JSON sources via `--fetch-params`, a database loaded from a URL via `--load` (ADR-0500), the `run` extension mount, no self-update, no telemetry; JSON snapshots only; the extension channel and install verbs ride along (ADR-0431 §3: `full` and `agent` carry both) |
+| `full` (**default**) | `repl`, `pull`, `push`, `skill`, `upgrade`, `telemetry`, `fetch-params`, `load-csv-remote`, `remote-database`, `parquet`, `extensions`, `extension-install`, `info`, `http`, `mcp`, `bolt`, `agent-context`, `eggs` | Release binary (GitHub releases, install script, Homebrew); developer workstations |
+| `agent` | `skill`, `pull`, `push`, `fetch-params`, `load-csv-remote`, `remote-database`, `info`, `agent-context`, `extensions`, `extension-install` | Sandbox/Docker images for AI agents: one-shot/stdin queries, JSON output, remote/file JSON sources via `--fetch-params`, a database loaded from a URL via `--load` (ADR-0500), the `run` extension mount, no self-update, no telemetry; JSON snapshots only; the extension channel and install verbs ride along (ADR-0431 §3: `full` and `agent` carry both) |
 | `minimal` | *(none)* | Smallest query-only shell: one-shot, stdin, and plain interactive input; JSON snapshots only |
 | `serve` | `serve` | The bare compile gate (ADR-0232): `serve` with every surface flag an unknown flag — a usage error at run, the smallest serve-shaped build; the empty-`SURFACE_FLAGS` shape is a CI-tested lane (LABS-628) |
 
@@ -445,6 +466,52 @@ Error: the 'extension install' action is not included in this build of relate (e
 and exit 2, while `extension init`, `extension list`, `extension remove` and
 `extension check` keep working (ADR-0431 §3).
 
+### Trying the experimental Vortex store (ADR-0665/0703)
+
+A five-minute walkthrough. The store is an **experimental alternative
+storage representation** for properties: with it attached, point reads and
+the equality/aggregate lookups route to a columnar store and writes publish
+through its delta overlay — answers, the Cypher dialect and the durable
+checkpoint format are unchanged, and an attached run says so (the note
+below) so it never reads as a default one.
+
+1. **Build from source with the feature.** No released binary, wheel or
+   bundle carries it — every default build leaves it out. Build the CLI
+   with the feature on:
+
+   ```
+   cargo build --release -p relate-cli --features vortex-store
+   ```
+
+2. **Opt in at open** — one of the two runtime spellings (both need the
+   feature build; both fail the open closed, exit 1, on any other build):
+
+   ```
+   RELATE_PREVIEW=vortex-store ./target/release/relate query \
+       "MATCH (p:Person) RETURN count(p)" -d mydb
+   # or, on this build only:
+   ./target/release/relate query --vortex-store "MATCH (p:Person) RETURN count(p)" -d mydb
+   ```
+
+   `RELATE_PREVIEW` is process-global (read once — every open in the
+   process attaches the store); `--vortex-store` sets the typed field for
+   its one open. `serve` takes the same flag: every served surface reads
+   through the store.
+
+3. **Confirm it attached.** An attached `query` prints on stderr:
+
+   ```
+   note: the experimental Vortex property store is attached (--vortex-store / RELATE_PREVIEW=vortex-store); answers and the Cypher dialect are unchanged
+   ```
+
+   and `serve` adds the same text as a banner line.
+
+What to expect: nothing changes in the answers or the dialect — the store
+is a speed/memory experiment, and a wrong answer is a bug worth reporting
+(the [Rust](../rust/spec.md) and [Python](../python/spec.md) specs carry
+the same opt-in for embedding; the Python and JavaScript spellings are the
+environment row only, on the same feature build).
+
 ## Lifecycle commands
 
 Exit-after lifecycle verbs are **positional commands**, recognized only as the
@@ -474,7 +541,7 @@ documented under [`query` command](#query-command); it is listed in
 | `extension init <name> [--lang sh|py|ts|rust]` | `extensions` | `py` | Scaffold a command-kind extension package into a new directory `<name>/` (ADR-0431 §3): the manifest (mount name, this host's MCP revision, a one-flag table — the sample's `--name` — and the `per-batch` commit policy), the language's minimal MCP client generated inline (the [Transport contract](../extensions/spec.md#the-transport-contract); no published client dependency), a TODO-marked `walk()`, and a README quickstart — installable as it is with `extension install <name> --from <name>/`. An existing directory is a refusal (exit 1); a bad name, a reserved command word, an unknown `--lang` or a missing name is a usage error (exit 2). No store, no network. See the [author guide](../extensions/authoring.md) |
 | `info --database PATH [--json]` | `info` | | Print store metadata gathered by a cold read (no open, no lock, no WAL replay; ADR-0165, ADR-0200) and exit |
 | `serve --database PATH [--load SOURCE] [--host HOST] [--http PORT] [--mcp PORT|stdio] [--bolt PORT [--bolt-identity STRING]] [--read-only[=FRESHNESS]] [--auth USER:PASSWORD] [--concurrent-logical-workspace-limit SIZE] [--max-traversal-depth N] [--expression-memory-limit SIZE] [--safe | --no-safe] [--vortex-store] [--logical-graph-size-limit SIZE] [--durability-mode MODE] [--snapshot-format F]` | `http`, `mcp`, `bolt` | loopback `127.0.0.1`, no default ports | Host the network surfaces on one open store until SIGINT/SIGTERM (ADR-0232): `--http PORT` serves the HTTP Query API v2 statement endpoint ([HTTP](../http/spec.md)), `--mcp PORT` the MCP server on its streamable-HTTP transport and `--mcp stdio` its stdio transport ([MCP](../mcp/spec.md); ADR-0375), `--bolt PORT` the Bolt server ([Bolt](../bolt/spec.md); LABS-298) whose HELLO agent string `--bolt-identity` overrides (ADR-0293). `--host HOST` sets the bind host for every surface (ADR-0248; default loopback, a non-loopback host warns loudly — plaintext). `--load SOURCE` (ADR-0500) is the query path's two-axis grammar on the serve open: with the `:memory:` target it serves the ephemeral open — the store loaded into memory, the source released (no bundle lock held while serving, writes refuse, the banner's access-mode line names the mode) — and with a durable `-d PATH` target it creates the store there (refuse-if-exists, clone) before serving it. `--read-only[=FRESHNESS]` (ADR-0306, the ADR-0480 spelling) sets the open's access mode — `snapshot` (the default) serves the state the store had at open beside the process writing it, `live` keeps showing its commits. `--safe | --no-safe` (LABS-680, ADR-0477) turns on the safe-mode shape policy for every served statement. `--max-traversal-depth N` (LABS-610, ADR-0466) is the served store's traversal-depth admission limit with the query session's resolution. `--logical-graph-size-limit SIZE` (ADR-0390, the ADR-0368 follow-up) caps the served store's live graph + index bytes with the query session's flag and its shared resolution (`--logical-graph-size-limit` > `RELATE_LOGICAL_GRAPH_SIZE_LIMIT` > unlimited). `--durability-mode MODE` (ADR-0470) is the served store's commit durability policy (ADR-0077) with the query session's resolution (`--durability-mode` > `RELATE_DURABILITY_MODE` > `full`). `--snapshot-format F` (ADR-0163) is the served store's snapshot format with the query session's grammar — a codec name, the one open every served surface shares; the Parquet codec's checkpoints are wide-column parts (ADR-0553); `None` defers to `RELATE_SNAPSHOT_FORMAT`, then the build default. Every surface flag off is a usage error. The command is compiled with the `serve` feature, which each of the three surface features implies; a flag whose feature is off is an unknown flag |
-| `extension install <name> [--github REPO@TAG\|@SHA] [--url URL] [--from DIR] [--version V] [--force] [--re-approve \| --approve SHA]` | `extension-install` | newest listed | Install a command-kind extension package (ADR-0431 §3-§7, ADR-0449). Default source: the signed first-party channel (the `extensions.json` index at the website root beside `releases.json`, SSHSIG-verified against the pinned release signing key, the tarball's SHA256 checked against the signed row). `--github` installs a GitHub release pinned to a commit: an untagged `owner/repo` is a usage error, resolution records the tag's commit and the platform asset's SHA256, and a per-user trust store makes a moved tag or changed asset refuse before any fetch unless `--re-approve`/`--approve SHA` says otherwise (see the [extensions spec](../extensions/spec.md#the-github-pin-tier---github)). `--url` is the explicit third-party trust act (https, or plain http to the loopback interface — no signature exists to check, so the transport is the act's one leg of integrity; any other URL is a usage error before any fetch); `--from DIR` the local-directory one (offline, CI, air-gapped: the directory is the trust act, the posture of `pull --from`; the executable must resolve inside it, an intermediate-directory symlink is a refusal). Install = verify, unpack into a staged sibling (the decompressed stream capped at 512 MiB at the read itself — a compressed bomb refuses before any member parses), run every load refusal (manifest decode, escaping executable, protocol, name collision), write the provenance marker, then rename into place — never a silent fetch, and a failed install leaves no residue |
+| `extension install <name> [--github REPO@TAG\|@SHA] [--url URL] [--from DIR\|URL] [--version V] [--force] [--re-approve \| --approve SHA]` | `extension-install` | newest listed | Install a command-kind extension package (ADR-0431 §3-§7, ADR-0449). Default source: the signed first-party channel (the `extensions.json` index at the website root beside `releases.json`, SSHSIG-verified against the pinned release signing key, the tarball's SHA256 checked against the signed row). `--github` installs a GitHub release pinned to a commit: an untagged `owner/repo` is a usage error, resolution records the tag's commit and the platform asset's SHA256, and a per-user trust store makes a moved tag or changed asset refuse before any fetch unless `--re-approve`/`--approve SHA` says otherwise (see the [extensions spec](../extensions/spec.md#the-github-pin-tier---github)). `--url` is the explicit third-party trust act (https, or plain http to the loopback interface — no signature exists to check, so the transport is the act's one leg of integrity; any other URL is a usage error before any fetch); `--from DIR` the local-directory one (offline, CI, air-gapped: the directory is the trust act, the posture of `pull --from`; the executable must resolve inside it, an intermediate-directory symlink is a refusal), and `--from URL` the remote loose-files one (https, or plain http to the loopback interface, refused before any fetch: the URL names the manifest — a last path segment ending in `.json` — or a path `extension.json` is appended to, and the executable is fetched from the manifest's own folder or a relative subfolder of it, never above it — the escaping-executable refusal fires before the executable fetch; a pasted `github.com/.../blob/...` or `/tree/...` URL is rewritten to its `raw.githubusercontent.com` form first; third-party tier, the URL recorded as named). Install = verify, unpack into a staged sibling (the decompressed stream capped at 512 MiB at the read itself — a compressed bomb refuses before any member parses), run every load refusal (manifest decode, an empty or escaping executable, protocol, name collision), write the provenance marker, then rename into place — never a silent fetch, and a failed install leaves no residue |
 | `extension list [--available \| --trust]` | `extensions` (`--available`: `extension-install`) | | Print the installed set — name, version, tier, source — from the local registry and provenance markers: offline, dependency-free, never a fetch (ADR-0431 §9). An unmarked package (copied in, no marker) lists `unmarked`. `--available` prints the channel's catalog instead — one row per non-hidden package: name, newest version, protocol, installed; offline it fails closed with exit 1 naming the index URL and the network cause. `--trust` (ADR-0449) prints the recorded GitHub pins instead — name, repo, tag, commit, asset SHA256 — from `$XDG_CONFIG_HOME/relate/extensions-trust.json`; the two flags are mutually exclusive |
 | `extension remove <name> [--forget-pin]` | `extensions` | | Remove the installed package (ADR-0431 §3). The provenance marker is required: a foreign or unknown directory is a refusal naming what it found. `--forget-pin` (ADR-0449) also clears the name's recorded GitHub pin; without it the pin outlives the package, so a reinstall is still compared against it. There is no `--force` |
 | `extension check <dir>` | `extensions` | none | Run the package directory `<dir>` through the mount's six stages (ADR-0429 §6, ADR-0447) — `manifest`, `executable`, `spawn`, `initialize`, `notifications/initialized`, `tools/list` — printing one line per stage and stopping at the first failure, then one advisory line on the package's recorded GitHub pin: `approved`, `drifted`, or `not from a GitHub source` (ADR-0449; the pin line never changes the exit code). It opens no store (no `--database`; the verb takes no flags), writes nothing, runs no tool and fetches nothing, so it is the pre-install gate. Exit **2** for the package's declaration and contents (stages 1-2), **1** for what it does when run (stages 3-6), **0** when it would mount. See [the extension verbs](../extensions/spec.md#verbs-and-lifecycle) |
@@ -762,7 +829,7 @@ never carries an `Authorization` header (ADR-0250 §5).
 | `--re-approve` | `false` | With `--github`: re-approve whatever the pin resolves to now, replacing a recorded pin that moved. The new asset must verify against its resolved SHA256 first. Mutually exclusive with `--approve` |
 | `--approve SHA` | (none) | With `--github`: re-approve only a resolution whose commit is exactly `SHA` (a full 40-hex commit); any other resolution refuses. Requires `--github` |
 | `--url URL` | (none) | The third-party trust act: install the tarball at `URL` — https, or plain http to the loopback interface (no signature exists to check, so the transport is the act's one leg of integrity; any other URL is a usage error before any fetch). Mutually exclusive with `--from` (a usage error names both) |
-| `--from DIR` | (none) | The local-directory trust act: install the unpacked package directory `DIR` (`extension.json` plus the executable) — no network, no signature, the posture of `pull --from`. The executable must *resolve* inside `DIR` (an intermediate-directory symlink is a refusal, canonicalize + containment). The source directory is left untouched |
+| `--from DIR\|URL` | (none) | The local-directory trust act (`DIR`): install the unpacked package directory (`extension.json` plus the executable) — no network, no signature, the posture of `pull --from`. The executable must *resolve* inside `DIR` (an intermediate-directory symlink is a refusal, canonicalize + containment). The source directory is left untouched. The remote form (`URL`, https or plain-http loopback, a usage error otherwise before any fetch): the URL names the manifest itself (a last path segment ending in `.json`) or a path `extension.json` is appended to; the executable is resolved against the manifest's own folder — the same folder or a relative subfolder, an escaping path (`..`, absolute) is a refusal before the executable fetch. A `github.com` `blob`/`tree` URL is rewritten to its raw-content form before any fetch; a GitHub page that names no content (a bare repository URL, a blob/tree URL stopped at the verb) is a usage refusal before any fetch, naming the form that works. Third-party tier; provenance records the URL as named |
 | `--version V` | newest listed | Select channel version `V` exactly (an unlisted version refuses naming the listed ones). A usage error beside `--github`/`--url`/`--from`: the named source already determines the version |
 | `--force` | `refuse` | Clobber a foreign target directory — one without the provenance marker — only. Never a name collision, never another tier's marked install |
 
@@ -800,7 +867,7 @@ before any fetch unless `--re-approve`/`--approve SHA` re-approves it
 `--url` install is the explicit third-party act — the one loud install line
 names the package, its version, and the URL it came from, and `extension
 list` shows the tier, so a third-party install is never mistaken for a
-first-party one; a `--from` install is the explicit local act. Third-party can never shadow a reserved
+first-party one; a `--from DIR` install is the explicit local act (a `--from URL` install is the third-party one: same transport gate, the URL recorded as named). Third-party can never shadow a reserved
 word or an installed package of any provenance: the name checks refuse
 before anything is unpacked into place, naming both sides, and a marked
 install of the same name replaces cleanly only within its own tier (reinstall
@@ -904,9 +971,9 @@ agent channel and `relate feedback disable` revokes it. To file an issue
 whose text is literally `enable` or `disable`, pass it with `--observed`. A
 bare `relate feedback` prints the standing state — `feedback enabled until
 <RFC3339> (<destination>)`, or `feedback disabled (<reason>)` where the
-reason is the deciding telemetry layer (`DO_NOT_TRACK`, `RELATE_TELEMETRY`,
-`config file`), `not enabled`, `declined`, or `authorization expired` — then
-the synopsis.
+reason is `not enabled`, `declined`, or `authorization expired` — then the
+synopsis. The telemetry ladder (`DO_NOT_TRACK`, `RELATE_TELEMETRY`, the
+config key) governs automatic usage metrics only and never appears here.
 
 `enable` needs a terminal: on a piped stdin it refuses (exit 1), because the
 grant is a person's act, not a script's. It resolves the destination the
@@ -935,8 +1002,11 @@ refuses with `not_enabled` (exit 1) naming `relate feedback enable` (30 days
 per grant) and the install/upgrade ask. With a
 grant it sends through the pipeline and prints one compact JSON outcome
 document on stdout: `outcome` (`sent`, `skipped`, `rejected`, `failed`,
-`unknown`), `reason`, `request_id`, `report_id`, `elapsed_ms`, `violations`,
-`dropped_fields`, `payload` (only when sent), and `receipt_path`. Its flags:
+`unknown`), `reason`, `message` (one plain sentence: whether the report went
+out and the next step; also printed to stderr), `request_id`, `report_id`,
+`elapsed_ms`, `violations`, `dropped_fields`, `payload` (only when sent), and
+`receipt_path`. `sent` means the sink confirmed the event at ingest; it can
+take a few minutes to show in the maintainers' dashboard. Its flags:
 
 | Flag | Default | Meaning |
 | --- | --- | --- |
@@ -959,11 +1029,11 @@ to this project's own docs or repository, by path (`relatedb.ai/<path>`,
 `github.com/relatedb/relate/<path>`), or to the Neo4j Cypher manual
 (`neo4j.com/docs/`). A bare host URL with no path (`relatedb.ai`,
 `github.com/relatedb/relate`) is refused. `DO_NOT_TRACK` and the telemetry
-opt-out ladder suppress the agent send before any POST (a local `skipped`
-outcome, exit 0). The report's sender-owned fields — `schema_version`,
+opt-out ladder do not gate the send: the person's grant alone does
+(ADR-0728). The report's sender-owned fields — `schema_version`,
 `surface`, `cli_version`, `os`, `os_arch`, `invoker` (`agent`, `script`, or
 `human`) and the agent harness label — are never taken from the flags. The
-agent surface exits **0** for `sent` and `skipped`, **1** for `rejected`,
+agent surface exits **0** for `sent` only, **1** for `skipped`, `rejected`,
 `failed`, `unknown`, and the `not_enabled` refusal, and **2** for a usage
 error (a missing required flag or an unknown flag). The person's surface
 exits **0** for a filed issue or a printed state, **1** when `enable`
@@ -983,6 +1053,30 @@ relate agent-feedback --category unclear_error \
   --expected "the info command to print the version" \
   --observed "it printed help instead" --command info
 ```
+
+### The agent-mode error hint
+
+An agent-mode run's diagnostics carry the feedback pointer: one line on
+stderr, exactly once per process, after the first failing diagnostic (a
+success or notice announcement never spends it). The line is prefilled and
+grant-aware (ADR-0588 §3, revised):
+
+- **a live grant**: the report-first instruction — draft one sentence each
+  for `--expected` and `--observed` (no secrets, hosts, paths, Cypher, or
+  pasted output), show the person, send only after their approval — with the
+  prefilled command `relate agent-feedback --category unclear_error
+  --command <word> [--error-code <code>] --expected "..." --observed "..."`,
+  where `<word>` is the failing run's command and `<code>` its classified
+  error code (both closed-set values the CLI itself owns; a value outside
+  `visible_commands()` or the nonzero exit-code table is dropped, never
+  echoed);
+- **no grant, an expired one, or a recorded decline**: the pointer names the
+  person's `relate feedback enable` and never tells the agent to draft a
+  report it cannot send.
+
+The same pointer shape rides `relate agent-context` (its `Feedback:` block
+carries the synopsis and the report-first instruction) and the agent-mode
+top-level `--help` (one footer line; a person's run has neither).
 
 See the [executable feedback example](examples/feedback.md).
 
@@ -1203,7 +1297,7 @@ remove | check` — is the program's other reserved word (ADR-0431, ADR-0449,
 LABS-469): `init` scaffolds a package from a language template (the generated
 glue and a TODO-marked `walk()`, the [author guide](../extensions/authoring.md)),
 the signed first-party channel over the release machinery, `--github` installs
-pinned to a commit with a per-user trust store, `--from DIR` offline installs,
+pinned to a commit with a per-user trust store, `--from DIR` offline installs and `--from URL` remote loose-files installs,
 and `--url` as the explicit third-party trust act (the
 [install guide](../extensions/install.md) covers the tiers). `init`, `list`,
 `remove` and `check` ride the `extensions` feature; `install` and `list --available`
@@ -1214,6 +1308,176 @@ query run still never fetches (ADR-0429 §7): the network is touched only
 by the explicit install verb. The manifest schema, the
 wire records and caps, the host execution lifecycle, and the verbs have
 their own surface documentation: [extensions](../extensions/spec.md).
+
+## `import` command
+
+`relate import --database PATH --nodes TAG=FILE[,FILE...] [--relationships TYPE=FILE[,FILE...]]`
+(ADR-0724) builds a **new** store from CSV or Parquet files in one streaming
+pass and exits. It is the fast path for loading a benchmark or
+performance-test dataset: rows stream into append-only spill files and the
+checkpoint codec writes the store directly, without a write transaction or
+WAL replay. The store opens with a clean checkpoint and an empty WAL, so it
+is immediately writable. The target must not exist: it is created
+exclusively, and a failed run removes what it created, so the command never
+leaves a half-written store.
+
+Input headers follow `neo4j-admin database import`:
+
+| Header cell | Meaning |
+| --- | --- |
+| `name:ID(Group)` | The node id column. `name` becomes a property; `Group` scopes id resolution (omit `(Group)` for the default group). Each named id property also gets a range index |
+| `:START_ID(Group)`, `:END_ID(Group)` | Relationship endpoints, resolved against the node files that declare `Group`. A group no node file declares fails the run once, before rows are rejected one by one |
+| `:LABEL` | Extra labels, `;`-separated, added to the `TAG` label |
+| `:TYPE` | Per-row relationship type; overrides `TYPE` |
+| `name:type` | A typed property: `string`, `int`, `float`, `boolean`, `date`, `localdatetime`, `datetime` (ISO-8601 text; `datetime` needs an offset or `Z`); append `[]` for an array whose elements are `;`-separated |
+| `name:vector{coordinateType:T,dimensions:N}` | A fixed-size numeric vector (Neo4j's header spelling; quote the header cell, it holds a comma): `T` is `byte`, `short`, `int`, `long`, `float` (32-bit) or `double`, `N` is 1 to 4096. A CSV cell holds the coordinates `;`-separated (`0.5;0.25;1.0`); a Parquet list or fixed-size-list column of numbers is read directly. A wrong length, a non-number, a non-finite value or an integer outside the type's width is a rejected row; a float is rounded to the type's precision; an empty cell is an absent property. No vector index is created: run `CREATE VECTOR INDEX` afterwards |
+| `:IGNORE` | The column is skipped |
+
+An untyped column takes its type from the first 1000 rows (`int`, else
+`float`, `boolean`, or `string`). The delimiter (`,` `|` tab `;`) is
+detected from the header line. A file with no header row is accepted when it
+has one column (a node file: the id) or two (a relationship file: start,
+end). A header-only first file heads the files after it, and a repeated
+header line in a later file is skipped; a later file whose header differs from
+the group's is a validation error (exit 6), not data.
+
+### Remote files
+
+An `http(s)` URL is read as one file. Object stores are reached through their
+`https` URLs: a public object (`https://BUCKET.s3.REGION.amazonaws.com/KEY`) or
+a **presigned URL** (for example from `aws s3 presign s3://BUCKET/KEY
+--expires-in 3600`), whose query string (`?X-Amz-Signature=...&...`) is part of
+the URL and kept as given; the format comes from the key's extension (the query
+is ignored for detection) or the `PAR1` magic. Quote the argument in the shell
+(`?`, `&`). Presigned links expire, so a long import needs one that outlives
+it. The URL scheme is case-insensitive (`HTTPS://` is https and keeps the
+plaintext-redirect refusal). A remote Parquet object is spooled whole to a
+temporary file, and a download larger than 64 GiB is refused (exit 6; download
+it and import the local file). A native `s3://` URL, a bucket listing or a glob over a remote prefix is
+not supported: list each object, or presign each.
+
+```bash
+relate import -d ./g \
+  --nodes 'Person=https://my-bucket.s3.eu-west-1.amazonaws.com/p.parquet?X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Signature=...'
+```
+
+### Parquet column mapping
+
+A Parquet file carries its own column types, which the import uses as they are
+(`int`, `float`, `boolean`, `string`; a Parquet date is a `date`, a timestamp with a
+time zone is a `datetime` (the UTC instant), one without is a `localdatetime`; a
+header type such as `created:string=CreationDate` reads it as ISO-8601 text; any
+an embedding column (a Parquet list of numbers) is declared with a `vector{...}` header and an undeclared list column is an error; any
+other column type is an error that names the column). A file list tolerates
+spaces around its commas (`TAG={...}, a.parquet, b.parquet`). A column already named with header spellings
+(`id:ID(Person)`) is used as written. A file with plain column names (`Id`,
+`TagName`) is mapped with a **mapping**: the header cell to use, and the
+Parquet column it reads. Only mapped columns are imported, in mapping order. A
+type in the header cell overrides the file's type (`count:string` reads an int
+column as text). It works the same for node and relationship files, with the
+same header spellings (`:START_ID(Tag)=src`).
+
+A mapping is a **file** (neo4j-admin's name-mapping header: two rows, the header
+cells, then the Parquet column each reads) listed first in the group, or
+**inline**, braces before the files:
+
+```bash
+# inline: header=COLUMN entries separated by ';'
+relate import -d ./so --nodes 'Tag={tagId:ID(Tag)=Id; name=TagName; uses=Count},tags.parquet'
+# file: tags_map.csv holds two rows
+#   tagId:ID(Tag),name,uses:int
+#   Id,TagName,Count
+relate import -d ./so --nodes Tag=tags_map.csv,tags.parquet
+```
+
+- A bare entry (`uses:int`) reads the column named like its property.
+- Quote a name that holds spaces or `; , = }` with double quotes (`"the id"`,
+  `"a;b"`); write `""` for a literal quote. Quote the whole argument for the shell.
+- The mapping applies to every Parquet file of its group. A leading `.csv` file
+  followed only by `.parquet` files is read as a mapping file; combining a
+  file and an inline mapping, a mapping that names a column the file lacks, or
+  a mapping over a CSV data file is an error.
+
+| Flag | Default | Meaning |
+| --- | --- | --- |
+| `-d`, `--database PATH` | required | New directory or `.rl` bundle. An existing path exits 5 |
+| `--nodes TAG=FILE[,FILE...]` | | Node files for label `TAG` (`A:B` assigns two labels). Repeatable. `FILE` is a path (a `*` or `?` glob in the file name expands to its sorted matches) or an `http(s)` URL (never a glob; presigned S3 URLs work, `s3://` is not read, see [Remote files](#remote-files)). CSV streams from a URL; Parquet is spooled to a temporary file first. An optional leading `{...}` or `MAPPING.csv` maps plain Parquet columns ([Parquet column mapping](#parquet-column-mapping)) The format comes from the extension (`.parquet`) or the `PAR1` magic bytes. Omit `TAG=` when the file's header carries `:LABEL` |
+| `--relationships TYPE=FILE[,FILE...]` | | Relationship files for type `TYPE`. Same file forms. Repeatable |
+| `--on-error fail\|skip` | `fail` | `fail` stops at the first bad row (duplicate id, unresolved endpoint, unparsable value); `skip` records it in the report and continues |
+| `--null TEXT` | none | A CSV cell equal to `TEXT` (for example `null`) is a null: the property is omitted, and an `:int` column accepts it. An empty cell is always null. Parquet nulls are always nulls |
+| `--graph-type` | off | Install a graph type derived from the headers as the store's current graph type ([Graph type](#graph-type)); under `--check`, report it and write nothing |
+| `--check` | off | Run the whole pass and print the report (counts and resolved schema) without creating a store |
+| `--json` | on when stdout is not a terminal | One JSON object on stdout |
+| `--pretty` | off | Indent the JSON |
+| `--max-rows N` | `100` under a detected agent harness with stdout not a terminal, otherwise every kept row (the report keeps at most 1000) | List at most `N` rejected rows (`0` lists every row the report kept, at most 1000); the report sets `truncated: true` when it cut the list. `RELATE_MAX_ROWS` sets the default ([Row cap](#row-cap)) |
+
+The JSON report has the fields `check`, `store`, `nodes`, `relationships`,
+`nodes_by_label`, `relationships_by_type`, `indexes`, `schema` (per group:
+`kind`, `tag`, `files`, `columns` with the header cell as written, such as
+`id:ID(Person)`, and its resolved `type`; the stored property is the name before the colon),
+`rejected` (`total`, `rows` with `file`/`line`/`reason`, `truncated`),
+`graph_type` (only with `--graph-type`: the specification text installed),
+`elapsed_ms` and `peak_rss_bytes`. An `https://` source refuses a redirect to
+plaintext. On a terminal without `--json` the
+command prints a one-line human summary. Progress, one JSON object per
+million rows, goes to stderr.
+
+Exit codes follow the shared envelope (ADR-0194):
+
+| Exit | `error.code` | `error.kind` | Cause |
+| --- | --- | --- | --- |
+| `2` | `usage_error` | `argument` | Bad flags or environment values, a path or glob that matches no file |
+| `5` | `conflict` | `conflict` | The target already exists |
+| `6` | `validation_error` | `argument` | Rejected input under `--on-error fail`, an undeclared id group, a malformed, unreadable or reordered file, or a non-success HTTP status (the message carries `file:line`) |
+| `1` | `fatal_error` | `io` | Read, write or network failure |
+
+In machine mode the failure envelope is the one JSON object on stdout; on a
+terminal the same text is a human line on stderr.
+
+Memory is bounded except for two declared breakers: the id map (one entry
+per node, used to resolve relationship endpoints) and the id list the
+checkpoint codec takes (8 bytes per row); property bytes live in the spill
+files, not in memory. Environment: `RELATE_MAX_ROWS` (the `--max-rows`
+default) and the agent-harness detection of [Agent mode](#agent-mode-adr-0407).
+
+```bash
+relate import -d ./store \
+  --nodes 'Person=people.csv' \
+  --relationships 'KNOWS=knows.csv'
+```
+
+See [the import example](examples/import.md).
+
+### Graph type
+
+`--graph-type` (ADR-0751) installs a graph type derived from the headers, so
+the imported store declares the same model a notebook-built one does. It is
+derived from the headers and the counts the run keeps, so it costs no time
+per row, and it is installed without checking the rows again: the import has
+already coerced every value, resolved every endpoint and refused every
+duplicate or null id.
+
+- **Node types.** One per node group, identified by the group's first label
+  (further labels stay on the nodes and are not typed). A named `ID` column is
+  the key (`INTEGER` or `STRING`, `NOT NULL IS KEY`); its backing index
+  replaces the id range index. Every other property is declared with its type
+  and no `NOT NULL`: a present value must have the type, an absent one (an
+  empty or null cell) is allowed.
+- **Types.** `int`, `float`, `string`, `boolean`, `date`, `localdatetime`,
+  `datetime` become `INTEGER`, `FLOAT`, `STRING`, `BOOLEAN`, `DATE`,
+  `LOCAL DATETIME`, `ZONED DATETIME`; an array column `LIST<T NOT NULL>`; a
+  vector column `VECTOR<T>(N)`.
+- **Relationship patterns.** One per relationship type (each `:TYPE` value
+  seen). An endpoint carries a label when the groups using the type agree on
+  one label for that end's id group; otherwise it is left unlabeled.
+- **Refused (exit 6, naming the files).** A label declared by two groups
+  with different id groups, id columns or property types; a typed label that
+  more nodes carry than its own groups loaded (an extra label of another group
+  or a `:LABEL` value).
+
+Afterwards `SHOW CURRENT GRAPH TYPE` lists the types, and a mistyped value or
+a duplicate key is refused. Names are not supported: the type is the store's
+current graph type.
 
 ## `push` command
 
@@ -1226,7 +1490,15 @@ the local store's uniqueness and node/relationship key constraints
 and sent as batched, parameterized UNWIND statements —
 `UNWIND $rows AS row MERGE (n:`Movie` {`title`: row.key.`title`}) SET n += row.props`
 — with every value a typed parameter envelope, so a pushed property keeps
-its Cypher type (`DATE`, `POINT`, `UUID`, …) on the remote. A label with no
+its Cypher type (`DATE`, `POINT`, `UUID`, …) on the remote. Each batch's
+request `Content-Type` is the lowest typed-JSON dialect that carries its
+values (ADR-0401 §2): base types travel as
+`application/vnd.neo4j.query.v1.0`, a batch carrying a `VECTOR` property
+as `.v1.1` (Neo4j 2025.11+), a `UUID` as `.v1.2` (Neo4j 2026.07+) — so a
+push into a server that predates a dialect (Neo4j 2026.04 rejects `.v1.2`
+with HTTP 415) still lands every batch it can represent, and a batch the
+server cannot read fails naming the dialect and the values that gated it.
+A label with no
 merge key fails closed by default: it is reported and skipped, never
 guessed; `--merge-key` supplies one, `--unkeyed-labels create` switches to
 one-shot `CREATE` rows (non-idempotent). Nothing in V1 deletes remote
@@ -1287,7 +1559,10 @@ relate push --to neo4j.env --database ./movies
 A byte-array property cannot be pushed (the engine's byte array is
 statement-scoped, ADR-0327) and fails with
 `push failed: property "blob": a byte array property …`; graph elements in
-property position fail the same way. There is no silent STRING fallback.
+property position fail the same way. A `VECTOR` property whose coordinate
+type the Query API's `coordinatesType` vocabulary does not carry
+(`FLOAT16`, `BFLOAT16`) and a non-finite vector coordinate fail the same
+way, before any request. There is no silent STRING fallback.
 
 A `--from` env file that is group- or world-readable (Unix mode `& 0o077 != 0`)
 triggers a non-fatal warning naming the file and suggesting `chmod 600`, but
@@ -1491,6 +1766,7 @@ exact hazard the user meant to fence.
 | `--expression-memory-limit SIZE` | `256 MiB` (`RELATE_EXPRESSION_MEMORY_LIMIT`) | Per-allocation expression cap for the served store (bytes, mb/mib/gb/gib, or `none`; ADR-0463), the query session's flag with the same resolution |
 | `--durability-mode MODE` | `RELATE_DURABILITY_MODE`, else `full` | Commit durability policy for the served store (ADR-0077): `full` barriers the WAL before acknowledging each group commit — except a statement in a pipelined write batch (ADR-0642), whose `SUCCESS` is answered as it runs while the batch's single barrier lands at the framed batch's end, so its acknowledgement does not imply durability — `everysecond` acknowledges after apply and barriers about once per second, `snapshot` acknowledges after apply with only completed checkpoints durable. Same resolution as the query session's flag (ADR-0470): the flag, then the environment variable, then `full`. A bad value (flag or variable) is a loud usage/startup error (exit 2), never a silent default |
 | `--snapshot-format F` | `RELATE_SNAPSHOT_FORMAT` (a codec name), else the build default | Snapshot format for the served store (ADR-0163), the query session's grammar: a codec name, the one open every served surface shares. The Parquet codec's checkpoints are wide-column parts (ADR-0553) — one typed column per promoted property key beside a residual tagged-JSON tail. Needs the `parquet` feature; a bad value is a loud usage error (exit 2) |
+| `--preview NAME[,NAME]` | none (the `RELATE_PREVIEW` variable and the store's `relate.yaml` `preview:` list are the other sources) | The typed preview opt-in for the served store's clients (ADR-0719): a comma-separated list of kebab-case feature names, the same grammar as the query session's flag (validated at parse time, a bad name is a usage error, exit 2), additive with the variable and the store-committed list on the one open every served surface shares. A repeat accumulates — the one `serve` flag that is not once-only, since its value is a set. `SHOW SETTINGS` reports the resolved rows (`relate.preview.<name>`) |
 
 Both surfaces enforce the one resolved credential identically — the
 RFC 7617 `Authorization: Basic` header on every request, a missing or
@@ -1955,6 +2231,15 @@ The plan table's `Details` cell marks the executed rung
 `[kernel chain hops=3]`, `[kernel hub-star]`, `[kernel frontier-nfa]`,
 or `[kernel walker]`.
 
+`VectorScanMatrix` and `VectorScanValue` (ADR-0705) count the vector
+similarity scans a clause ran, by the path that served each: the packed
+matrix, or the `Value` sweep it declines to (a view with uncommitted
+writes, a relationship or multi-label index, a vector the matrix cannot
+pack exactly). Both keys are emitted together, with the metric set, on an
+operator that ran at least one scan — a zero names the path that did not
+serve — and are absent otherwise. The two paths return identical answers;
+this is the one place the choice is visible.
+
 The deprecated `_profile_plan`/`_profile_time`/`_profile_rows`/
 `_profile_mutations` columns are **removed** (ADR-0345's sanctioned
 phase-2 removal — a breaking change recorded in the CHANGELOG): the
@@ -2027,7 +2312,7 @@ on stdout, after any rows already written, so `... | jq` sees the cause:
 | `retryable` | boolean | `true` only for a write-write `conflict`; a locked store is not retryable until its other opener exits |
 | `statement` | number | present only for a multi-statement run: the 1-based index of the failed statement |
 | `statements` | number | present with `statement`: how many statements the input held |
-| `committed` | number | present with `statement`: how many earlier statements are durable, all that completed, or `0` while an explicit `.begin` transaction is open |
+| `committed` | number | present with `statement`: how many earlier statements are durable — autocommit statements and the whole of committed `.begin`…`.commit` blocks; a block closed by `.rollback` counts none of its statements, and while an explicit `.begin` transaction is open, its statements (from the `.begin` on) are not durable either |
 | `column` | number, optional | syntax errors only (ADR-0290): the 1-based character column the error points at, within `source` |
 | `source` | string, optional | syntax errors only: the line of the statement the parser echoed, sanitized to one line |
 | `line` | number, optional | syntax errors only, when the parser reported a position but no source line: the 1-based line within the statement |
@@ -2111,9 +2396,18 @@ statement 2 of 3 failed; 1 completed and committed; 1 not run
 {"error":{"code":"validation_error","column":9,"committed":1,"exit_code":6,"kind":"syntax","message":"…","retryable":false,"source":"RETRN 2","statement":2,"statements":3}}
 ```
 
-Inside an open `.begin` transaction the earlier statements are not durable, and
-the line says so: `statement 3 of 4 failed; 2 completed, not committed (open
-transaction); 1 not run`, with `"committed":0`. A `.`-command such as `.begin`
+Inside an open `.begin` transaction the statements from its `.begin` on are
+not durable, and the line says so: `statement 3 of 4 failed; 2 completed (0
+committed, 2 in the open transaction, not committed); 1 not run`, with
+`"committed":0`. Statements before the `.begin` are durable however the run
+ends — an autocommit statement or an earlier committed `.begin`…`.commit`
+block — so the same failure after them reads `statement 4 of 5 failed; 3
+completed (1 committed, 2 in the open transaction, not committed); 1 not run`,
+with `"committed":1`. A block closed by `.rollback` is durable none of
+itself: after one, the middle clause gains its slice — `statement 6 of 7
+failed; 5 completed (0 committed, 2 in the open transaction, not committed,
+3 rolled back); 1 not run` — and the same holds outside any transaction
+(`4 completed (1 committed, 3 rolled back)`). A `.`-command such as `.begin`
 or `.timer on` counts toward the numbering, as typed; empty fragments and a
 trailing `;` do not. Only a failed Cypher statement reports: a failed
 `.`-command (say `.commit` with no open transaction) stops the run with its
@@ -2200,10 +2494,10 @@ naming the trigger (`relate agent mode on: --agent-mode
 (--no-agent-mode to turn off)`);
 detection never announces — a per-command CLI would repeat a banner on
 every one-shot run. Agent-mode error output carries one extra hint line
-exactly once per run, after the mode has resolved: the diagnostic is
-followed by `hint: agents can report Relate friction to its developers —
-draft it, ask the person, then run 'relate agent-feedback'` (ADR-0588 §4)
-— the flag-parse diagnostics that precede the resolution never carry it.
+exactly once per run, after the mode has resolved — prefilled with the
+failing run's command and error code and worded by the grant (see
+[The agent-mode error hint](#the-agent-mode-error-hint)) — the flag-parse
+diagnostics that precede the resolution never carry it.
 An invalid `RELATE_AGENT_MODE` exits 2 before any
 statement runs.
 
@@ -2386,7 +2680,7 @@ See the [executable help example](examples/help.md).
 | `RELATE_FEEDBACK_TOKEN` | agent feedback | Override the compiled-in Mixpanel project token (dev/test) — the one shared Labs project usage metrics also reports into (ADR-0588 §3, revised); the endpoint is resolved at `relate feedback enable`, while the token itself is read at send time. An explicitly empty value means no default destination; reports then go only to a loopback `RELATE_FEEDBACK_ENDPOINT` — also the migration path to a dedicated feedback project |
 | `RELATE_BULK_BATCH_THRESHOLD` | query engine | Estimated touched-entity count at which an eligible global bulk write (`MATCH (n) DETACH DELETE n`, cross-product `CREATE`, global `SET`/`REMOVE`) switches to batched commits; default `10000` (ADR-0209). Unset defaults; a set value that does not parse as a positive integer fails `Database::open` with a semantic error (same contract as `RELATE_LOGICAL_GRAPH_SIZE_LIMIT`); read once at open |
 | `RELATE_BULK_BATCH_BUDGET` | query engine | Estimated touched-entity budget per batch commit of an eligible global bulk write; default `25000` (ADR-0209). Unset defaults; a set value that does not parse as a positive integer fails `Database::open` with a semantic error (same contract as `RELATE_LOGICAL_GRAPH_SIZE_LIMIT`); read once at open |
-| `RELATE_PREVIEW` | query engine | Global opt-in for preview Cypher features (ADR-0371): a comma-separated list of kebab-case feature names, whitespace tolerated, read once at open. Unset or empty enables nothing. An unknown name fails `Database::open` (exit 1) with `Error: …: invalid RELATE_PREVIEW value: unknown preview feature '<name>' (known features: …)` naming the known names — fail-closed, never silently ignored. Eighteen features are gated live: `hybrid-search` (CIP-278 hybrid search `COMBINE`, ADR-0379), `local-callables` (`DEFINE PROCEDURE`/`DEFINE FUNCTION`, CIP-231, ADR-0382), `ontology` (the `db.ontology.*` procedure family, ADR-0378), the CIP graph-type trio — `graph-type-opt-props` (CIP-283 optional properties `prop :: ANY`), `graph-type-default-values` (`DEFAULT ON COMMIT <value expression>`, CIP-262) and `graph-type-implied-labels` (CIP-266 implied labels, inheritance) — `obfuscated-literals` (the Neo4j `******` dummy literal, gated at the lexer so the disabled form is the parser's own syntax error — ADR-0454), `mixed-label-syntax` (Neo4j's mixed-label-syntax allowance: colon-conjunction, GQL label symbols and `IS` may mix across one clause's label expressions — ADR-0456), `float16-coordinate-types` (CIP-280 FLOAT16/BFLOAT16 vector coordinate types in `VECTOR<…>` type expressions and the `vector()` constructor — ADR-0464), `chronological-comparisons` (Cypher 25's four chronological operators — `IS [NOT] BEFORE`, `AFTER`, `SAME INSTANT`, `SAME REPRESENTATION` — ADR-0467), `coll-zip` (CIP-274's `coll.zip`, ADR-0497), `coll-has` (CIP-286's `coll.hasAnyOf`/`coll.hasAllOf`/`coll.hasNoneOf`, ADR-0497), `gql-stddev-aliases` (CIP-245's `stddev_samp`/`stddev_pop` spellings, ADR-0497), `graph-type-show-variants` (the `SHOW CURRENT GRAPH TYPE` consolidated and flattened display variants, ADR-0638), `cypher-annotations` (CIP-281 clause-level `@name(params)` annotations: parsed, checked and discarded, no runtime effect; gated at the lexer, so the disabled form is the parser's own `unexpected character: @` syntax error — ADR-0371, ADR-0454), `path-construction` (the `PATH [ ... ]` path constructor, ADR-0637), `path-concatenation` (`||` on two paths, ADR-0637) and `vortex-store` (the experimental Vortex columnar property store, ADR-0665: an alternative storage representation behind the executor's store seam — point reads and the equality and aggregate lookups route to it, writes publish through its delta overlay — the registry's first storage-representation row, ADR-0703, gated at `Database::open` rather than at a parse or dispatch site; it attaches the store for every open in the process, and a build without the `vortex-store` cargo feature fails the open closed naming the feature). A one-element `PATH [n]` builds a zero-length path when the statement uses the word `path` (any case) nowhere else (labels and property names count) and the constructor is not inside an interpolated-string embed; otherwise it stays a subscript. `path-construction` gates syntax, so the constructor invoked while disabled fails with the authored `preview feature …` error; `path-concatenation` gates operator typing, so `||` on paths while disabled keeps the existing `||` operand type error. The name gates are one of the four gate-location exceptions ADR-0497 records: they gate *name admission*, not syntax, so a gated name invoked while disabled fails with the registry's ordinary unknown-function rejection (`UnknownFunction: <name>`, 42N48) exactly like any unknown name — never the authored `preview feature …` error, which would advertise a name the catalogue must not list. While a name gate is off its names are also absent from `SHOW FUNCTIONS`. With `ontology` off, every `db.ontology.*` call fails with the authored `semantic error: SemanticError: preview feature 'ontology' is not enabled: set RELATE_PREVIEW=ontology`, and `SHOW PROCEDURES` omits the four rows; with it on, the four rows are listed and every call runs (their contracts are revised, ADR-0667). Enabling it on a served store — `relate serve` with Bolt, HTTP or MCP — exposes the four procedures, including the store-level writers `db.ontology.set` and `db.ontology.drop`, to every connected client: the gate is the server process's environment, read once at open, not a per-caller check. A gated feature invoked while disabled fails with `Error: …: preview feature '<name>' is not enabled: set RELATE_PREVIEW=<name>`; the storage-representation row is the one exception with no authored disabled form — while `vortex-store` is off nothing changes and no statement can ask for the store |
+| `RELATE_PREVIEW` | query engine | One of three additive preview sources (ADR-0371, ADR-0719), resolved once at `Database::open` as their union — this variable, the typed `--preview` flag (the same grammar), and the store-committed `relate.yaml` `preview:` list (any directory store, or in-band inside a `.rl` bundle — a writable open imports a `relate.yaml` beside the bundle into it and renames the host file `relate.loaded.yaml`, an empty one clearing the bundle's copy; a read-only open ignores it. The engine never edits the file, and an unknown key, name, or format version fails the open naming the file; `SHOW SETTINGS` reports the resolved rows as `relate.preview.<name>`, enabled features only, as a database-administration command from any namespace). The variable is a comma-separated list of kebab-case feature names, whitespace tolerated. Unset or empty enables nothing. An unknown name fails `Database::open` (exit 1) with `Error: …: invalid RELATE_PREVIEW value: unknown preview feature '<name>' (known features: …)` naming the known names — fail-closed, never silently ignored. Four features are gated live: `local-callables` (`DEFINE PROCEDURE`/`DEFINE FUNCTION`, ADR-0382), `ontology` (the `db.ontology.*` procedure family, ADR-0378), `mixed-label-syntax` (Neo4j's mixed-label-syntax allowance: colon-conjunction, GQL label symbols and `IS` may mix across one clause's label expressions — ADR-0456) and `vortex-store` (the experimental Vortex columnar property store, ADR-0665: an alternative storage representation behind the executor's store seam — point reads and the equality and aggregate lookups route to it, writes publish through its delta overlay — the registry's first storage-representation row, ADR-0703, gated at `Database::open` rather than at a parse or dispatch site; it attaches the store for every open in the process, and a build without the `vortex-store` cargo feature fails the open closed naming the feature). A registry row may also be hidden (ADR-0756): its gated construct fails closed with its own authored not-supported error, its gated function names answer as the ordinary unknown-function rejection (`UnknownFunction: <name>`, 42N48) with no `SHOW FUNCTIONS` row, its lexer-gated syntax keeps the parser's own syntax error, and no preview source names it — the known-features listing is the complete set of togglable scopes. With `ontology` off, every `db.ontology.*` call fails with the authored `semantic error: SemanticError: preview feature 'ontology' is not enabled: set RELATE_PREVIEW=ontology`, and `SHOW PROCEDURES` omits the four rows; with it on, the four rows are listed and every call runs (their contracts are revised, ADR-0667). Enabling it on a served store — `relate serve` with Bolt, HTTP or MCP — exposes the four procedures, including the store-level writers `db.ontology.set` and `db.ontology.drop`, to every connected client: the gate is the server process's environment, read once at open, not a per-caller check. A gated feature invoked while disabled fails with `Error: …: preview feature '<name>' is not enabled: set RELATE_PREVIEW=<name>`; the storage-representation row is the one exception with no authored disabled form — while `vortex-store` is off nothing changes and no statement can ask for the store |
 | `RELATE_PATTERN_ENGINE` | query engine | Diagnostic pattern-engine switch (ADR-0519): `auto`, `nfa`, or `walk`, read once at open by every session (`query`, `serve`, and library embeddings — there is no flag, the variable is the whole surface). Unset, blank, or `auto` routes exactly as today; `nfa` forces the frontier NFA rung (ADR-0478) onto every frontier-compilable clause (its cost gate is bypassed; every structural, answer-shape and budget proof stands, declines still fail through); `walk` stands the traversal kernels (ADR-0473, ADR-0478) down, so the batch scan-filter chain and the per-row walker serve every clause. A value that is not one of the three fails the open with `Error: …: invalid RELATE_PATTERN_ENGINE: invalid pattern engine "…"; expected auto, nfa, or walk` — never a silent default. Diagnostic-only — a measurement instrument for the pattern-engine spike, not a supported tuning knob — and never Cypher syntax: a statement cannot select its engine. It dies with the old engines it switches between |
 
 ## Query-engine flags
@@ -2404,7 +2698,7 @@ See the [executable help example](examples/help.md).
 | `--noheader` | off | Suppress column headers |
 | `--fetch-params N=SRC` | unset | Fetch an `http(s)` URL or read a file, parse it as JSON, and bind it as the parameter `N` (repeatable; 64 MiB cap, 60 s timeout). A CLI-process fetch, not an engine capability — no URL allowlist, same trust as piping through `--param` (ADR-0267). Parses in every build; the fetch needs the `fetch-params` feature (in `full` and `agent`, not `minimal`) and fails closed at resolution without it ([Build bundles](#build-bundles); ADR-0270) |
 | `--param N=V` | unset | Bind a Cypher parameter (repeatable); `V` is a JSON scalar, array, or map, or a bare word string. A statement that references a parameter no `--param`/`--fetch-params` binds fails with `ParameterMissing: Expected parameter(s): <names>` (exit 6, ADR-0308) |
-| `--snapshot-format parquet\|json\|markdown` | parquet with the `parquet` feature, else json (`RELATE_SNAPSHOT_FORMAT`, codec names) | Snapshot codec for an **empty** directory (ADR-0050). `parquet` needs the `parquet` feature (in `full`, not `agent` or `minimal`); without it `--help` lists `(json, markdown)` and `parquet` fails at open ([Build bundles](#build-bundles)). The Parquet codec's checkpoints are wide-column parts (ADR-0553) — one typed column per promoted property key beside a residual tagged-JSON tail, a `format_version` 5 manifest (6 with an ontology); a legacy-encoded store upgrades at its next checkpoint, never the reverse. `markdown` (ADR-0406) makes the directory an Obsidian-compatible vault: the `.md` files with YAML frontmatter are the storage, the engine's state lives in the hidden `.relate/` sidecar; opening an existing vault requires the opt-in (a `.relate/manifest.json` naming the markdown codec also selects it) |
+| `--snapshot-format parquet\|json\|markdown` | parquet with the `parquet` feature, else json (`RELATE_SNAPSHOT_FORMAT`, codec names) | Snapshot codec for an **empty** directory (ADR-0050). `parquet` needs the `parquet` feature (in `full`, not `agent` or `minimal`); without it `--help` lists `(json, markdown)` and `parquet` fails at open ([Build bundles](#build-bundles)). The Parquet codec's checkpoints are wide-column parts (ADR-0553) — one typed column per promoted property key beside a residual tagged-JSON tail, a `format_version` 7 manifest (8 with an ontology); a legacy-encoded store upgrades at its next checkpoint, never the reverse. `markdown` (ADR-0406) makes the directory an Obsidian-compatible vault: the `.md` files with YAML frontmatter are the storage, the engine's state lives in the hidden `.relate/` sidecar; opening an existing vault requires the opt-in (a `.relate/manifest.json` naming the markdown codec also selects it); a vault file whose frontmatter block is present but does not parse fails the open naming the file and the offending line (ADR-0746) |
 | `--wal-dir PATH` | `<DATABASE>/wal` | Local WAL directory (Native URIs). Rejected for `.rl` bundles |
 | `--checkpoint-interval-secs N` | `300` (`RELATE_CHECKPOINT_INTERVAL_SECS`) | Timed checkpoint period; `0` disables. Persistent URIs only |
 | `--durability-mode full\|everysecond\|snapshot` | `full` (`RELATE_DURABILITY_MODE`) | Commit durability policy (ADR-0077, ADR-0470). Relaxed modes acknowledge before a WAL barrier |
@@ -2414,12 +2708,14 @@ See the [executable help example](examples/help.md).
 | `--max-traversal-depth N` | `500` (`RELATE_MAX_TRAVERSAL_DEPTH`) | Largest explicit traversal hop bound (LABS-610, ADR-0466). Values 1 through 2000; an `*1..N` / `{1,N}` bound above it fails at admission with `TraversalDepthExceeded` (syntax error). A safety limit, not a database limit |
 | `--safe` / `--no-safe` | off (`RELATE_SAFE_MODE=1/0`) | Opt-in safe mode (LABS-680, ADR-0477): refuse a new named node without a label, and a `MATCH` read whose final `RETURN`/`WITH` has no `LIMIT` and no reducing aggregate, as `SafeModeViolation` (syntax error, exit 6). Policy, not a database limit |
 | `--vortex-store` | off (`RELATE_PREVIEW=vortex-store` turns it on for every open in the process) | Attach the experimental Vortex columnar property store (ADR-0665, ADR-0703) at open: point reads and the equality and aggregate lookups route to it, writes publish through its delta overlay; answers and the Cypher dialect are unchanged. Value-less, no negation. Needs the `vortex-store` feature; without it the flag is an unknown flag and `--help` omits it, and any opt-in (this flag or the row) fails the open (exit 1) with `vortex property store is not compiled into this build (enable the "vortex-store" cargo feature)`. An attached open prints `note: the experimental Vortex property store is attached (--vortex-store / RELATE_PREVIEW=vortex-store); answers and the Cypher dialect are unchanged` on stderr |
+| `--preview NAME[,NAME]` | none (the `RELATE_PREVIEW` variable and the store's `relate.yaml` `preview:` list are the other sources) | The typed preview opt-in (ADR-0719): a comma-separated list of kebab-case feature names, the same grammar as `RELATE_PREVIEW`, validated at parse time — a bad name exits 2 with `Error: invalid --preview: …: unknown preview feature '<name>' (known features: …)`. Additive with the variable and the store-committed list (the open resolves the union, read once; no runtime surface mutates it). A repeat accumulates (`--preview ontology --preview local-callables` enables both); see `SHOW SETTINGS` for the resolved rows (`relate.preview.<name>`, enabled features only) |
 | `--timeout DURATION` | unset (no bound) | Per-statement wall-clock bound (ADR-0241, enforced by the engine's statement deadline, ADR-0692; the same value the session's `.timeout` dot command sets): bare number = seconds, `ms`/`s`/`m` suffixes, fractions allowed (`1.5s`); `0` disables. A timed-out statement prints `Error: query timed out after <duration>`, exits 7, and carries `code: "timeout"` in the JSON error envelope |
 | `--max-rows N` | `100` under a detected agent harness with stdout not a terminal, otherwise unlimited (`RELATE_MAX_ROWS`) | Rows printed per statement; `0` is unlimited. A bad value exits 2 ([Row cap](#row-cap)) |
 | `--width N` | the terminal width, else an exported `COLUMNS` (both floored at 20), else the natural width | Wrap the human `table` output to N columns: the widest columns shrink and their cells wrap over several lines (LABS-399). `markdown` ignores it; a run with no terminal answer (a pipe, no `COLUMNS`) keeps the natural width. A bad value or a width under 20 exits 2 |
 | `--read-only[=FRESHNESS]` | off | Open an existing database without writing, checkpointing, or migrating (ADR-0136; the ADR-0480 spelling). A native directory can be open beside a writer. A `.rl` file opens only while no writer holds it. `:memory:` rejects writes and creates nothing. FRESHNESS is `snapshot` (the default: the frozen state at open) or `live` (tail a native-directory WAL and reload across a checkpoint gap, the former `--follow`, ADR-0137; refused for `.rl` and `:memory:`). The value is attached-form only (`--read-only live` is a usage error naming the attached spelling, never a swallowed path or query), and the flag is once-only |
 | `--load-csv-dir PATH` | denied (`RELATE_LOAD_CSV_DIR` fallback) | Allow local `LOAD CSV` only for regular files under this canonical directory; flag overrides env (ADR-0081). Per-file byte limit is 8 MiB (cannot be raised via CLI) |
-| `--namespace neo4j\|system\|system_ontologies` | `neo4j` | Session namespace for the run (ADR-0118): every statement without `USE` targets it, in one-shot, piped and interactive use. Names match case-insensitively; any other value exits 2 with the top-level usage line and the `--help` hint before the store opens ([Help and usage errors](#help-and-usage-errors)). `system_ontologies` is visible only under `RELATE_PREVIEW=ontology` (ADR-0593): without the opt-in the store opens but the session connect fails with `Graph not found: system_ontologies` (exit 6) and `SHOW DATABASES` lists the two CE rows; with it the namespace is visible but not queryable (ADR-0242 — only the ADR-0116 §2 administration commands run from there, every other statement exits 6 with 42N17's not-queryable text). No short form, env var or dot-command; not accepted by `pull`, in either flag position (exit 2). `skill`/`upgrade`/`telemetry` never open a store, so a pre-verb `--namespace` is accepted and inert there. |
+| `--load-csv-remote` | off (no environment fallback) | Allow `LOAD CSV` to read `http://` and `https://` URLs through the CLI's fetcher (ADR-0723). Redirects are followed up to 10 hops, and an `https` URL is pinned to `https` on every hop, so a redirect to plaintext is refused; one 60 s timeout covers the request. The per-source byte limit is the local file's (8 MiB). A URL carrying credentials is refused. Needs the `load-csv-remote` feature (`full`, `agent`): the flag parses in every build, and a build without it exits 1 with `--load-csv-remote is not compiled into this build (enable the "load-csv-remote" feature)`; `--help` lists it only when compiled in. Not accepted by `relate serve`. It enables no local file access, and `--load-csv-dir` enables no URL. See [Remote sources](#load-csv-remote-sources) |
+| `--namespace neo4j\|system\|system_ontologies` | `neo4j` | Session namespace for the run (ADR-0118): every statement without `USE` targets it, in one-shot, piped and interactive use. Names match case-insensitively; any other value exits 2 with the top-level usage line and the `--help` hint before the store opens ([Help and usage errors](#help-and-usage-errors)). `system_ontologies` is visible only under the `ontology` preview opt-in (ADR-0593; ADR-0719's sources: `RELATE_PREVIEW`, `--preview`, or the store's `relate.yaml`): without the opt-in the store opens but the session connect fails with `Graph not found: system_ontologies` (exit 6) and `SHOW DATABASES` lists the two CE rows; with it the namespace is visible but not queryable (ADR-0242 — only the ADR-0116 §2 administration commands run from there — `SHOW DATABASES`, `SHOW DEFAULT/HOME DATABASE`, `SHOW SETTINGS` (ADR-0719) and `ALTER DATABASE … SET DEFAULT LANGUAGE` — every other statement exits 6 with 42N17's not-queryable text). No short form, env var or dot-command; not accepted by `pull`, in either flag position (exit 2). `skill`/`upgrade`/`telemetry` never open a store, so a pre-verb `--namespace` is accepted and inert there. |
 | `--` | | Treat all following arguments as positional |
 | `-h, --help` / `--version` | | Usage / version. `--version` prints two lines — `Relate v<version>` then `License: Apache 2.0 (binary)` — in every mode but `json` (`--csv` and `--jsonl` included, ADR-0432); `--version --json` prints one compact JSON object on one line with the members `arch`, `license`, `name`, `os`, `version` — `arch` and `os` name the machine the binary runs on, `name` is `relate`, `version` is the release, and `license` is the one contract-bearing value, `Apache 2.0 (binary)`, by name only, never the license text (ADR-0193, ADR-0432); the concrete recordings stay in [`docs/reference/cli-flags.md`](../../reference/cli-flags.md) and [`examples/agents.md`](examples/agents.md). After a command word, `relate <command> --help` prints that command's help ([Help and usage errors](#help-and-usage-errors)) |
 
@@ -2520,12 +2816,47 @@ is distinguishable from an empty one); extra fields past the header width
 are dropped, so the row map is keyed by exactly the header names. The header is always
 the file's first record; blank records after it produce no data rows.
 
+`linenumber()` and `file()` report the position of the row a `LOAD CSV`
+clause is building. `linenumber()` is the 1-based record number in the
+source: under `WITH HEADERS` the header record is line 1 and the first data
+row is line 2, without headers the first row is line 1, and a blank record
+counts as a line. `file()` is the source exactly as the query spelled it
+(for example `people.csv` or a `file:///…` URL), never the resolved host
+path. Both are `null` outside a `LOAD CSV`. A non-aggregating `WITH` (plain, `*`, or one that drops the record variable)
+carries them forward, so `WITH row RETURN linenumber()` answers; an aggregating
+`WITH` ends the per-record context and they are `null` afterwards. A
+`CALL { … }` body does not see them (Neo4j does).
+
 For enabled `LOAD CSV`, relative paths resolve within the configured root;
 absolute paths require local `file:///` and must remain under it. Traversal,
 symlink escapes and special files fail as `LOAD CSV file unavailable`, with no
 path or OS error leaked. Files over 8,388,608 bytes fail with `LOAD CSV file
 exceeds byte limit`; repeated references to a file in one statement reuse
 the bounded source bytes. See the [executable CLI example](examples/load_csv.md).
+
+<a id="load-csv-remote-sources"></a>**Remote sources (`--load-csv-remote`,
+ADR-0723).** Without the flag, an `http://` or `https://` source fails with
+`LOAD CSV remote sources are not enabled` (every other scheme stays
+`LOAD CSV file unavailable`). With it, the CLI fetches the URL once per
+statement and reads the body like a local file: the same 8 MiB limit and the
+same `LOAD CSV file exceeds byte limit` error, UTF-8 text required. A
+fragment (`#…`) is dropped, the scheme and host are case-insensitive (spellings
+of one URL are one source), and a query string is kept, so presigned links
+work. Failures are generic and never name the URL or host: `LOAD CSV remote
+source returned HTTP <status>`, `… timed out`, `LOAD CSV remote redirect
+refused` (too many hops, or a hop that would downgrade an `https` URL to
+plaintext), `… unreachable`, `LOAD CSV remote URL must not carry credentials`
+and `LOAD CSV remote URL is not valid` (a space or control character; both
+refused before any request) and `… is not valid UTF-8 text`. No credentials
+or cookies are sent, and the fetch honours the process's proxy environment.
+The statement text is trusted like any typed path — there is no host
+allowlist and no per-statement request budget, so do not enable the flag for
+statements you did not write (an agent harness driving the CLI included): a
+URL can name an internal address, and a statement that iterates over many
+distinct URLs makes that many requests. The byte limit applies to the decoded
+body, so a compressed response cannot expand past it. `relate serve` never fetches on a client's behalf: it rejects the
+flag, and its engine carries no fetcher. The fixture URL
+`https://data.neo4j.com/bands/artists.csv` is still answered from memory.
 
 REPL prompt `cypher>` (continuation `   ...> `). On a TTY the prompt uses
 rustyline for GNU readline-style editing (arrow keys, Home/End, emacs

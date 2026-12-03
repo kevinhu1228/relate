@@ -2,7 +2,8 @@
 type: adr
 area: infra
 name: 0250-releases-json-update-discovery
-status: accepted
+status: superseded
+status_note: by [ADR-0358](./0358-upgrade-download-route.md) and [ADR-0546](./0546-release-discovery-via-relate-web.md)
 tags:
   - release
 title: Release discovery from a static releases.json on the website

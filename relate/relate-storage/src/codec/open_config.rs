@@ -142,3 +142,14 @@ impl StoreTarget {
             .and_then(|config| config.markdown_bodies())
     }
 }
+
+/// The fail-before-lease gate (ADR-0460) over an open's optional codec
+/// configuration — the one entry point every arm calls: no
+/// configuration has nothing to refuse, a present one judges against
+/// `visible` through [`CodecOpenConfig::ensure_pre_lease`].
+pub(crate) fn ensure_pre_lease(
+    config: Option<&CodecOpenConfig>,
+    visible: Option<SnapshotCodecKind>,
+) -> Result<()> {
+    config.map_or(Ok(()), |config| config.ensure_pre_lease(visible))
+}

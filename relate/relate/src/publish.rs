@@ -166,6 +166,16 @@ pub(crate) fn publish_cut(source: &Database, dest: &relate_storage::StoreTarget)
         source.inner.ontology.get().as_deref(),
     )?;
     init_empty_wal(dest, lsn)?;
+    // ADR-0719: the clone carries the source's committed files — the
+    // config file's exact bytes, re-read and re-validated here so the
+    // artifact matches the cut (an invalid edit refuses the clone), and
+    // into a markdown destination the committed ontology file the
+    // source resolves, so a carried locator names a file the clone
+    // holds. The engine never edits the user's files: these copies land
+    // in a destination the engine itself is creating — a `.rl` bundle's
+    // in-band inode or a fresh root — the same trust shape as the
+    // checkpoint carrying the ontology document above.
+    relate_storage::carry_committed_files(&source.inner.store, dest)?;
     Ok(())
 }
 

@@ -1,6 +1,6 @@
 {
   "name": "@relate/relate-linux-x64",
-  "version": "1.4.1",
+  "version": "1.5.1",
   "description": "Linux x64 (glibc) native library for @relate/relate",
   "license": "Apache-2.0",
   "repository": {

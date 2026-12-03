@@ -301,6 +301,16 @@ fn common_segments() -> Vec<CommonSegment> {
             f = crate::flags::codec_names("|"),
         ),
     });
+    segments.push(CommonSegment {
+        usage: " [--preview NAME[,NAME]]",
+        flags: &["--preview"],
+        rows: "  --preview NAME[,NAME]
+                       Preview feature opt-in for the served store's
+                       clients — the same grammar as the query session's
+                       flag and RELATE_PREVIEW; additive with both and
+                       the store's relate.yaml preview list"
+            .to_string(),
+    });
     segments
 }
 
@@ -325,8 +335,8 @@ pub(super) fn serve_usage() -> String {
 /// the admission deadlines (ADR-0451, compiled with the HTTP-based
 /// surfaces), `--concurrent-logical-workspace-limit` (ADR-0452),
 /// `--max-traversal-depth` (LABS-610), `--safe`/`--no-safe` (LABS-680),
-/// `--logical-graph-size-limit` (ADR-0390), and `--durability-mode`
-/// (ADR-0470). Plainly built per call — the
+/// `--logical-graph-size-limit` (ADR-0390), `--durability-mode`
+/// (ADR-0470), and `--preview` (ADR-0719). Plainly built per call — the
 /// spec's `flags` field is a `Cow` for exactly this (as `usage` already
 /// is).
 pub(super) fn serve_flags() -> Vec<&'static str> {

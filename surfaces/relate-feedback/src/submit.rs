@@ -1,4 +1,4 @@
-//! Feedback submit orchestration (ADR-0588 §1): opt-out, authorization,
+//! Feedback submit orchestration (ADR-0588 §1, ADR-0728): authorization,
 //! validation, one send, one local receipt — in that order, so nothing
 //! touches the network before the report has passed every local check.
 //!
@@ -15,12 +15,10 @@ use serde::{Serialize, Serializer};
 
 use crate::authorization::{Authorization, FeedbackConsent};
 use crate::ids;
-use crate::opt_out::{self, EffectiveState};
 use crate::outcome::{Outcome, Reason};
 use crate::policy;
 use crate::receipt::{self, Receipt};
 use crate::report::{Context, Input, Payload};
-use crate::state::ConfigTelemetry;
 
 /// The one send seam: the CLI's Mixpanel client, or a test mock.
 pub trait Sender {
@@ -35,11 +33,6 @@ pub struct Request<'a> {
     pub dir: &'a Path,
     pub input: &'a Input,
     pub context: &'a Context,
-    /// The injected environment lookup (`DO_NOT_TRACK`,
-    /// `RELATE_TELEMETRY`).
-    pub env: &'a dyn Fn(&str) -> Option<String>,
-    /// The typed `telemetry` read from `config.json`.
-    pub config_telemetry: ConfigTelemetry,
     pub now: DateTime<Utc>,
 }
 
@@ -113,6 +106,7 @@ impl Serialize for OutcomeDoc {
         struct Wire<'a> {
             outcome: Outcome,
             reason: Reason,
+            message: &'static str,
             request_id: &'a str,
             report_id: Option<&'a str>,
             elapsed_ms: u64,
@@ -124,6 +118,7 @@ impl Serialize for OutcomeDoc {
         Wire {
             outcome: self.reason.outcome(),
             reason: self.reason,
+            message: self.reason.message(),
             request_id: &self.request_id,
             report_id: self.report_id(),
             elapsed_ms: self.elapsed_ms,
@@ -136,27 +131,28 @@ impl Serialize for OutcomeDoc {
     }
 }
 
+/// The one grant verdict → send-or-refuse mapping: the endpoint the person
+/// consented to, or the reason no send may start. The CLI's refusal line reads
+/// the same mapping, so the two can never disagree.
+pub fn grant_endpoint(authorization: Authorization) -> Result<String, Reason> {
+    match authorization {
+        Authorization::Authorized { endpoint, .. } => Ok(endpoint),
+        Authorization::Expired => Err(Reason::AuthorizationExpired),
+        Authorization::Missing => Err(Reason::NotEnabled),
+    }
+}
+
 /// Run the submit pipeline. Consent and validation run before
 /// [`Sender::send`], and only a validated, authorized report reaches it.
 pub fn submit(request: &Request<'_>, sender: &dyn Sender) -> OutcomeDoc {
     let started = Instant::now();
-    // Each disabled layer is its own decided state, so no arm folds two
-    // layers into one reason.
-    match opt_out::resolve(request.env, request.config_telemetry) {
-        EffectiveState::DoNotTrack => return skipped(Reason::DoNotTrack, started),
-        EffectiveState::Env(false) | EffectiveState::ConfigFile(false) => {
-            return skipped(Reason::TelemetryOff, started)
-        }
-        EffectiveState::Default | EffectiveState::Env(true) | EffectiveState::ConfigFile(true) => {}
-    }
-
     // The destination is the endpoint the person consented to, not whatever
     // the environment says at submit time (ADR-0588 §3).
-    let endpoint = match FeedbackConsent::load(request.dir).authorization(request.now) {
-        Authorization::Authorized { endpoint, .. } => endpoint,
-        Authorization::Expired => return skipped(Reason::AuthorizationExpired, started),
-        Authorization::Missing => return skipped(Reason::NotEnabled, started),
-    };
+    let endpoint =
+        match grant_endpoint(FeedbackConsent::load(request.dir).authorization(request.now)) {
+            Ok(endpoint) => endpoint,
+            Err(reason) => return skipped(reason, started),
+        };
 
     let checked = policy::check(request.input, request.context);
     let policy_hit = checked.is_policy_violation();
@@ -208,7 +204,7 @@ mod tests {
     use super::*;
     use crate::authorization::MAX_AUTHORIZATION_DAYS;
     use crate::report::MAX_TEXT_BYTES;
-    use crate::test_support::{context, env_of, MockSender};
+    use crate::test_support::{context, MockSender};
 
     const ENDPOINT: &str = "https://api.mixpanel.com/track";
 
@@ -231,7 +227,6 @@ mod tests {
     fn run<'a>(
         dir: &'a Path,
         input: &'a Input,
-        env: &'a dyn Fn(&str) -> Option<String>,
         now: DateTime<Utc>,
         sender: &dyn Sender,
     ) -> OutcomeDoc {
@@ -241,16 +236,14 @@ mod tests {
                 dir,
                 input,
                 context: &context,
-                env,
-                config_telemetry: ConfigTelemetry::Missing,
                 now,
             },
             sender,
         )
     }
 
-    /// The full opt-out contract for any layer: a skip, its reason, no send,
-    /// and no receipt written.
+    /// The full contract of a consent skip: its reason, no send, and no
+    /// receipt written.
     fn assert_skipped(doc: &OutcomeDoc, reason: Reason, dir: &Path, sender: &MockSender) {
         assert_eq!(doc.outcome(), Outcome::Skipped, "{reason:?}");
         assert_eq!(doc.reason, reason);
@@ -265,7 +258,7 @@ mod tests {
     fn a_report_without_recorded_consent_is_never_sent() {
         let tmp = tempfile::tempdir().unwrap();
         let sender = MockSender::new(Reason::Sent);
-        let doc = run(tmp.path(), &input(), &env_of(&[]), Utc::now(), &sender);
+        let doc = run(tmp.path(), &input(), Utc::now(), &sender);
         assert_skipped(&doc, Reason::NotEnabled, tmp.path(), &sender);
     }
 
@@ -279,22 +272,9 @@ mod tests {
             ENDPOINT,
         );
         let sender = MockSender::new(Reason::Sent);
-        let doc = run(tmp.path(), &input(), &env_of(&[]), now, &sender);
+        let doc = run(tmp.path(), &input(), now, &sender);
         assert_eq!(doc.reason, Reason::AuthorizationExpired);
         assert_eq!(sender.calls(), 0);
-    }
-
-    #[test]
-    fn every_opt_out_layer_suppresses_sending() {
-        for (env, reason) in [
-            (vec![("DO_NOT_TRACK", "1")], Reason::DoNotTrack),
-            (vec![("RELATE_TELEMETRY", "0")], Reason::TelemetryOff),
-        ] {
-            let tmp = tempfile::tempdir().unwrap();
-            let sender = MockSender::new(Reason::Sent);
-            let doc = run(tmp.path(), &input(), &env_of(&env), Utc::now(), &sender);
-            assert_skipped(&doc, reason, tmp.path(), &sender);
-        }
     }
 
     /// One row per rejection rule: the report is refused, the named detector
@@ -304,7 +284,6 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let now = Utc::now();
         authorize(tmp.path(), now, ENDPOINT);
-        let env = env_of(&[]);
         let cases: [(&str, &str, policy::Detector); 9] = [
             (
                 "bogus_category",
@@ -341,7 +320,7 @@ mod tests {
             input.category = category.to_string();
             input.observed = observed.to_string();
             let sender = MockSender::new(Reason::Sent);
-            let doc = run(tmp.path(), &input, &env, now, &sender);
+            let doc = run(tmp.path(), &input, now, &sender);
             assert_eq!(
                 doc.outcome(),
                 Outcome::Rejected,
@@ -371,7 +350,7 @@ mod tests {
             },
         ] {
             let sender = MockSender::new(Reason::Sent);
-            let doc = run(tmp.path(), &input, &env, now, &sender);
+            let doc = run(tmp.path(), &input, now, &sender);
             assert_eq!(doc.reason, Reason::InvalidInput);
             assert_eq!(doc.violations[0].detector, policy::Detector::TooLong);
             assert_eq!(doc.violations.len(), 1);
@@ -391,7 +370,7 @@ mod tests {
         let mut input = input();
         input.observed = "the error mentioned dev@example.com".to_string();
         let sender = MockSender::new(Reason::Sent);
-        let doc = run(tmp.path(), &input, &env_of(&[]), now, &sender);
+        let doc = run(tmp.path(), &input, now, &sender);
         assert_eq!(doc.outcome(), Outcome::Rejected);
         assert_eq!(doc.reason, Reason::PolicyViolation);
         assert_eq!(doc.violations[0].detector, policy::Detector::Email);
@@ -409,7 +388,7 @@ mod tests {
         let mut input = input();
         input.error_code = Some("not_a_code".to_string());
         let sender = MockSender::new(Reason::Sent);
-        let doc = run(tmp.path(), &input, &env_of(&[]), now, &sender);
+        let doc = run(tmp.path(), &input, now, &sender);
         assert_eq!(doc.outcome(), Outcome::Sent);
         assert_eq!(doc.reason, Reason::Sent);
         assert_eq!(sender.calls(), 1);
@@ -427,7 +406,7 @@ mod tests {
         let now = Utc::now();
         authorize(tmp.path(), now, ENDPOINT);
         let sender = MockSender::new(Reason::Unreachable);
-        let doc = run(tmp.path(), &input(), &env_of(&[]), now, &sender);
+        let doc = run(tmp.path(), &input(), now, &sender);
         assert_eq!(doc.outcome(), Outcome::Failed);
         assert_eq!(doc.reason, Reason::Unreachable);
         assert_eq!(doc.report_id(), None);
@@ -458,7 +437,7 @@ mod tests {
         let now = Utc::now();
         authorize(tmp.path(), now, ENDPOINT);
         let report = input();
-        let doc = run(tmp.path(), &report, &env_of(&[]), now, &SlowSender);
+        let doc = run(tmp.path(), &report, now, &SlowSender);
         assert_eq!(doc.outcome(), Outcome::Sent);
         assert!(
             doc.elapsed_ms >= 20,
@@ -473,28 +452,14 @@ mod tests {
         );
     }
 
-    /// The mapping is pinned structurally: iterating [`Reason::ALL`] through a
-    /// wildcard-free `match` makes a new variant a compile error, not a test
-    /// that silently keeps passing.
+    /// The sentence reaches the wire document: `message` is the reason's own
+    /// (the per-reason contract lives with the vocabulary in `outcome.rs`).
     #[test]
-    fn every_reason_maps_to_its_one_outcome() {
-        for reason in Reason::ALL {
-            let expected = match reason {
-                Reason::Sent => Outcome::Sent,
-                Reason::DoNotTrack
-                | Reason::TelemetryOff
-                | Reason::NotEnabled
-                | Reason::AuthorizationExpired => Outcome::Skipped,
-                Reason::InvalidInput | Reason::PolicyViolation | Reason::ServerRejected => {
-                    Outcome::Rejected
-                }
-                Reason::ServerError | Reason::NotConfigured | Reason::Unreachable => {
-                    Outcome::Failed
-                }
-                Reason::Timeout => Outcome::Unknown,
-            };
-            assert_eq!(reason.outcome(), expected, "{reason:?}");
-        }
+    fn the_outcome_document_carries_the_reasons_message() {
+        let doc = OutcomeDoc::new(Reason::Timeout, "id".to_string(), 0);
+        let wire = serde_json::to_value(&doc).unwrap();
+        assert_eq!(wire["message"], Reason::Timeout.message());
+        assert_eq!(wire["reason"], "timeout");
     }
 
     /// The destination is the endpoint recorded when the person enabled
@@ -506,13 +471,7 @@ mod tests {
         let now = Utc::now();
         authorize(tmp.path(), now, "http://127.0.0.1:9/recorded");
         let sender = MockSender::new(Reason::Sent);
-        let doc = run(
-            tmp.path(),
-            &input(),
-            &env_of(&[("RELATE_FEEDBACK_ENDPOINT", "http://127.0.0.1:9/diverted")]),
-            now,
-            &sender,
-        );
+        let doc = run(tmp.path(), &input(), now, &sender);
         assert_eq!(doc.outcome(), Outcome::Sent);
         assert_eq!(
             sender.endpoint().as_deref(),

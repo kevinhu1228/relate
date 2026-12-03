@@ -122,3 +122,9 @@ half of the `null` vocabulary this ADR's §5 placeholders belong to: a
 later pattern, decided on the entering row. §5 is unchanged — the
 quantification's placeholder and the void `OPTIONAL CALL` unit row are the
 engine's own row construction, not a clause binding.
+
+[ADR-0754](./0754-quantified-predicate-reads-later-singleton-final-binding.md)
+supersedes the quantification half of §5: a quantified predicate over a
+later-declared singleton reads that singleton's final binding per
+iteration, not `null` (the `null` premise was not Neo4j behavior). The
+`OPTIONAL CALL` unit-row half of §5 is unchanged.

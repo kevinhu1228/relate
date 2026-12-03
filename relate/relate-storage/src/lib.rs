@@ -6,8 +6,11 @@ mod manifest;
 #[cfg(not(target_arch = "wasm32"))]
 mod native_ownership;
 mod open;
+#[cfg(not(target_arch = "wasm32"))]
+mod open_uri;
 mod schema_files;
 mod snapshot;
+mod store_config;
 mod version;
 mod vfs;
 mod wal;
@@ -21,7 +24,10 @@ use native_ownership::reset_native_with;
 pub use native_ownership::{take_writer_lease, WriterLease};
 #[cfg(not(target_arch = "wasm32"))]
 #[doc(hidden)]
-pub use native_ownership::{LOCK_MARKER, ROOT_ROLE, WAL_ROLE, WRITER_LEASE};
+pub use native_ownership::{
+    LEGACY_LOCK_MARKER, LEGACY_ROOT_ROLE, LEGACY_WAL_ROLE, LEGACY_WRITER_LEASE, LOCK_MARKER,
+    ROOT_ROLE, WAL_ROLE, WRITER_LEASE,
+};
 use relate_core::{Error, Result};
 
 pub use checkpoint::{
@@ -54,18 +60,36 @@ pub use open::{
     open_store_notifying, open_store_readonly_with_ontology, open_store_with_report,
     open_writer_wal_notifying, OpenReport, OpenedStore, ReadonlyStore,
 };
+/// The preview-feature set type [`StoreConfig::preview`] returns —
+/// re-exported so the declaration's type is nameable where the config
+/// travels (ADR-0719).
+pub use relate_core::PreviewFeatures;
 pub use relate_core::{
     cypher_to_value, plan_value_to_cypher, value_to_cypher, MAX_PLAN_WIRE_DEPTH,
 };
 #[cfg(parquet_codec)]
 pub use snapshot::native::{window_width, DEFAULT_SHARD_TARGET_BYTES};
 pub use snapshot::{CommittedIndex, CommittedSchema, ShardPart};
+/// The publish/clone carry (ADR-0719): the store's committed files —
+/// the config file, and into a markdown destination the committed
+/// ontology file — written verbatim into a destination the engine is
+/// creating.
+#[doc(hidden)]
+pub use store_config::carry as carry_committed_files;
+pub use store_config::{
+    peek_directory_config, peek_vfs_config, StoreConfig, LOADED_STORE_CONFIG_FILE,
+};
+/// The typed marker a checkpoint dump reports — nameable at the crate
+/// root because the `checkpoint` family above hands it to every caller.
+pub use version::PublishedMarker;
 pub use vfs::{
     atomic_write, is_bundle_path, read_to_vec, MemoryVfs, Vfs, VfsEntryKind, VfsFile, VfsMeta,
     VfsOpen, BUNDLE_EXTENSION, LEGACY_BUNDLE_EXTENSION,
 };
 #[cfg(not(target_arch = "wasm32"))]
 pub use vfs::{BundleVfs, NativeVfs};
+#[doc(hidden)]
+pub use wal::ONTOLOGY_MAGIC;
 #[doc(hidden)]
 pub use wal::{check_payload_cap, MAGIC, MAX_RECORD_PAYLOAD};
 pub use wal::{
@@ -231,24 +255,6 @@ pub fn parse_uri_creating_with_config(
     parse_uri_inner(uri, wal_dir, requested, OpenMode::CreateExclusive, config)
 }
 
-/// Rebase a caller-supplied WAL path that lies under the store's
-/// legacy engine spelling onto the adopted one (ADR-0623): the
-/// pre-rename `<root>/.cypherlite/wal` layout this entry point
-/// supported meant "the engine's WAL directory", so the path follows
-/// the adopted spelling — a fresh vault is born carrying one spelling
-/// instead of both, and a legacy vault's caller WAL is leased where
-/// the adoption moved it. The match is component-typed
-/// (`Path::strip_prefix` over the root-joined legacy directory), never
-/// a string prefix; a path outside the engine directory — a genuinely
-/// external WAL location — is returned verbatim.
-fn rebase_legacy_wal_dir(root: &Path, wal_dir: PathBuf) -> PathBuf {
-    let legacy = root.join(codec::markdown::LEGACY_ENGINE_DIR);
-    match wal_dir.strip_prefix(&legacy) {
-        Ok(under) => root.join(codec::markdown::ENGINE_DIR).join(under),
-        Err(_) => wal_dir,
-    }
-}
-
 fn parse_uri_inner(
     uri: &str,
     wal_dir: Option<PathBuf>,
@@ -304,118 +310,9 @@ fn parse_filesystem_uri(
 ) -> Result<StoreTarget> {
     let path = PathBuf::from(filesystem_uri_path(uri));
     if is_bundle_path(&path) {
-        if wal_dir.is_some() {
-            return Err(Error::storage(
-                "wal_dir is not supported for .rl single-file databases",
-            ));
-        }
-        // A bundle this open will create resolves the requested codec or
-        // the build default, so a markdown-only codec configuration is
-        // decidable — and refused — before the create materializes the
-        // bundle, the same pre-create contract the native arm's
-        // pre-lease refusal below upholds. An existing bundle keeps the
-        // post-resolution install: its store, not this decision, names
-        // the codec.
-        let creates_bundle = match mode {
-            OpenMode::CreateExclusive => true,
-            // The same emptiness fact `open_or_create` initializes on: a
-            // missing or zero-length host file is a create.
-            OpenMode::OpenOrCreate => BundleVfs::open_would_initialize(&path)?,
-            OpenMode::ReadOnly => false,
-        };
-        if creates_bundle {
-            if let Some(config) = &config {
-                // A bundle always resolves Parquet (its snapshot is the
-                // bundle's Parquet objects), so the pre-lease gate judges
-                // against that — the WAL-layout hint cannot name Parquet.
-                config.ensure_pre_lease(Some(SnapshotCodecKind::Parquet))?;
-            }
-        }
-        let bundle = match mode {
-            OpenMode::OpenOrCreate => BundleVfs::open_or_create(&path)?,
-            OpenMode::ReadOnly => BundleVfs::open_read_only(&path)?,
-            OpenMode::CreateExclusive => BundleVfs::open_create_exclusive(&path)?,
-        };
-        let vfs: Arc<dyn Vfs> = Arc::new(bundle);
-        let mut target = on_vfs(vfs, SnapshotCodecKind::Parquet);
-        target.codec = codec::resolve_codec(&target, requested)?;
-        // No native lease behind a bundle; the installer's own refusal
-        // covers a mismatched configuration (a created-exclusive bundle
-        // is removed by the publish path's cleanup).
-        return install_config(target, config);
+        return open_uri::open_bundle_uri(&path, wal_dir, requested, mode, config);
     }
-    // ADR-0623's mode split, read-only first: a read-only open refuses
-    // an un-adopted legacy markdown sidecar before any other check —
-    // the order the pins assert. A create-exclusive open leaves the
-    // store untouched (its lease refuses a populated directory, so
-    // adoption must not mutate one first). The writable adoption runs
-    // LAST, immediately before the lease — after every check below
-    // that can still refuse this open — so a refused open never
-    // renames the user's directory.
-    if mode == OpenMode::ReadOnly {
-        native_ownership::refuse_unadopted_legacy(&path)?;
-    }
-    // One hint decision, derived once: the codec whose evidence this open
-    // proves before the lease — `Some(Markdown)` when the open is markdown
-    // (requested, or an engine-written sidecar at either spelling says
-    // so), otherwise `None`: no evidence, the classic family's shared
-    // `wal/` layout. The either-spelling probe is what lets the
-    // adoption run last: no check below needs the rename to have
-    // happened. The bundle create-check above does not read the hint
-    // at all: a created bundle always resolves Parquet, so it hands
-    // the codec-config gate that proof directly. `resolve_codec` after
-    // the lease stays authoritative for every other conflict shape.
-    let hint = codec::markdown::prepare_lease(&path, requested)?;
-    // The codec-specific open-time configuration installs — or is
-    // refused — before the lease below materializes a WAL directory and
-    // its role marker, so a refused open on a fresh path leaves nothing
-    // behind (the fail-before-lease contract the CSV and memory-limit
-    // knobs established).
-    if let Some(config) = &config {
-        config.ensure_pre_lease(hint.or(requested))?;
-    }
-    // The last step before the lease (ADR-0623): every check that can
-    // still refuse this open has spoken — now the writable pass adopts
-    // the legacy engine directory, under the writer lease, and the
-    // lease below locks the adopted layout.
-    if mode == OpenMode::OpenOrCreate {
-        native_ownership::adopt_legacy_engine_dir(&path)?;
-    }
-    // Computed after the adoption, so a caller-supplied WAL path under
-    // the legacy engine spelling rebases onto the spelling the store
-    // now carries: the pre-rename `<root>/.cypherlite/wal` layout this
-    // entry point supported meant "the engine's WAL directory", and
-    // that directory follows the adoption — taken verbatim before the
-    // rename, it stranded the caller's WAL both ways (a fresh vault was
-    // born carrying both spellings; a legacy vault's WAL was renamed
-    // away from under the lease pointing at it).
-    let wal_path = match wal_dir {
-        Some(dir) => rebase_legacy_wal_dir(&path, dir),
-        // The hint codec's `wal_dir` owns the directory layout for both
-        // arms (ADR-0406 §3); no evidence takes the build default's, the
-        // classic codecs' shared `wal/`.
-        None => path.join(hint.unwrap_or(SnapshotCodecKind::Json).wal_dir()),
-    };
-    let (dir, wal, lease) = match mode {
-        OpenMode::OpenOrCreate => native_ownership::lease(&path, &wal_path)?,
-        OpenMode::ReadOnly => native_ownership::lease_readonly(&path, &wal_path)?,
-        OpenMode::CreateExclusive => native_ownership::lease_creating(&path, &wal_path)?,
-    };
-    let vfs: Arc<dyn Vfs> = Arc::new(NativeVfs::with_lease(dir.clone(), Arc::clone(&lease)));
-    // The default root/wal can be an alias. Never resolve that alias again
-    // after leasing its canonical target, including on WAL open and rotation.
-    let wal_vfs: Arc<dyn Vfs> = Arc::new(NativeVfs::with_lease(wal.clone(), lease));
-    let mut target = StoreTarget {
-        vfs,
-        wal_vfs,
-        wal_prefix: String::new(),
-        native_root: Some(dir),
-        wal_native: Some(wal),
-        codec: SnapshotCodecKind::Parquet,
-        codec_config: None,
-    };
-    target.codec = codec::resolve_codec(&target, requested)?;
-    install_config(target, config)
+    open_uri::open_native_uri(&path, wal_dir, requested, mode, config)
 }
 
 pub fn memory_store() -> StoreTarget {
@@ -546,9 +443,7 @@ impl StoreTarget {
         // untouched. The requested codec is the gate's proof — it is
         // the codec this construction resolves, mirroring the native
         // leg's `ensure_pre_lease(hint.or(requested))`.
-        if let Some(config) = &config {
-            config.ensure_pre_lease(Some(codec))?;
-        }
+        codec::open_config::ensure_pre_lease(config.as_ref(), Some(codec))?;
         codec::markdown::prepare_legacy_engine_dir_vfs(&*vfs, mode)?;
         install_config(on_vfs(vfs, codec), config)
     }

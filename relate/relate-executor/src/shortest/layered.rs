@@ -126,12 +126,13 @@ impl Search<'_, '_> {
     /// stops; one that keeps only first predecessors stops at once. A
     /// fallible stop (the end-pattern admission, whose property-map
     /// evaluation errors, LABS-668) aborts the search with its error.
+    #[cfg(test)]
     pub(crate) fn dag(
         &self,
         origin: NodeId,
         stop: impl FnMut(NodeId, u32) -> Result<bool>,
     ) -> Result<Dag> {
-        self.walk(origin, stop, |_| Ok(false))
+        self.walk(origin, None, stop, |_| Ok(false))
     }
 
     /// [`Self::dag`] reporting each layer as it completes (ADR-0555): after
@@ -148,7 +149,7 @@ impl Search<'_, '_> {
         origin: NodeId,
         on_layer: impl FnMut(Layer<'_>) -> Result<bool>,
     ) -> Result<Dag> {
-        self.walk(origin, |_, _| Ok(false), on_layer)
+        self.walk(origin, None, |_, _| Ok(false), on_layer)
     }
 
     /// The layered search's one body. [`Self::dag`] passes its per-node
@@ -158,6 +159,7 @@ impl Search<'_, '_> {
     fn walk(
         &self,
         origin: NodeId,
+        target: Option<NodeId>,
         mut stop: impl FnMut(NodeId, u32) -> Result<bool>,
         mut on_layer: impl FnMut(Layer<'_>) -> Result<bool>,
     ) -> Result<Dag> {
@@ -168,7 +170,7 @@ impl Search<'_, '_> {
             nodes: &[origin],
         })?;
         while !stopped && !halted && grown.depth < self.max {
-            stopped = self.grow(&mut grown, &mut stop)?;
+            stopped = self.grow(&mut grown, target, &mut stop)?;
             // The layer is complete (or, for a first-predecessor search
             // stopped inside it, final for every node it reached).
             // An empty layer reports nothing: the search simply ends.
@@ -192,6 +194,7 @@ impl Search<'_, '_> {
     fn grow(
         &self,
         grown: &mut Grown,
+        target: Option<NodeId>,
         stop: &mut impl FnMut(NodeId, u32) -> Result<bool>,
     ) -> Result<bool> {
         let origin = grown.dag.origin;
@@ -205,6 +208,9 @@ impl Search<'_, '_> {
                 }
                 match grown.dag.first.entry(n) {
                     Entry::Vacant(v) => {
+                        if target.is_some_and(|t| n != t) && !self.admits_interior(n)? {
+                            return Ok(());
+                        }
                         v.insert((next_depth, (cur, rid)));
                         next.push(n);
                         stopped |= stop(n, next_depth)?;
@@ -261,6 +267,8 @@ impl Search<'_, '_> {
         let back = self.reversed();
         let mut from_start = Grown::new(start);
         let mut from_end = Grown::new(end);
+        let mut start_edges = self.node_degree(start);
+        let mut end_edges = back.node_degree(end);
         loop {
             if from_start.frontier.is_empty() || from_end.frontier.is_empty() {
                 return Ok(Vec::new());
@@ -270,16 +278,22 @@ impl Search<'_, '_> {
             if next > u64::from(self.max) {
                 return Ok(Vec::new());
             }
-            // Smaller frontier first; a tie grows the shallower side, so
-            // two unit frontiers still meet in the middle.
-            let start_first = (from_start.frontier.len(), from_start.depth)
-                <= (from_end.frontier.len(), from_end.depth);
-            let (search, side, other) = if start_first {
-                (self, &mut from_start, &from_end)
+            // Cheaper frontier edge-degree sum first, then node count, then depth.
+            let start_first = (start_edges, from_start.frontier.len(), from_start.depth)
+                <= (end_edges, from_end.frontier.len(), from_end.depth);
+            let meets = if start_first {
+                let m = self.grow_to_meets(&mut from_start, &from_end)?;
+                start_edges = from_start
+                    .frontier
+                    .iter()
+                    .map(|&n| self.node_degree(n))
+                    .sum();
+                m
             } else {
-                (&back, &mut from_end, &from_start)
+                let m = back.grow_to_meets(&mut from_end, &from_start)?;
+                end_edges = from_end.frontier.iter().map(|&n| back.node_degree(n)).sum();
+                m
             };
-            let meets = search.grow_to_meets(side, other)?;
             if !meets.is_empty() {
                 return self.join_at(&from_start, &from_end, &meets);
             }
@@ -289,7 +303,7 @@ impl Search<'_, '_> {
     /// Grow `side` one all-path layer and return the new layer's nodes the
     /// `other` side already holds.
     fn grow_to_meets(&self, side: &mut Grown, other: &Grown) -> Result<Vec<NodeId>> {
-        self.grow(side, &mut |_, _| Ok(false))?;
+        self.grow(side, Some(other.dag.origin), &mut |_, _| Ok(false))?;
         Ok(side
             .frontier
             .iter()
@@ -341,12 +355,17 @@ impl Search<'_, '_> {
             if cap == 0 {
                 break;
             }
+            if x != s && !self.admits_interior(x)? {
+                continue;
+            }
             let back = Search {
                 max: cap - 1,
                 skip: Some(first),
                 ..self.clone()
             };
-            let rests = back.dag(x, |n, _| Ok(n == s))?.trails(self.graph, s)?;
+            let rests = back
+                .walk(x, Some(s), |n, _| Ok(n == s), |_| Ok(false))?
+                .trails(self.graph, s)?;
             let Some(len) = rests.first().map(|rest| rest.len() + 1) else {
                 continue;
             };

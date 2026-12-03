@@ -195,3 +195,19 @@ only), a different rule recorded in [ADR-0177](./0177-bolt-parameter-conversion.
   source's stored offset disambiguate an overlap. A zoned literal that names
   an explicit offset inside a gap stays an error, because no offset is valid
   there (Neo4j raises 22N05).
+- **2026-12-02 — a zoned literal that writes no offset resolves a DST
+  overlap at the earliest occurrence.** The reference engine (java.time
+  resolution, which keeps the first occurrence of an overlap) answers the
+  fall-back half the old parser rejected:
+  `datetime('2024-10-27T01:30[Europe/London]')` is
+  `2024-10-27T01:30:00+01:00[Europe/London]` and
+  `datetime('2024-11-03T01:30[America/New_York]')` is
+  `2024-11-03T01:30:00-04:00[America/New_York]`. This supersedes this ADR's
+  statement that the zoned-string parser is deliberately not a caller and
+  rejects DST overlaps, and its rejected "also single-source `parse.rs`'s
+  strict `.single()` parser" alternative: `parse_zoned_dt` now selects the
+  earliest-occurrence policy for a literal that writes no offset. An offset
+  written beside the bracket still selects its own occurrence of the
+  overlap, and the 2026-11-02 gap shift above stands. `zone_offset_at` — the
+  exported resolver this ADR defines — is unchanged, and its
+  Bolt/arithmetic callers keep their pinned outcomes.

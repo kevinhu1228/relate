@@ -10,7 +10,9 @@ use relate_ir::{classify_aggregate, AggregateArity, AggregateKind, Expr};
 use relate_names::SmallName;
 
 use crate::distinct_set::DistinctSet;
-use crate::eval::{eval, fold_aggregate, needs_numbers, FoldInput, Percentile, StreamFold};
+use crate::eval::{
+    eval, eval_row_invariant, fold_aggregate, needs_numbers, FoldInput, Percentile, StreamFold,
+};
 use crate::overlay::ExecGraph;
 use crate::row::Row;
 use crate::workspace::buffer_growth;
@@ -194,10 +196,30 @@ pub(super) fn admitted_operand(
 }
 
 impl<'e> SiteColumn<'e> {
-    /// Classify one discovered call once — the one construction path, so
-    /// the state and the seen-set that must agree with it are built in
-    /// one place and the impossible combinations (a seen-set on a pooled
-    /// or `count(*)` site, a `min`/`max` site with one) have no spelling.
+    /// Classify one discovered call once — the one construction path: the
+    /// shape half ([`Self::classify_call`]) builds the state and the
+    /// seen-set that must agree in one place, and the call's own
+    /// validation rides the same path — the arity backstop inside the
+    /// shape half, and a percentile site's row-invariant argument checked
+    /// here once per aggregation, before any row lands
+    /// ([`Self::check_percentile_argument`], REL8-2617), so an empty
+    /// input still rejects the argument the per-group finish rejects
+    /// with rows.
+    pub(super) fn classify(
+        expr: &'e Expr,
+        lenient: bool,
+        graph: &ExecGraph<'_>,
+        params: &BTreeMap<String, Value>,
+    ) -> Result<Self> {
+        let site = Self::classify_call(expr, lenient)?;
+        site.check_percentile_argument(graph, params)?;
+        Ok(site)
+    }
+
+    /// The shape half of [`Self::classify`]: the typed call, its state
+    /// and its seen-set, so the impossible combinations (a seen-set on a
+    /// pooled or `count(*)` site, a `min`/`max` site with one) have no
+    /// spelling.
     ///
     /// LABS-276 / ADR-0225/0217: every aggregate's arity contract comes
     /// from the kind's row in the single `relate-ir` contracts table —
@@ -205,7 +227,7 @@ impl<'e> SiteColumn<'e> {
     /// guarded here too — a backtick-escaped `` `count`() `` bypasses
     /// both the parser's keyword path and front validation — and the
     /// percentiles keep their own two-argument message.
-    pub(super) fn classify(expr: &'e Expr, lenient: bool) -> Result<Self> {
+    fn classify_call(expr: &'e Expr, lenient: bool) -> Result<Self> {
         let (name, distinct, args) = match expr {
             Expr::CountStar => {
                 return Ok(Self::assemble(
@@ -307,6 +329,30 @@ impl<'e> SiteColumn<'e> {
             SiteState::Pooled { call, .. } => Some(call.percentile),
             SiteState::CountStar(_) | SiteState::Rejected(_) => None,
         }
+    }
+
+    /// The eager half of the percentile-argument check: a row-invariant
+    /// argument may evaluate once per aggregation instead of per group,
+    /// so it is validated at construction, before any row lands — an
+    /// empty input still rejects the argument the per-group finish
+    /// rejects with rows, and a row-invariant argument whose evaluation
+    /// errors raises that error here (no group exists to re-raise it per
+    /// row). The proof-then-eval pairing is [`eval_row_invariant`]'s —
+    /// the fallible row-invariant form of `eval_bound`; an argument the
+    /// proof has not cleared (a variable-reading, nondeterministic or
+    /// scope-bearing one) stays with the per-group finish check.
+    fn check_percentile_argument(
+        &self,
+        graph: &ExecGraph<'_>,
+        params: &BTreeMap<String, Value>,
+    ) -> Result<()> {
+        let Some(percentile) = self.percentile() else {
+            return Ok(());
+        };
+        if let Some(value) = eval_row_invariant(percentile, graph, params)? {
+            checked_percentile_value(value)?;
+        }
+        Ok(())
     }
 
     /// Per-group bytes of this site's column slot.
@@ -501,6 +547,24 @@ fn take_retain_slot(slots: &mut [RetainSlot], group: usize) -> Vec<Value> {
     std::mem::take(&mut slots[group]).vals
 }
 
+/// The one percentile-argument value policy, shared by the eager
+/// discovery check ([`SiteColumn::check_percentile_argument`]) and the
+/// per-group finish ([`percentile_input`]) — two distinct rejections: a
+/// non-numeric percentile is the wrong-type class, an out-of-[0, 1] one
+/// the NumberOutOfRange kind (ADR-0175's 22N03 mapping).
+fn checked_percentile_value(p: Value) -> Result<f64> {
+    let Some(p) = p.as_number() else {
+        return Err(Error::invalid_argument_type("percentile must be a number"));
+    };
+    if !(0.0..=1.0).contains(&p) {
+        return Err(Error::argument_value_kind(
+            ErrorKind::NumberOutOfRange,
+            "percentile",
+        ));
+    }
+    Ok(p)
+}
+
 /// The validated percentile argument of a percentile call. The percentile
 /// depends only on the group's first row; an empty group has no row to ask
 /// and no percentile to report (`None`).
@@ -513,19 +577,7 @@ pub(super) fn percentile_input(
     let Some(first) = seed else {
         return Ok(None);
     };
-    let p = eval(graph, first, call.percentile, params)?;
-    // Two distinct rejections: a non-numeric percentile is the
-    // wrong-type class, an out-of-[0, 1] one the NumberOutOfRange
-    // kind (ADR-0175's 22N03 mapping).
-    let Some(p) = p.as_number() else {
-        return Err(Error::invalid_argument_type("percentile must be a number"));
-    };
-    if !(0.0..=1.0).contains(&p) {
-        return Err(Error::argument_value_kind(
-            ErrorKind::NumberOutOfRange,
-            "percentile",
-        ));
-    }
+    let p = checked_percentile_value(eval(graph, first, call.percentile, params)?)?;
     call.name
         .with_str(|text| Percentile::new(call.kind, p, text))
         .map(Some)

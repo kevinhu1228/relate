@@ -1,7 +1,7 @@
 //! The segment-rotation cluster (ADR-0020): the close-and-swap tail
 //! every rotation shares, with one durability barrier per group flush
 //! (ADR-0077); the ontology-op rotation that keeps every ontology
-//! record in an `MDBWAL02` segment (ADR-0120 §4); and the
+//! record in an `MDBWAL04` segment (ADR-0120 §4); and the
 //! trimmed-active rotation that keeps a trimmed segment from regrowing
 //! under the same id.
 
@@ -41,9 +41,9 @@ impl Wal {
         self.swap_to_fresh_segment(true)
     }
 
-    /// ADR-0120 §4: an ontology op never lands in an `MDBWAL01` segment.
-    /// When one commits while the active segment is `MDBWAL01`, the WAL
-    /// first rotates to a fresh `MDBWAL02` segment — unconditionally, even
+    /// ADR-0120 §4: an ontology op never lands in an `MDBWAL03` segment.
+    /// When one commits while the active segment is `MDBWAL03`, the WAL
+    /// first rotates to a fresh `MDBWAL04` segment — unconditionally, even
     /// when the active segment holds no commits yet (where [`Wal::rotate`]
     /// would no-op). From this point the store is treated as
     /// ontology-holding until the store layer says otherwise through
@@ -89,8 +89,8 @@ impl Wal {
     }
 
     /// Open the next segment id and make it the append target. The new
-    /// segment starts with `MDBWAL02` while the store holds an ontology,
-    /// `MDBWAL01` otherwise (ADR-0120 §4).
+    /// segment starts with `MDBWAL04` while the store holds an ontology,
+    /// `MDBWAL03` otherwise (ADR-0120 §4).
     fn swap_to_fresh_segment(&mut self, sync_magic: bool) -> Result<()> {
         let next_id = self.inner.seg_id.checked_add(1).ok_or_else(|| {
             self.poisoned = true;

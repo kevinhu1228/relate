@@ -10,7 +10,7 @@ tags:
 title: A variable an earlier clause bound to null matches nothing in a later pattern
 REFERENCES:
   - "[[adr/0335-unbound-variable-fails-not-null]]"
-  - "[[adr/0471-gpm-pattern-engine]]"
+  - "[[adr/0471-one-var-length-traversal-engine]]"
 ---
 
 # ADR-0674: A variable an earlier clause bound to null matches nothing in a later pattern
@@ -33,7 +33,7 @@ them as one:
 
 The classic walker has always treated the first kind as a mismatch
 (`Binding::Mismatch` in `pattern_walk/binds.rs`). The GPM engine
-([ADR-0471](./0471-gpm-pattern-engine.md)) classified a binding by its
+([ADR-0471](./0471-one-var-length-traversal-engine.md)) classified a binding by its
 *value* alone — `prebound` in `exec/gpm/mod.rs`: `None | Some(Value::Null)`
 → `Prebound::Fresh` — so on a variable-length, quantified or shortest
 spelling it rebound a clause-bound `null` to whatever the walk reached.

@@ -4,7 +4,8 @@ area: cypher
 date: 2026-09-16
 deciders: CypherLite / MemoryDB merge
 name: 0047-memorydb-cip-parity
-status: accepted
+status: superseded
+status_note: by [ADR-0119](./0119-cip-eval-drops-enterprise-database-scenarios.md)
 tags:
   - conformance
 title: MemoryDB reaches CypherLite CIP parity

@@ -135,7 +135,10 @@ pub struct ScanHint {
 /// or the text-typed `USING TEXT INDEX` form. The kinds share one
 /// fulfillability policy — the front end validates the variable, label
 /// and WHERE predicate for every kind, exactly as it does for the plain
-/// hint — and differ only in the spelling rendered back to the user.
+/// hint — and differ in the spelling rendered back to the user and in three
+/// capabilities, [`IndexHintKind::serves_is_not_null`],
+/// [`IndexHintKind::serves_point_seek`] and
+/// [`IndexHintKind::serves_only_strings`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum IndexHintKind {
     Index,
@@ -156,6 +159,63 @@ impl IndexHintKind {
             IndexHintKind::TextIndex => "TEXT INDEX",
         }
     }
+
+    /// The kind's capability record — the one table deciding, per kind,
+    /// which predicate shapes an index of that kind can serve; the three
+    /// capability predicates below each read one field.
+    fn capabilities(&self) -> HintCapabilities {
+        match self {
+            IndexHintKind::Index => HintCapabilities {
+                is_not_null: true,
+                point_seek: true,
+                only_strings: false,
+            },
+            IndexHintKind::RangeIndex => HintCapabilities {
+                is_not_null: true,
+                point_seek: false,
+                only_strings: false,
+            },
+            IndexHintKind::TextIndex => HintCapabilities {
+                is_not_null: false,
+                point_seek: false,
+                only_strings: true,
+            },
+        }
+    }
+
+    /// Whether an index of this kind serves an `IS NOT NULL` predicate on
+    /// the hinted property: a plain or RANGE index does, a TEXT index does
+    /// not (live Neo4j 2026.10.1: a `TEXT INDEX` hint with only `IS NOT
+    /// NULL` is 42N77/42N76). The front end's hint fulfillability rule
+    /// reads it here.
+    pub fn serves_is_not_null(&self) -> bool {
+        self.capabilities().is_not_null
+    }
+
+    /// Whether an index of this kind serves a `point.withinBBox` seek on
+    /// the hinted property: only the plain hint can name a point index; a
+    /// RANGE or TEXT hint names an index kind that holds no spatial
+    /// ordering.
+    pub fn serves_point_seek(&self) -> bool {
+        self.capabilities().point_seek
+    }
+
+    /// Whether an index of this kind serves only a predicate comparing the
+    /// hinted property against a STRING: a TEXT index holds string values
+    /// only, so a comparison or `IN` whose value is known not to be a
+    /// string (`n.age = 30`, `n.name IN ['a', null]`) cannot be served,
+    /// while a plain or RANGE index serves every value type.
+    pub fn serves_only_strings(&self) -> bool {
+        self.capabilities().only_strings
+    }
+}
+
+/// What an index of one [`IndexHintKind`] can serve — the fields of
+/// [`IndexHintKind::capabilities`], one record per kind.
+struct HintCapabilities {
+    is_not_null: bool,
+    point_seek: bool,
+    only_strings: bool,
 }
 
 /// One index hint — `USING INDEX`, `USING RANGE INDEX`, or `USING TEXT

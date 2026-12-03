@@ -85,13 +85,13 @@ aura-test.env
 xcuserdata/
 
 # The markdown vault engine state and derived views for docs/ as a vault
-# (ADR-0406): the engine sidecar and its lock files at open and
-# checkpoint, both directory spellings tolerated as transition state —
-# .relate/ is what the codec writes today (ADR-0623), .cypherlite/ the
-# pre-rename spelling a legacy store may still carry. Plus the
-# regenerated index/log view files — never content.
+# (ADR-0406): the engine sidecar, its lock and writer markers at open and
+# checkpoint, both spellings tolerated as transition state —
+# .relate* is what the codec writes today (ADR-0623, ADR-0738),
+# .cypherlite* the pre-rename spelling a legacy store may still carry.
+# Plus the regenerated index/log view files — never content.
 docs/.cypherlite*
-docs/.relate/
+docs/.relate*
 docs/index.md
 docs/*/index.md
 docs/log.md

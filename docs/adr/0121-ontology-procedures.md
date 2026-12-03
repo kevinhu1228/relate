@@ -4,7 +4,8 @@ area: engine
 date: 2026-09-27
 deciders: CypherLite maintainers
 name: 0121-ontology-procedures
-status: accepted
+status: superseded
+status_note: by [ADR-0120](./0120-ontology-document-persistence.md) and [ADR-0146](./0146-unknown-namespace-selection-is-graph-not-found.md) and [ADR-0226](./0226-ontology-mappings.md)
 tags:
   - ontology
   - procedures

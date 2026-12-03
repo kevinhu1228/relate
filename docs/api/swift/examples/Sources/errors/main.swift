@@ -42,7 +42,8 @@ do {
     preconditionFailure("the second commit must lose")
 } catch {
     try? other.rollback()
-    print("conflict:", error.engineError!.code, "retryable:", error.isRetryable)
+    print("conflict:", error.engineError!.code, "retryable:", error.isRetryable, "kind:", error.engineError!.kind)
     precondition(error.engineError!.isWriteConflict && error.isRetryable)
+    precondition(error.engineError!.kind == "WriteConflict")
     precondition(error.engineError!.classification == .transientError)
 }

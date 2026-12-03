@@ -2,6 +2,7 @@
 //! cycles and depth caps, UUID/bytes/tuple params, DB-API errors.
 
 use super::*;
+use crate::temporal_values::date_to_py;
 
 #[test]
 fn test_datetime_param_naive_is_localdatetime() {
@@ -152,22 +153,24 @@ fn temporal_and_point_parameters_remain_rich() {
 // ============================================================
 
 #[test]
-fn test_uuid_param_becomes_canonical_string() {
+fn test_uuid_param_binds_the_uuid_kind() {
     with_py(|py| {
         let uuid_mod = py.import("uuid").unwrap();
         let u = uuid_mod
             .call_method1("UUID", ("12345678-1234-5678-9abc-def012345678",))
             .unwrap();
         let cv = py_to_cypher_value(&u).unwrap();
-        assert_eq!(expect_str(cv), "12345678-1234-5678-9abc-def012345678");
-        // Uppercase input normalizes to the canonical lowercase form.
+        assert_eq!(
+            cv,
+            CypherValue::Uuid(
+                relate_model::uuid::uuid_parse("12345678-1234-5678-9abc-def012345678").unwrap()
+            )
+        );
+        // Both hex cases bind the same 128-bit value (ADR-0747).
         let u2 = uuid_mod
             .call_method1("UUID", ("12345678-1234-5678-9ABC-DEF012345678",))
             .unwrap();
-        assert_eq!(
-            expect_str(py_to_cypher_value(&u2).unwrap()),
-            "12345678-1234-5678-9abc-def012345678"
-        );
+        assert_eq!(py_to_cypher_value(&u2).unwrap(), cv);
     });
 }
 

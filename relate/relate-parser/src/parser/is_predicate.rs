@@ -1,6 +1,10 @@
-//! The IS-introduced predicate production shared by the general
-//! comparison grammar and the simple-CASE `WHEN IS ...` operand.
+//! The comparison-operand predicate productions shared by the general
+//! comparison grammar and the simple-CASE `WHEN` operand: the advanced
+//! comparison operators' single optional suffix, the `IS [NOT]`
+//! predicate, and the composed tail that sequences both once for the
+//! two positions.
 
+use super::operators::{CONTAINS, ENDS_WITH, REGEX_MATCH, STARTS_WITH};
 use super::*;
 
 /// The outcome of one optional predicate-suffix production: it either
@@ -9,6 +13,25 @@ use super::*;
 pub(super) enum Suffix {
     Parsed(Expr),
     Unmatched(Expr),
+}
+
+impl Suffix {
+    /// The operand's expression, predicate or not — the composite
+    /// caller's "hand me back whatever this is".
+    pub(super) fn into_expr(self) -> Expr {
+        match self {
+            Suffix::Parsed(expr) | Suffix::Unmatched(expr) => expr,
+        }
+    }
+
+    /// `Some` only when a predicate fired — the plain-value signal of a
+    /// simple-CASE `WHEN` operand.
+    pub(super) fn into_option(self) -> Option<Expr> {
+        match self {
+            Suffix::Parsed(expr) => Some(expr),
+            Suffix::Unmatched(_) => None,
+        }
+    }
 }
 
 /// How a bare label after `IS [NOT]` (no `LABELED` keyword) is read.
@@ -27,78 +50,70 @@ pub(super) enum IsLabelPolicy {
 }
 
 impl<'a> Parser<'a> {
-    /// The IS-introduced predicate forms the general grammar and a simple
-    /// CASE `WHEN IS ...` operand share (`IS` and any `NOT` already
-    /// consumed): chronological comparison, `:: <type>`, `TYPED <type>`,
-    /// `[<normal form>] NORMALIZED` and `NULL`. Hands `operand` back as
-    /// [`Suffix::Unmatched`] when the next token starts none of them, so the caller can
-    /// apply its own label-predicate tail.
-    pub(super) fn parse_is_predicate_common(
+    /// The whole `IS [NOT] <predicate>` suffix — the one production for
+    /// the IS-introduced predicates in both grammar positions (`IS` and
+    /// any `NOT` already consumed by the caller): the chronological
+    /// comparison, the `:: <value type>` / `TYPED <value type>` type
+    /// predicate, `[<normal form>] NORMALIZED`, `NULL`, and the label
+    /// tail — `LABELED <label-expr>` (always strict) or a bare
+    /// `<label-expr>` whose strictness `policy` decides (`IS NOT
+    /// <label-expr>` being the shorthand for `IS NOT LABELED`). After
+    /// `IS [NOT]` one of these forms must follow — the general grammar
+    /// reports the missing `NULL` when no label can start, a CASE
+    /// operand the label-expression error — so this always builds a
+    /// predicate or fails, never an [`Suffix::Unmatched`].
+    pub(super) fn parse_is_suffix(
         &mut self,
         operand: Expr,
         negated: bool,
-    ) -> ParseResult<Suffix> {
+        policy: IsLabelPolicy,
+    ) -> ParseResult<Expr> {
         if let Some(op) = self.peek_chronological_op() {
             // a IS [NOT] BEFORE | AFTER | SAME INSTANT | SAME
             // REPRESENTATION b  (Cypher 25 chronological comparison; the
             // four words are contextual identifiers, not reserved).
             self.consume_chronological_op(op);
             let right = self.parse_add_sub()?;
-            return Ok(Suffix::Parsed(Expr::ChronologicalCompare(Box::new(
+            return Ok(Expr::ChronologicalCompare(Box::new(
                 ChronologicalCompareExpr {
                     left: operand,
                     op,
                     right,
                     negated,
                 },
-            ))));
+            )));
         }
         if self.peek_type() == TokenType::DoubleColon || self.peek_is_typed_keyword() {
             // IS [NOT] :: <value type> | IS [NOT] TYPED <value type>
             // (type predicate)
             self.next_token();
             let type_expr = self.parse_value_type()?;
-            return Ok(Suffix::Parsed(Expr::IsType(Box::new(IsTypeExpr {
+            return Ok(Expr::IsType(Box::new(IsTypeExpr {
                 expr: operand,
                 type_expr,
                 negated,
-            }))));
+            })));
         }
         if self.peek_is_normal_form_or_normalized() {
             // IS [NOT] [<normal form>] NORMALIZED
             let form = self.try_consume_normal_form_keyword();
             self.expect_keyword_ident("NORMALIZED")?;
-            return Ok(Suffix::Parsed(Expr::IsNormalized(Box::new(
-                IsNormalizedExpr {
-                    expr: operand,
-                    form,
-                    negated,
-                },
-            ))));
+            return Ok(Expr::IsNormalized(Box::new(IsNormalizedExpr {
+                expr: operand,
+                form,
+                negated,
+            })));
         }
         if self.peek_type() == TokenType::NULL {
             // IS [NOT] NULL
             self.next_token();
-            return Ok(Suffix::Parsed(Expr::IsNull(Box::new(IsNullExpr {
+            return Ok(Expr::IsNull(Box::new(IsNullExpr {
                 expr: operand,
                 negated,
-            }))));
+            })));
         }
-        Ok(Suffix::Unmatched(operand))
-    }
-
-    /// The label tail of an `IS [NOT]` suffix that is none of
-    /// [`Self::parse_is_predicate_common`]'s forms: `LABELED <label-expr>`
-    /// (always strict) or a bare `<label-expr>` whose strictness `policy`
-    /// decides (`IS NOT <label-expr>` is the shorthand for `IS NOT
-    /// LABELED`). With no label in sight the general grammar reports the
-    /// missing `NULL`; a CASE operand reports the label-expression error.
-    pub(super) fn parse_is_label_tail(
-        &mut self,
-        operand: Expr,
-        negated: bool,
-        policy: IsLabelPolicy,
-    ) -> ParseResult<Expr> {
+        // The label tail: `LABELED <label-expr>` (always strict) or a
+        // bare `<label-expr>` whose strictness `policy` decides.
         let labeled = self.peek_is_labeled_keyword();
         if labeled {
             self.next_token();
@@ -120,9 +135,17 @@ impl<'a> Parser<'a> {
         })))
     }
 
-    /// The `IN` / `STARTS WITH` / `ENDS WITH` / `CONTAINS` suffix of the
-    /// comparison grammar and of a simple-CASE `WHEN` operand, with `rhs`
-    /// parsing the right operand (the two positions differ only there).
+    /// The `IN` / `STARTS WITH` / `ENDS WITH` / `CONTAINS` / `=~` suffix
+    /// of the comparison grammar and of a simple-CASE `WHEN` operand.
+    /// All five are the grammar's advanced comparison operators — a
+    /// single optional suffix that never chains, so a second one
+    /// directly after (`'ab' =~ 'a' =~ 'b'`, `'ab' ENDS WITH 'b'
+    /// =~ 'a'`) is left for the caller's ordinary unexpected-token
+    /// error, exactly like a doubled string predicate. `rhs` parses the
+    /// right operand: every caller supplies its own position's operand
+    /// grammar (the general comparison grammar its add-or-subtract
+    /// level, the WHEN position the string predicates' predicate-level
+    /// rhs and a full expression for `=~`).
     pub(super) fn parse_in_or_string_match_suffix(
         &mut self,
         left: Expr,
@@ -137,6 +160,21 @@ impl<'a> Parser<'a> {
                     list,
                 }))));
             }
+            TokenType::RegexMatch => {
+                // `=~`'s one grammar home: this production owns the
+                // advanced comparison operators as a class — the chain
+                // loop's simple-comparison table never lists the token —
+                // so it fires as this one optional suffix, and the AST
+                // stays the `Comparison` every `=~` consumer already
+                // reads.
+                self.next_token();
+                let right = rhs(self)?;
+                return Ok(Suffix::Parsed(Expr::Comparison(Box::new(ComparisonExpr {
+                    left,
+                    op: REGEX_MATCH,
+                    right,
+                }))));
+            }
             TokenType::STARTS => STARTS_WITH,
             TokenType::ENDS => ENDS_WITH,
             TokenType::CONTAINS => CONTAINS,
@@ -149,5 +187,79 @@ impl<'a> Parser<'a> {
         Ok(Suffix::Parsed(Expr::StringMatch(Box::new(
             StringMatchExpr { left, op, right },
         ))))
+    }
+
+    /// The operand-level comparison-suffix grammar the general
+    /// comparison grammar and the simple-CASE `WHEN` operand share: the
+    /// advanced comparison operators first
+    /// ([`Self::parse_in_or_string_match_suffix`]), then — only when
+    /// none of them fired, the two token sets being disjoint — the
+    /// IS-suffix ([`Self::parse_is_suffix`]), the bare type predicate,
+    /// the colon label predicate. At most one of all these forms fires;
+    /// an [`Suffix::Unmatched`] hands the operand back for the caller's
+    /// next try (the general grammar's bare operand, the WHEN position's
+    /// plain value). `rhs` is the advanced operators' right-operand
+    /// grammar and `policy` how a bare label after `IS [NOT]` is read —
+    /// the two caller positions differ exactly there.
+    pub(super) fn parse_advanced_comparison_suffix(
+        &mut self,
+        left: Expr,
+        rhs: fn(&mut Self) -> ParseResult<Expr>,
+        policy: IsLabelPolicy,
+    ) -> ParseResult<Suffix> {
+        let left = match self.parse_in_or_string_match_suffix(left, rhs)? {
+            Suffix::Parsed(predicate) => return Ok(Suffix::Parsed(predicate)),
+            Suffix::Unmatched(operand) => operand,
+        };
+
+        let expr = match self.peek_type() {
+            TokenType::IS => {
+                self.next_token();
+                let negated = if self.peek_type() == TokenType::NOT {
+                    self.next_token();
+                    true
+                } else {
+                    false
+                };
+
+                self.parse_is_suffix(left, negated, policy)?
+            }
+            TokenType::DoubleColon => {
+                // x :: <value type>  (CIP-87 bare shorthand for IS ::)
+                self.next_token();
+                let type_expr = self.parse_value_type()?;
+                Expr::IsType(Box::new(IsTypeExpr {
+                    expr: left,
+                    type_expr,
+                    negated: false,
+                }))
+            }
+            TokenType::Colon => {
+                // x:<label-expr>  (CIP-14, colon spelling of the label
+                // predicate, interchangeable with `IS <label-expr>`).
+                // CIP-190 moves this from `<postfix operator>` (tighter than
+                // `+`) to here, `<advanced comparison predicate part 2>`
+                // (looser than `+`): `[1,'abc',3] + n:A` now parses as
+                // `([1,'abc',3] + n):A`, not `[1,'abc',3] + (n:A)`
+                // (label-expression-precedence.feature [1]/[3]). Unlike the
+                // pre-CIP-190 postfix version, `left` here is a whole
+                // `<add or subtract expression>`, not necessarily a bare
+                // variable -- but that's fine: SET/REMOVE's own `n:Label`
+                // grammar is parsed by its own bespoke logic before ever
+                // reaching general expression parsing, and
+                // `parse_general_property_target` (SET's complex-target
+                // fallback) calls `parse_postfix` directly, which no longer
+                // handles `:` at all, so there's still no conflict.
+                let label_expr = self.parse_label_spec(true)?.expr;
+                Expr::HasLabel(Box::new(HasLabelExpr {
+                    expr: left,
+                    label_expr,
+                    negated: false,
+                    strict: false,
+                }))
+            }
+            _ => return Ok(Suffix::Unmatched(left)),
+        };
+        Ok(Suffix::Parsed(expr))
     }
 }

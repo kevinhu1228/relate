@@ -8,7 +8,11 @@ mod common;
 
 use relate::Value;
 
-use common::{connection, err_text, list, map, params, rows, run, scalar_one, string};
+use common::{
+    assert_preview_closed, assert_preview_closed_on, connection, err_text, list, map, params, rows,
+    run, scalar_one, string,
+};
+use relate_core::PreviewFeature;
 
 /// Property-declared node and edge type elements: the `=>` marker after
 /// the identifying label is mandatory before a property block (current
@@ -218,73 +222,58 @@ fn show_current_graph_type_as_graph_quotes_by_shape_not_keyword() {
 }
 
 // ---------------------------------------------------------------------
-// ADR-0371: the CIP graph-type trio's preview gates, ungated (this
-// process never sets RELATE_PREVIEW; the gated behavior lives in
+// ADR-0371: the graph-type trio's preview gates, ungated (this
+// process never opts in; the gated behavior lives in
 // `tests/graph_type_trio.rs`, its own gated process)
 // ---------------------------------------------------------------------
 
-/// The authored fail-closed gate error for one disabled preview feature.
-fn gated_off_error(feature: &str) -> String {
-    format!(
-        "SemanticError: preview feature '{feature}' is not enabled: \
-         set RELATE_PREVIEW={feature}"
-    )
-}
-
 #[test]
 fn the_graph_type_trio_fails_closed_ungated() {
-    let mut c = connection();
-    // CIP-283: a bare `ANY` element-type property (the optional property).
-    let err = err_text(c.query("ALTER CURRENT GRAPH TYPE SET { (:Label => {prop :: ANY}) }"));
-    assert!(
-        err.contains(&gated_off_error("graph-type-opt-props")),
-        "{err}"
+    // The closed side asserts through the shared helper
+    // (`assert_preview_closed`, the single spelling) — the siblings'
+    // shape, never a local re-spelling.
+    // The bare `ANY` element-type property (the optional property).
+    assert_preview_closed(
+        PreviewFeature::GraphTypeOptProps,
+        "ALTER CURRENT GRAPH TYPE SET { (:Label => {prop :: ANY}) }",
     );
     // A `DEFAULT ON COMMIT` clause.
-    let err = err_text(c.query(
+    assert_preview_closed(
+        PreviewFeature::GraphTypeDefaultValues,
         "ALTER CURRENT GRAPH TYPE SET { (:Label => {id :: UUID NOT NULL DEFAULT ON COMMIT uuid()}) }",
-    ));
-    assert!(
-        err.contains(&gated_off_error("graph-type-default-values")),
-        "{err}"
     );
-    // CIP-266: an implied label naming another in-body node element
-    // type's identifying label (inheritance).
-    let err = err_text(c.query("ALTER CURRENT GRAPH TYPE SET { (:A => {}), (:B => :A) }"));
-    assert!(
-        err.contains(&gated_off_error("graph-type-implied-labels")),
-        "{err}"
+    // An implied label naming another in-body node element type's
+    // identifying label (inheritance).
+    assert_preview_closed(
+        PreviewFeature::GraphTypeImpliedLabels,
+        "ALTER CURRENT GRAPH TYPE SET { (:A => {}), (:B => :A) }",
     );
-    // The ADD half of the CIP-266 gate: an ADD whose identifying label a
-    // stored node element type already implies -- the construct only
-    // materializes against stored state, so the executor's graph-type
-    // layer fails closed with the same authored error (ungated).
+    // The ADD half of the implied-labels gate: an ADD whose identifying
+    // label a stored node element type already implies -- the construct
+    // only materializes against stored state, so the executor's
+    // graph-type layer fails closed with the same authored error
+    // (ungated). Setup and assertion share one store, so this leg does
+    // not fold into [`assert_preview_closed`]'s fresh connection.
     let mut c = connection();
     run(
         &mut c,
         "ALTER CURRENT GRAPH TYPE SET { (:A => :B {p1 :: STRING}) }",
     );
-    let err = err_text(c.query("ALTER CURRENT GRAPH TYPE ADD { (:B => {p2 :: INTEGER}) }"));
-    assert!(
-        err.contains(&gated_off_error("graph-type-implied-labels")),
-        "{err}"
+    assert_preview_closed_on(
+        &mut c,
+        PreviewFeature::GraphTypeImpliedLabels,
+        "ALTER CURRENT GRAPH TYPE ADD { (:B => {p2 :: INTEGER}) }",
     );
-    // One feature at a time: the three flags are independently
-    // enableable, and a construct of one gated feature stays rejected
-    // when only another feature is enabled (this process enables
-    // none, so every construct above fails closed with its own
-    // feature's authored error).
-    let mut c = connection();
-    let err = err_text(c.query(
+    // Precedence, not independence (that property is pinned in the gated
+    // suite, `graph_type_trio.rs`, where a connection can carry exactly
+    // one feature): the front gate reports the first construct it finds
+    // — the bare ANY before the implied label.
+    assert_preview_closed(
+        PreviewFeature::GraphTypeOptProps,
         "ALTER CURRENT GRAPH TYPE SET {
             (:A => {p :: ANY}),
             (:B => :A {p :: STRING})
         }",
-    ));
-    // The front gate reports the first construct it finds: the bare ANY.
-    assert!(
-        err.contains(&gated_off_error("graph-type-opt-props")),
-        "{err}"
     );
 }
 
@@ -301,12 +290,11 @@ fn the_show_variants_fail_closed_ungated() {
         "SHOW CURRENT GRAPH TYPE AS FLATTENED AS GRAPH SINGLE",
         "SHOW CURRENT GRAPH TYPE AS FLATTENED YIELD specification RETURN specification",
     ] {
-        let err = err_text(c.query(query));
-        assert!(
-            err.contains(&gated_off_error("graph-type-show-variants")),
-            "{query}: {err}"
-        );
-        assert!(!err.contains("parse error"), "{query}: {err}");
+        // One run through the connection-taking form: the sentence
+        // assertion and the not-a-parse-error guard read the same error.
+        let rendered =
+            assert_preview_closed_on(&mut c, PreviewFeature::GraphTypeShowVariants, query);
+        assert!(!rendered.contains("parse error"), "{query}: {rendered}");
     }
     assert_eq!(scalar_one(&mut c, "SHOW CURRENT GRAPH TYPE"), string("{}"));
     rows(&mut c, "SHOW CURRENT GRAPH TYPE AS GRAPH");

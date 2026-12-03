@@ -4,7 +4,7 @@ area: cypher
 date: 2026-09-30
 deciders: CypherLite maintainers
 name: 0277-one-cypher-parser
-status: proposed
+status: accepted
 tags:
   - parser
 title: One Cypher parser

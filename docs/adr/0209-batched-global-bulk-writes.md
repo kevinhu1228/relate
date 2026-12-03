@@ -190,3 +190,11 @@ issued).
   batched set, so future tightenings are not breaking changes.
 - The TCK corpus is unaffected: no TCK scenario exercises stores large
   enough to cross the batching threshold.
+
+## Later references
+
+[ADR-0760](./0760-delete-connected-node-check-at-write-boundary.md) makes
+`DeleteConnectedNode` a write-boundary check. The non-`DETACH` preflight
+here stands as that check computed early — exact for the eligible
+node-only shape, since nothing later in such a statement can delete a
+relationship — and each batch closes the same check before its commit.

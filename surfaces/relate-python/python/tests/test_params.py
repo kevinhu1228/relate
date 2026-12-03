@@ -1,5 +1,5 @@
-"""Parameter conversion coverage (ADR-0219): uuid, bytes/bytearray, tuple,
-explicit-only points, and DB-API-worded parameter errors."""
+"""Parameter conversion coverage (ADR-0219, ADR-0747): uuid, bytes/bytearray,
+tuple, explicit-only points, and DB-API-worded parameter errors."""
 
 import uuid
 
@@ -8,23 +8,23 @@ import pytest
 import relate
 
 
-def test_uuid_param_becomes_canonical_string(db):
-    u = uuid.UUID("12345678-1234-5678-9abc-def012345678")
-    back = db.execute("RETURN $u AS u", {"u": u}).fetchone()["u"]
-    assert back == "12345678-1234-5678-9abc-def012345678"
-
-
-def test_uuid_param_normalizes_case(db):
+def test_uuid_param_round_trips_as_uuid(db):
+    # Both hex cases of the same identity bind the same UUID — the
+    # crossing is by bits (`uuid.UUID.int`), so casing never survives it.
     u = uuid.UUID("12345678-1234-5678-9ABC-DEF012345678")
     back = db.execute("RETURN $u AS u", {"u": u}).fetchone()["u"]
-    assert back == "12345678-1234-5678-9abc-def012345678"
+    assert back == uuid.UUID("12345678-1234-5678-9abc-def012345678")
 
 
 def test_uuid_param_usable_in_write(db):
     db.execute("CREATE (n:Doc {id: $id})", {"id": uuid.uuid4()})
     row = db.execute("MATCH (n:Doc) RETURN n.id AS id").fetchone()
-    assert isinstance(row["id"], str)
-    uuid.UUID(row["id"])  # parses back
+    assert isinstance(row["id"], uuid.UUID)
+    # And the stored UUID property equals a uuid.UUID parameter.
+    row = db.execute(
+        "MATCH (n:Doc) WHERE n.id = $id RETURN n.id AS id", {"id": row["id"]}
+    ).fetchone()
+    assert isinstance(row["id"], uuid.UUID)
 
 
 def test_bytes_param_becomes_int_list(db):

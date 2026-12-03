@@ -41,18 +41,20 @@ const SKIPPED_CASES: &[(&str, &str)] = &[
     (
         "read_only_call_subquery_return",
         "CE rejects a read-only top-level CALL { } at semantic-check time with 42N71 \
-         (a query may not conclude with CALL), before read-only enforcement; \
-         Relate's ADR-0229 gate rejects the same statement on system_ontologies \
-         with 42N17 — same outcome, different code/layer — pinned by \
+         (a query may not conclude with CALL), before read-only enforcement. Relate \
+         refuses the same statement at the same layer — the conclude rule (REL8-2594) \
+         fails it before the ADR-0229 gate runs, the order every other conclude \
+         violation already had — with the engine's own composition text; pinned by \
          system_ontologies_rejects_writes_nested_in_subqueries_and_label_exprs in \
          tests/namespace.rs",
     ),
     (
         "read_only_call_subquery_match",
         "CE rejects a read-only top-level CALL { } at semantic-check time with 42N71 \
-         (a query may not conclude with CALL), before read-only enforcement; \
-         Relate's ADR-0229 gate rejects the same statement on system_ontologies \
-         with 42N17 — same outcome, different code/layer — pinned by \
+         (a query may not conclude with CALL), before read-only enforcement. Relate \
+         refuses the same statement at the same layer — the conclude rule (REL8-2594) \
+         fails it before the ADR-0229 gate runs, the order every other conclude \
+         violation already had — with the engine's own composition text; pinned by \
          system_ontologies_rejects_writes_nested_in_subqueries_and_label_exprs in \
          tests/namespace.rs",
     ),

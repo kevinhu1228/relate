@@ -141,7 +141,10 @@ impl WriteEngine for LocalWriteEngine {
         lsn: u64,
         snapshot_ts: u64,
     ) -> Result<()> {
-        relate_storage::checkpoint_at(&self.store, graph, lsn, snapshot_ts, None)
+        // The published marker the dump reports is the migrate-on-open
+        // report's fact (ADR-0747); this caller has no use for it.
+        relate_storage::checkpoint_at(&self.store, graph, lsn, snapshot_ts, None)?;
+        Ok(())
     }
 
     fn poll_follow(&self, from_lsn: u64) -> Result<FollowBatch> {

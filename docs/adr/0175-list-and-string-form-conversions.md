@@ -4,7 +4,8 @@ area: cypher
 date: 2026-10-06
 deciders: CypherLite maintainers
 name: 0175-list-and-string-form-conversions
-status: accepted
+status: superseded
+status_note: by [ADR-0559](./0559-runtime-argument-value-error-variant.md) and [ADR-0569](./0569-integer-division-overflow-checked.md)
 tags:
   - conformance
   - functions

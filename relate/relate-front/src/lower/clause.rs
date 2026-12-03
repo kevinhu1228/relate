@@ -317,25 +317,6 @@ fn column_label(
     call_label_or_source(parsed, source_text, display.as_deref())
 }
 
-/// The authored column label for an unaliased parsed item —
-/// [`column_label`]'s parser-level twin, for the facade's authored-name
-/// restore (ADR-0663), which parses without lowering: the same core
-/// (see [`call_label_or_source`]), the display spelling read from the
-/// parsed call's name through the one alias table.
-pub(crate) fn authored_column_label(
-    parsed: &cl::Expr,
-    source_text: &Option<String>,
-) -> Option<String> {
-    let display = match parsed {
-        cl::Expr::FunctionCall(call) => call
-            .name
-            .with_str(crate::agg::lowered_alias_name)
-            .map(str::to_string),
-        _ => None,
-    };
-    call_label_or_source(parsed, source_text, display.as_deref())
-}
-
 /// The column-label policy's one core, shared by the lowering's
 /// [`column_label`] and its authored twin above: the verbatim source
 /// text, except for a function call whose column name follows its
@@ -523,10 +504,8 @@ fn split_match_where(m: &cl::MatchClause) -> Result<MatchWhereHalves> {
         .partition(|conjunct| crate::ast::collect::expr_mentions_variable(conjunct, score_var));
     // Each side folds back through the IR's one conjunction constructor
     // (left-associative `AND`: each conjunct becomes the right child of
-    // the chain built so far); the folding never hits the
-    // absorbing-constant special case the canonical `binary_expr`
-    // carries — each part is a user conjunct, and the constants that
-    // case folds were single conjuncts before the split.
+    // the chain built so far) — `lower_expr` lowers each conjunct
+    // unconditionally, with no constant-folding of its own.
     let lowered = |side: Vec<&cl::Expr>| -> Result<Option<mdb::Expr>> {
         Ok(mdb::Expr::conjunction(
             side.into_iter()
@@ -560,24 +539,29 @@ fn lower_search_clause(
 /// specification or a (possibly nested) combined one.
 fn lower_search_spec(binding_var: &SmallName, spec: &cl::SearchSpec) -> Result<mdb::SearchSpec> {
     Ok(match spec {
-        cl::SearchSpec::Index(spec) => mdb::SearchSpec::Index(Box::new(mdb::SearchIndexSpec {
-            kind: match spec.kind {
-                cl::SearchKind::Vector => mdb::SearchKind::Vector,
-                cl::SearchKind::Fulltext => mdb::SearchKind::Fulltext,
-            },
-            // Map-bridge feed: the IR's index name is catalog-facing
-            // (a stored index reference), rendered once here.
-            index_name: spec.index_name.to_string(),
-            for_expr: lower_expr(&spec.for_expr)?,
-            analyzer: lower_boxed(spec.analyzer.as_ref(), lower_expr)?,
-            filters: super::search_filter::lower_search_filters(
-                binding_var,
-                &spec.for_expr,
-                spec.inner_where.as_ref(),
-            )?,
-            offset_expr: lower_boxed(spec.offset_expr.as_ref(), lower_expr)?,
-            limit_expr: lower_expr(&spec.limit_expr)?,
-        })),
+        cl::SearchSpec::Index(spec) => {
+            // The kind rides both the IR (the executor's source dispatch)
+            // and the filter lowering (ADR-0714's per-kind predicate
+            // grammar) through the one `From` conversion (the
+            // `SearchOp`→`BinaryOp` idiom beside it).
+            let kind: mdb::SearchKind = spec.kind.into();
+            mdb::SearchSpec::Index(Box::new(mdb::SearchIndexSpec {
+                kind,
+                // Map-bridge feed: the IR's index name is catalog-facing
+                // (a stored index reference), rendered once here.
+                index_name: spec.index_name.to_string(),
+                for_expr: lower_expr(&spec.for_expr)?,
+                analyzer: lower_boxed(spec.analyzer.as_ref(), lower_expr)?,
+                filters: super::search_filter::lower_search_filters(
+                    binding_var,
+                    kind,
+                    &spec.for_expr,
+                    spec.inner_where.as_ref(),
+                )?,
+                offset_expr: lower_boxed(spec.offset_expr.as_ref(), lower_expr)?,
+                limit_expr: lower_expr(&spec.limit_expr)?,
+            }))
+        }
         cl::SearchSpec::Combine(spec) => mdb::SearchSpec::Combine(mdb::SearchCombineSpec {
             sources: spec
                 .sources

@@ -13,6 +13,14 @@ ADR-0278) — no install scripts. In a repo checkout, or on a platform
 without a published package, it is found via `RELATE_LIB` or the repo
 `target/{debug,release}` directories (the dev fallback).
 
+The Linux platform packages (`@relate/relate-linux-x64`,
+`@relate/relate-linux-arm64`) ship a glibc build that honors the CLI
+spec's [Platform requirements](../cli/spec.md) floor: the release builds
+the library in the pinned baseline container and gate-checks each shipped
+`.so`, so a Linux that runs the CLI binary loads the Node client's
+library too. The floor value and its distro list are the CLI spec's one
+literal; musl Linux is not supported.
+
 The client wraps the **typed C ABI v2** (ADR-0502) through koffi. At
 `require` time it resolves `relate_abi_version()` and refuses to load
 anything but `2` — a library without the symbol or one with a later
@@ -122,8 +130,10 @@ relationship's `startId` / `endId` are `id(startNode(r))` /
 `id(endNode(r))` — all under the `Int64` policy. Prefer `elementId`
 (new code, stable identity); the numeric ids exist for driver providers
 that decide entity equality by `id()`. Byte
-arrays cross as a LIST of integers 0–255 and UUIDs as STRING (the walker
-has no separate kinds for them).
+arrays cross as a LIST of integers 0–255. A UUID crosses as kind `UUID`
+(ADR-0747) whose value is the canonical hyphenated text — JavaScript has no
+stdlib UUID type, so the text is the value and the kind discriminates it
+from a STRING.
 
 **Durations are components, not ISO text.** `duration('PT36H')` is
 `{seconds: 129600, days: 0}` and `duration('P1DT12H')` is
@@ -186,23 +196,33 @@ dynamic clauses.
 
 See [`examples/tagged_templates.js`](examples/tagged_templates.js).
 
-## Errors (the one error shape, ADR-0502 §2)
+## Errors (the one error shape, ADR-0502 §2, ADR-0745)
 
 Every failure throws a `RelateError` carrying the engine's own
-classification — parsed once from the ABI's error JSON, never re-derived
-from message text:
+classification and binding kind — parsed once from the ABI's error
+JSON, never re-derived from message text:
 
 - `code` — the Neo4j status code
   (`"Neo.ClientError.Statement.ArithmeticError"`)
 - `gqlStatus` — the GQLSTATUS value (`"22G03"`)
 - `stage` — `"compile"` (parse/plan), `"runtime"` (execution) or
-  `"internal"` (a boundary failure: a NULL or poisoned handle, a caught
-  panic, an argument that failed to decode)
+  `"internal"` (the engine's internal class — storage, locked, IO and
+  engine-internal failures — or a boundary failure: a NULL or poisoned
+  handle, a caught panic, an argument that failed to decode)
 - `retryable` — the drivers' transient test, also spelled `isRetriable`;
   **the retry decision**: `true` exactly when re-running the same work
   may succeed (today the write-write conflict and the retryable workspace
   cap). Everything else fails loudly — inspect it, never blind-retry.
-- `message` — the engine's message
+- `kind` — the machine-readable binding kind (`"StorageError"`,
+  `"SyntaxError"`, `"WriteConflict"`, …, ADR-0745): **the branching
+  decision** — the failure class without parsing the message; `null` on
+  the client-side refusal
+- `message` — the engine's own text for every engine error but the
+  engine-internal variant — including
+  the internal stage's storage, locked and IO messages, which name the
+  store this client itself supplied (ADR-0745: the same text the Python
+  surface carries); the fixed `"internal error"` for the engine-internal
+  variant and a caught panic
 
 The shape is validated, never defaulted: every field present and
 correctly typed, the stage in the vocabulary. A malformed or partial
@@ -210,17 +230,54 @@ error shape — a library this client cannot trust — throws an
 `ABI contract violated: ...` error naming the problem, never a
 `RelateError` with fabricated null fields (a missing `retryable`
 would silently decode as `false` and a retry loop would decline to
-retry). The Go and Swift clients hold the same contract. The one
-client-side `RelateError` — the sync-call refusal while an async
-query is in flight — carries no engine classification (`code` /
-`gqlStatus` / `stage` `null`, `retryable` `false`).
+retry). The Go and Swift clients hold the same contract. The client-side
+refusals carry no engine classification (`code` / `gqlStatus` / `stage`
+`null`, `retryable` `false`) and each has its own type, caught with
+`instanceof` never message text: `SyncRefusalError` — a synchronous
+call while an async query is in flight — and `ClosedError` (the
+Lifecycle section).
 
-`stage === "internal"` means the handle may be poisoned: close it and
-open a new one instead of retrying. A write-write conflict can surface on
+`stage === "internal"` means the handle may be poisoned: close it
+(`close()`, below) and open a new one instead of retrying. A write-write conflict can surface on
 a statement (`Neo.TransientError.Transaction.Outdated`,
 `retryable: true`) or on `commit()` — a retry loop must check both.
 
 See [`examples/typed_values.js`](examples/typed_values.js).
+
+## Lifecycle (close — the ABI's ownership rules)
+
+The ABI hands both handles to the caller; `close()` releases them.
+
+`Database#close()` frees the database handle. It is idempotent (second
+and later calls are no-ops) and the **one way a file store becomes
+reopenable in this process**: the engine's shutdown checkpoints a
+writable store, the writer lease releases, and a new `Database.open` of
+the same path succeeds. Connections hold the engine, so a live
+connection outlives the database close and keeps answering — the store
+releases when the last connection closes. Close connections first for a
+prompt release.
+
+`Connection#close()` disconnects the session; an open transaction is
+rolled back first (the engine's behavior on disconnect). Idempotent. A
+synchronous `close` refuses with `SyncRefusalError` while an async
+query is in flight on the connection — the same defined refusal as
+every other synchronous call — so `await` the query, then `close()`.
+
+Every method but `close()` itself on a closed handle — `connect`,
+`checkpoint`, `query`, `queryAsync`, `begin`, `commit`, `rollback`,
+`setNamespace`, `setStatementTimeout` — throws `ClosedError`: a
+`RelateError` carrying no engine classification (`code`, `gqlStatus`,
+`stage`, `kind` `null`, `retryable` `false`), its own type so a caller
+ends a loop with `instanceof ClosedError` (the Go client's `ErrClosed`,
+the Java client's "database is closed").
+
+A handle garbage-collected without `close()` is closed by a
+`FinalizationRegistry` — the Go client's finalizer and Python's
+`__del__` in Node form, so a forgotten `Database` still releases its
+store. It is a safety net, never a release mechanism: collection timing
+is nondeterministic, so `close()` is the only prompt path.
+
+See [`examples/lifecycle.js`](examples/lifecycle.js).
 
 ## Async queries
 
@@ -235,10 +292,8 @@ lands, and the resolved value is the same `Result`.
 - **One call at a time per connection** is the ABI's connection contract.
   Overlapping `queryAsync` calls on one connection are serialized through
   a per-connection queue; distinct connections run concurrently. Every
-  synchronous call on a connection — `query`, `begin`, `commit`,
-  `rollback`, `setNamespace` — while an async query is in flight on it
-  refuses with a defined `RelateError` instead of breaking the
-  contract.
+  synchronous call on a connection while an async query is in flight on
+  it refuses with `SyncRefusalError` instead of breaking the contract.
 
 ## Bookmarks (ADR-0502 §7)
 

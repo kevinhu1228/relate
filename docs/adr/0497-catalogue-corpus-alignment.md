@@ -19,6 +19,7 @@ REFERENCES:
   - "[[adr/0542-engine-only-callable-unlisted-functions]]"
   - "[[adr/0557-drop-server-only-procedures]]"
   - "[[adr/0609-analyzer-catalogue-executes-from-analyzer-table]]"
+  - "[[adr/0756-hidden-preview-rows]]"
 ---
 
 # ADR-0497: Align the built-in function and procedure catalogues with the Cypher-25 corpus
@@ -1028,3 +1029,9 @@ all five conflicts (§5).
 next gate-location class after the four recorded here: a
 storage-representation row (`vortex-store`), gated at `Database::open`
 rather than at a parse, dispatch or name-admission point.
+
+[ADR-0756](./0756-hidden-preview-rows.md) hides the three name-gate
+rows of §3: their scope names resolve through no preview carrier, so the
+gated names are not togglable — reachable only through the typed fixture
+constructor the enabled-path suites use. The name-admission table and
+its ordinary unknown-function disabled form are unchanged.

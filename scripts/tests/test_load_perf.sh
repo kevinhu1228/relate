@@ -20,19 +20,26 @@ SCRIPT=$ROOT/scripts/load-perf.sh
 
 tap_sandbox load-perf-test
 
-# The engine stub: --version answers the report header, anything else is a
-# `query` run that prints exactly one timings line — the shape `--jsonl
-# --timings` produces for a write statement.
+# The engine stubs share one writer: engine_stub owns the "answer --version,
+# then behave" preamble and the chmod; the per-case body is its argument.
+# $1 = stub name, $2 = the body that runs for anything but --version.
 mkdir "$sandbox/bin"
-cat >"$sandbox/bin/relate" <<'STUB'
-#!/bin/sh
-if [ "$1" = "--version" ]; then
-	echo "Relate v9.9.9-stub"
-	exit 0
-fi
-printf '{"timings":{"elapsed_ms":1234.9,"execute_ms":1234.5,"parse_ms":1.0},"planCache":"miss"}\n'
-STUB
-chmod +x "$sandbox/bin/relate"
+engine_stub() {
+	{
+		printf '%s\n' '#!/bin/sh'
+		printf '%s\n' 'if [ "$1" = "--version" ]; then'
+		printf '\t%s\n' 'echo "Relate v9.9.9-stub"' 'exit 0'
+		printf '%s\n' 'fi'
+		printf '%s\n' "$2"
+	} >"$sandbox/bin/$1"
+	chmod +x "$sandbox/bin/$1"
+}
+
+# The default engine stub: anything but --version is a `query` run that
+# prints exactly one timings line — the shape `--jsonl --timings` produces
+# for a write statement.
+engine_stub relate \
+	'printf '"'"'{"timings":{"elapsed_ms":1234.9,"execute_ms":1234.5,"parse_ms":1.0},"planCache":"miss"}\n'"'"
 
 # The time(1) stubs speak one format each, so the probe picks the right
 # branch per test: the GNU stub implements `-v -o FILE`, the BSD stub
@@ -157,13 +164,8 @@ run_with time-gnu "$sandbox/bin/relate" 3 "$sandbox/out-gnu" >/dev/null 2>&1
 	tap_check "a second run into the same out-dir resets the rounds" $?
 
 # Failure rule 1: a failed query fails the script.
-cat >"$sandbox/bin/relate-fail" <<'STUB'
-#!/bin/sh
-[ "$1" = "--version" ] && { echo "Relate v9.9.9-stub"; exit 0; }
-echo "EngineError: stub refuses" >&2
-exit 2
-STUB
-chmod +x "$sandbox/bin/relate-fail"
+engine_stub relate-fail 'echo "EngineError: stub refuses" >&2
+exit 2'
 tap_run_failure "a failed query fails the script" run_with time-gnu \
 	"$sandbox/bin/relate-fail" 1 "$sandbox/out-fail"
 # A failed run publishes neither artifact: no half table, no half record.
@@ -172,12 +174,7 @@ tap_run_failure "a failed query fails the script" run_with time-gnu \
 
 # Failure rule 2: a query that answers without a timings line is an
 # unreadable run — the report never stands in for a run it cannot read.
-cat >"$sandbox/bin/relate-mute" <<'STUB'
-#!/bin/sh
-[ "$1" = "--version" ] && { echo "Relate v9.9.9-stub"; exit 0; }
-printf '[]\n'
-STUB
-chmod +x "$sandbox/bin/relate-mute"
+engine_stub relate-mute "printf '[]\\n'"
 tap_run_failure "a run without a timings line fails the script" run_with time-gnu \
 	"$sandbox/bin/relate-mute" 1 "$sandbox/out-mute"
 

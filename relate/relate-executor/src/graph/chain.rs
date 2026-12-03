@@ -15,7 +15,7 @@ pub(super) struct Ver<Live> {
 impl<Live> Ver<Live> {
     /// The one live rule: a version is live while it is open-ended
     /// (`xmax == 0`).
-    pub(super) fn is_live(&self) -> bool {
+    fn is_live(&self) -> bool {
         self.xmax == 0
     }
 

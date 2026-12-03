@@ -10,20 +10,13 @@ use super::*;
 use relate_storage::NativeVfs;
 use std::sync::{mpsc, Arc};
 
-/// The node count a fresh open of the store at `path` sees: what the
-/// snapshot and the surviving WAL together recovered.
+/// The node count a fresh open of the store at `path` sees.
 fn reopened_node_count(path: &std::path::Path) -> i64 {
-    let reopened =
-        Database::open_vfs(Arc::new(NativeVfs::new(path)), OpenOptions::default()).unwrap();
-    let r = reopened
-        .connect()
-        .unwrap()
-        .query("MATCH (n) RETURN count(n) AS n")
-        .unwrap();
-    match r.rows[0][0] {
-        Value::Int(n) => n,
-        ref other => panic!("count(n) is an integer, got {other:?}"),
-    }
+    reopened_count(
+        Arc::new(NativeVfs::new(path)),
+        OpenOptions::default(),
+        "(n)",
+    )
 }
 
 #[test]

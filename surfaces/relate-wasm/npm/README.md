@@ -50,6 +50,20 @@ import wasmUrl from "@relate/relate-wasm/relate_bg.wasm?url";
 await init(wasmUrl);
 ```
 
+### 64-bit integers: parseEnvelope
+
+`execute` returns the envelope as JSON text, and `JSON.parse` rounds any
+integer beyond ±(2^53 − 1). `parseEnvelope` from `envelope.js` parses the
+same text exactly: an integer is a `number` when exactly representable and a
+`bigint` otherwise (the JavaScript client's policy); floats stay `number`.
+
+```js
+import { parseEnvelope } from "@relate/relate-wasm/envelope.js";
+
+const row = parseEnvelope(db.execute("RETURN 9007199254740993 AS n", null)).rows[0];
+row.n === 9007199254740993n; // true; JSON.parse gives 9007199254740992
+```
+
 ### Traps: isWasmTrap
 
 A Rust panic on wasm32 traps the module, which JS observes as a

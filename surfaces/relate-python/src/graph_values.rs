@@ -54,6 +54,21 @@ fn copy_properties<'py>(py: Python<'py>, properties: &Py<PyDict>) -> PyResult<Bo
     copy_dict(py, properties.bind(py), &mut Walk::property())
 }
 
+/// The property `key` of an entity's dict, or `KeyError` — the one body of
+/// `Node` and `Relationship` `__getitem__`.
+fn property_item(py: Python<'_>, properties: &Py<PyDict>, key: &str) -> PyResult<Py<PyAny>> {
+    match properties.bind(py).get_item(key)? {
+        Some(v) => Ok(v.unbind()),
+        None => Err(PyKeyError::new_err(key.to_string())),
+    }
+}
+
+/// Whether an entity's property dict carries `key` — the one body of
+/// `Node` and `Relationship` `__contains__`.
+fn property_contains(py: Python<'_>, properties: &Py<PyDict>, key: &str) -> PyResult<bool> {
+    Ok(properties.bind(py).get_item(key)?.is_some())
+}
+
 /// A graph node returned from a query. Exposes its integer `id`, its
 /// `element_id` (the engine's `elementId()` string), `labels`, and
 /// `properties` (an ordered dict). Property values are accessible either via
@@ -92,21 +107,15 @@ impl Node {
     }
 
     fn __getitem__(&self, py: Python<'_>, key: &str) -> PyResult<Py<PyAny>> {
-        match self.properties.bind(py).get_item(key)? {
-            Some(v) => Ok(v.unbind()),
-            None => Err(PyKeyError::new_err(key.to_string())),
-        }
+        property_item(py, &self.properties, key)
     }
 
     fn __contains__(&self, py: Python<'_>, key: &str) -> PyResult<bool> {
-        Ok(self.properties.bind(py).get_item(key)?.is_some())
+        property_contains(py, &self.properties, key)
     }
 
     fn __eq__(&self, other: &Bound<'_, PyAny>) -> bool {
-        match other.cast::<Node>() {
-            Ok(o) => o.borrow().id == self.id,
-            Err(_) => false,
-        }
+        other.cast::<Node>().is_ok_and(|o| o.borrow().id == self.id)
     }
 
     fn __hash__(&self) -> i64 {
@@ -199,17 +208,17 @@ impl Relationship {
     }
 
     fn __getitem__(&self, py: Python<'_>, key: &str) -> PyResult<Py<PyAny>> {
-        match self.properties.bind(py).get_item(key)? {
-            Some(v) => Ok(v.unbind()),
-            None => Err(PyKeyError::new_err(key.to_string())),
-        }
+        property_item(py, &self.properties, key)
+    }
+
+    fn __contains__(&self, py: Python<'_>, key: &str) -> PyResult<bool> {
+        property_contains(py, &self.properties, key)
     }
 
     fn __eq__(&self, other: &Bound<'_, PyAny>) -> bool {
-        match other.cast::<Relationship>() {
-            Ok(o) => o.borrow().id == self.id,
-            Err(_) => false,
-        }
+        other
+            .cast::<Relationship>()
+            .is_ok_and(|o| o.borrow().id == self.id)
     }
 
     fn __hash__(&self) -> i64 {
@@ -393,13 +402,30 @@ impl Point {
     }
 
     fn __eq__(&self, other: &Bound<'_, PyAny>) -> bool {
-        match other.cast::<Point>() {
-            Ok(o) => {
-                let o = o.borrow();
-                o.srid == self.srid && o.x == self.x && o.y == self.y && o.z == self.z
+        other.cast::<Point>().is_ok_and(|o| {
+            let o = o.borrow();
+            o.srid == self.srid && o.x == self.x && o.y == self.y && o.z == self.z
+        })
+    }
+
+    /// Consistent with `__eq__`: hashes the SRID and each coordinate by its
+    /// float bit pattern with `-0.0` folded onto `0.0` (they compare equal),
+    /// the same zero policy as `Vector.__hash__`.
+    fn __hash__(&self) -> u64 {
+        use std::hash::{Hash, Hasher};
+        fn bits(f: f64) -> u64 {
+            if f == 0.0 {
+                0.0f64.to_bits()
+            } else {
+                f.to_bits()
             }
-            Err(_) => false,
         }
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        self.srid.hash(&mut hasher);
+        bits(self.x).hash(&mut hasher);
+        bits(self.y).hash(&mut hasher);
+        self.z.map(bits).hash(&mut hasher);
+        hasher.finish()
     }
 
     fn __repr__(&self) -> String {

@@ -4,7 +4,7 @@ area: infra
 date: 2026-09-29
 deciders: CypherLite maintainers
 name: 0271-stellar-review-deterministic-pipeline
-status: proposed
+status: accepted
 tags:
   - review
 title: Stellar review as a deterministic, incremental pipeline

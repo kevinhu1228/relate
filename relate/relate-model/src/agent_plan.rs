@@ -142,6 +142,10 @@ fn node_json(
     );
     out.insert("estimated_rows".to_string(), json!(node.estimated_rows));
     out.insert(
+        "estimate_provenance".to_string(),
+        json!(node.estimate_provenance.map(|p| p.as_str())),
+    );
+    out.insert(
         "actual".to_string(),
         match &node.metrics {
             Some(metrics) => {
@@ -284,6 +288,7 @@ fn actual_json(metrics: &PlanMetricsWire, subtree_ns: i64, loops: Option<u64>) -
     if let Some(in_tx) = actual_in_tx(metrics) {
         out.insert("in_tx".to_string(), in_tx);
     }
+    insert_operator_counters(&mut out, metrics);
     let walk = actual_start_kernel(metrics);
     out.insert("start".to_string(), walk.start);
     out.insert("kernel".to_string(), walk.kernel);
@@ -364,6 +369,41 @@ fn actual_in_tx(metrics: &PlanMetricsWire) -> Option<Value> {
     }))
 }
 
+/// The operator-specific counter groups, each present only when its
+/// operator ran on the node (the memo and `in_tx` presence rule, one
+/// `ran()` per wire group): the vector scans by serving path (ADR-0705),
+/// the bound-both-ends ExpandInto probes, and the HashJoin / SemiMasker
+/// SIP facts. A node that ran none carries none of the three keys.
+fn insert_operator_counters(out: &mut Map<String, Value>, metrics: &PlanMetricsWire) {
+    let (scan, probe, join) = (metrics.vector_scan, metrics.expand_into, metrics.hash_join);
+    let groups = [
+        (
+            "vector_scan",
+            scan.ran(),
+            json!({"matrix": scan.matrix, "value_scan": scan.value_scan}),
+        ),
+        (
+            "expand_into",
+            probe.ran(),
+            json!({"probes": probe.probes, "reversed": probe.reversed}),
+        ),
+        (
+            "hash_join",
+            join.ran(),
+            json!({
+                "build_rows": join.build_rows,
+                "probe_rows": join.probe_rows,
+                "semi_mask_rejected": join.semi_mask_rejected,
+            }),
+        ),
+    ];
+    for (key, ran, group) in groups {
+        if ran {
+            out.insert(key.to_string(), group);
+        }
+    }
+}
+
 /// The walk's chosen start (always present, `null` when the operator
 /// walked no pattern) and the rung that served its `MATCH` walk (LABS-1117,
 /// always present, `null` when no rung served it) — the document's one
@@ -395,6 +435,110 @@ struct ActualWalk {
 mod tests {
     use super::*;
     use crate::wire::plan_test_fixtures::{plan_seek_wire_node, plan_wire_node};
+
+    /// The drift guard (parity rule): every `PlanMetricsWire` field is
+    /// either a rendered `actual` key or a named presence group, so a
+    /// metric group added to the wire without a `relate.plan/v1` spelling
+    /// fails here. The exhaustive destructure refuses to compile on a new
+    /// field until it is listed; the populated render proves each listed
+    /// group reaches the document.
+    #[test]
+    fn actual_renders_every_metric_group() {
+        use crate::wire::{
+            PlanExpandIntoWire, PlanHashJoinWire, PlanInTxWire, PlanMemoWire, PlanVectorScanWire,
+        };
+        let metrics = PlanMetricsWire {
+            memo: Some(PlanMemoWire {
+                probes: 1,
+                ..PlanMemoWire::default()
+            }),
+            intx: PlanInTxWire {
+                batches: 1,
+                ..PlanInTxWire::default()
+            },
+            expand_into: PlanExpandIntoWire {
+                probes: 2,
+                reversed: 1,
+            },
+            hash_join: PlanHashJoinWire {
+                build_rows: 3,
+                probe_rows: 4,
+                semi_mask_rejected: 5,
+            },
+            vector_scan: PlanVectorScanWire {
+                matrix: 6,
+                value_scan: 7,
+            },
+            ..PlanMetricsWire::default()
+        };
+        // Every wire field, named: a new one is a compile error here.
+        let PlanMetricsWire {
+            rows: _,
+            time_ns: _,
+            db_hits: _,
+            memory_bytes: _,
+            expression_built_bytes: _,
+            reads: _,
+            phases: _,
+            start: _,
+            kernel: _,
+            batched: _,
+            zone_skips: _,
+            frontier: _,
+            frontier_decline: _,
+            memo: _,
+            intx: _,
+            expand_into: _,
+            hash_join: _,
+            vector_scan: _,
+        } = metrics;
+        let actual = actual_json(&metrics, 0, None);
+        let mut keys: Vec<&str> = actual
+            .as_object()
+            .expect("actual is an object")
+            .keys()
+            .map(String::as_str)
+            .collect();
+        keys.sort_unstable();
+        let mut expected = vec![
+            "rows",
+            "time_ms",
+            "total_time_ms",
+            "db_hits",
+            "seek_ms",
+            "walk_ms",
+            "loops",
+            "memory_bytes",
+            "expression_built_bytes",
+            "hops",
+            "neighbor_walks",
+            "node_reads",
+            "batched",
+            "zone_skips",
+            "frontier",
+            "frontier_decline",
+            "start",
+            "kernel",
+            "memo",
+            "in_tx",
+            "vector_scan",
+            "expand_into",
+            "hash_join",
+        ];
+        expected.sort_unstable();
+        assert_eq!(keys, expected);
+        assert_eq!(actual["vector_scan"], json!({"matrix": 6, "value_scan": 7}));
+        assert_eq!(actual["expand_into"], json!({"probes": 2, "reversed": 1}));
+        assert_eq!(
+            actual["hash_join"],
+            json!({"build_rows": 3, "probe_rows": 4, "semi_mask_rejected": 5})
+        );
+        // Presence rule: a node that ran none of the three carries none.
+        let bare = actual_json(&PlanMetricsWire::default(), 0, None);
+        for key in ["vector_scan", "expand_into", "hash_join", "memo", "in_tx"] {
+            assert!(bare.get(key).is_none(), "{key} is presence-only");
+        }
+    }
 
     #[test]
     fn actual_carries_the_subtree_total() {

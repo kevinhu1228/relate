@@ -56,7 +56,13 @@ impl PairVersion {
 /// grows by append — the one owner of that ordering for a build and a drain.
 fn feed_sorted(mut ids: Vec<i64>, st: &mut PropPairIndex, feed: &impl Fn(i64, &mut PropPairIndex)) {
     ids.sort_unstable();
-    for id in ids {
+    feed_ascending(&ids, st, feed);
+}
+
+/// Feed already-ascending `ids` in order: the one feed loop under
+/// [`feed_sorted`] and [`feed_build`].
+fn feed_ascending(ids: &[i64], st: &mut PropPairIndex, feed: &impl Fn(i64, &mut PropPairIndex)) {
+    for &id in ids {
         feed(id, st);
     }
 }
@@ -76,13 +82,9 @@ fn feed_build(
     ids.sort_unstable();
     let total = ids.len();
     let (head, tail) = ids.split_at(PRESIZE_PREFIX.min(total));
-    for &id in head {
-        feed(id, st);
-    }
+    feed_ascending(head, st, feed);
     st.postings.presize(head.len(), total, distinct);
-    for &id in tail {
-        feed(id, st);
-    }
+    feed_ascending(tail, st, feed);
 }
 
 impl Graph {

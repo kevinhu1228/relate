@@ -75,13 +75,6 @@ pub(super) struct LearnedSchema {
     /// consults.
     #[serde(default)]
     pub(super) rel_types: BTreeSet<String>,
-    /// Files whose frontmatter does not parse (real Obsidian vaults
-    /// carry `@handle` values, Templater placeholders, malformed
-    /// mappings). They load body-only — Obsidian's own behavior — and
-    /// are preserved verbatim at checkpoint: the raw text is the user's,
-    /// never silently rewritten (ADR-0406 §6 warnings).
-    #[serde(default)]
-    pub(super) raw_files: BTreeSet<String>,
     /// Files whose vault key was a case-only duplicate and folded to
     /// the first spelling (ADR-0406 §2) — the load's warning record;
     /// the loser file is deleted at the next checkpoint.

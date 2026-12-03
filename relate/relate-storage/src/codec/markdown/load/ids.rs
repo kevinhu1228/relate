@@ -125,17 +125,17 @@ pub(super) struct RelAssignment {
 
 impl RelAssignment {
     /// The allocator, seeded with the manifest's recorded next free
-    /// rel id — the derivation's one home (the `max(1)` clamp
-    /// `restore_ids` applies for the node side, mirrored here), and the
+    /// rel id — the derivation's one home (the [`seeded_next_id`]
+    /// floor `restore_ids` applies for the node side), and the
     /// frozen bound every restored rel id is judged against, captured
     /// before any fresh id advances the live head.
-    fn new(recorded_next_rel_id: i64) -> Self {
-        let next_rel_id = recorded_next_rel_id.max(1);
-        Self {
+    fn new(recorded_next_rel_id: i64) -> Result<Self> {
+        let next_rel_id = seeded_next_id(recorded_next_rel_id, "rel")?;
+        Ok(Self {
             ids: BTreeMap::new(),
             next_rel_id,
             seeded_rel_id: next_rel_id,
-        }
+        })
     }
 
     /// The identity map's by-value handoff — the sidecar's next image.
@@ -194,6 +194,19 @@ fn restored_id(
     }
 }
 
+/// The recorded next-free id as the allocator's seed — the one home of
+/// the floor both sides share: an absent record (`0`) starts at `1`,
+/// and a negative one is a corrupt sidecar refused like the native
+/// codec refuses it, never silently floored.
+fn seeded_next_id(recorded: i64, kind: &str) -> Result<i64> {
+    if recorded < 0 {
+        return Err(md::vault_error(format!(
+            "sidecar next {kind} id {recorded} is negative"
+        )));
+    }
+    Ok(recorded.max(1))
+}
+
 /// Restore the stable node ids from the sidecar
 /// manifest's map so id-based WAL replay after a checkpoint addresses
 /// the same nodes the writes named; a first (bootstrap) load assigns
@@ -201,7 +214,7 @@ fn restored_id(
 pub(super) fn restore_ids(parsed: &[ParsedFile], manifest: &VaultManifest) -> Result<IdAssignment> {
     let mut ids = IdAssignment {
         ids_by_key: BTreeMap::new(),
-        next_fresh_id: manifest.next_node_id.max(1),
+        next_fresh_id: seeded_next_id(manifest.next_node_id, "node")?,
         short_links: ShortLinkIndex::default(),
         by_fold: BTreeMap::new(),
     };
@@ -518,7 +531,7 @@ pub(super) fn resolve_links_and_stubs(
     let keys = &canonical.keys;
     let labels = WalkedLabelIndex::of(canonical);
     let mut pending = PendingSlices::new();
-    let mut rels = RelAssignment::new(next_rel_id);
+    let mut rels = RelAssignment::new(next_rel_id)?;
 
     // Relationships from outgoing links; unresolved targets materialize
     // stub nodes (ADR-0406 §4). Set semantics: the crate already
@@ -643,5 +656,19 @@ impl PendingSlices {
             self.rels.clear();
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_negative_recorded_next_id_is_refused_not_floored() {
+        let node = seeded_next_id(-3, "node").unwrap_err().to_string();
+        assert!(node.contains("next node id -3 is negative"), "{node}");
+        assert!(RelAssignment::new(-1).is_err());
+        assert_eq!(seeded_next_id(0, "node").unwrap(), 1);
+        assert_eq!(seeded_next_id(7, "rel").unwrap(), 7);
     }
 }

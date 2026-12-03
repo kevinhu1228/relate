@@ -454,7 +454,7 @@ pub static BUILTIN_PROCEDURE_SIGNATURES: &[ProcSignature] = &[
     // The capability-name vocabulary is vendor-owned: Neo4j's own rows
     // describe its Graph Engine and its JDBC drivers, which Relate has none
     // of. Rather than mirror rows it cannot honour, this procedure reports
-    // the capabilities this engine actually has (ADR-0558).
+    // the capabilities this engine actually has (ADR-0561).
     ProcSignature::dbms("dbms.listCapabilities")
         .described("List capabilities.")
         .returns(&[

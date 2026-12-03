@@ -4,7 +4,7 @@ area: surface
 date: 2026-09-26
 deciders: CypherLite maintainers
 name: 0110-bolt-connection-query-governance
-status: proposed
+status: accepted
 tags:
   - bolt
 title: Bolt connection and query governance

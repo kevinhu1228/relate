@@ -346,6 +346,19 @@ pub(crate) const ONTOLOGY_DOC: BoundedRead = BoundedRead {
     changed: |name| Error::storage(format!("{name} changed length during read")),
 };
 
+/// The store-committed config file (ADR-0719): a three-key contract
+/// document is bytes-to-KiB scale, so 64 KiB is orders past any
+/// legitimate file — a past-bound file is a plant, never config.
+pub(crate) const STORE_CONFIG: BoundedRead = BoundedRead {
+    max_len: 64 * 1024,
+    too_large: |name| {
+        Error::storage(format!(
+            "{name} exceeds 64 KiB (65536 bytes) store config limit"
+        ))
+    },
+    changed: |name| Error::storage(format!("{name} changed length during read")),
+};
+
 /// The schema text mirror's files (ADR-0481): untrusted at open — a
 /// planted file's declared size is never trusted for an allocation, so
 /// the guard's mirror reads ride the same metadata-then-handle length
@@ -656,8 +669,7 @@ mod unavailable {
     pub fn checkpoint_at(
         _: &StoreTarget,
         _: &crate::codec::cut::CheckpointCut<'_>,
-        _: crate::codec::cut::Rewrite,
-    ) -> Result<()> {
+    ) -> Result<crate::version::PublishedMarker> {
         Err(codec_unavailable(SnapshotCodecKind::Parquet))
     }
 

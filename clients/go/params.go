@@ -102,8 +102,10 @@ func bindReflect(p C.relate_params, name *C.char, rv reflect.Value, depth int) e
 		return putDuration(p, name, v)
 	case Point:
 		return putPoint(p, name, v)
-	case Vector:
-		return putVector(p, name, v)
+	case IntVector:
+		return putIntVector(p, name, v)
+	case FloatVector:
+		return putFloatVector(p, name, v)
 	case Node, Relationship, Path:
 		return fmt.Errorf("entity type %s does not bind as a parameter; pass its Properties (a Path: its elements) explicitly", rv.Type())
 	default:
@@ -432,32 +434,30 @@ func putPoint(p C.relate_params, name *C.char, v Point) error {
 	return statusErr(st, errJSON)
 }
 
-// putVector binds a VECTOR through the coordinate family its slices name:
-// Ints for the INTEGER* dtypes, Floats for the FLOAT* ones — exactly the
-// split the walker produced them by. A Vector carrying neither or both is
-// malformed and refused here, before the C boundary: the dtype alone cannot
-// pick a putter for it.
-func putVector(p C.relate_params, name *C.char, v Vector) error {
+// putIntVector binds an IntVector through the integer putter: the type
+// names the coordinate family, so no slice-shape reconciliation is needed.
+func putIntVector(p C.relate_params, name *C.char, v IntVector) error {
 	return withCStringErr(fmt.Sprintf("vector dtype %q", v.DType), v.DType, func(dtype *C.char) error {
 		var errJSON *C.char
-		var st C.relate_status
-		switch {
-		case v.Ints != nil && v.Floats == nil:
-			st = C.relate_params_put_vector_int(p, name, dtype,
-				(*C.int64_t)(coordsPtr(v.Ints)), C.size_t(len(v.Ints)), &errJSON)
-		case v.Floats != nil && v.Ints == nil:
-			st = C.relate_params_put_vector_float(p, name, dtype,
-				(*C.double)(coordsPtr(v.Floats)), C.size_t(len(v.Floats)), &errJSON)
-		default:
-			return fmt.Errorf("vector dtype %s must carry exactly one coordinate slice, Ints or Floats", v.DType)
-		}
+		st := C.relate_params_put_vector_int(p, name, dtype,
+			(*C.int64_t)(coordsPtr(v.Ints)), C.size_t(len(v.Ints)), &errJSON)
+		return statusErr(st, errJSON)
+	})
+}
+
+// putFloatVector binds a FloatVector through the floating putter.
+func putFloatVector(p C.relate_params, name *C.char, v FloatVector) error {
+	return withCStringErr(fmt.Sprintf("vector dtype %q", v.DType), v.DType, func(dtype *C.char) error {
+		var errJSON *C.char
+		st := C.relate_params_put_vector_float(p, name, dtype,
+			(*C.double)(coordsPtr(v.Floats)), C.size_t(len(v.Floats)), &errJSON)
 		return statusErr(st, errJSON)
 	})
 }
 
 // coordsPtr is the pointer to a coordinate slice's first element, NULL
 // when the slice is empty — the one home of the empty-vector rule, shared
-// by both putter arms so they differ only in the C putter they call.
+// by both putters so they differ only in the C putter they call.
 func coordsPtr[T int64 | float64](xs []T) unsafe.Pointer {
 	if len(xs) == 0 {
 		return nil

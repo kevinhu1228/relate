@@ -16,8 +16,8 @@ use crate::ident_hash::{IdentBuildHasher, IdentHashMap, IdentHashSet};
 
 use relate_error::EngineError;
 use relate_parser::{
-    Clause, Expr, InterpPart, LiteralValue, MatchClause, PatternElement, PatternPath, ReturnItem,
-    Statement, UnionPart,
+    Clause, Expr, InterpPart, MatchClause, PatternElement, PatternPath, ReturnItem, Statement,
+    UnionPart,
 };
 
 use super::naming::{effective_name, item_variable};
@@ -327,50 +327,71 @@ pub(crate) fn pattern_vars(patterns: &[PatternPath]) -> Vec<&SmallName> {
 /// offender raises the canonical `UndefinedVariable` error. The one
 /// expression-scope check: [`crate::validate::expressions`] uses it at every
 /// expression position and [`crate::call_scope`] uses it for its strict
-/// undefined-variable clause checks.
+/// undefined-variable clause checks. The check rides the scope-aware
+/// walker ([`walk_expr_scoped`]), so a comprehension's, quantifier's or
+/// `reduce`'s binders shadow their own bodies (`{k : v IN m | k : v}`,
+/// `[x IN n.list | x + q]`) exactly as the planner resolves them, while
+/// every other read — the sources included — must be in scope. Every
+/// operand of a boolean connective is resolved — including the operand
+/// the lowering's constant fold later discards (`x OR true`,
+/// `x AND false`): the reference engine (2026.11) reports the unbound
+/// name at compile time instead of skipping the dead side.
 pub(crate) fn check_expr_vars_defined(
     expr: &Expr,
     scope: &IdentHashSet<SmallName>,
 ) -> Result<(), EngineError> {
-    let mut vars = IdentHashSet::default();
-    walk_expr_with(
-        expr,
-        &mut |node: &Expr| {
-            if let Expr::Variable(v) = node {
-                vars.insert(v.clone());
-            }
-            Ok(())
-        },
-        |parent, child| {
-            expr_child_reaches_scope(parent, child) && !is_dead_boolean_operand(parent, child)
-        },
-        SubqueryDescent::Opaque,
-    )?;
-    check_names_allowed(&vars, |v| scope.contains(v))
+    let mut visitor = DefinedNamesVisitor {
+        binders: BinderStack::default(),
+        vars: IdentHashSet::default(),
+    };
+    walk_expr_scoped(expr, &mut visitor)?;
+    check_names_allowed(&visitor.vars, |v| scope.contains(v))
 }
 
-/// Whether `child` is the unreachable operand of `parent` under the
-/// reference engine's `x OR true` / `x AND false` rewrite. That rewriter
-/// runs before variable resolution, so the dead side's variables are never
-/// resolved (`MiscAcceptance` "IN predicate with undefined variable is
-/// accepted when it can be rewritten away").
-fn is_dead_boolean_operand(parent: &Expr, child: &Expr) -> bool {
-    let Expr::Binary(binary) = parent else {
-        return false;
-    };
-    let constant = match binary.op {
-        "OR" => true,
-        "AND" => false,
-        _ => return false,
-    };
-    let is_constant =
-        |e: &Expr| matches!(e, Expr::Literal(LiteralValue::Bool(v)) if *v == constant);
-    if is_constant(&binary.right) {
-        std::ptr::eq(child, &binary.left)
-    } else if is_constant(&binary.left) {
-        std::ptr::eq(child, &binary.right)
-    } else {
-        false
+/// The scope check's [`ScopedExprVisitor`]: an `enter_expr` variable is
+/// an outer reference unless a binder opened where it sits shadows it
+/// (the walker's one binder table), and everything else is no policy of
+/// this check — pattern-edge names keep their own validators, and a
+/// subquery body is the caller's scope model, never this expression's.
+/// A map projection's bare-variable selector is a read of the
+/// surrounding scope, so it is collected here with the same shadowing —
+/// never through the walker's `read_name` event, which also fires for
+/// pattern-comprehension pattern variables before their binders open.
+struct DefinedNamesVisitor {
+    binders: BinderStack,
+    vars: IdentHashSet<SmallName>,
+}
+
+impl ScopedExprVisitor for DefinedNamesVisitor {
+    fn enter_expr(&mut self, expr: &Expr) -> Result<(), EngineError> {
+        match expr {
+            Expr::Variable(v) => {
+                if !self.binders.shadows(v) {
+                    self.vars.insert(v.clone());
+                }
+            }
+            Expr::MapProjection(projection) => {
+                for item in &projection.items {
+                    if let relate_parser::MapProjectionItem::Variable(name) = item {
+                        if !self.binders.shadows(name) {
+                            self.vars.insert(name.clone());
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    fn bind_name(&mut self, name: &SmallName) -> Result<(), EngineError> {
+        self.binders.bind(name);
+        Ok(())
+    }
+
+    fn unbind_name(&mut self) -> Result<(), EngineError> {
+        self.binders.unbind();
+        Ok(())
     }
 }
 

@@ -358,3 +358,42 @@ fn arity_is_reported_before_any_argument_is_evaluated() {
         );
     }
 }
+
+/// ADR-0759: `toString()` of a FLOAT — scalar, `OrNull` and list element
+/// alike — is Java's `Double.toString` text: scientific outside
+/// `10^-3 <= |d| < 10^7`, plain decimal inside.
+#[test]
+fn to_string_of_a_float_is_the_java_double_text() {
+    let g = Graph::default();
+    let graph = ExecGraph::read(&g);
+    let text = |s: &str| Value::String(s.into());
+    for (value, expected) in [
+        (1.0e10, "1.0E10"),
+        (1.0e-4, "1.0E-4"),
+        (12_345_678.5, "1.23456785E7"),
+        (-12_345_678.5, "-1.23456785E7"),
+        (1.0e6, "1000000.0"),
+        (0.001, "0.001"),
+        (3.25, "3.25"),
+        (f64::NAN, "NaN"),
+    ] {
+        let input = vec![Value::Float(value)];
+        assert_eq!(
+            bi_tostring(&graph, "toString", input.clone()).unwrap(),
+            text(expected)
+        );
+        assert_eq!(
+            bi_tostringornull(&graph, "toStringOrNull", input).unwrap(),
+            text(expected)
+        );
+        assert_eq!(
+            bi_tostringlist(
+                &graph,
+                "toStringList",
+                vec![Value::List(vec![Value::Float(value)].into())]
+            )
+            .unwrap(),
+            Value::List(vec![text(expected)].into())
+        );
+    }
+}

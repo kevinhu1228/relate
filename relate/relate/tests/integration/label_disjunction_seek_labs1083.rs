@@ -10,7 +10,8 @@
 
 use crate::common;
 
-use common::{connection, find_node, find_nodes, has_notification, plan};
+use common::plan::{find_node, find_nodes, plan};
+use common::{connection, has_notification};
 
 /// The repro's row seeding — the fixture both stores share: one
 /// `:Model`/`:Source`/`:Column` row per id, and the dedup fixture's one

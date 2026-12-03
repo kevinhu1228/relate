@@ -71,6 +71,7 @@ pub(super) fn rel(types: &[&str], min: u32, max: Option<u32>) -> RelPattern {
         max_hops: max,
         where_clause: None,
         quantified: false,
+        legacy_type_separator: false,
     }
 }
 
@@ -79,6 +80,7 @@ pub(super) fn compact(nodes: Vec<NodePattern>, rels: Vec<RelPattern>) -> PathPat
     PathPattern {
         variable: None,
         subpath_variable: None,
+        length_variable: None,
         elements: Vec::new(),
         nodes,
         rels,

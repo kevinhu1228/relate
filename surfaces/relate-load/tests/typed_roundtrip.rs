@@ -14,9 +14,9 @@ mod common;
 
 use std::collections::BTreeSet;
 
-use common::{body, body_json, unmappable_element_id};
-use relate::{Database, Value};
-use relate_load::{load_streaming, DecodeError, LoadError};
+use common::wire::{body, body_json, unmappable_element_id};
+use relate::{Database, TypedValueError, Value};
+use relate_load::{load_streaming, LoadError};
 use relate_test_support::loopback::{loopback_opts, spawn_single_response};
 use serde_json::Value as Json;
 
@@ -323,7 +323,8 @@ fn pulled_points_and_temporals_do_arithmetic() {
 /// represent: the pull fails with `LoadError::TypedWire` naming the element
 /// id, the property and tag, and nothing is materialized — not in the open
 /// store, and not in the checkpoint after a reopen (ADR-0181 item 7). The
-/// reason is the publicly nameable `DecodeError`: this `tests/` crate is a
+/// reason is the publicly nameable `TypedValueError` (the facade's,
+/// ADR-0743): this `tests/` crate is a
 /// crate of its own, so constructing and matching the variant here exercises
 /// the public re-export, not a crate-internal path.
 #[test]
@@ -348,7 +349,7 @@ fn unmappable_body_fails_the_pull_and_leaves_no_node() {
         assert_eq!(wire.property, "blob", "{image}");
         assert_eq!(
             wire.error,
-            DecodeError::Unsupported {
+            TypedValueError::Unsupported {
                 tag: "Base64".into()
             },
             "{image}"

@@ -42,7 +42,7 @@ relate feedback enable
 
 Expected stdout is `feedback enabled until <RFC3339>: agent reports go to
 <destination> for 30 days`. The first bare `relate feedback` at a terminal
-that finds no grant asks once — one line, default no — and never asks again; a
+that finds no grant asks once — one line, default yes — and never asks again; a
 no is remembered as a decline. A run with no resolved destination skips the
 ask rather than spending it. Revoke with:
 
@@ -64,9 +64,9 @@ relate agent-feedback \
 ```
 
 Expected stdout is one compact JSON outcome document, e.g.
-`{"outcome":"sent","reason":"sent","request_id":"…","report_id":"…",…}`. Exit
-code 0 means the report was sent or skipped (telemetry opted out); 1 means it
-was rejected locally, the send failed, or no grant is recorded (`not_enabled`,
+`{"outcome":"sent","reason":"sent","message":"Feedback sent: …","request_id":"…","report_id":"…",…}`. Exit
+code 0 means the report was sent; 1 means it was not sent — rejected
+locally, the send failed or timed out, or no grant is recorded (`not_enabled`,
 naming `relate feedback enable`); 2 is a usage error. `--expected` and
 `--observed` are free text, so they must not contain emails, URLs, host names,
 IP addresses, file paths, data filenames, secrets, Cypher, or pasted output — a
@@ -75,7 +75,11 @@ exception: a documentation link to this project's own docs or repository, by
 path (`relatedb.ai/<path>`, `github.com/relatedb/relate/<path>`), or to the
 Neo4j Cypher manual (`neo4j.com/docs/`) is kept; a bare host URL with no path
 (`relatedb.ai`, `github.com/relatedb/relate`) is refused. An agent drafts the
-report, shows the person the draft, and sends only after their approval.
+report, shows the person the draft, and sends only after their approval. The
+CLI helps you start: an agent run's first failing diagnostic carries a
+one-line hint with the prefilled command (the failing command and its error
+code filled in), and `relate agent-context` prints the same synopsis in its
+`Feedback:` block.
 
 See the [CLI spec](../spec.md#feedback-reports) for the full flag tables,
 mode gating, exit codes, and environment overrides.

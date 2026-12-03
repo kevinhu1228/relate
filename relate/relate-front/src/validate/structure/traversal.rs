@@ -70,25 +70,35 @@ fn check_path_traversal_bounds(
 fn check_element_traversal_bounds(
     element: &PatternElement,
     max_traversal_depth: u32,
-) -> Result<(), EngineError> {
+) -> Result<u32, EngineError> {
     match element {
-        PatternElement::Node(_) => {}
+        PatternElement::Node(_) => Ok(0),
         PatternElement::Relationship(rp) => {
             if let Some(max_hops) = rp.max_hops {
                 check_hop_bound(max_hops, max_traversal_depth)?;
+                Ok(max_hops)
+            } else {
+                Ok(1)
             }
         }
         PatternElement::Quantified(qpp) => {
-            if let Some(max) = qpp.quantifier.max {
-                check_hop_bound(max, max_traversal_depth)?;
-            }
-            // A quantified group's own elements can nest further groups.
+            // A quantified group's own elements can nest further groups; sum
+            // the body's max hop contribution before applying this group's
+            // repetition multiplier.
+            let mut body_hops: u32 = 0;
             for inner in &qpp.elements {
-                check_element_traversal_bounds(inner, max_traversal_depth)?;
+                let inner_hops = check_element_traversal_bounds(inner, max_traversal_depth)?;
+                body_hops = body_hops.saturating_add(inner_hops);
+            }
+            if let Some(max) = qpp.quantifier.max {
+                let effective = max.saturating_mul(body_hops.max(1));
+                check_hop_bound(effective, max_traversal_depth)?;
+                Ok(effective)
+            } else {
+                Ok(body_hops)
             }
         }
     }
-    Ok(())
 }
 
 fn check_hop_bound(bound: u32, max_traversal_depth: u32) -> Result<(), EngineError> {

@@ -12,7 +12,6 @@ use relate_ir::{Expr, LabelsFunctionOp, MatchMode};
 
 use crate::ctx::ExecCtx;
 use crate::eval::eval;
-use crate::graph::EntityId;
 use crate::metrics::ParkedRecord;
 use crate::overlay::ExecGraph;
 use crate::row::Row;
@@ -27,8 +26,7 @@ use super::one_path::ResolvedPatterns;
 use super::pushdown::Residual;
 use super::scope::refresh_rows;
 use super::write::{
-    apply_resolved_removes, apply_resolved_sets, apply_sets, delete_values, resolve_removes,
-    resolve_sets, ResolvedSet,
+    apply_resolved_writes, apply_sets, delete_values, resolve_removes, resolve_sets, ResolvedWrite,
 };
 
 /// The CREATE clause's input policy — the one owner of the graph-sensitive
@@ -176,11 +174,11 @@ pub(super) fn exec_merge(
             // ADR-0695: the ON CREATE arm's SET application — the merge
             // arm owns the anchored-overwrite policy whole (the generic
             // SET path stays merge-free).
-            apply_sets_on_create(graph, &mut created, on_create, params, pattern)?;
+            apply_sets_on_create(graph, &created, on_create, params, pattern)?;
             next.push(created);
         } else {
-            for mut m in matched {
-                apply_sets(graph, &mut m, on_match, params)?;
+            for m in matched {
+                apply_sets(graph, &m, on_match, params)?;
                 next.push(m);
             }
         }
@@ -235,47 +233,34 @@ fn merge_create_label_anchors(
         .collect()
 }
 
-/// ADR-0695: the `ON CREATE` arm's SET application — [`apply_sets`]'s own
-/// halves with the one merge-anchored overwrite patched between them: a
-/// `labels(n) = …` item whose target is a node this merge created gets
-/// that node's birth labels prepended to its written set, because the
-/// pattern anchors the identity of the node it created, so the overwrite
-/// replaces everything else. Every other item, and an overwrite whose
-/// target the merge did not create, applies exactly as [`apply_sets`]
-/// does. The seam is the removes' own resolve/apply pair, so this arm
-/// and [`merge_create_label_anchors`] hold the whole policy and the
-/// generic SET path stays merge-free.
+/// ADR-0695: the `ON CREATE` arm's SET application — [`resolve_sets`] and
+/// [`apply_resolved_writes`], [`apply_sets`]'s own halves, with the one
+/// merge-anchored overwrite patched between them: a `labels(n) = …` item
+/// whose target is a node this merge created gets that node's birth
+/// labels prepended to its written set, because the pattern anchors the
+/// identity of the node it created, so the overwrite replaces everything
+/// else. Every other item, and an overwrite whose target the merge did
+/// not create, applies exactly as [`apply_sets`] does — the same
+/// [`ResolvedWrite`] model [`resolve_removes`](super::write::resolve_removes)
+/// also produces, so this arm and [`merge_create_label_anchors`] hold the
+/// whole policy and the generic SET path stays merge-free.
 fn apply_sets_on_create(
     graph: &ExecGraph<'_>,
-    row: &mut Row,
+    row: &Row,
     items: &[relate_ir::SetItem],
     params: &BTreeMap<String, Value>,
     pattern: &relate_ir::PathPattern,
 ) -> Result<()> {
     let mut resolved = resolve_sets(graph, row, items, params)?;
-    // The anchors are built only when the resolved arm holds a
-    // `labels(n) = …` overwrite — the one item that can read them
-    // (REL8-2243's perf note). The gate reads the same resolved
-    // vocabulary the loop below consumes, so the fact is discriminated
-    // once; a plain ON CREATE SET (properties, static labels, `+=` /
-    // `-=`) pays nothing.
-    let anchors = if resolved.iter().any(|item| {
-        matches!(
-            item,
-            ResolvedSet::LabelsFunction(_, _, LabelsFunctionOp::Overwrite)
-        )
-    }) {
-        merge_create_label_anchors(row, pattern)
-    } else {
-        Vec::new()
-    };
+    // The anchors build lazily, on the first `Overwrite` item the loop
+    // below finds — the one item that can read them (REL8-2243's perf
+    // note) — so the `Overwrite` discriminator is read exactly once
+    // (stellar F-3-2): a plain ON CREATE SET (properties, static labels,
+    // `+=` / `-=`) never matches the arm below and so never builds them.
+    let mut anchors = None;
     for item in &mut resolved {
-        if let ResolvedSet::LabelsFunction(
-            EntityId::Node(id),
-            labels,
-            LabelsFunctionOp::Overwrite,
-        ) = item
-        {
+        if let ResolvedWrite::LabelsFunction(id, labels, LabelsFunctionOp::Overwrite) = item {
+            let anchors = anchors.get_or_insert_with(|| merge_create_label_anchors(row, pattern));
             let Some((_, anchor)) = anchors.iter().find(|(birth, _)| *birth == *id) else {
                 continue;
             };
@@ -292,7 +277,8 @@ fn apply_sets_on_create(
             *labels = unioned;
         }
     }
-    apply_resolved_sets(graph, resolved)
+    apply_resolved_writes(graph, resolved);
+    Ok(())
 }
 
 /// The DELETE clause arm: resolve the expressions, delete the values, and
@@ -332,14 +318,26 @@ pub(super) fn exec_set(
 ) -> Result<Vec<Row>> {
     let mut rows = rows;
 
-    for row in rows.iter_mut() {
+    for row in rows.iter() {
         apply_sets(graph, row, items, params)?;
     }
     refresh_rows(graph, &mut rows);
     Ok(rows)
 }
 
-/// The REMOVE clause arm: resolve and apply each removal, then refresh.
+/// The REMOVE clause arm: resolve every row's items against the pre-clause
+/// state first, then apply, and refresh the bindings. Unlike [`exec_set`]'s
+/// per-row loop, this stays two-phase across rows: [`resolve_removes`]
+/// evaluates each row's dynamic targets/keys before any row's removal
+/// lands, so one row's `REMOVE` cannot blank a property an adjacent row
+/// (the common shape: a `MATCH`+`UNWIND` producing one row per node, or
+/// repeated aliases of one node) still needs to read — e.g.
+/// `MATCH (m) UNWIND [1,2] AS i REMOVE m.k, m[m.k]` resolves `m.k`'s key
+/// before either row's removal applies, matching [`apply_sets`]'s own
+/// documented pre-clause-resolution contract (rust-review, round 5: the
+/// per-row `apply_removes` this arm used briefly broke exactly this case).
+/// [`apply_removes`] keeps its one per-row caller, the bulk write driver's
+/// `Remove` arm, which already applied one row at a time before this PR.
 pub(super) fn exec_remove(
     graph: &ExecGraph<'_>,
     rows: Vec<Row>,
@@ -352,8 +350,8 @@ pub(super) fn exec_remove(
         .iter()
         .map(|row| resolve_removes(graph, row, items, params))
         .collect::<Result<Vec<_>>>()?;
-    for items in resolved {
-        apply_resolved_removes(graph, items)?;
+    for row_writes in resolved {
+        apply_resolved_writes(graph, row_writes);
     }
     refresh_rows(graph, &mut rows);
     Ok(rows)
@@ -406,21 +404,13 @@ mod tests {
         );
     }
 
-    /// ADR-0463 round 3: when UNWIND materializes (its follower is a
-    /// state-holder, here an unlimited `ORDER BY`), it materializes one
-    /// clone of the carried row per list element, so its charge is
-    /// `elements × (row width + 1)` slots, not one slot per element. A wide
-    /// row (200 bindings) over a 30k list must hit the typed per-allocation
-    /// refusal; the old element-only charge stayed far under the 256 MiB cap
-    /// while the row clones allocated hundreds of MiB. (A pass-through
-    /// follower streams the same generator instead — ADR-0660 — so it is the
-    /// state-holder below that pins the materializing charge.)
-    ///
-    /// The 200-term `+` chain is a 200-deep expression tree: the evaluator
-    /// recurses once per level, and how much stack that takes depends on
-    /// the frame sizes of the day (it overflowed the default 2 MiB test
-    /// stack until the pattern-comprehension lowering shrank a frame), so
-    /// the body runs on the shared big-stack harness (REL8-2276).
+    /// ADR-0463 round 3: when UNWIND materializes (its follower cannot fold a
+    /// generated feed, here `Aggregate { star: true }` — `RETURN *, count(*)`),
+    /// it materializes one clone of the carried row per list element, so its
+    /// charge is `elements × (row width + 1)` slots, not one slot per element.
+    /// A wide row (200 bindings) over a 30k list must hit the typed
+    /// per-allocation refusal; the old element-only charge stayed far under
+    /// the 256 MiB cap while the row clones allocated hundreds of MiB.
     #[test]
     fn unwinding_a_wide_row_charges_the_row_clone() {
         relate_test_support::run_with_big_stack(unwinding_a_wide_row_body);
@@ -435,14 +425,7 @@ mod tests {
             }
             query.push_str(&format!("seed + {i} AS a{i}"));
         }
-        query.push_str(" UNWIND range(1, 30000) AS x RETURN ");
-        query.push_str(
-            &(0..width)
-                .map(|i| format!("a{i}"))
-                .collect::<Vec<_>>()
-                .join(" + "),
-        );
-        query.push_str(" + x AS s ORDER BY s");
+        query.push_str(" UNWIND range(1, 30000) AS x RETURN *, count(*) AS c");
         let error = try_exec_cypher(&Graph::default(), &query)
             .err()
             .expect("a wide-row UNWIND must be refused");

@@ -72,7 +72,9 @@ mod tests {
     use std::collections::BTreeMap;
     use std::sync::Arc;
 
-    use relate_core::{Error, Node, PreviewFeature, PreviewFeatures, Relationship, Value};
+    use relate_core::{
+        Error, Node, PreviewFeature, PreviewFeatures, PreviewSources, Relationship, Value,
+    };
     use relate_ir::{BinaryOp, Expr};
 
     use crate::exec::test_support::path_value;
@@ -102,7 +104,10 @@ mod tests {
     /// evaluation below runs against.
     fn graph_with(preview: PreviewFeatures) -> Graph {
         let mut g = Graph::default();
-        g.configure_preview(preview);
+        g.configure_preview(PreviewSources {
+            env: preview,
+            ..PreviewSources::default()
+        });
         g
     }
 

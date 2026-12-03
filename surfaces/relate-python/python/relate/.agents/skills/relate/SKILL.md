@@ -23,8 +23,8 @@ db.close()
 ```
 
 Parameters are `$name`, passed as a plain dict with string keys
-(ADR-0219): `uuid.UUID` crosses as its canonical string,
-`bytes`/`bytearray` as a list of byte values 0–255, tuples as lists, and
+(ADR-0219; ADR-0747): `uuid.UUID` binds the UUID kind and results return
+`uuid.UUID`; `bytes`/`bytearray` as a list of byte values 0–255, tuples as lists, and
 dicts are always maps — a `{"srid": …, "x": …, "y": …}` dict is NOT
 silently turned into a point; pass `relate.Point(srid, x, y)` or use
 `point($coords)` in Cypher. Non-dict params or non-string keys raise
@@ -39,6 +39,13 @@ increasing per store; `None` if nothing was written); an auto-commit
 write's bookmark is `cursor.consume().bookmark`. Read-only access (multiple readers
 per database, no writes or checkpoints):
 `relate.connect(path, read_only=True)` — the store must exist.
+
+Preview opt-in (keyword-only, ADR-0719): `relate.connect(path,
+preview="ontology")` / `relate.Database(path, preview="ontology")` —
+a comma-separated feature-name list, the same grammar as
+`RELATE_PREVIEW`, unioned once at the open with the variable and the
+store's `relate.yaml` `preview:` list; a bad name fails the
+construction; the opt-in survives `reset()`.
 
 ## Result handling
 
@@ -59,7 +66,9 @@ spends its time), and
 `notifications` — the engine-native query-notification list (ADR-0363;
 empty on a plain run, populated by `EXPLAIN`/`PROFILE`) — and `plan`, the
 structured `relate.plan/v1` document (LABS-370, ADR-0381; `None` on a
-plain run): the operator tree with per-node estimates, PROFILE metrics
+plain run): the operator tree with per-node estimates (`estimated_rows`, and
+`estimate_provenance` — `measured`, `sampled`, `statistic` or `defaulted`, the planner
+ladder level behind it, `None` exactly when there is no estimate), PROFILE metrics
 (including the read-kind mix, the seek/walk phase times, the cumulative
 `total_time_ms`, the arm's `loops`, the walk's start, `batched` —
 whether the operator ran the batch scan/filter/project chain, and
@@ -67,7 +76,10 @@ whether the operator ran the batch scan/filter/project chain, and
 provably replaced with the correct empty survivor set via the chunk's
 derived per-column min/max zone, and — only when a memo was probed —
 `memo`: `{probes, hits, inserts, refused, bytes, disabled_count}`, the
-expression-memo counters, `kinds` on the root) and the
+expression-memo counters, `kinds` on the root; and, each only when its
+operator ran, `vector_scan` — `{matrix, value_scan}`, which path served a
+vector search, so `value_scan: 1` means the packed matrix declined —
+`expand_into` and `hash_join`) and the
 operator's remedy-bearing warnings. Reach for `summary.plan` when a query is slow:
 the `actual` numbers and the warnings name the operator to fix.
 `cursor.description` type codes come from the engine-reported column
@@ -140,3 +152,4 @@ Everything ergonomic lives on the DB-API side; see
 
 Full spec: https://github.com/relatedb/relate — `docs/api/python/`.
 - **Statement timeout (ADR-0692):** `conn.statement_timeout = seconds` bounds each statement on the connection (`None`/`0` clears; the default is none). A statement past it raises `OperationalError` (`query timed out after …`); the connection stays usable.
+- **Memory charge (ADR-0042):** `conn.memory_usage()` returns `relate.MemoryUsage(used, limit)` — the logical graph+index bytes the `RELATE_LOGICAL_GRAPH_SIZE_LIMIT` cap is enforced on (a vector is `16 + 2|4|8·dim`), not RSS; `limit` is `None` when unlimited.

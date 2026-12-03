@@ -15,6 +15,10 @@ use crate::skill::{classify_skill_dir, SkillDirState, MARKER_FILE, SKILL_NAME};
 const BUNDLE_FILES: &[(&str, &str)] = &[
     ("SKILL.md", include_str!("skill/bundle/SKILL.md")),
     (
+        "references/import.md",
+        include_str!("skill/bundle/references/import.md"),
+    ),
+    (
         "references/pull.md",
         include_str!("skill/bundle/references/pull.md"),
     ),

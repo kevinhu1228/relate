@@ -425,6 +425,8 @@ jobs:
       # AGENTS.md §2: the documented API examples are tests.
       - name: WASM API examples run against the bundle
         run: node surfaces/relate-wasm/tests/examples.mjs
+      - name: WASM envelope helper pins (pure JS)
+        run: node --test surfaces/relate-wasm/tests/envelope.test.mjs
 
   # The full multi-OS sweep (ADR-0251 §2/§6): the continuous ci.yml lanes
   # run the OS-dependent delta (storage filesystem depth plus one-query

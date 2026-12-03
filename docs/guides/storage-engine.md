@@ -6,9 +6,9 @@ typed adjacency chunks, MVCC). Disk is for crash recovery, not for scanning.
 There is **one** write path ([ADR-0014](https://github.com/relatedb/relate/blob/main/docs/adr/0014-single-wal-write-path.md)):
 
 1. **Open** — load one snapshot codec from the directory and validate its
-   format version (Parquet manifest `format_version` 1–4, where 4 marks a
+   format version (Parquet manifest `format_version` 1–8, where 4, 6 and 8 mark a
    manifest selecting the store's immutable ontology object; JSON
-   `value_encoding` absent, 2 or 3, where 3 is encoding 2 plus the inline
+   `value_encoding` absent or 2–5, where 3 and 5 add the inline
    ontology document, `read_only` false) before WAL recovery
    ([ADR-0114](https://github.com/relatedb/relate/blob/main/docs/adr/0114-wal-recovery-rejects-undecodable-records.md),
    [ADR-0120](https://github.com/relatedb/relate/blob/main/docs/adr/0120-ontology-document-persistence.md)),
@@ -50,7 +50,7 @@ under `.relate/schema/` (ADR-0481) — the graph type, the ontology
 document, and the index/constraint catalog as canonical text files. See the
 [schema folder guide](schema-as-files.md).
 
-WAL layout (`wal/`, segment magic `MDBWAL01`, or `MDBWAL02` for segments
+WAL layout (`wal/`, segment magic `MDBWAL03`, or `MDBWAL04` for segments
 created while the store holds an ontology —
 [ADR-0120](https://github.com/relatedb/relate/blob/main/docs/adr/0120-ontology-document-persistence.md))
 does not change with the codec.
@@ -119,20 +119,31 @@ binary writes (`CURRENT_VERSION`) and the oldest version it can read
 
 | Subsystem | Version marker | Writes | Readable |
 | --- | --- | --- | --- |
-| Parquet snapshot | manifest `format_version` | 3 (4 while the store holds an ontology) | 1–4 |
-| JSON snapshot | `graph.json` `value_encoding` | 2 (3 while the store holds an ontology) | absent (1), 2 or 3 |
-| WAL | segment magic | `MDBWAL01` (`MDBWAL02` while the store holds an ontology) | `MDBWAL01`, `MDBWAL02` |
+| Parquet snapshot | manifest `format_version` | 7 (8 while the store holds an ontology) | 1–8 |
+| JSON snapshot | `graph.json` `value_encoding` | 4 (5 while the store holds an ontology) | absent (1), 2, 3, 4 or 5 |
+| WAL | segment magic | `MDBWAL03` (`MDBWAL04` while the store holds an ontology) | `MDBWAL01`–`MDBWAL04` |
 | `.rl` bundle container | superblock magic + `VERSION` | `MDBCLB01` / 1 | `MDBCLB01` / 1 |
 
 The ontology-dependent markers follow the content
 ([ADR-0120](https://github.com/relatedb/relate/blob/main/docs/adr/0120-ontology-document-persistence.md)
 §8): a store that never sets an ontology stays byte-for-byte in the
-v3/encoding-2/`MDBWAL01` format, and after the ontology is dropped, a
-checkpoint publishes and the `MDBWAL02` segments are recycled, the store is
-back at it. A v4 manifest is a v3 manifest plus `ontology_path`; encoding 3
-is encoding 2 plus the inline `ontology` field. Older binaries fail closed
-on an ontology-carrying store — at the `MDBWAL02` segment, the v4 manifest
-or `value_encoding: 3` — before modifying any data.
+v7/encoding-4/`MDBWAL03` format, and after the ontology is dropped, a
+checkpoint publishes and the `MDBWAL04` segments are recycled, the store is
+back at it. A v8 manifest is a v7 manifest plus `ontology_path`; encoding 5
+is encoding 4 plus the inline `ontology` field. Older binaries fail closed
+on an ontology-carrying store — at the `MDBWAL04` segment, the v8 manifest
+or `value_encoding: 5` — before modifying any data.
+
+The current markers also carry a vector as its packed buffer
+([ADR-0735](https://github.com/relatedb/relate/blob/main/docs/adr/0735-vector-compact-durable-encoding.md)):
+a family tag (`f32`, `f64`, `i64`, and the half-width `f16` / `bf16` of a
+FLOAT16 / BFLOAT16 vector, two bytes per coordinate,
+[ADR-0736](https://github.com/relatedb/relate/blob/main/docs/adr/0736-vector-stored-precision.md))
+and the little-endian coordinate bytes as base64, instead of one JSON number
+per coordinate. A FLOAT16 / BFLOAT16 vector an earlier build wrote under the
+`f32` tag reads back into its own half-width family. Stores written before it
+(manifest 5/6, encoding 2/3, `MDBWAL01`/`MDBWAL02`) stay readable and decode
+the element-wise form; they are rewritten at the next checkpoint.
 
 The contract is **migrate-on-open: hands-off, forward-only**. There is one
 legacy reader per readable version plus the current writer, and detection
@@ -157,10 +168,12 @@ at its version markers.
 - `:memory:` never migrates — no durable state.
 - The `.rl` container format is frozen: a bundle migrates the payload
   files inside it, never the container layout.
-- The WAL has two readable segment magics. `MDBWAL01` is the default write
-  magic; `MDBWAL02` heads segments created while the store holds an
-  ontology (ADR-0120, implemented), so older binaries fail closed before
-  they could misread an ontology record. Both magics are current content,
+- The WAL has two write magics. `MDBWAL03` is the default; `MDBWAL04` heads
+  segments created while the store holds an ontology (ADR-0120,
+  implemented), so older binaries fail closed before they could misread an
+  ontology record. `MDBWAL01` and `MDBWAL02` are the same pair before
+  ADR-0735: readable, never written to a new segment. Both write magics are
+  current content,
   not format ages: the WAL scanner and the native-ownership admission
   accept either, and migrate-on-open never rewrites WAL segments — a fresh
   segment simply takes the magic matching the store's current ontology

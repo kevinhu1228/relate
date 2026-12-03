@@ -18,17 +18,12 @@ GATE="$ROOT/scripts/check-glibc-floor.sh"
 tap_sandbox check-glibc-floor
 
 stubbin="$sandbox/bin"
-tap_stub_readelf "$stubbin" --version-info version-info
-
-run_gate() { # gate arguments
-  PATH="$stubbin:$PATH" tap_run_capture "$sandbox/out" "$sandbox/err" -- bash "$GATE" "$@"
-}
+gate_stub_readelf "$stubbin" --version-info version-info
 
 # --- pass: the highest symbol version is derived, not the last listed ---
 
 below="$sandbox/below"
-: >"$below"
-cat >"$below.version-info" <<'REPORT'
+gate_stub_fixture "$below" version-info <<'REPORT'
 Version symbols section '.gnu.version' entry 0 offset 0x0000000000002a44:
  Addr: 0000000000000000  Offset: 0x00002a44  Link: 5 (.dynstr)
   000:   0 (*local*)       2 (GLIBC_2.2.5)   3 (GLIBC_2.9)
@@ -41,31 +36,25 @@ Version needs section '.gnu.version_r' contains 1 entry:
   0x0020: Name: GLIBC_2.9  Flags: none  Version: 3
   0x0030: Name: GLIBC_2.2.5  Flags: none  Version: 2
 REPORT
-run_gate "$below"
-tap_check "the gate passes a binary at or below the documented floor" "$tap_status"
-assert_same "the gate prints the highest GLIBC_ version (2.34, not 2.9 or the last listed 2.2.5)" \
-	"$(cat "$sandbox/out")" GLIBC_2.34
+gate_case "the gate passes a binary at or below the documented floor, printing the highest GLIBC_ version (2.34, not 2.9 or the last listed 2.2.5)" pass \
+	GLIBC_2.34 "$below"
 
 # --- above the documented floor ----------------------------------------
 
 above="$sandbox/above"
-: >"$above"
-cat >"$above.version-info" <<'REPORT'
+gate_stub_fixture "$above" version-info <<'REPORT'
 Version symbols section '.gnu.version' entry 0 offset 0x0000000000003a44:
  Addr: 0000000000000000  Offset: 0x00003a44  Link: 5 (.dynstr)
   000:   0 (*local*)       2 (GLIBC_2.2.5)   3 (GLIBC_2.38)
 REPORT
-run_gate "$above"
-tap_check_refusal "the gate fails a binary above the documented floor" "$tap_status"
-assert_same "the refusal names the required version" \
-	"$(cat "$sandbox/err")" \
-	"check-glibc-floor: $above: requires GLIBC_2.38, above the documented floor GLIBC_2.35"
+gate_case "the gate fails a binary above the documented floor" refusal \
+	"check-glibc-floor: $above: requires GLIBC_2.38, above the documented floor GLIBC_2.35" \
+	"$above"
 
 # --- no GLIBC_ symbol versions -----------------------------------------
 
 nosyms="$sandbox/no-symbols"
-: >"$nosyms"
-cat >"$nosyms.version-info" <<'REPORT'
+gate_stub_fixture "$nosyms" version-info <<'REPORT'
 Version symbols section '.gnu.version' entry 0 offset 0x0000000000002a44:
  Addr: 0000000000000000  Offset: 0x00002a44  Link: 5 (.dynstr)
   000:   0 (*local*)       1 (*global*)
@@ -73,11 +62,9 @@ Version symbols section '.gnu.version' entry 0 offset 0x0000000000002a44:
 Version definition section '.gnu.version_d' contains 1 entry:
   000000: Rev: 1  Flags: BASE  Index: 1  Cnt: 1  Name: relate
 REPORT
-run_gate "$nosyms"
-tap_check_refusal "the gate fails a binary without GLIBC_ symbol versions" "$tap_status"
-assert_same "the refusal names the missing symbol versions" \
-	"$(cat "$sandbox/err")" \
-	"check-glibc-floor: $nosyms: no GLIBC_ symbol versions (not a glibc dynamic binary?)"
+gate_case "the gate fails a binary without GLIBC_ symbol versions" refusal \
+	"check-glibc-floor: $nosyms: no GLIBC_ symbol versions (not a glibc dynamic binary?)" \
+	"$nosyms"
 
 # --- usage -------------------------------------------------------------
 

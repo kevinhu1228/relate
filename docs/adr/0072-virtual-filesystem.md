@@ -4,7 +4,8 @@ area: engine
 date: 2026-09-20
 deciders: CypherLite maintainers
 name: 0072-virtual-filesystem
-status: accepted
+status: superseded
+status_note: by [ADR-0098](./0098-safe-atomic-replacement.md)
 tags:
   - storage
 title: Synchronous virtual filesystem for WAL and snapshots

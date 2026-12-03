@@ -272,7 +272,7 @@ pub(super) fn is_constraint_ddl(op: &RedoOp) -> bool {
 /// The catalog's kind vocabulary is closed (ADR-0439's Closed
 /// constraint-kind vocabulary), so the only way an unknown kind reaches the
 /// estimate is a corrupt replicated record on its way to rejection.
-pub(super) fn kind_enforces_uniqueness(kind: &str) -> bool {
+pub(crate) fn kind_enforces_uniqueness(kind: &str) -> bool {
     ConstraintType::from_str(kind).is_ok_and(|kind| kind.enforces_uniqueness())
 }
 

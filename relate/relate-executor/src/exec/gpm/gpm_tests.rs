@@ -13,6 +13,7 @@ fn selector_state(start: NodeId, end: NodeId, length: usize) -> GpmState {
         current: end,
         nodes: vec![start, end],
         rels: (0..length).map(|index| index as RelId).collect(),
+        deferred: Vec::new(),
     }
 }
 
@@ -730,4 +731,78 @@ fn shortest_route_all_properties_projection_reads_the_store() {
         ),
         vec![1]
     );
+}
+
+// ---- A quantified predicate reading a later-declared singleton ----
+
+/// The chain `n0 → n1 → n2 → n3` with the given `h` values.
+fn singleton_chain(hs: [i64; 4]) -> Graph {
+    let b = Builder::new();
+    let ids: Vec<_> = hs
+        .iter()
+        .enumerate()
+        .map(|(i, h)| b.prop_node(&format!("n{i}"), &["N"], &[("h", Value::Int(*h))]))
+        .collect();
+    for pair in ids.windows(2) {
+        b.rel(pair[0], pair[1], "R", &[]);
+    }
+    b.done()
+}
+
+const SINGLETON_QUERY: &str = "MATCH (x)-->(y)((a)-[e]->(b) WHERE a.h > u.h)*(s)-->(u) \
+                               RETURN size(a) AS n ORDER BY n";
+
+/// The inner `WHERE a.h > u.h` reads `u`, declared after the group. It
+/// is evaluated per iteration against the eventual binding of `u`, not
+/// against a null that prunes every extension: the one-iteration trail
+/// from `n1` (`n1.h = 5 > u.h = 1`) survives, giving the three rows
+/// (two zero-iteration, one one-iteration).
+#[test]
+fn quantified_predicate_reads_a_later_declared_singleton_at_completion() {
+    let graph = singleton_chain([0, 5, 0, 1]);
+    assert_eq!(
+        query_rows(&graph, SINGLETON_QUERY),
+        vec![
+            vec![Value::Int(0)],
+            vec![Value::Int(0)],
+            vec![Value::Int(1)]
+        ],
+    );
+}
+
+/// The deferred predicate still rejects: with `n1.h = 1` the
+/// one-iteration trail fails `1 > 1` once `u` is bound, so only the
+/// zero-iteration rows remain.
+#[test]
+fn deferred_quantified_predicate_still_rejects_at_completion() {
+    let graph = singleton_chain([0, 1, 0, 1]);
+    assert_eq!(
+        query_rows(&graph, SINGLETON_QUERY),
+        vec![vec![Value::Int(0)], vec![Value::Int(0)]],
+    );
+}
+
+/// An all-anonymous group binds no element name, yet its deferred
+/// predicate still runs per accepted iteration: every one-or-two-iteration
+/// trail is kept or dropped by the final `u`.
+#[test]
+fn anonymous_group_deferred_predicate_is_evaluated_per_iteration() {
+    let graph = singleton_chain([0, 5, 0, 1]);
+    let rows = |pred: &str| {
+        query_rows(
+            &graph,
+            &format!(
+                "MATCH (x:N)((:N)-[:R]->(:N) WHERE {pred}){{1,2}}(u:N) RETURN u.h AS h ORDER BY h"
+            ),
+        )
+    };
+    assert_eq!(
+        rows("u.h >= 0"),
+        [0, 0, 1, 1, 5].map(|h| vec![Value::Int(h)]).to_vec()
+    );
+    assert_eq!(
+        rows("u.h > 0"),
+        [1, 1, 5].map(|h| vec![Value::Int(h)]).to_vec()
+    );
+    assert_eq!(rows("u.h < 0"), Vec::<Vec<Value>>::new());
 }

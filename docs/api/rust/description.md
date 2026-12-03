@@ -120,10 +120,10 @@ timestamps at the same boundary with `Error::Storage`. A valid commit at
 the [compiled example](examples/id_exhaustion.md) exercises these paths.
 
 Independent writable opens, including another process or a root sharing an
-overridden WAL directory, take a shared lock on `.cypherlite.lock` and an
-exclusive `.cypherlite.writer` lease before recovery (ADR-0097, ADR-0136).
+overridden WAL directory, take a shared lock on `.relate.lock` and an
+exclusive `.relate.writer` lease before recovery (ADR-0097, ADR-0136).
 A read-only open takes only the shared identity locks, so it can share a
-native directory with the writer. Native uses a stable `.cypherlite.lock` in
+native directory with the writer. Native uses a stable `.relate.lock` in
 the database root and another in its WAL directory, including an external
 override; `.rl` locks its single host file without a sidecar, and a
 read-only bundle cannot share that file with a writer. Contention promptly
@@ -283,7 +283,7 @@ needed to call the helper. The
 [CI-run numeric-offset doctest](examples/decoder_formats.md) demonstrates
 both outcomes.
 
-JSON checkpoints write `value_encoding: 2`, which escapes ordinary
+JSON checkpoints write `value_encoding: 4`, which escapes ordinary
 maps containing `__type`. Old checkpoints without the field remain readable
 under version-1 tag rules, including the unavoidable ambiguity of an old map
 that looks exactly like a valid typed value. Malformed known tags and unknown
@@ -305,6 +305,10 @@ preserves its prior graph and manifest bytes on both Native and Memory VFS.
 JSON **query parameters** are a
 separate format: all objects stay maps, even when they contain `__type`; use
 Cypher constructors for typed values or pass typed Rust values directly. The
+Query API's typed envelope dialect has its own folds: `typed_param_value`
+(request side) and `typed_response_value` (response wire) decode
+`{"$type","_value"}` values to the engine types their tags name — the one
+decoder `relate serve` and `relate pull` share (ADR-0743). The
 [CI-run persistence examples](examples/decoder_formats.md) exercise valid
 map/Point writes and a non-finite write error as well as both decode policies.
 
@@ -391,7 +395,10 @@ restriction applies to Arrow WKB's single-SRID field. See
 the [CI-run spatial doctest](../../../surfaces/relate-arrow/src/record_batch.rs)
 for the round-trip and rejected cases.
 
-Local `LOAD CSV` is a separate, default-denied file capability (ADR-0081).
+Local `LOAD CSV` is a separate, default-denied file capability (ADR-0081). Remote
+(`http`/`https`) sources are a second, independently default-denied capability the host
+supplies through `OpenOptions::load_csv_remote` (ADR-0723): the engine owns the hook and
+the error wording and takes no networking dependency.
 Pass `OpenOptions.load_csv_dir` for a pre-existing CSV directory or set
 `RELATE_LOAD_CSV_DIR`; the explicit option wins. `:memory:` and `.rl`
 databases can import files under that root without granting access to the

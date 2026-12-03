@@ -80,7 +80,8 @@ fn test_inside_a_transaction_nothing_is_reported_as_committed() {
     assert_eq!(status.code(), Some(6), "{stderr}");
     assert!(
         stderr.contains(
-            "statement 3 of 4 failed; 2 completed, not committed (open transaction); 1 not run"
+            "statement 3 of 4 failed; 2 completed (0 committed, 2 in the open \
+             transaction, not committed); 1 not run"
         ),
         "{stderr}"
     );
@@ -91,6 +92,125 @@ fn test_inside_a_transaction_nothing_is_reported_as_committed() {
         0,
         "the open transaction was rolled back, so nothing is durable"
     );
+}
+
+#[test]
+fn test_statements_committed_before_an_open_transaction_are_counted() {
+    // An autocommit statement before the `.begin` is durable however the
+    // run ends, so the report must not claim `committed: 0` — an agent
+    // resuming from that field would apply it twice.
+    let dir = tempdir();
+    let (status, stdout, stderr) = run_cli(
+        Opts::new(&[
+            "--jsonl",
+            "--database",
+            "./db",
+            "-c",
+            "CREATE (:A); .begin; CREATE (:B); RETRN 4; .commit",
+        ])
+        .in_dir(dir.path()),
+    );
+    assert_eq!(status.code(), Some(6), "{stderr}");
+    assert!(
+        stderr.contains(
+            "statement 4 of 5 failed; 3 completed (1 committed, 2 in the open \
+             transaction, not committed); 1 not run"
+        ),
+        "{stderr}"
+    );
+    let committed = envelope(&stdout)["error"]["committed"].as_u64().unwrap();
+    assert_eq!(committed, 1);
+    assert_eq!(
+        node_count(&dir.path().join("db")),
+        committed,
+        "the store holds as many nodes as the run said it committed"
+    );
+}
+
+#[test]
+fn test_a_committed_block_before_an_open_transaction_is_counted() {
+    // The first `.begin`…`.commit` block is durable when the second,
+    // still-open transaction's run fails: statements 1 to 3 committed.
+    let dir = tempdir();
+    let (status, stdout, stderr) = run_cli(
+        Opts::new(&[
+            "--jsonl",
+            "--database",
+            "./db",
+            "-c",
+            ".begin; CREATE (:A); .commit; .begin; CREATE (:B); RETRN 6; .commit",
+        ])
+        .in_dir(dir.path()),
+    );
+    assert_eq!(status.code(), Some(6), "{stderr}");
+    assert!(
+        stderr.contains(
+            "statement 6 of 7 failed; 5 completed (3 committed, 2 in the open \
+             transaction, not committed); 1 not run"
+        ),
+        "{stderr}"
+    );
+    let committed = envelope(&stdout)["error"]["committed"].as_u64().unwrap();
+    assert_eq!(committed, 3);
+    // The three committed statements (`.begin`, the `CREATE`, `.commit`)
+    // hold one node; the second transaction's `CREATE` rolled back.
+    assert_eq!(node_count(&dir.path().join("db")), 1);
+}
+
+#[test]
+fn test_a_rolled_back_block_before_an_open_transaction_is_not_counted() {
+    // A completed `.rollback` block is durable none of itself — counting
+    // its statements as committed would send an agent replaying the script
+    // at work the run deliberately discarded.
+    let dir = tempdir();
+    let (status, stdout, stderr) = run_cli(
+        Opts::new(&[
+            "--jsonl",
+            "--database",
+            "./db",
+            "-c",
+            ".begin; CREATE (:A); .rollback; .begin; CREATE (:B); RETRN 6; .commit",
+        ])
+        .in_dir(dir.path()),
+    );
+    assert_eq!(status.code(), Some(6), "{stderr}");
+    assert!(
+        stderr.contains(
+            "statement 6 of 7 failed; 5 completed (0 committed, 2 in the open \
+             transaction, not committed, 3 rolled back); 1 not run"
+        ),
+        "{stderr}"
+    );
+    assert_eq!(envelope(&stdout)["error"]["committed"], 0);
+    assert_eq!(
+        node_count(&dir.path().join("db")),
+        0,
+        "both blocks left nothing in the store, and the report says so"
+    );
+}
+
+#[test]
+fn test_a_rolled_back_block_before_a_failure_outside_any_transaction() {
+    // The discarded slice is reported outside a transaction too: the
+    // autocommit `CREATE` after the block is the one durable statement.
+    let dir = tempdir();
+    let (status, stdout, stderr) = run_cli(
+        Opts::new(&[
+            "--jsonl",
+            "--database",
+            "./db",
+            "-c",
+            ".begin; CREATE (:A); .rollback; CREATE (:B); RETRN 4",
+        ])
+        .in_dir(dir.path()),
+    );
+    assert_eq!(status.code(), Some(6), "{stderr}");
+    assert!(
+        stderr.contains("statement 5 of 5 failed; 4 completed (1 committed, 3 rolled back)"),
+        "{stderr}"
+    );
+    assert_eq!(envelope(&stdout)["error"]["committed"], 1);
+    assert_eq!(node_count(&dir.path().join("db")), 1);
 }
 
 #[test]

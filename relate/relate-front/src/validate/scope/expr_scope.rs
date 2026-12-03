@@ -113,6 +113,21 @@ impl ExprScope {
     pub(crate) fn expression_view(&self, clause: &Clause) -> ExprScope {
         match clause {
             Clause::With(wc) => self.with_projection(&self.projected(&wc.items)),
+            // A catalog clause's expressions — its `WHERE`, and the
+            // subquery bodies inside it — read the yield scope (source
+            // and output names alike), the same
+            // [`show::show_where_scope`](crate::validate::show) policy
+            // the clause's own row expressions read, so a body nested in
+            // a SHOW `WHERE` sees the clause's columns exactly as the
+            // `WHERE` itself does.
+            c if crate::show_columns::is_catalog_clause(c) => {
+                let mut view = self.clone();
+                if let Some(info) = crate::show_columns::catalog_info(c) {
+                    view.names
+                        .extend(crate::validate::show::show_where_scope(&info));
+                }
+                view
+            }
             _ => self.clone(),
         }
     }

@@ -12,6 +12,7 @@ import Testing
         #expect(engine.gqlStatus == "22G03")
         #expect(engine.stage == .runtime)
         #expect(!engine.retryable)
+        #expect(engine.kind == "TypeError")
         #expect(!engine.message.isEmpty)
     }
 
@@ -29,8 +30,14 @@ import Testing
             try first.connect().query("CREATE (:P)")
             // A second writable open fails through the open call's own
             // out-param — the same typed shape, not a thread-local slot.
+            // ADR-0745: the storage failure carries its own message (the
+            // locked store this caller just opened) and machine kind,
+            // where this boundary used to answer the fixed "internal
+            // error".
             let second = try #require(throws: RelateError.self) { try Database(path: path) }
-            #expect(second.engineError != nil)
+            let engine = try #require(second.engineError)
+            #expect(engine.kind == "StorageError")
+            #expect(engine.message.hasPrefix("storage locked:"))
             let reader = try Database(readOnlyPath: path)
             let write = try #require(throws: RelateError.self) {
                 try reader.connect().query("CREATE (:P)")
@@ -76,7 +83,7 @@ import Testing
 
     @Test func aCodeOutsideTheNeoShapeHasNoClassification() throws {
         func engine(code: String) -> EngineError {
-            EngineError(code: code, gqlStatus: "50N42", stage: .runtime, retryable: false, message: "m")
+            EngineError(code: code, gqlStatus: "50N42", stage: .runtime, retryable: false, kind: "Uncategorized", message: "m")
         }
         #expect(engine(code: "Neo.DatabaseError.General.UnknownError").classification == .databaseError)
         #expect(engine(code: "Neo.FutureClass.General.Something").classification == nil)
@@ -112,7 +119,8 @@ import Testing
         func engine(_ stage: EngineError.Stage) -> RelateError {
             .engine(EngineError(
                 code: "Neo.DatabaseError.General.UnknownError", gqlStatus: "50N42", stage: stage,
-                retryable: false, message: "handle poisoned by a previous panic; free it and open a new one"))
+                retryable: false, kind: "InternalError",
+                message: "handle poisoned by a previous panic; free it and open a new one"))
         }
         #expect(engine(.internal).isBoundaryFailure)
         #expect(!engine(.runtime).isBoundaryFailure)

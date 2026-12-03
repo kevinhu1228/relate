@@ -846,3 +846,27 @@ fn parse_rejects_a_space_separated_freshness_value() {
         "{err}"
     );
 }
+
+#[cfg(feature = "surface")]
+#[test]
+fn a_repeated_preview_flag_accumulates() {
+    // ADR-0719: `--preview` is the one serve flag whose value is a set,
+    // so a repeat accumulates instead of taking the once-only refusal —
+    // the query flag agrees.
+    let surface = any_surface_flag();
+    let cmd = parse_serve_args(&args(&[
+        "--database",
+        "db",
+        surface,
+        "7474",
+        "--preview",
+        "ontology",
+        "--preview",
+        "local-callables",
+    ]))
+    .unwrap();
+    assert_eq!(
+        cmd.preview,
+        relate::PreviewFeatures::parse("ontology,local-callables").unwrap()
+    );
+}

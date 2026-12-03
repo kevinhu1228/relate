@@ -4,7 +4,8 @@ area: engine
 date: 2026-10-12
 deciders: CypherLite maintainers
 name: 0226-ontology-mappings
-status: accepted
+status: superseded
+status_note: by [ADR-0228](./0228-ontology-list-property-types-closed.md)
 tags:
   - ontology
 title: "Pin the ontology mappings: document to graph, ontology to graph type"

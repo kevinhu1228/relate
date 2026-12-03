@@ -142,6 +142,31 @@ pub fn clauses_not_allowed_on_system_database(clauses: &str) -> Error {
     ))
 }
 
+/// `SHOW CURRENT GRAPH TYPE` composed with another command on the `system`
+/// database: it describes one graph's type, which `system` has none of, so
+/// it runs there alone. Live corpus `CombineMultipleCommands` ("Should fail
+/// to show current graph type together with other commands on system
+/// database") pins GQLSTATUS 42001 in the syntax class; the typed kind
+/// carries the `NotAllowedOnSystemDatabase` composition token.
+pub fn graph_type_composed_on_system_database() -> Error {
+    Error::syntax(format!(
+        "{}: {}",
+        ErrorKind::InvalidClauseComposition.as_str(),
+        not_allowed_on_system_database_text(
+            "SHOW CURRENT GRAPH TYPE describes a graph and cannot be composed with \
+             other commands on the system database"
+        )
+    ))
+}
+
+/// The `NotAllowedOnSystemDatabase: {reason}` composition-family text — the
+/// one spelling of the token, shared by the front end's pre-plan rejection
+/// (`relate_front`'s schema-catalog rule, an `InvalidClauseComposition`
+/// `EngineError`) and the plan gate's [`graph_type_composed_on_system_database`].
+pub fn not_allowed_on_system_database_text(reason: &str) -> String {
+    format!("NotAllowedOnSystemDatabase: {reason}")
+}
+
 /// ADR-0116 §2, amended 2026-11-04: a `USE` clause targeting a non-system
 /// namespace on a statement headed by a database-administration command —
 /// CE's auto-routing rejection (GQLSTATUS 42N79,
@@ -200,6 +225,21 @@ pub fn read_only_write() -> Error {
     Error::semantic(format!(
         "{}: No write operations are allowed on this database. The database is in read-only mode on this Neo4j instance.",
         ErrorKind::WriteOnReadOnlyAccessDatabase.as_str()
+    ))
+}
+
+/// ADR-0742: a statement whose plan holds a mutation operator (the
+/// write-attempt fact, `plan_mutates_store` — stated once in the
+/// engine's `access_mode_gate_error`), run under a connection armed
+/// READ access mode. Refused at the plan gate, before any work is done,
+/// with the code drivers branch on for `execute_read` misuse
+/// (`Neo.ClientError.Statement.AccessMode`, GQLSTATUS 42N02); the
+/// wording is the message shape Neo4j sends drivers, `database` naming
+/// the namespace the statement was routed to.
+pub fn write_in_read_access_mode(database: &str) -> Error {
+    Error::semantic(format!(
+        "{}: Writing in read access mode not allowed. Attempted write to {database}",
+        ErrorKind::AccessMode.as_str()
     ))
 }
 
@@ -478,6 +518,24 @@ mod tests {
         );
     }
 
+    /// The graph-type composition rejection: a `Syntax` error (the class the
+    /// live corpus pins for 42001) carrying the typed composition kind and
+    /// the `NotAllowedOnSystemDatabase` token.
+    #[test]
+    fn graph_type_composed_on_system_database_is_a_syntax_error() {
+        let error = graph_type_composed_on_system_database();
+        assert!(
+            matches!(error, Error::Syntax(_)),
+            "expected Error::Syntax, got {error:?}"
+        );
+        assert!(
+            error
+                .to_string()
+                .contains("InvalidClauseComposition: NotAllowedOnSystemDatabase"),
+            "{error}"
+        );
+    }
+
     /// The 42N79 auto-routing rejection: a `Syntax` error (CE's
     /// `Neo.ClientError.Statement.SyntaxError`) whose payload carries the
     /// typed kind token.
@@ -504,6 +562,16 @@ mod tests {
         assert_ce_text(
             &read_only_write(),
             "WriteOnReadOnlyAccessDatabase: No write operations are allowed on this database. The database is in read-only mode on this Neo4j instance.",
+        );
+    }
+
+    /// ADR-0742's refusal names the routed database in Neo4j's message
+    /// shape, under its own class token.
+    #[test]
+    fn write_in_read_access_mode_names_the_database() {
+        assert_ce_text(
+            &write_in_read_access_mode("neo4j"),
+            "AccessMode: Writing in read access mode not allowed. Attempted write to neo4j",
         );
     }
 

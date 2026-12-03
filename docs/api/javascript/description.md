@@ -41,6 +41,15 @@ picks one of the fixed namespaces (`"neo4j"`, `"system"`,
 `"system_ontologies"`, case-insensitive) and `conn.setNamespace(name)`
 switches it between transactions. Omitting the argument keeps `"neo4j"`.
 
+Handles are caller-owned (the ABI's ownership rules): `conn.close()`
+disconnects — an open transaction rolls back — and `db.close()` releases
+the store, the one way a file store becomes reopenable in the same
+process. Both are idempotent, every method but `close()` itself on a
+closed handle throws `ClosedError`, and a garbage-collected handle is
+closed by a finalizer — a safety net; `close()` is the prompt path. The
+synchronous-call refusal while an async query is in flight is its own
+type too: `SyncRefusalError`.
+
 For callers who prefer interpolation over a separate params object,
 `conn.query` doubles as a template tag (ADR-0222):
 ``conn.query`MATCH (p {name: ${name}}) RETURN p` `` — each interpolated

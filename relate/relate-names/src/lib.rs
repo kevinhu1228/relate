@@ -77,6 +77,17 @@ pub fn unresolved_all(names: impl IntoIterator<Item = SmallName>) -> Vec<NamedTo
     names.into_iter().map(unresolved).collect()
 }
 
+/// The one bridge where resolved strings become interned
+/// [`SmallName`]s — every resolved-name site (a dynamic label
+/// operand's evaluation, a creation's resolved labels) reads this,
+/// never re-spelling the conversion.
+pub fn intern_all(names: &[String]) -> Vec<SmallName> {
+    names
+        .iter()
+        .map(|name| SmallName::from_name(name))
+        .collect()
+}
+
 impl Token {
     /// The store id when planning resolved one: `Absent` and `Unresolved`
     /// answer `None` without any lookup. One dispatch with

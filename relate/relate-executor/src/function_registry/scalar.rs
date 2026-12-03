@@ -325,7 +325,7 @@ pub(super) const ENTRIES: &[FunctionMeta] = &[
     FunctionMeta::described(
         "file",
         FunctionCategory::Scalar,
-        "Returns the absolute path of the file that LOAD CSV is using.",
+        "Returns the source the LOAD CSV clause is reading, as the query spelled it.",
         &[],
         "STRING",
     ),

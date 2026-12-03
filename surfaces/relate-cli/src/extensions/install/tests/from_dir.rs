@@ -108,8 +108,7 @@ fn from_dir_refuses_each_manifest_problem_with_its_class() {
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(
         dir.join("extension.json"),
-        manifest_text("greet", "1.0.0")
-            .replace("\"protocol\":\"2025-06-18\"", "\"protocol\":\"1999-01-01\""),
+        manifest_with("greet", "1.0.0", "run.sh", "1999-01-01"),
     )
     .unwrap();
     std::fs::write(dir.join("run.sh"), "#!/bin/sh\n").unwrap();

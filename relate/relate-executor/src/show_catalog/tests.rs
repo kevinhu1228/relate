@@ -6,7 +6,7 @@ use super::*;
 use crate::function_registry::FunctionCategory;
 use crate::procedure_registry::is_ontology_procedure;
 use crate::Graph;
-use relate_core::PreviewFeature;
+use relate_core::{PreviewFeature, PreviewSources};
 
 /// The one required-cell reader: a missing or non-STRING cell panics
 /// naming the row and column.
@@ -113,7 +113,10 @@ fn show_functions_hides_the_preview_gated_names_while_their_flags_are_disabled()
     }
 
     let mut enabled = Graph::default();
-    enabled.configure_preview(relate_front::validate::every_name_gate());
+    enabled.configure_preview(PreviewSources {
+        env: relate_front::validate::every_name_gate(),
+        ..PreviewSources::default()
+    });
     let listed: Vec<String> = function_catalog_rows(enabled.preview())
         .iter()
         .map(|row| name_of(row).to_ascii_lowercase())
@@ -146,7 +149,10 @@ fn show_procedures_hides_the_ontology_family_while_the_preview_is_disabled() {
     );
 
     let mut enabled = Graph::default();
-    enabled.configure_preview(PreviewFeatures::none().with_feature(PreviewFeature::Ontology));
+    enabled.configure_preview(PreviewSources {
+        env: PreviewFeatures::none().with_feature(PreviewFeature::Ontology),
+        ..PreviewSources::default()
+    });
     let listed = procedure_catalog_rows(enabled.preview());
     // Enabling the gate adds exactly the registry's ontology-family rows
     // that the catalog lists — the count applies the catalog's own
@@ -227,7 +233,10 @@ fn every_function_catalog_row_carries_full_metadata() {
 #[test]
 fn the_aggregating_cell_is_the_rows_own_aggregate_category() {
     let mut every_gate = Graph::default();
-    every_gate.configure_preview(relate_front::validate::every_name_gate());
+    every_gate.configure_preview(PreviewSources {
+        env: relate_front::validate::every_name_gate(),
+        ..PreviewSources::default()
+    });
     let rows = function_catalog_rows(every_gate.preview());
     for row in &rows {
         let name = name_of(row);
@@ -409,7 +418,10 @@ fn the_catalog_renders_the_reference_display_spellings() {
     let mut every_expected: Vec<&str> = DEFAULT.iter().chain(GATED).copied().collect();
     every_expected.sort_unstable();
     let mut every_gate = Graph::default();
-    every_gate.configure_preview(relate_front::validate::every_name_gate());
+    every_gate.configure_preview(PreviewSources {
+        env: relate_front::validate::every_name_gate(),
+        ..PreviewSources::default()
+    });
     let gated_rows = function_catalog_rows(every_gate.preview());
     assert_eq!(mixed_case_names(&gated_rows), every_expected);
 

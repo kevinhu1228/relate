@@ -4,7 +4,7 @@ area: infra
 date: 2026-09-22
 deciders: CypherLite maintainers
 name: 0258-automated-pr-reviews
-status: proposed
+status: accepted
 tags:
   - review
 title: Automated PR reviews with OpenCode

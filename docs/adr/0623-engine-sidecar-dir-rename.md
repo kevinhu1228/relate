@@ -81,3 +81,12 @@ still creates, so every new store re-plants the pre-rename name.
 - The rename-residuals keep-list still matches every remaining
   old-name occurrence: the marker files, the adoption's legacy spelling,
   and the frozen records.
+
+## Later references
+
+- [ADR-0738](./0738-ownership-marker-rename.md) takes the deferred
+  decision: the lock and writer marker files and the lock role bytes
+  rename to `.relate.lock` / `.relate.writer` with `RELATE-LOCK-v1`
+  role bytes, adopted per file at the first writable open in this
+  ADR's shape — the root leg before this ADR's engine-directory
+  adoption, the WAL leg after the WAL path is resolved.

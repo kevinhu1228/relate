@@ -8,9 +8,8 @@ use crate::failures::REQUEST_INVALID_CODE;
 use crate::packstream::Pack;
 use crate::requests::Message;
 use crate::testutil::{
-    assert_closes, failure_map, field, read_msg, read_records, read_route_rt, send_begin,
-    send_commit, send_pull, send_reset, send_rollback, send_route, send_run_legacy, send_run_with,
-    send_struct, success_map,
+    assert_closes, failure_map, field, keys, read_msg, read_records, send_begin, send_commit,
+    send_pull, send_reset, send_rollback, send_run_legacy, send_run_with, send_struct, success_map,
 };
 use std::net::TcpStream;
 
@@ -24,34 +23,41 @@ fn hello(client: &mut TcpStream) -> Vec<(Pack, Pack)> {
     success_map(read_msg(client))
 }
 
-/// The [`run_and_pull`] yields: RUN SUCCESS map, RECORD first columns, PULL
-/// SUCCESS map.
-type RunAndPull = (Vec<(Pack, Pack)>, Vec<Pack>, Vec<(Pack, Pack)>);
+/// The [`run_and_pull`] yields: the full RECORDs, then the PULL SUCCESS map.
+type RunAndPull = (Vec<Vec<Pack>>, Vec<(Pack, Pack)>);
 
 /// The wire form of the RUN [`run_and_pull`] sends.
 enum RunShape<'a> {
     /// The two-field form with no extra map ([`send_run_legacy`]).
-    Legacy,
+    TwoField,
     /// The three-field form carrying these extra entries ([`send_run_with`]).
-    Extra(Vec<(&'a str, Pack)>),
+    ThreeField(Vec<(&'a str, Pack)>),
 }
 
-/// Send RUN `cypher` at 4.4 in the `shape` wire form, then PULL -1; return
-/// the RUN SUCCESS map, the RECORD first columns, and the final PULL SUCCESS
-/// map.
+/// Send RUN `cypher` at 4.4 in the `shape` wire form (asserting its SUCCESS),
+/// then PULL -1; return the full RECORDs and the final PULL SUCCESS map.
 fn run_and_pull(client: &mut TcpStream, cypher: &str, shape: RunShape) -> RunAndPull {
     match shape {
-        RunShape::Extra(entries) => send_run_with(client, cypher, entries),
-        RunShape::Legacy => send_run_legacy(client, cypher),
+        RunShape::ThreeField(entries) => send_run_with(client, cypher, entries),
+        RunShape::TwoField => send_run_legacy(client, cypher),
     }
-    let run_success = success_map(read_msg(client));
+    success_map(read_msg(client));
     send_pull(client, Message::Pull, vec![("n", Pack::Int(-1))]);
     let (records, summary) = read_records(client);
-    let columns = records
-        .into_iter()
-        .map(|row| row.into_iter().next().expect("RECORD column"))
-        .collect();
-    (run_success, columns, success_map(summary))
+    (records, success_map(summary))
+}
+
+/// Assert `fields` is the unknown-database FAILURE with the CE text.
+fn assert_unknown_db_failure(fields: &Pack) {
+    assert_eq!(
+        field(fields, "code"),
+        "Neo.ClientError.Database.DatabaseNotFound"
+    );
+    assert!(
+        field(fields, "message").ends_with("Graph not found: nosuch"),
+        "FAILURE message must end with the CE text: {}",
+        field(fields, "message")
+    );
 }
 
 /// The `db` of a PULL/DISCARD SUCCESS map (ADR-0117 §7).
@@ -72,10 +78,10 @@ fn db_extra(db: Pack) -> Vec<(&'static str, Pack)> {
 fn run_extra_db_selects_the_namespace_for_that_request() {
     let mut client = crate::testutil::connected_client();
 
-    let (_, records, pull) = run_and_pull(
+    let (records, pull) = run_and_pull(
         &mut client,
         "SHOW DATABASES",
-        RunShape::Extra(db_extra(Pack::String("system_ontologies".into()))),
+        RunShape::ThreeField(db_extra(Pack::String("system_ontologies".into()))),
     );
     // ADR-0229: system_ontologies answers administration commands, not
     // graph queries.
@@ -83,7 +89,7 @@ fn run_extra_db_selects_the_namespace_for_that_request() {
     assert_eq!(success_db(&pull), "system_ontologies");
 
     // No carry-over: the next RUN without `db` is back in `neo4j`.
-    let (_, _, pull) = run_and_pull(&mut client, "MATCH (n) RETURN count(n)", RunShape::Legacy);
+    let (_, pull) = run_and_pull(&mut client, "MATCH (n) RETURN count(n)", RunShape::TwoField);
     assert_eq!(success_db(&pull), "neo4j");
 }
 
@@ -91,26 +97,20 @@ fn run_extra_db_selects_the_namespace_for_that_request() {
 fn run_extra_db_absent_null_or_empty_means_neo4j() {
     let mut client = crate::testutil::connected_client();
 
-    // No extra map at all.
-    let (_, _, pull) = run_and_pull(&mut client, "RETURN 1 AS n", RunShape::Legacy);
-    assert_eq!(success_db(&pull), "neo4j");
-    // Extra map without a `db` key.
-    let (_, _, pull) = run_and_pull(&mut client, "RETURN 1 AS n", RunShape::Extra(vec![]));
-    assert_eq!(success_db(&pull), "neo4j");
-    // `db: null`.
-    let (_, _, pull) = run_and_pull(
-        &mut client,
-        "RETURN 1 AS n",
-        RunShape::Extra(db_extra(Pack::Null)),
-    );
-    assert_eq!(success_db(&pull), "neo4j");
-    // `db: ""`.
-    let (_, _, pull) = run_and_pull(
-        &mut client,
-        "RETURN 1 AS n",
-        RunShape::Extra(db_extra(Pack::String(String::new()))),
-    );
-    assert_eq!(success_db(&pull), "neo4j");
+    let shapes = [
+        // No extra map at all.
+        RunShape::TwoField,
+        // Extra map without a `db` key.
+        RunShape::ThreeField(vec![]),
+        // `db: null`.
+        RunShape::ThreeField(db_extra(Pack::Null)),
+        // `db: ""`.
+        RunShape::ThreeField(db_extra(Pack::String(String::new()))),
+    ];
+    for shape in shapes {
+        let (_, pull) = run_and_pull(&mut client, "RETURN 1 AS n", shape);
+        assert_eq!(success_db(&pull), "neo4j");
+    }
 }
 
 #[test]
@@ -125,7 +125,7 @@ fn begin_extra_db_selects_the_transaction_namespace() {
 
     // A RUN inside the transaction carries no `db` and runs in the
     // BEGIN-time namespace.
-    let (_, records, pull) = run_and_pull(&mut client, "SHOW DATABASES", RunShape::Legacy);
+    let (records, pull) = run_and_pull(&mut client, "SHOW DATABASES", RunShape::TwoField);
     assert_eq!(records.len(), 3);
     assert_eq!(success_db(&pull), "system_ontologies");
 
@@ -133,7 +133,7 @@ fn begin_extra_db_selects_the_transaction_namespace() {
     success_map(read_msg(&mut client));
 
     // After COMMIT an auto-commit RUN without `db` is back in `neo4j`.
-    let (_, _, pull) = run_and_pull(&mut client, "MATCH (n) RETURN count(n)", RunShape::Legacy);
+    let (_, pull) = run_and_pull(&mut client, "MATCH (n) RETURN count(n)", RunShape::TwoField);
     assert_eq!(success_db(&pull), "neo4j");
 }
 
@@ -141,44 +141,24 @@ fn begin_extra_db_selects_the_transaction_namespace() {
 fn unknown_db_on_run_or_begin_fails_with_the_ce_text() {
     let mut client = crate::testutil::connected_client();
 
-    let expected_suffix = "Graph not found: nosuch";
-
     // Unknown db on an auto-commit RUN.
     send_run_with(
         &mut client,
         "RETURN 1 AS n",
         db_extra(Pack::String("nosuch".into())),
     );
-    let fields = failure_map(read_msg(&mut client));
-    assert_eq!(
-        field(&fields, "code"),
-        "Neo.ClientError.Database.DatabaseNotFound"
-    );
-    assert!(
-        field(&fields, "message").ends_with(expected_suffix),
-        "FAILURE message must end with the CE text: {}",
-        field(&fields, "message")
-    );
+    assert_unknown_db_failure(&failure_map(read_msg(&mut client)));
 
     // RESET clears the failed state; an unknown db on BEGIN fails the same.
     send_reset(&mut client);
     success_map(read_msg(&mut client));
     send_begin(&mut client, db_extra(Pack::String("nosuch".into())));
-    let fields = failure_map(read_msg(&mut client));
-    assert_eq!(
-        field(&fields, "code"),
-        "Neo.ClientError.Database.DatabaseNotFound"
-    );
-    assert!(
-        field(&fields, "message").ends_with(expected_suffix),
-        "FAILURE message must end with the CE text: {}",
-        field(&fields, "message")
-    );
+    assert_unknown_db_failure(&failure_map(read_msg(&mut client)));
 
     // RESET, then the session is usable again in `neo4j`.
     send_reset(&mut client);
     success_map(read_msg(&mut client));
-    let (_, _, pull) = run_and_pull(&mut client, "RETURN 1 AS n", RunShape::Legacy);
+    let (_, pull) = run_and_pull(&mut client, "RETURN 1 AS n", RunShape::TwoField);
     assert_eq!(success_db(&pull), "neo4j");
 }
 
@@ -201,10 +181,10 @@ fn non_canonical_db_casing_echoes_the_canonical_namespace() {
 
     // The ending PULL SUCCESS is canonical too — not the raw driver string.
     // (A DISCARD with no open result is a protocol breach, ADR-0314.)
-    let (_, _, pull) = run_and_pull(
+    let (_, pull) = run_and_pull(
         &mut client,
         "SHOW DATABASES",
-        RunShape::Extra(db_extra(Pack::String("SYSTEM".into()))),
+        RunShape::ThreeField(db_extra(Pack::String("SYSTEM".into()))),
     );
     assert_eq!(success_db(&pull), "system");
 }
@@ -218,12 +198,12 @@ fn use_target_query_echoes_the_namespace_the_query_ran_in() {
 
     // No db extra: the session namespace is `neo4j`, but the statement
     // runs in `system` via USE.
-    let (_, records, pull) = run_and_pull(
+    let (records, pull) = run_and_pull(
         &mut client,
         "USE system CALL db.info() YIELD name RETURN name",
-        RunShape::Legacy,
+        RunShape::TwoField,
     );
-    assert_eq!(records, vec![Pack::String("system".into())]);
+    assert_eq!(records, vec![vec![Pack::String("system".into())]]);
     assert_eq!(success_db(&pull), "system");
 
     // ADR-0229 closed `system_ontologies` to statement-level USE probes
@@ -264,7 +244,7 @@ fn discard_success_carries_db_and_hello_is_unchanged() {
         "HELLO must report the server: {hello:?}"
     );
     assert!(
-        !hello.iter().any(|(k, _)| k.as_str() == Some("db")),
+        !keys(&hello).contains(&"db"),
         "HELLO must not carry db: {hello:?}"
     );
 
@@ -278,13 +258,6 @@ fn discard_success_carries_db_and_hello_is_unchanged() {
     send_pull(&mut client, Message::Discard, vec![]);
     let discard = success_map(read_msg(&mut client));
     assert_eq!(success_db(&discard), "system_ontologies");
-
-    // ROUTE (added on main by #144) answers the single-server routing
-    // table; with no extra `db` it reports the home database "neo4j"
-    // (ADR-0318).
-    send_route(&mut client, vec![], vec![]);
-    let rt = read_route_rt(&mut client);
-    assert_eq!(field(&rt, "db"), "neo4j");
 }
 
 #[test]
@@ -299,10 +272,10 @@ fn run_extra_db_inside_a_transaction_is_ignored() {
     // transaction is open, so the extra is ignored rather than applied.
     // (The probe is an administration command: `system` answers those, not
     // graph queries — ADR-0116/ADR-0229.)
-    let (_, records, pull) = run_and_pull(
+    let (records, pull) = run_and_pull(
         &mut client,
         "SHOW DATABASES",
-        RunShape::Extra(db_extra(Pack::String("neo4j".into()))),
+        RunShape::ThreeField(db_extra(Pack::String("neo4j".into()))),
     );
     assert_eq!(records.len(), 3);
     assert_eq!(success_db(&pull), "system");

@@ -67,12 +67,21 @@ either way.
 One codec per directory: mixing forms' files is an error, as is opening a
 directory whose files name a different codec than requested.
 
-## Frozen on-disk names
+## On-disk names
 
 The rename changes names, not stored bytes. A store's marker files
-(`.cypherlite.lock`, `.cypherlite.writer`), the markdown vault's
-`.relate/` sidecar (with its `.relate/schema/` mirror), and the
-`MDBWAL01` / `MDBWAL02` / `MDBCLB01` magics keep their exact spelling and
-bytes, so every store written by v0.8.0 through v0.16.x opens unchanged
-([ADR-0517 §4](../adr/0517-rename-to-relate.md)). They deliberately carry
-the old product spelling as frozen compatibility markers.
+are `.relate.lock` and `.relate.writer` with `RELATE-LOCK-v1 root|wal`
+role bytes ([ADR-0738](../adr/0738-ownership-marker-rename.md)): a
+writable open adopts a store still carrying the pre-rename
+`.cypherlite.*` spellings in place — one rename per file, the typed
+roles retyped, both spellings present refused with the hand repair,
+and a read-only open of an un-adopted store refused naming the one
+writable open that adopts it. The markdown vault's `.relate/` sidecar
+(with its `.relate/schema/` mirror) follows the same adoption shape
+([ADR-0623](../adr/0623-engine-sidecar-dir-rename.md)), and the
+`MDBWAL01` / `MDBWAL02` / `MDBCLB01` magics keep their exact spelling
+and bytes (`MDBWAL03` / `MDBWAL04` join them as the segment magics newer
+builds write), so every store written by v0.8.0 through v0.16.x opens
+unchanged ([ADR-0517 §4](../adr/0517-rename-to-relate.md)). The magics
+deliberately carry the pre-rename vocabulary as frozen compatibility
+markers.

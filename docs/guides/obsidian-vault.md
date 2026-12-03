@@ -14,7 +14,7 @@ separate data copy; the files you already edit are the durable store.
 - A hidden `.relate/` sidecar folder inside the vault (like
   Obsidian's own `.obsidian/`) holding the engine's state: the WAL,
   indexes, and a manifest. Beside it the engine keeps two small lock
-  marker files, `.cypherlite.lock` and `.cypherlite.writer`, and
+  marker files, `.relate.lock` and `.relate.writer`, and
   maintains `index.md` / `log.md` views (below). Everything else stays
   exactly where your notes are.
 - Git-friendly storage: nodes, properties, and relationships live in
@@ -213,7 +213,7 @@ for the Python path — embedded and via Bolt — with visualizations.
 **Can I keep using Obsidian?** Yes — the vault stays a valid Obsidian
 vault; wikilinks resolve and the graph view works. What the engine
 adds: the hidden `.relate/` folder, the two lock markers
-`.cypherlite.lock` and `.cypherlite.writer` at the vault root, and the
+`.relate.lock` and `.relate.writer` at the vault root, and the
 generated `index.md` / `log.md` views.
 
 **Does it work with git?** Well: the note files are the store, so

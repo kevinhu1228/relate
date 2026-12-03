@@ -92,11 +92,19 @@ fn opposite_directions_and_undirected_hops_keep_their_rungs() {
         "MATCH (a:U)<-[:F]-(m)-[:F]->(b) RETURN count(*)",
         // an undirected hop keeps the lineage the walker settles
         "MATCH (a:U)-[:F]-(m)-[:F]-(b) RETURN count(*)",
-        // a disjunctive type list is outside the static type proof
-        "MATCH (a:U)-[:F|G]->(m)-[:F|G]->(b) RETURN count(*)",
     ] {
         differential(&g, q, ExpectedEngagement::Declined);
     }
+}
+
+#[test]
+fn disjunctive_rel_types_engage_tally_and_match_the_walker() {
+    let g = adversarial_graph();
+    differential(
+        &g,
+        "MATCH (a:U)-[:F|G]->(m)-[:F|G]->(b) RETURN count(*)",
+        ExpectedEngagement::Engaged,
+    );
 }
 
 #[test]
@@ -141,11 +149,16 @@ fn a_bypassed_memo_keeps_counting_exactly() {
 fn the_start_list_is_charged_to_the_expression_budget() {
     // 50 start candidates are 400 bytes of retained ids: a cap below that
     // refuses the statement with the typed expression-capacity error, as
-    // every retaining container does (ADR-0463).
+    // every retaining container does (ADR-0463). The filter on `a` keeps
+    // the query on the start-list tally path rather than the single-middle
+    // O(V) degree-product pass (ADR-0739).
     let mut g = hub(50);
     g.configure_expression_memory_limit(Some(100));
-    let error = try_exec_cypher(&g, HUB_QUERY)
-        .err()
-        .expect("the retained start list must cross a 100-byte cap");
+    let error = try_exec_cypher(
+        &g,
+        "MATCH (a:S)-[:R]->(m:Mid)-[:T]->(b:E) WHERE a.i > 0 RETURN count(*)",
+    )
+    .err()
+    .expect("the retained start list must cross a 100-byte cap");
     assert_expression_cap(&error, 100);
 }

@@ -1,16 +1,15 @@
 //! `PATH [ ... ]` construction and `p1 || p2` path concatenation through
-//! `relate::Database`, under every `RELATE_PREVIEW` combination of the
+//! `relate::Database`, under every enabled-set combination of the
 //! `path-construction` and `path-concatenation` gates (ADR-0371, ADR-0637).
 //!
-//! `RELATE_PREVIEW` is read once per `Database::open`, so each leg opens its
-//! own store under a lock that keeps the `set_var` + open pair atomic against
-//! sibling tests.
+//! Both scopes are hidden (ADR-0756): no preview source can name them, so
+//! each leg opts in through the shared typed fixture — one connection per
+//! enabled-set combination.
 
 mod common;
 
 use relate::{query_result_to_wire, Value};
 use relate_core::{preview_feature_disabled_text, PreviewFeature};
-use relate_test_support::EnvRestore;
 use serde_json::json;
 
 use common::{err_text, run};
@@ -19,28 +18,19 @@ const SEED: &str = "CREATE (a:A {n: 1})-[:R {w: 5}]->(b:B {n: 2})-[:S]->(c:C {n:
 const CONSTRUCT: &str = "MATCH (a:A)-[r]->(b:B) RETURN PATH [a, r, b] AS p";
 const CONCAT: &str = "MATCH p1 = (:A)-[]->(:B), p2 = (:B)-[]->(:C) RETURN p1 || p2 AS p";
 
-/// A fresh seeded store opened with `RELATE_PREVIEW` set to `setting`
-/// (`None` = unset).
-fn open_with(setting: Option<&str>) -> relate::Connection {
-    static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-    let _guard = ENV_LOCK
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    let _restore = EnvRestore::new("RELATE_PREVIEW");
-    match setting {
-        Some(value) => std::env::set_var("RELATE_PREVIEW", value),
-        None => std::env::remove_var("RELATE_PREVIEW"),
-    }
-    let mut conn = relate::Database::open(":memory:")
-        .unwrap()
-        .connect()
-        .unwrap();
+/// A fresh seeded store opened with `features` enabled (`&[]` = none) —
+/// [`common::gated_connection`] plus this suite's seed data.
+fn open_with(features: &[PreviewFeature]) -> relate::Connection {
+    let mut conn = common::gated_connection(features);
     run(&mut conn, SEED);
     conn
 }
 
 fn both() -> relate::Connection {
-    open_with(Some("path-construction,path-concatenation"))
+    open_with(&[
+        PreviewFeature::PathConstruction,
+        PreviewFeature::PathConcatenation,
+    ])
 }
 
 fn closed_construction(conn: &mut relate::Connection) {
@@ -73,18 +63,18 @@ fn path_shape(p: &Value) -> (usize, usize) {
 
 #[test]
 fn unset_fails_closed_for_both_forms() {
-    let mut c = open_with(None);
+    let mut c = open_with(&[]);
     closed_construction(&mut c);
     closed_concatenation(&mut c);
 }
 
 #[test]
 fn each_flag_opens_only_its_own_form() {
-    let mut c = open_with(Some("path-construction"));
+    let mut c = open_with(&[PreviewFeature::PathConstruction]);
     path_value(&mut c, CONSTRUCT);
     closed_concatenation(&mut c);
 
-    let mut c = open_with(Some("path-concatenation"));
+    let mut c = open_with(&[PreviewFeature::PathConcatenation]);
     path_value(&mut c, CONCAT);
     closed_construction(&mut c);
 }
@@ -100,7 +90,7 @@ fn both_flags_open_both_forms() {
 
 #[test]
 fn string_and_list_concatenation_are_never_gated() {
-    let mut c = open_with(None);
+    let mut c = open_with(&[]);
     let r = run(&mut c, "RETURN 'a' || 'b' AS s, [1] || [2] AS l");
     assert_eq!(r.rows[0][0], Value::String("ab".into()));
 }
@@ -232,7 +222,7 @@ fn a_one_element_constructor_over_a_non_node_is_a_typed_error() {
 
 #[test]
 fn a_one_element_form_without_the_flag_is_the_old_undefined_variable() {
-    let mut conn = open_with(None);
+    let mut conn = open_with(&[]);
     let text = err_text(conn.query("MATCH (a:A) RETURN PATH [a] AS p"));
     assert!(
         text.contains("UndefinedVariable: variable 'PATH' not defined"),

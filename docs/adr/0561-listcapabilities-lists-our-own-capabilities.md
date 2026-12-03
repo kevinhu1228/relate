@@ -68,3 +68,10 @@ actually running.
   its own Consequences section called for, not a reversal of it.
 - The capability vocabulary is ours to extend: a new capability is a row
   added here, not a compat mirror to maintain.
+
+## Later references
+
+- **[ADR-0741](./0741-ontology-capability-row.md)** — the listing gains its first mirrored
+  name: `ontology.supported.version`, Neo4j's own capability entry, listed
+  only under the `ontology` preview opt-in. The always-on rows stay this
+  ADR's own-vocabulary set.

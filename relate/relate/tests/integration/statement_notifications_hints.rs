@@ -13,7 +13,9 @@ use crate::common;
 // Relate is allowed to warn more than Neo4j (LABS-710), so an exact-list
 // assertion would pin the extra coverage as if it were the contract; the
 // hint kinds are what these tests pin.
-use common::{connection, has_notification, kinds, notifications_of_kind, run, scalar_one, string};
+use common::{
+    connection, has_notification, int, kinds, notifications_of_kind, run, scalar_one, string,
+};
 use relate_model::wire::NotificationKind;
 
 /// The index-hint rule: a hint with no catalog index on its label warns
@@ -309,5 +311,65 @@ fn a_text_index_hint_query_returns_its_rows() {
             "MATCH (n:L1) USING TEXT INDEX n:L1(p1) WHERE n.p1 CONTAINS 'a' RETURN n.p1 AS p1"
         ),
         string("alpha")
+    );
+}
+
+/// REL8-2289: a hint on a property read by `IS NOT NULL` is fulfilled (live
+/// 2026.10.1 serves it from a RANGE index) and the query runs end to end;
+/// `IS NULL` stays an unfulfillable hint.
+#[test]
+fn an_index_hint_is_fulfilled_by_is_not_null() {
+    let mut conn = connection();
+    run(
+        &mut conn,
+        "CREATE RANGE INDEX user_email FOR (n:User) ON (n.email)",
+    );
+    run(
+        &mut conn,
+        "CREATE (:User {email: 'a'}), (:User {email: 'b'}), (:User)",
+    );
+    assert_eq!(
+        scalar_one(
+            &mut conn,
+            "MATCH (n:User) USING INDEX n:User(email) WHERE n.email IS NOT NULL \
+             RETURN count(n)"
+        ),
+        int(2)
+    );
+    let statement = "MATCH (n:User) USING INDEX n:User(email) WHERE n.email IS NULL RETURN n";
+    let err = common::refused_literal(&mut conn, statement);
+    assert!(err.to_string().contains("cannot be fulfilled"), "{err}");
+    common::assert_error_class(&err, "SyntaxError", statement);
+}
+
+/// A hint on a relationship variable is served by a relationship index on
+/// its type, and by nothing else: a node index on a same-named label does
+/// not suppress `01N31`, and a relationship index does not serve a node
+/// hint.
+#[test]
+fn a_relationship_hint_is_served_by_a_relationship_index_only() {
+    let hinted = "EXPLAIN MATCH ()-[r:REL]->() USING INDEX r:REL(age) WHERE r.age > 1 RETURN r";
+    let node_hinted = "EXPLAIN MATCH (n:REL) USING INDEX n:REL(age) WHERE n.age > 1 RETURN n";
+    let fires = |conn: &mut relate::Connection, query: &str| {
+        let explained = conn.query(query).unwrap();
+        has_notification(&explained, NotificationKind::HintedIndexNotFound)
+    };
+
+    let mut conn = connection();
+    run(&mut conn, "CREATE INDEX FOR (n:REL) ON (n.age)");
+    assert!(
+        fires(&mut conn, hinted),
+        "a node index must not serve a relationship hint"
+    );
+
+    let mut conn = connection();
+    run(&mut conn, "CREATE INDEX FOR ()-[r:REL]-() ON (r.age)");
+    assert!(
+        !fires(&mut conn, hinted),
+        "a relationship index serves the relationship hint"
+    );
+    assert!(
+        fires(&mut conn, node_hinted),
+        "a relationship index must not serve a node hint"
     );
 }

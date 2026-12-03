@@ -13,7 +13,7 @@ pub(crate) mod cut;
 /// rows through it.
 mod experimental;
 pub(crate) use experimental::{
-    assemble_loaded, checkpoint_identity_mismatch, content_encoding, publish_staged_payload,
+    assemble_loaded, check_payload_encoding, checkpoint_identity_mismatch, publish_staged_payload,
     read_codec_manifest, StagedNames,
 };
 pub mod json;
@@ -21,7 +21,6 @@ mod kind;
 
 pub(crate) mod markdown;
 mod model;
-pub(crate) use model::ensure_dump_ids;
 #[cfg(parquet_codec)]
 pub(crate) use model::ensure_dump_shape;
 pub(crate) mod open_config;
@@ -38,8 +37,7 @@ pub(crate) mod rkyv {
     pub(crate) fn dump(
         _: &StoreTarget,
         _: &super::cut::CheckpointCut<'_>,
-        _: super::cut::Rewrite,
-    ) -> Result<()> {
+    ) -> Result<crate::version::PublishedMarker> {
         Err(codec_unavailable(SnapshotCodecKind::Rkyv))
     }
 
@@ -109,16 +107,22 @@ pub use shard_codec::{install as install_shard_codec, ShardDecode, ShardEncode};
 use relate_core::{Error, Result};
 
 use crate::snapshot;
+use crate::vfs::Vfs;
 use crate::StoreTarget;
 
-/// One codec's checkpoint writer. The cut is the export surface, so the
-/// pointer does not name a concrete engine: it carries the frozen image,
-/// the live graph the rows are read from, the ontology document the codecs
-/// publish (ADR-0120), and the LSN and snapshot timestamp the dump
-/// records. The rewrite policy is the one fact that is not the cut's —
-/// it is the trigger's classification of this checkpoint.
+/// One codec's checkpoint writer. The cut is the export surface and the
+/// writer's whole argument, so the pointer does not name a concrete
+/// engine: the cut carries the frozen image, the live graph the rows are
+/// read from, the ontology document the codecs publish (ADR-0120), the
+/// LSN and snapshot timestamp the dump records, and the rewrite policy
+/// (frozen with the image, read by the one codec that has parts).
+///
+/// The dump reports the marker it stamped as one typed
+/// [`crate::version::PublishedMarker`] per subsystem — so a caller that
+/// must name the published marker (the migrate-on-open report, ADR-0747)
+/// records the fact, never a prediction over a second walk.
 pub(crate) type CheckpointDump =
-    fn(&StoreTarget, &cut::CheckpointCut<'_>, cut::Rewrite) -> Result<()>;
+    fn(&StoreTarget, &cut::CheckpointCut<'_>) -> Result<crate::version::PublishedMarker>;
 
 /// The replay window an open hands the codec's open tail: where the WAL
 /// stands (`wal_lsn`) and the checkpoint it replays from
@@ -157,6 +161,15 @@ pub(crate) struct CodecOps {
     /// codec's `.relate/` sidecar — each the evidence probe that
     /// codec's own resolution already speaks.
     pub(crate) has_published_snapshot: fn(&StoreTarget) -> Result<bool>,
+    /// The publish/clone carry's codec half (ADR-0719): what of the
+    /// source root's committed schema a destination of this codec needs
+    /// beside its checkpoint, given the source VFS and the carried
+    /// contract — each codec reads its own namespace of it. The markdown
+    /// codec's schema is a file beside the notes, so it copies the
+    /// committed ontology file; every other codec stores its schema in
+    /// its snapshot, which the checkpoint already carried.
+    pub(crate) carry_committed_schema:
+        fn(&dyn Vfs, &StoreTarget, &crate::store_config::StoreConfig) -> Result<()>,
 }
 
 /// The classic codecs' open-tail default: no dirty-WAL window (their
@@ -177,6 +190,16 @@ fn nothing_to_sweep(_target: &StoreTarget) -> Result<()> {
     Ok(())
 }
 
+/// The snapshot-schema codecs' carry default: the checkpoint already
+/// carried their schema, so nothing beside it travels.
+fn nothing_to_carry(
+    _source: &dyn Vfs,
+    _dest: &StoreTarget,
+    _config: &crate::store_config::StoreConfig,
+) -> Result<()> {
+    Ok(())
+}
+
 /// The one codec → ops mapping: Parquet overrides the sweep (it retires
 /// objects its newest manifest orphaned, ADR-0089), markdown overrides the
 /// open tail (the dirty-WAL guard and the deferred re-baseline, ADR-0406
@@ -191,6 +214,7 @@ pub(crate) fn codec_ops(codec: SnapshotCodecKind) -> CodecOps {
             dump: snapshot::checkpoint_at,
             snapshot_data_bytes: snapshot::snapshot_data_bytes,
             has_published_snapshot: classic_manifest_present,
+            carry_committed_schema: nothing_to_carry,
         },
         SnapshotCodecKind::Json => CodecOps {
             finish_open: admit_every_replay,
@@ -198,6 +222,7 @@ pub(crate) fn codec_ops(codec: SnapshotCodecKind) -> CodecOps {
             dump: json::dump,
             snapshot_data_bytes: json::snapshot_data_bytes,
             has_published_snapshot: classic_manifest_present,
+            carry_committed_schema: nothing_to_carry,
         },
         SnapshotCodecKind::Markdown => CodecOps {
             finish_open: markdown::finish_open,
@@ -205,6 +230,7 @@ pub(crate) fn codec_ops(codec: SnapshotCodecKind) -> CodecOps {
             dump: markdown::checkpoint_at,
             snapshot_data_bytes: markdown::snapshot_data_bytes,
             has_published_snapshot: markdown::has_store_files,
+            carry_committed_schema: markdown::carry_committed_ontology,
         },
         SnapshotCodecKind::Rkyv => CodecOps {
             finish_open: admit_every_replay,
@@ -212,6 +238,7 @@ pub(crate) fn codec_ops(codec: SnapshotCodecKind) -> CodecOps {
             dump: rkyv::dump,
             snapshot_data_bytes: rkyv::snapshot_data_bytes,
             has_published_snapshot: classic_manifest_present,
+            carry_committed_schema: nothing_to_carry,
         },
         SnapshotCodecKind::Vortex => CodecOps {
             finish_open: admit_every_replay,
@@ -219,6 +246,7 @@ pub(crate) fn codec_ops(codec: SnapshotCodecKind) -> CodecOps {
             dump: vortex::dump,
             snapshot_data_bytes: vortex::snapshot_data_bytes,
             has_published_snapshot: classic_manifest_present,
+            carry_committed_schema: nothing_to_carry,
         },
     }
 }

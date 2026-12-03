@@ -773,7 +773,7 @@ fn test_parse_create_constraint_options_parameter() {
             "opts",
         ),
     ] {
-        let stmt = parse(query).unwrap_or_else(|e| panic!("{query}: {e}"));
+        let stmt = parse_ok(query);
         let options = match &stmt.clauses[0] {
             Clause::CreateConstraint(c) => &c.options,
             Clause::CreateIndex(c) => &c.options,
@@ -814,6 +814,41 @@ fn test_parse_graph_type_constraint_options_parameter() {
         }
         other => panic!("expected CreateGraphType clause, got {other:?}"),
     }
+}
+
+// The `OPTIONS` literal map keeps the wider key grammar
+// (`MapKeyGrammar::NameOrString`), so a quoted string-literal key keeps
+// parsing there — the string-key rejection is scoped to the map-literal
+// expression. A *nested* map in an options value is an expression, so
+// its keys are names: the dotted `indexConfig` keys parse backticked
+// (the documented spelling) and a single-quoted one is rejected there.
+#[test]
+fn test_parse_options_literal_string_key() {
+    for query in [
+        "CREATE INDEX my_idx FOR (n:L) ON (n.p) OPTIONS {'indexConfig': {}}",
+        // The documented vector-index shape: backticked dotted keys
+        // inside the nested `indexConfig` map.
+        "CREATE VECTOR INDEX v_idx FOR (n:L) ON (n.embedding) \
+         OPTIONS {indexConfig: {`vector.dimensions`: 384, \
+         `vector.similarity_function`: 'cosine'}}",
+    ] {
+        let stmt = parse_ok(query);
+        match &stmt.clauses[0] {
+            Clause::CreateIndex(c) => {
+                let entries = c.options.literal().expect("literal options entries");
+                assert_eq!(entries.len(), 1, "{query}");
+                assert_eq!(entries[0].0, "indexConfig", "{query}");
+            }
+            other => panic!("{query}: expected CreateIndex, got {other:?}"),
+        }
+    }
+
+    // A single-quoted nested key is an expression-position string key —
+    // rejected, as in Neo4j (whose nested options map is an expression).
+    assert_map_key_rejected(
+        "CREATE VECTOR INDEX v_idx FOR (n:L) ON (n.embedding) \
+         OPTIONS {indexConfig: {'vector.dimensions': 384}}",
+    );
 }
 
 /// A LOOKUP index's `ON EACH labels(...)`/`type(...)` argument must be the

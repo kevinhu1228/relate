@@ -153,6 +153,20 @@ impl RowSchema {
     }
 }
 
+/// An owned handle on a row's shared schema, compared by allocation
+/// identity: the key a per-pattern memo uses for "the same entry schema".
+/// It holds the `Arc`, so the allocation cannot be freed and its address
+/// reused while the handle lives — pointer equality stays a sound identity.
+#[derive(Clone)]
+pub(crate) struct SchemaKey(Arc<RowSchema>);
+
+impl SchemaKey {
+    /// Whether `row` carries the very schema allocation this key holds.
+    pub(crate) fn is(&self, row: &Row) -> bool {
+        std::ptr::eq(Arc::as_ptr(&self.0) as *const (), row.schema_ptr())
+    }
+}
+
 /// The shared column names of one projected batch.
 #[derive(Clone)]
 pub struct RowNames(Arc<RowSchema>);
@@ -202,6 +216,11 @@ impl RowRung {
             push_bind_name(&mut names, name);
         }
         Self::from_names(&names)
+    }
+
+    /// The column names of this rung in slot order.
+    pub(crate) fn names(&self) -> &[String] {
+        &self.0.names
     }
 }
 
@@ -300,12 +319,21 @@ impl Row {
         &self.values
     }
 
+    pub(crate) fn into_values(self) -> Vec<Value> {
+        self.values
+    }
+
     /// Capacity of the value buffer. The sink reserves exactly the column
     /// count; a test pins that so a size-hint-less collect cannot grow it
     /// back to the four-slot minimum.
     #[cfg(test)]
     pub(crate) fn values_capacity(&self) -> usize {
         self.values.capacity()
+    }
+
+    /// An owned identity handle on this row's schema (see [`SchemaKey`]).
+    pub(crate) fn schema_key(&self) -> SchemaKey {
+        SchemaKey(Arc::clone(&self.schema))
     }
 
     /// Identity of the shared schema allocation. Rows from one clause

@@ -30,27 +30,44 @@
 
 use super::*;
 
-/// The interned tokens the writes applied since the last drain changed —
-/// label ids, relationship-type ids and property-key ids, one dense
-/// append-only id space (`crate::store::interner`) — plus whether a schema
-/// op landed among them.
-#[derive(Debug, Default)]
-pub struct AppliedTokenChanges {
-    tokens: HashSet<u32>,
-    schema: bool,
+/// What the writes applied since the last drain changed — one of two
+/// shapes, never both: the interned tokens (label ids, relationship-type
+/// ids and property-key ids, one dense append-only id space,
+/// `crate::store::interner`), or a schema op (an index, constraint or
+/// graph-type create/drop). A schema op is the wholesale change no token
+/// footprint describes, so it subsumes every token reported beside it:
+/// the publication moves the full-invalidation epoch and stamps nothing.
+#[derive(Debug)]
+pub enum AppliedTokenChanges {
+    /// The changed token ids.
+    Tokens(HashSet<u32>),
+    /// A schema op landed; the tokens beside it are moot.
+    Schema,
+}
+
+impl Default for AppliedTokenChanges {
+    fn default() -> Self {
+        Self::Tokens(HashSet::new())
+    }
 }
 
 impl AppliedTokenChanges {
-    /// The changed token ids, in no particular order, each once.
+    /// The changed token ids, in no particular order, each once; none for a
+    /// schema change, which no footprint describes.
     pub fn tokens(&self) -> impl Iterator<Item = u32> + '_ {
-        self.tokens.iter().copied()
+        match self {
+            Self::Tokens(tokens) => Some(tokens.iter().copied()),
+            Self::Schema => None,
+        }
+        .into_iter()
+        .flatten()
     }
 
     /// Whether a schema op (an index, constraint or graph-type create/drop)
     /// landed: no token footprint describes one, so the publication moves
     /// the full-invalidation epoch instead of stamping a footprint.
     pub fn schema(&self) -> bool {
-        self.schema
+        matches!(self, Self::Schema)
     }
 }
 
@@ -59,12 +76,14 @@ impl Graph {
     /// drain — the mutation seams' one call, at the point each still holds
     /// the entity version whose tokens it reports.
     pub(in crate::graph) fn note_changed_tokens(&self, tokens: impl IntoIterator<Item = u32>) {
-        self.changed_tokens.lock().unwrap().tokens.extend(tokens);
+        if let AppliedTokenChanges::Tokens(set) = &mut *self.changed_tokens.lock().unwrap() {
+            set.extend(tokens);
+        }
     }
 
     /// Report a schema op among the applied writes.
     pub(in crate::graph) fn note_schema_change(&self) {
-        self.changed_tokens.lock().unwrap().schema = true;
+        *self.changed_tokens.lock().unwrap() = AppliedTokenChanges::Schema;
     }
 
     /// Drain the set the next publication folds in (ADR-0687): the commit

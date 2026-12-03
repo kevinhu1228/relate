@@ -3,101 +3,18 @@
 //! request (head + body) of every connection, so each scenario asserts both
 //! the classification the pre-reads produced and the wire shape the writes
 //! sent — statements with backtick-quoted identifiers, values only as typed
-//! parameter envelopes.
+//! parameter envelopes. The typed-request wire-dialect scenarios live in
+//! `push_wire.rs`; both binaries share the fixtures in `common`.
 
-use relate::{Database, Value};
-use relate_load::{
-    push, PolicySpec, PushOpts, PushOutcome, PushScope, RelMode, UnkeyedAction, DEFAULT_BATCH_SIZE,
-};
+mod common;
+
+use common::push::{completed, empty_body, entity, movies_db, opts, rows_body, t};
+use relate::Value;
+use relate_load::{push, PolicySpec, PushOutcome, PushScope, UnkeyedAction};
 use relate_test_support::loopback::{
     spawn_capture_server, spawn_scripted_responses_capturing_requests,
 };
 use serde_json::{json, Value as Json};
-
-/// The movies-shaped store the scenarios push: Person keyed by `name`,
-/// Movie keyed by `title`, one ACTED_IN rel per (person, movie).
-fn movies_db(extra: &[&str]) -> Database {
-    let db = Database::open(":memory:").unwrap();
-    let mut conn = db.connect().unwrap();
-    let mut statements = vec![
-        "CREATE CONSTRAINT m_title IF NOT EXISTS FOR (m:Movie) REQUIRE m.title IS UNIQUE",
-        "CREATE CONSTRAINT p_name IF NOT EXISTS FOR (p:Person) REQUIRE p.name IS UNIQUE",
-        "CREATE (:Person {name: 'Tom', age: 61})",
-        "CREATE (:Person {name: 'Meg', age: 54})",
-        "CREATE (:Movie {title: 'Sleepless', released: 1993})",
-        "CREATE (:Movie {title: 'Youve', released: 1998})",
-        "MATCH (p:Person {name: 'Tom'}), (m:Movie {title: 'Sleepless'}) CREATE (p)-[:ACTED_IN {roles: ['Sam']}]->(m)",
-        "MATCH (p:Person {name: 'Meg'}), (m:Movie {title: 'Youve'}) CREATE (p)-[:ACTED_IN {roles: ['Annie']}]->(m)",
-    ];
-    statements.extend(extra.iter().copied());
-    for statement in statements {
-        conn.query(statement).unwrap();
-    }
-    db
-}
-
-fn opts(port: u16, scope: PushScope) -> PushOpts {
-    PushOpts {
-        credentials: relate_load::Credentials {
-            uri: format!("http://127.0.0.1:{port}"),
-            username: "neo4j".into(),
-            password: "pw".into(),
-            database: "neo4j".into(),
-        },
-        scope,
-        batch_size: DEFAULT_BATCH_SIZE,
-        nodes_update: PolicySpec::default_spec(),
-        rels_update: PolicySpec::default_spec(),
-        updated_at: Vec::new(),
-        rel_mode: RelMode::Keyed,
-        merge_keys: Default::default(),
-        rel_keys: Default::default(),
-        unkeyed_labels: UnkeyedAction::Skip,
-        allow_plaintext: false,
-        dry_run: false,
-    }
-}
-
-/// The completed report of a push expected to succeed: a partial outcome
-/// fails the test with the remote failure and the report of what landed.
-fn completed(outcome: PushOutcome) -> relate_load::PushReport {
-    match outcome {
-        PushOutcome::Completed(report) => report,
-        PushOutcome::Partial { report, error } => {
-            panic!("push failed: {error}; report {report:?}")
-        }
-    }
-}
-
-fn empty_body() -> String {
-    r#"{"data":{"fields":[],"values":[]},"errors":[]}"#.to_string()
-}
-
-/// A typed pre-read body for one entity's keyed rows, with optional
-/// `--updated-at` candidate values.
-fn rows_body(fields: &[&str], values: Vec<Vec<Json>>) -> String {
-    json!({
-        "data": {"fields": fields, "values": values},
-        "errors": [],
-    })
-    .to_string()
-}
-
-/// The typed envelope of one plain value, for fixture bodies.
-fn t(payload: Json) -> Json {
-    match payload {
-        Json::String(s) => json!({"$type": "String", "_value": s}),
-        other => other,
-    }
-}
-
-fn entity<'a>(report: &'a relate_load::PushReport, name: &str) -> &'a relate_load::EntityReport {
-    report
-        .entities
-        .iter()
-        .find(|e| e.name == name)
-        .unwrap_or_else(|| panic!("entity {name:?} missing from {report:?}"))
-}
 
 /// (a) First push of the movies scope into a fresh remote: every entity
 /// created, writes as constraint-keyed MERGE statements with typed
@@ -241,21 +158,15 @@ fn re_push_creates_nothing_and_updates_the_existing() {
     let db = movies_db(&[]);
     let bodies = vec![
         // Movie pre-read: both titles exist remotely.
-        rows_body(
-            &["k0"],
-            vec![vec![t(json!("Sleepless"))], vec![t(json!("Youve"))]],
-        ),
+        rows_body(&["k0"], vec![vec![t("Sleepless")], vec![t("Youve")]]),
         empty_body(), // Movie write
         // Person pre-read: both names exist remotely.
-        rows_body(&["k0"], vec![vec![t(json!("Tom"))], vec![t(json!("Meg"))]]),
+        rows_body(&["k0"], vec![vec![t("Tom")], vec![t("Meg")]]),
         empty_body(), // Person write
         // Rel pre-read: both (name, title) pairs exist.
         rows_body(
             &["k0", "e0"],
-            vec![
-                vec![t(json!("Tom")), t(json!("Sleepless"))],
-                vec![t(json!("Meg")), t(json!("Youve"))],
-            ],
+            vec![vec![t("Tom"), t("Sleepless")], vec![t("Meg"), t("Youve")]],
         ),
         empty_body(), // rel write
     ];
@@ -293,19 +204,13 @@ fn local_change_lands_as_update() {
         .unwrap();
     drop(conn);
     let bodies = vec![
-        rows_body(
-            &["k0"],
-            vec![vec![t(json!("Sleepless"))], vec![t(json!("Youve"))]],
-        ),
+        rows_body(&["k0"], vec![vec![t("Sleepless")], vec![t("Youve")]]),
         empty_body(),
-        rows_body(&["k0"], vec![vec![t(json!("Tom"))], vec![t(json!("Meg"))]]),
+        rows_body(&["k0"], vec![vec![t("Tom")], vec![t("Meg")]]),
         empty_body(),
         rows_body(
             &["k0", "e0"],
-            vec![
-                vec![t(json!("Tom")), t(json!("Sleepless"))],
-                vec![t(json!("Meg")), t(json!("Youve"))],
-            ],
+            vec![vec![t("Tom"), t("Sleepless")], vec![t("Meg"), t("Youve")]],
         ),
         empty_body(),
     ];
@@ -354,21 +259,15 @@ fn delta_push_creates_only_additions_and_updates_the_rest() {
     // the additions are absent, so the pre-reads return only the old keys.
     let bodies = vec![
         // Movie pre-read: Sleepless and Youve exist; Nights is new.
-        rows_body(
-            &["k0"],
-            vec![vec![t(json!("Sleepless"))], vec![t(json!("Youve"))]],
-        ),
+        rows_body(&["k0"], vec![vec![t("Sleepless")], vec![t("Youve")]]),
         empty_body(), // Movie write
         // Person pre-read: Tom and Meg exist; Nora is new.
-        rows_body(&["k0"], vec![vec![t(json!("Tom"))], vec![t(json!("Meg"))]]),
+        rows_body(&["k0"], vec![vec![t("Tom")], vec![t("Meg")]]),
         empty_body(), // Person write
         // Rel pre-read: the two original pairs exist; the new pair is new.
         rows_body(
             &["k0", "e0"],
-            vec![
-                vec![t(json!("Tom")), t(json!("Sleepless"))],
-                vec![t(json!("Meg")), t(json!("Youve"))],
-            ],
+            vec![vec![t("Tom"), t("Sleepless")], vec![t("Meg"), t("Youve")]],
         ),
         empty_body(), // rel write
     ];
@@ -437,14 +336,8 @@ fn updated_at_gates_updates_by_timestamp() {
         rows_body(
             &["k0", "c0"],
             vec![
-                vec![
-                    t(json!("Tom")),
-                    json!({"$type": "Date", "_value": "2024-01-03"}),
-                ],
-                vec![
-                    t(json!("Meg")),
-                    json!({"$type": "Date", "_value": "2024-01-01"}),
-                ],
+                vec![t("Tom"), json!({"$type": "Date", "_value": "2024-01-03"})],
+                vec![t("Meg"), json!({"$type": "Date", "_value": "2024-01-01"})],
             ],
         ),
         empty_body(), // Person write
@@ -488,7 +381,7 @@ fn updated_at_incomparable_pair_warns_and_applies() {
         rows_body(
             &["k0", "c0"],
             vec![vec![
-                t(json!("Tom")),
+                t("Tom"),
                 json!({"$type": "String", "_value": "2024-01-03"}),
             ]],
         ),

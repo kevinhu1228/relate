@@ -68,8 +68,21 @@ impl Graph {
         });
         self.finish_node_edit(edit, id, Some(&live));
         let before_shape = self.node_chain_shape(id);
+        // The id already owns a version slot only on a replayed re-create
+        // (hops retained from its earlier incarnation can exist only then):
+        // the label ids are taken for that path alone, so a fresh id pays
+        // neither a clone, an adjacency walk nor the histogram lock.
+        let retained_labels =
+            (before_shape != crate::memory::ChainShape::Absent).then(|| live.labels.to_vec());
         let before_array = self.nodes.array_bytes();
         install(&self.nodes, id, xmin, live);
+        // A node id re-created over a deleted rel's retained out-adjacency
+        // hops is born carrying its labels with chunks already in place:
+        // its labels enter those degree histograms here, the pairing
+        // `unbucket_removed_labels` releases against.
+        if let Some(label_ids) = retained_labels {
+            self.rebucket_added_labels(id, &label_ids);
+        }
         self.index_add(id);
         self.mark_node_dirty(id);
         // ADR-0063: lazy string postings — just dirty-mark built pairs, and
@@ -169,8 +182,13 @@ impl Graph {
         let edit = self.tracked_rel_edit(id, |scope| scope.touches_rel(live.type_id, &key_ids));
         self.finish_rel_edit(edit, id, Some(&live));
         let before_shape = self.rel_chain_shape(id);
+        let reused_rel_id = self.rels.get(&id).is_some();
         let before_array = self.rels.array_bytes();
+        let live_type_id = live.type_id;
         install(&self.rels, id, xmin, live);
+        if reused_rel_id {
+            self.mark_adj_type_dirty(live_type_id);
+        }
         self.mark_rel_dirty(id);
         // ADR-0185: lazy relationship postings — dirty-mark built pairs, and
         // only after the version is installed (apply-before-dirty ordering).
@@ -247,7 +265,7 @@ impl Graph {
         } else {
             Some(self.interner.intern(key))
         };
-        self.note_changed_tokens(key_id.into_iter().chain(self.live_label_ids(id)));
+        self.note_changed_tokens(key_id.into_iter().chain(n.labels.iter().copied()));
         let (op, props_set) = if value.is_null() {
             if let Some(kid) = key_id {
                 n.props.remove(kid);
@@ -330,6 +348,7 @@ impl Graph {
                 self.price_sealed_event(start, end, type_id, id, Supersede::Repositioned);
             out_side.reposition(start, type_id, id, new_ts, xmax);
             in_side.reposition(end, type_id, id, new_ts, xmax);
+            self.mark_adj_type_dirty(type_id);
             self.charge(
                 (out_side.floor(start) + in_side.floor(end)) as i64 - adj_before as i64
                     + sealed_refusable

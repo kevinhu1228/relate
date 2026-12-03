@@ -324,3 +324,99 @@ fn fulltext_procedures_are_deprecated() {
         1
     );
 }
+
+/// The deprecated `|:` type separator raises one `01N01` per occurrence
+/// under `EXPLAIN` and `PROFILE`, naming the written and the replacement
+/// spelling; the plain bar stays silent.
+#[test]
+fn legacy_relationship_type_separator_is_deprecated() {
+    let mut conn = connection();
+    for prefix in ["EXPLAIN", "PROFILE"] {
+        let legacy = conn
+            .query(&format!("{prefix} MATCH (n)-[:R|:T]->() RETURN n"))
+            .unwrap();
+        let rows = notifications_of_kind(
+            &legacy,
+            NotificationKind::DeprecatedRelationshipTypeSeparator,
+        );
+        assert_eq!(rows.len(), 1, "{prefix}");
+        let description = rows[0].description();
+        assert!(
+            description.contains("':R|:T' is deprecated. It is replaced by ':R|T'."),
+            "{prefix}: {description}"
+        );
+        let unprefixed = conn.query("MATCH (n)-[:R|:T]->() RETURN n").unwrap();
+        assert_eq!(
+            count_of(
+                &unprefixed,
+                NotificationKind::DeprecatedRelationshipTypeSeparator
+            ),
+            0,
+            "a plain run carries no statement-scoped notification"
+        );
+        let plain = conn
+            .query(&format!("{prefix} MATCH (n)-[:R|T]->() RETURN n"))
+            .unwrap();
+        assert_eq!(
+            count_of(
+                &plain,
+                NotificationKind::DeprecatedRelationshipTypeSeparator
+            ),
+            0,
+            "{prefix}"
+        );
+    }
+}
+
+/// A `|:` spelling inside a type expression that is not a plain type list
+/// has no replacement spelling to name, so it raises no deprecation.
+#[test]
+fn legacy_separator_in_a_non_list_type_expression_raises_no_deprecation() {
+    let mut conn = connection();
+    let explained = conn
+        .query("EXPLAIN MATCH ()-[:A&B|:C]->() RETURN 1")
+        .unwrap();
+    assert_eq!(
+        count_of(
+            &explained,
+            NotificationKind::DeprecatedRelationshipTypeSeparator
+        ),
+        0
+    );
+}
+
+/// One pattern disconnected from an otherwise connected group is a
+/// cartesian product; patterns that connect out of declaration order are
+/// not.
+#[test]
+fn a_stray_pattern_in_a_connected_match_is_a_cartesian_product() {
+    let mut conn = connection();
+    let stray = conn
+        .query("EXPLAIN MATCH (a)-->(b), (b)-->(c), (x)-->(y), (c)-->(d), (d)-->(e) RETURN *")
+        .unwrap();
+    assert_eq!(count_of(&stray, NotificationKind::CartesianProduct), 1);
+    let out_of_order = conn
+        .query("EXPLAIN MATCH (a)-->(b), (c)-->(d), (d)-->(e), (b)-->(c) RETURN *")
+        .unwrap();
+    assert_eq!(
+        count_of(&out_of_order, NotificationKind::CartesianProduct),
+        0
+    );
+}
+
+/// An `ANY` over the path's nodes is an existential predicate no graph
+/// algorithm answers: `03N92` under `EXPLAIN`; `NONE` pushes down.
+#[test]
+fn existential_predicate_over_path_nodes_raises_the_exhaustive_warning() {
+    let mut conn = connection();
+    let exhaustive = conn
+        .query(
+            "EXPLAIN MATCH p = shortestPath((src:A)-[*0..]-(dst:A)) \
+             WHERE ANY(n IN nodes(p) WHERE n:B) RETURN nodes(p) AS nodes",
+        )
+        .unwrap();
+    assert_eq!(
+        count_of(&exhaustive, NotificationKind::ExhaustiveShortestPath),
+        1
+    );
+}

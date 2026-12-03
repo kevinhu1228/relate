@@ -12,6 +12,7 @@ title: |-
 REFERENCES:
   - "[[adr/0371-preview-feature-gating]]"
   - "[[adr/0464-float16-vector-coordinate-gate]]"
+  - "[[adr/0756-hidden-preview-rows]]"
 ---
 
 # ADR-0467: Two corpus-visible preview gates: chronological comparisons and complex SEARCH patterns
@@ -142,3 +143,7 @@ off form is decided.
   scenarios to expect results, so the row's off state no longer models
   anything. The `chronological-comparisons` row (decision 1) is untouched
   and stands.
+- [ADR-0756](./0756-hidden-preview-rows.md) hides the `chronological-comparisons` row:
+  its scope name resolves through no preview source, and a chronological
+  operator fails closed with the row's own authored sentence instead of
+  the opt-in error. The gate and the detector stay for a later reopening.

@@ -13,6 +13,7 @@ use relate_ir::{
     WithOrigin,
 };
 use relate_model::wire::Notification;
+use relate_planner::MatchStrategy;
 
 use crate::plan_node::warning::PlanWarning;
 use crate::stats::PlanStats;
@@ -26,7 +27,8 @@ pub(super) struct ClauseNode {
     pub(super) operator: ClauseOperator,
     pub(super) details: String,
     pub(super) identifiers: Vec<String>,
-    pub(super) estimated_rows: Option<u64>,
+    /// The MATCH estimate and its ladder level (ADR-0708).
+    pub(super) estimate: Option<super::estimate::PlanEstimate>,
     pub(super) warnings: Vec<PlanWarning>,
     pub(super) notifications: Vec<Notification>,
     /// The store's active pattern-engine rung (LABS-1117), set on a
@@ -46,7 +48,7 @@ impl ClauseNode {
             operator: operator.into(),
             details,
             identifiers,
-            estimated_rows: None,
+            estimate: None,
             warnings: Vec::new(),
             notifications: Vec::new(),
             pattern_engine: None,
@@ -98,7 +100,11 @@ const EAGER_AGGREGATION_OPERATOR: &str = "EagerAggregation";
 /// elsewhere — each naming its subject: patterns carry their text, a scan
 /// names its labels, an aggregation names its grouping keys, an estimate
 /// where ADR-0218 `PatternStats` offers one).
-pub(super) fn clause_node(clause: &Clause, stats: &dyn PlanStats) -> ClauseNode {
+pub(super) fn clause_node(
+    clause: &Clause,
+    match_strategy: Option<MatchStrategy>,
+    stats: &dyn PlanStats,
+) -> ClauseNode {
     match clause {
         Clause::Match {
             optional,
@@ -133,13 +139,13 @@ pub(super) fn clause_node(clause: &Clause, stats: &dyn PlanStats) -> ClauseNode 
             if where_clause.is_some() {
                 details += ", WHERE filter";
             }
+            if let Some(strategy) = match_strategy {
+                details += ", strategy: ";
+                details += strategy.as_str();
+            }
             ClauseNode {
                 fused,
-                estimated_rows: super::subject::match_estimate(
-                    patterns,
-                    stats,
-                    seek.as_ref().and_then(|seek| seek.rows),
-                ),
+                estimate: super::estimate::match_estimate(patterns, where_clause.as_ref(), stats),
                 warnings: super::warning::match_warnings(
                     patterns,
                     where_clause.as_ref(),
@@ -323,7 +329,8 @@ pub(super) fn clause_node(clause: &Clause, stats: &dyn PlanStats) -> ClauseNode 
 }
 
 /// The `IN TRANSACTIONS` facts of a batched `CALL { … }`'s details
-/// (ADR-0669): the batch size when authored, the failure policy in
+/// (ADR-0669, narrowed by ADR-0748): the batch size when authored, the
+/// failure policy in
 /// Neo4j's spelling, and the execution strategy — all plan-time, so
 /// EXPLAIN shows them before any row runs. The rendering lives here
 /// with the rest of the plan text (relate-ir stays a pure data model);

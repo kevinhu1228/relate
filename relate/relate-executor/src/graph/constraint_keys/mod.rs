@@ -24,6 +24,8 @@ mod estimate;
 mod seams;
 mod simulation;
 
+pub(crate) use simulation::kind_enforces_uniqueness;
+
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::str::FromStr;
 

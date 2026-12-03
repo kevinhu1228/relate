@@ -136,6 +136,30 @@ relationships:
     to: { node: person }
 "#;
 
+/// The one small-vault setup the refusal cases share (the sibling of
+/// [`write_ledger_vault`]): a tempdir with `Person/Ada.md`, the given
+/// committed ontology, and the open's refusal text — the answer.
+fn person_vault(ontology: &str) -> String {
+    let dir = tempfile::tempdir().unwrap();
+    let person = dir.path().join("Person");
+    std::fs::create_dir_all(&person).unwrap();
+    std::fs::write(
+        person.join("Ada.md"),
+        "---\ntype: Person\ntitle: Ada\n---\n",
+    )
+    .unwrap();
+    std::fs::write(dir.path().join("ontology.yaml"), ontology).unwrap();
+    open(dir.path()).unwrap_err().to_string()
+}
+
+/// The one anchored section insertion the block-declaring tests share:
+/// the block lands immediately before the `relationships:` section —
+/// under the `person` node entry, at its member indentation — so each
+/// test spells only its own block, never the anchor it lands at.
+fn person_ontology_with(block: &str) -> String {
+    PERSON_ONTOLOGY.replace("relationships:", &format!("{block}relationships:"))
+}
+
 #[test]
 fn a_file_declared_relationship_type_declares_map_form_links() {
     // ADR-0406 §2's bootstrap ambiguity: a map-form link entry under a
@@ -217,8 +241,8 @@ fn both_ontology_spellings_refuse() {
     std::fs::write(dir.path().join("ontology.json"), "{\"schema\": \"https://neo4j.com/docs/ontology-graph-spec/1.1.0/schema.json\", \"id\": \"x\", \"version\": \"1\"}").unwrap();
     let refused = open(dir.path()).unwrap_err().to_string();
     assert!(
-        refused.contains("both ontology.yaml and ontology.json"),
-        "the ambiguous pair refuses: {refused}"
+        refused.contains("more than one source (ontology.yaml, ontology.json)"),
+        "the ambiguous pair refuses naming both: {refused}"
     );
 }
 
@@ -227,20 +251,11 @@ fn an_invalid_ontology_document_refuses_naming_the_file() {
     // The file is untrusted input: a document that does not validate
     // against the pinned spec (here: the wrong schema URI) fails the
     // open naming the file and the violation.
-    let dir = tempfile::tempdir().unwrap();
-    let person = dir.path().join("Person");
-    std::fs::create_dir_all(&person).unwrap();
-    std::fs::write(
-        person.join("Ada.md"),
-        "---\ntype: Person\ntitle: Ada\n---\n",
-    )
-    .unwrap();
     let invalid = PERSON_ONTOLOGY.replace(
         "https://neo4j.com/docs/ontology-graph-spec/1.1.0/schema.json",
         "https://example.com/not-the-spec.json",
     );
-    std::fs::write(dir.path().join("ontology.yaml"), invalid).unwrap();
-    let refused = open(dir.path()).unwrap_err().to_string();
+    let refused = person_vault(&invalid);
     assert!(
         refused.contains("ontology file ontology.yaml"),
         "the refusal names the file: {refused}"
@@ -253,18 +268,9 @@ fn an_unconvertible_ontology_document_refuses() {
     // ADR-0226's converter cannot express (a node entry with no
     // identifying label) refuses the open — a file that claims to be
     // the store's schema must be a schema the engine can hold.
-    let dir = tempfile::tempdir().unwrap();
-    let person = dir.path().join("Person");
-    std::fs::create_dir_all(&person).unwrap();
-    std::fs::write(
-        person.join("Ada.md"),
-        "---\ntype: Person\ntitle: Ada\n---\n",
-    )
-    .unwrap();
     // `label: null` is main-valid; the converter refuses it.
     let unconvertible = PERSON_ONTOLOGY.replace("label: Person", "label: null");
-    std::fs::write(dir.path().join("ontology.yaml"), unconvertible).unwrap();
-    let refused = open(dir.path()).unwrap_err().to_string();
+    let refused = person_vault(&unconvertible);
     assert!(
         refused.contains("ontology file ontology.yaml"),
         "the unconvertible document refuses naming the file: {refused}"
@@ -276,13 +282,14 @@ fn a_label_declaration_binds_through_the_identity_fold() {
     // The declaration's label is resolved against the walked labels
     // through the vault's one identity relation (the case fold,
     // ADR-0647): `label: person` binds the `Person/` directory's
-    // files, it does not silently miss them.
+    // files, it does not silently miss them. The file carries its own
+    // disagreeing frontmatter (`name` matches the filename, `title`
+    // does not), so the setup is this test's own — with the fold
+    // binding, the declared `title` key refuses the open (the binding
+    // test's shape, through the case fold).
     let dir = tempfile::tempdir().unwrap();
     let person = dir.path().join("Person");
     std::fs::create_dir_all(&person).unwrap();
-    // `name` matches the filename; a `title` that does not — with the
-    // fold binding, the declared `title` key refuses the open (the
-    // binding test's shape, through the case fold).
     std::fs::write(
         person.join("Ada.md"),
         "---\ntype: Person\nname: Ada\ntitle: Zed\n---\n",
@@ -298,29 +305,84 @@ fn a_label_declaration_binds_through_the_identity_fold() {
 }
 
 #[test]
+fn an_empty_identifying_label_refuses() {
+    // The module's present-but-empty policy: an explicitly empty
+    // identifying label is a hand edit, not an absent member — refused
+    // naming the entry, the same policy the index-name extraction
+    // applies to its own empty name.
+    let empty = PERSON_ONTOLOGY.replace("label: Person", "label: \"\"");
+    let refused = person_vault(&empty);
+    assert!(
+        refused.contains("ontology file ontology.yaml")
+            && refused.contains("node type 'person' declares an empty identifying label"),
+        "the empty label refuses naming the entry: {refused}"
+    );
+}
+
+#[test]
 fn a_multi_label_index_declaration_refuses() {
     // The catalog row holds one label (and one property): a
     // multi-label entry is refused at the extraction, naming the file
     // and the index — the same refusal shape the multi-property entry
     // takes — never left for the open tail's boundary check to
     // refuse without the file's name.
-    let dir = tempfile::tempdir().unwrap();
-    let person = dir.path().join("Person");
-    std::fs::create_dir_all(&person).unwrap();
-    std::fs::write(
-        person.join("Ada.md"),
-        "---\ntype: Person\ntitle: Ada\n---\n",
-    )
-    .unwrap();
-    let multi = PERSON_ONTOLOGY.replace(
-        "relationships:",
-        "    extensions:\n      indexes:\n        title_range:\n          type: RANGE\n          labels: [Person, Company]\n          properties: [title]\nrelationships:",
+    let multi = person_ontology_with(
+        "    extensions:\n      indexes:\n        title_range:\n          type: RANGE\n          labels: [Person, Company]\n          properties: [title]\n",
     );
-    std::fs::write(dir.path().join("ontology.yaml"), multi).unwrap();
-    let refused = open(dir.path()).unwrap_err().to_string();
+    let refused = person_vault(&multi);
     assert!(
         refused.contains("ontology file ontology.yaml")
             && refused.contains("must declare exactly one label"),
         "the multi-label entry refuses naming the file: {refused}"
+    );
+}
+
+#[test]
+fn composite_and_repeated_key_declarations_refuse() {
+    // The key-declaration extraction reads the per-entry `KEY`
+    // structure, so both many shapes refuse and the message names
+    // which one happened: a composite entry (one `KEY` over two
+    // properties — previously filtered out silently, leaving the node
+    // with no key declaration at all) and one property asserted by
+    // two entries (the decode-expanded `key` flag beside an explicit
+    // entry naming the same property).
+    let composite = person_ontology_with(
+        "    constraints:\n      both:\n        type: KEY\n        properties: [title, other]\n",
+    )
+    .replace(
+        "      title: { type: STRING, key: true }",
+        "      title: { type: STRING }\n      other: { type: STRING }",
+    );
+    let refused = person_vault(&composite);
+    assert!(
+        refused.contains("ontology file ontology.yaml")
+            && refused.contains("declares more than one key property"),
+        "the composite entry refuses naming the file: {refused}"
+    );
+
+    let repeated = person_ontology_with(
+        "    constraints:\n      again:\n        type: KEY\n        properties: [title]\n",
+    );
+    let refused = person_vault(&repeated);
+    assert!(
+        refused.contains("ontology file ontology.yaml")
+            && refused.contains("declares the key property 'title' more than once"),
+        "the repeated declaration refuses naming what happened: {refused}"
+    );
+}
+
+#[test]
+fn an_explicitly_empty_index_name_refuses() {
+    // An absent index name defaults to the entry's id; an explicitly
+    // empty `name` is a hand edit, not an absent member — refused
+    // naming the entry, never silently rewritten to the id.
+    let empty_name = person_ontology_with(
+        "    extensions:\n      indexes:\n        title_range:\n          type: RANGE\n          name: \"\"\n          labels: [Person]\n          properties: [title]\n",
+    );
+    let refused = person_vault(&empty_name);
+    assert!(
+        refused.contains("ontology file ontology.yaml")
+            && refused.contains("index 'title_range' declares an empty name"),
+        "the empty name refuses naming the entry: {refused}"
     );
 }

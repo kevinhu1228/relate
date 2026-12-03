@@ -32,15 +32,98 @@ pub fn detect_format(bytes: &[u8]) -> DocumentFormat {
 /// process instead of failing with a typed error.
 const MAX_DOCUMENT_DEPTH: usize = 128;
 
-/// Parse raw document bytes into the ordered value model, sniffing the
-/// syntax per ADR-0227 §3. Constructs outside the value model — non-string
-/// mapping keys, custom tags, anchors and aliases, non-finite floats,
-/// multiple YAML documents — are rejected here (ADR-0227 §4).
-pub fn parse_document_value(bytes: &[u8]) -> Result<(Value, DocumentFormat), OntologyError> {
+/// One parsed document's three facts, named: the parsed root, the
+/// original text it was read from, and the syntax it was read as —
+/// the answer [`parse_document_value`] and the storage codec's parse
+/// step ([`crate::canonical`]) share, and the library's decode takes,
+/// so the three travel together instead of as a positional triple
+/// (the decode is pinned to the syntax the screen already validated,
+/// over the text the screen already read).
+#[derive(Debug)]
+pub struct ParsedSource<'a> {
+    /// The parsed document root.
+    pub root: Value,
+    /// The original text the root was parsed from.
+    pub text: &'a str,
+    /// The syntax the text was read as.
+    pub format: DocumentFormat,
+}
+
+/// Parse raw document bytes into the ordered value model (ADR-0227
+/// §3): the one syntax decision both document paths share —
+/// [`parse_attempts`] — with the sniffed syntax's attempt the one
+/// whose outcome is reported. Constructs outside the value model —
+/// non-string mapping keys, custom tags, anchors and aliases,
+/// non-finite floats, multiple YAML documents — are rejected here
+/// (ADR-0227 §4). The answer is the parsed document's three facts,
+/// named ([`ParsedSource`]).
+pub fn parse_document_value(bytes: &[u8]) -> Result<ParsedSource<'_>, OntologyError> {
     let text = std::str::from_utf8(bytes)?;
-    match detect_format(bytes) {
-        DocumentFormat::Json => parse_json_value(text).map(|v| (v, DocumentFormat::Json)),
-        DocumentFormat::Yaml => parse_yaml_value(text).map(|v| (v, DocumentFormat::Yaml)),
+    Ok(match parse_attempts(text) {
+        ParsedDocument::Json(root) => ParsedSource {
+            root,
+            text,
+            format: DocumentFormat::Json,
+        },
+        // The JSON attempt failed, so the sniff decides the syntax
+        // (ADR-0227 §3): a document that reads as JSON answers its
+        // JSON error — never the YAML fallback (a JSON document at
+        // the depth boundary answers the JSON refusal, an
+        // out-of-range integer its JSON one) — and a YAML document
+        // answers the fallback's parse or its error.
+        ParsedDocument::Yaml(root, json) => match detect_format(bytes) {
+            DocumentFormat::Json => return Err(json),
+            DocumentFormat::Yaml => ParsedSource {
+                root,
+                text,
+                format: DocumentFormat::Yaml,
+            },
+        },
+        ParsedDocument::None { json, yaml } => {
+            return Err(match detect_format(bytes) {
+                DocumentFormat::Json => json,
+                DocumentFormat::Yaml => yaml,
+            })
+        }
+    })
+}
+
+/// One text's parse attempts (ADR-0227 §3) — the single home the
+/// syntax decision's ordering lives in: the JSON attempt first, the
+/// YAML attempt after its failure. The answer carries the parsed value
+/// **plus** the failed attempts' errors, so each entry point projects
+/// its own policy over the same facts without re-stating the
+/// JSON-then-YAML nest: the typed path
+/// ([`parse_document_value`]) reports the sniffed syntax's attempt,
+/// and the storage codec ([`crate::canonical`]) prefers JSON, falls
+/// back to YAML, and renders both errors when both fail.
+pub(crate) enum ParsedDocument {
+    /// The JSON attempt parsed the text.
+    Json(Value),
+    /// The JSON attempt failed; the YAML attempt parsed the text —
+    /// the JSON error rides along for the callers that refuse a
+    /// JSON-shaped document on its own attempt.
+    Yaml(Value, OntologyError),
+    /// Both attempts failed; each attempt's error under its own
+    /// syntax's name, read from the pattern instead of a slot order.
+    None {
+        /// The JSON attempt's error.
+        json: OntologyError,
+        /// The YAML attempt's error.
+        yaml: OntologyError,
+    },
+}
+
+/// Run the syntax decision's two attempts over one text (see
+/// [`ParsedDocument`]): the JSON attempt, then — after its failure —
+/// the YAML attempt.
+pub(crate) fn parse_attempts(text: &str) -> ParsedDocument {
+    match parse_json_value(text) {
+        Ok(root) => ParsedDocument::Json(root),
+        Err(json) => match parse_yaml_value(text) {
+            Ok(root) => ParsedDocument::Yaml(root, json),
+            Err(yaml) => ParsedDocument::None { json, yaml },
+        },
     }
 }
 
@@ -282,7 +365,8 @@ mod tests {
     #[test]
     fn json_depth_is_typed_at_the_limit() {
         let nest = |n: usize| format!("{}1{}", "[".repeat(n), "]".repeat(n));
-        let ok = parse_document_value(nest(127).as_bytes());
+        let document = nest(127);
+        let ok = parse_document_value(document.as_bytes());
         assert!(ok.is_ok(), "{ok:?}");
         let err = parse_document_value(nest(128).as_bytes()).unwrap_err();
         assert!(matches!(err, OntologyError::NestingTooDeep { limit: 128 }));

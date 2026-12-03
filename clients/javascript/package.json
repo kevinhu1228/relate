@@ -1,6 +1,6 @@
 {
   "name": "@relate/relate",
-  "version": "1.4.1",
+  "version": "1.5.1",
   "description": "Relate Node.js client (C ABI via koffi)",
   "main": "index.js",
   "license": "Apache-2.0",
@@ -11,6 +11,8 @@
   },
   "files": [
     "index.js",
+    "loader.js",
+    "abi.js",
     "values.js",
     "graph.js",
     "entity.js",

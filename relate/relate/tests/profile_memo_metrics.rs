@@ -7,7 +7,8 @@
 
 mod common;
 
-use common::{connection, open_with_engine, plan, wire_arg};
+use common::plan::plan;
+use common::{connection, open_with_engine, wire_arg};
 use relate_model::wire::plan_keys;
 
 const WIDTH: usize = 300;

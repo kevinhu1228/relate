@@ -4,7 +4,8 @@ area: engine
 date: 2026-10-12
 deciders: CypherLite maintainers
 name: 0228-ontology-list-property-types-closed
-status: accepted
+status: superseded
+status_note: by [ADR-0364](./0364-ontology-spec-main-gate.md)
 tags:
   - ontology
 title: Ontology list property types map to closed graph-type list types

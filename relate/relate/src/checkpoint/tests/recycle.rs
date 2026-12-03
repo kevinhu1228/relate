@@ -31,13 +31,7 @@ fn shared_memory_vfs() -> (Arc<dyn Vfs>, OpenOptions) {
 }
 
 fn assert_memory_row_survives_reopen(vfs: Arc<dyn Vfs>, opts: OpenOptions) {
-    let reopened = Database::open_vfs(vfs, opts).unwrap();
-    let r = reopened
-        .connect()
-        .unwrap()
-        .query("MATCH (n:Kept) RETURN count(n) AS n")
-        .unwrap();
-    assert_eq!(r.rows[0][0], Value::Int(1));
+    assert_eq!(reopened_count(vfs, opts, "(n:Kept)"), 1);
 }
 
 #[test]

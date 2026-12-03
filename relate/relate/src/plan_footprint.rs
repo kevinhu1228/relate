@@ -26,7 +26,10 @@
 
 use relate_ir::{walk_clauses, walk_pattern_payloads, Clause, Expr, PatternPayload};
 use relate_names::{unresolved, NamedToken, SmallName, Token, TokenId};
-use relate_planner::{best_seek, walk_plan_parts, where_conjuncts_of, LogicalPlan, PatternStats};
+use relate_planner::{
+    best_seek, plan_value_buckets, walk_plan_parts, where_conjuncts_of, LogicalPlan, PatternStats,
+    SelectivityBucket,
+};
 
 /// The cardinality ratio at which a footprint number's move no longer
 /// leaves the plan's ordering plausibly intact (ADR-0687 decision 5):
@@ -97,6 +100,11 @@ pub(crate) struct PlanFootprint {
     /// order — each carrying the count [`best_seek`] answered, so the
     /// drift check re-reads that same consult live.
     pub(crate) seeks: Vec<SeekRecord>,
+    /// The selectivity bucket of every term the plan priced from a value
+    /// (ADR-0712 decision 1), in [`plan_value_buckets`]' order: `None` for
+    /// a term the default table or the distribution priced. Empty when no
+    /// term was priced from a value, and then never re-checked.
+    pub(crate) buckets: Vec<Option<SelectivityBucket>>,
     /// Whether any name the plan reads was absent from the store (or left
     /// unresolved) at plan time (ADR-0687 decision 3): such a name has no
     /// id to stamp, and a later commit can intern it, so an entry carrying
@@ -119,6 +127,30 @@ impl PlanFootprint {
             .map(last_changed)
             .max()
             .unwrap_or(0)
+    }
+
+    /// Whether the buckets recorded at plan time no longer hold for the
+    /// values `stats` reads (ADR-0712 decision 2): `plan`'s terms priced
+    /// again through the one function the footprint recorded them with,
+    /// min/max arithmetic against the published key statistics. A term
+    /// that cannot be priced now (a null or NaN parameter) is skipped —
+    /// the cached plan is the best answer for a value with no price, and
+    /// it stays checked for the next hit; a priced term in another bucket
+    /// is a move.
+    pub(crate) fn values_moved(&self, plan: &LogicalPlan, stats: &dyn PatternStats) -> bool {
+        if self.buckets.is_empty() {
+            return false;
+        }
+        let now = plan_value_buckets(plan, stats);
+        // a different number of slots is a different pricing (a label lost
+        // its count, an index now serves a bound): never zipped to the
+        // shorter side
+        now.len() != self.buckets.len()
+            || self
+                .buckets
+                .iter()
+                .zip(&now)
+                .any(|(recorded, now)| matches!((recorded, now), (Some(a), Some(b)) if a != b))
     }
 
     /// Whether any recorded cardinality — a token's row count or a seek's
@@ -269,8 +301,23 @@ pub(crate) fn plan_footprint(plan: &LogicalPlan, stats: &dyn PatternStats) -> Pl
         rel_types: counted(&rel_types, |token| stats.rel_type_rows(token)),
         prop_keys,
         seeks,
+        buckets: recorded_buckets(plan, stats),
         absent,
     }
+}
+
+/// The buckets a plan records: every slot of [`plan_value_buckets`], or
+/// none at all when no term was priced from a value — a plan with nothing
+/// to hold to is never re-checked.
+fn recorded_buckets(
+    plan: &LogicalPlan,
+    stats: &dyn PatternStats,
+) -> Vec<Option<SelectivityBucket>> {
+    let mut buckets = plan_value_buckets(plan, stats);
+    if buckets.iter().all(Option::is_none) {
+        buckets.clear();
+    }
+    buckets
 }
 
 /// Whether any key in `keys` carries no plan-time store id (ADR-0687

@@ -4,7 +4,8 @@ area: engine
 date: 2026-10-05
 deciders: CypherLite maintainers
 name: 0166-viz-catalog-detail
-status: accepted
+status: superseded
+status_note: by [ADR-0187](./0187-viz-relationship-name-property.md)
 tags:
   - catalog
   - procedures

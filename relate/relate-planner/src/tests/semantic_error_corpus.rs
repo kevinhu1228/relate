@@ -61,7 +61,7 @@ fn importing_with_may_only_name_outside_variables() {
         "WITH 1 AS n CALL { WITH n+1 AS x RETURN x } RETURN x",
         "WITH 1 AS n CALL { WITH collect(n) AS ns RETURN ns } RETURN ns",
         "WITH 1 AS n CALL { WITH *, 1 AS x RETURN x } RETURN x",
-        "WITH 1 AS n CALL { WITH n ORDER BY n.prop RETURN x } RETURN x",
+        "WITH 1 AS n CALL { WITH n ORDER BY n.prop RETURN n AS y } RETURN y",
         "WITH 1 AS n CALL { WITH DISTINCT n RETURN n+1 AS x } RETURN x",
         "WITH 1 AS n CALL { WITH n LIMIT 1 RETURN n+1 AS x } RETURN x",
         "WITH 1 AS n CALL { WITH n AS m RETURN m+1 AS x UNION WITH n RETURN n-1 AS x } RETURN x",

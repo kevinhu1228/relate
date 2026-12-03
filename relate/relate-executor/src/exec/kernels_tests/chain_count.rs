@@ -12,7 +12,7 @@
 
 use relate_core::Value;
 
-use super::super::kernels::matcher::MAX_CHAIN_HOPS;
+use super::super::kernels::matcher::MAX_UNROLL_HOPS;
 use super::{adversarial_graph, differential, ExpectedEngagement};
 
 /// One step spelling as the sweep states it, with the engagement its
@@ -83,14 +83,14 @@ const UNDIRECTED: Step = Step {
     tally_shape: false,
 };
 
-/// A disjunctive type list: not the static conjunction the compile's type
-/// proof requires, so every rung declines it, spelled or starred.
+/// A disjunctive static type list: `rel.types` is the complete filter, so
+/// the chain count fold and two-hop tally fold both engage on it.
 const DISJUNCTIVE: Step = Step {
     hop: "-[:F|G]->",
     star: "-[:F|G*{k}]->",
-    star_engages: ExpectedEngagement::Declined,
-    spelled_engages_from: None,
-    tally_shape: false,
+    star_engages: ExpectedEngagement::Engaged,
+    spelled_engages_from: Some(3),
+    tally_shape: true,
 };
 
 /// Every step class the sweep spells, one population.
@@ -118,23 +118,18 @@ fn starred(head: &str, tail: &str, step: &Step, k: usize) -> String {
 }
 
 impl Step {
-    /// Whether a chain of `k` hops between a bare head and a bare tail
-    /// engages a kernel: the cost gate declines every unlabelled chain,
-    /// except the two-hop tally fold, which carries no cost gate.
-    fn bare_scan_engages(&self, k: usize) -> ExpectedEngagement {
-        if k == 2 && self.tally_shape {
+    /// Whether a chain of `k` hops engages a kernel — the one engagement
+    /// policy. Because `try_fold_morsel_count` streams fixed-size morsels
+    /// without materializing intermediate stages, it carries no stage-width
+    /// ceiling, so both labelled and bare-scan chains engage from the step's
+    /// stated first `k` (and the two-hop tally fold engages on `k == 2`).
+    fn engages(&self, k: usize) -> ExpectedEngagement {
+        let engaged =
+            (k == 2 && self.tally_shape) || self.spelled_engages_from.is_some_and(|from| k >= from);
+        if engaged {
             ExpectedEngagement::Engaged
         } else {
             ExpectedEngagement::Declined
-        }
-    }
-
-    /// Whether the spelled-out form at `k` hops engages a kernel — the
-    /// one spelling of the step's policy, consulted by every sweep.
-    fn spelled_engages(&self, k: usize) -> ExpectedEngagement {
-        match self.spelled_engages_from {
-            Some(from) if k >= from => ExpectedEngagement::Engaged,
-            _ => ExpectedEngagement::Declined,
         }
     }
 }
@@ -151,7 +146,7 @@ fn chain_count_matches_the_walker_on_adversarial_shapes() {
     for head in LABELLED_HEADS {
         for tail in std::iter::once(BARE_TAIL).chain(LABELLED_TAILS) {
             for step in all_steps() {
-                for k in 2..=MAX_CHAIN_HOPS {
+                for k in 2..=MAX_UNROLL_HOPS.min(6) {
                     let starred_rows =
                         differential(&g, &starred(head, tail, step, k), step.star_engages).rows;
                     nonzero_answers += usize::from(
@@ -159,36 +154,33 @@ fn chain_count_matches_the_walker_on_adversarial_shapes() {
                             && starred_rows != vec![vec![Value::Int(0)]],
                     );
                     let spelled_query = spelled(head, tail, step, k);
-                    let spelled_rows =
-                        differential(&g, &spelled_query, step.spelled_engages(k)).rows;
+                    let spelled_rows = differential(&g, &spelled_query, step.engages(k)).rows;
                     assert_eq!(spelled_rows, starred_rows, "{spelled_query}");
                 }
             }
         }
     }
-    // A bare scan head with a labelled tail: the cost gate's estimate
-    // from an unlabelled start still prices the spelled chain by the
-    // step's own policy — the labelled tail re-prices it under the stage
-    // ceiling — so the expectation stays the step's, derived, never
-    // re-stated.
+    // A bare scan head with a labelled tail: streams via `try_fold_morsel_count`
+    // under the step's own policy.
     for tail in LABELLED_TAILS {
         for step in all_steps() {
-            for k in 2..=MAX_CHAIN_HOPS {
-                let engages = step.spelled_engages(k);
+            for k in 2..=MAX_UNROLL_HOPS.min(6) {
+                let engages = step.engages(k);
                 differential(&g, &spelled(BARE_HEAD, tail, step, k), engages);
             }
         }
     }
-    // A bare scan head with a bare tail: the cost gate's estimate from an
-    // unlabelled start declines every chain outright — the block's one
-    // fact, stated once here, overriding the step policies above.
-    // The one exception is the two-hop tally fold, which carries no cost
-    // gate (its memory is the distinct middle nodes, not the stages).
+    // A bare scan head with a bare tail: `try_fold_morsel_count` streams
+    // bounded morsels with no stage-width ceiling, so every step engages
+    // under its own policy and matches the walker.
     for step in all_steps() {
-        for k in 2..=MAX_CHAIN_HOPS {
-            let engages = step.bare_scan_engages(k);
-            differential(&g, &starred(BARE_HEAD, BARE_TAIL, step, k), engages);
-            differential(&g, &spelled(BARE_HEAD, BARE_TAIL, step, k), engages);
+        for k in 2..=MAX_UNROLL_HOPS.min(6) {
+            differential(
+                &g,
+                &starred(BARE_HEAD, BARE_TAIL, step, k),
+                step.star_engages,
+            );
+            differential(&g, &spelled(BARE_HEAD, BARE_TAIL, step, k), step.engages(k));
         }
     }
     // The sweep is not vacuous: the engaging shapes answer over real paths.
@@ -209,18 +201,26 @@ fn chain_count_engages_on_count_star() {
 fn chain_count_declines_what_it_cannot_prove() {
     let g = adversarial_graph();
     for q in [
-        // ranged, named and over-long spellings keep the walker
+        // ranged and named spellings keep the walker
         "MATCH (a:U {id:'a'})-[:F*2..3]->(b) RETURN count(b)",
         "MATCH (a:U {id:'a'})-[r:F*3]->(b) RETURN count(b)",
-        "MATCH (a:U {id:'a'})-[:F*5]->(b) RETURN count(b)",
         // a zero-length hop has no fixed-hop rendering: unrolling it
         // would drop its end node, so the spelling keeps the walker
         "MATCH (a:U {id:'a'})-[:F*0]->(b) RETURN count(b)",
         "MATCH (a:U {id:'a'})-[:F*0]->(m:U)-[:G]->()-[:H]->(b) RETURN count(b)",
-        // one fixed hop beside an over-long `*k` unrolls past the chain
-        // bound a lone `*k` does not
-        "MATCH (a:U {id:'a'})-[:F]->(b)-[:G*4]->(c) RETURN count(c)",
     ] {
         differential(&g, q, ExpectedEngagement::Declined);
+    }
+}
+
+#[test]
+fn chain_count_engages_five_and_six_hops() {
+    let g = adversarial_graph();
+    for q in [
+        "MATCH (a:U {id:'a'})-[:F*5]->(b) RETURN count(b)",
+        "MATCH (a:U {id:'a'})-[:F]->(b)-[:G*4]->(c) RETURN count(c)",
+        "MATCH (a:U {id:'a'})-[:F*6]->(b) RETURN count(b)",
+    ] {
+        differential(&g, q, ExpectedEngagement::Engaged);
     }
 }

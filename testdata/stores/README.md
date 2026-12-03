@@ -38,6 +38,11 @@ dropped the database without a final checkpoint).
   `MDBWAL01` WAL segments inside the bundle; the host file starts with
   `MDBCLB01`.
 
+The marker files keep the pre-rename spelling (`.cypherlite.lock`,
+`CYPHERLITE-LOCK-v1 root|wal` role bytes) as frozen fixture bytes; the
+golden tests' copy adopts them at its first writable open
+([ADR-0738](../../docs/adr/0738-ownership-marker-rename.md)).
+
 Content (asserted by `relate/relate/tests/golden_stores.rs`):
 
 - Schema: range index `person_name`, vector index `person_embedding`
@@ -99,6 +104,13 @@ without a final checkpoint).
   Format markers: virtual `manifest.json` `"format_version": 3` and
   `MDBWAL01` WAL segments inside the bundle; the host file starts with
   `MDBCLB01` (superblock `VERSION` 1).
+
+The marker, lease and schema-mirror files keep their pre-rename
+spellings (`.cypherlite.*`, `CYPHERLITE-LOCK-v1 root|wal` role bytes,
+the `.cypherlite/` sidecar) as frozen fixture bytes; the golden tests'
+copy adopts them at its first writable open
+([ADR-0623](../../docs/adr/0623-engine-sidecar-dir-rename.md),
+[ADR-0738](../../docs/adr/0738-ownership-marker-rename.md)).
 
 Content (asserted by `relate/relate/tests/golden_stores.rs`, which
 opens every committed set):

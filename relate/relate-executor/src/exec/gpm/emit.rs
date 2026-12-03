@@ -71,12 +71,13 @@ impl GpmEmit<'_, '_> {
     }
 }
 
-/// The one mount spelling for the walk's rider decision: no rider, or a
-/// selector choosing across candidates (a rider's choice is cross-row),
-/// keeps the materializing walk and the local halt cell; a mounted rider
-/// becomes the one sink — the same construction the materializing tails
-/// push through — and the walk consults the cell that sink raises (the
-/// probe's own verdict cell, or the local one a full cap sets).
+/// The one mount spelling for the walk's rider decision: a selector
+/// choosing across candidates (a rider's choice is cross-row), or neither
+/// a rider nor an irrevocable fold tail, keeps the materializing walk and
+/// the local halt cell; a mounted rider or irrevocable fold becomes the
+/// one sink — the same construction the materializing tails push through —
+/// and the walk consults the cell that sink raises (the probe's own
+/// verdict cell, or the local one a full cap sets).
 pub(super) fn mount_rider<'a, 'g, 'cap>(
     ctx: ExecCtx<'a>,
     rider: Option<&'a mut Rider<'g, 'cap>>,
@@ -90,21 +91,21 @@ where
     'cap: 'a,
     'g: 'a,
 {
-    let Some(rider) = rider else {
-        return (None, cap_halt);
-    };
     if path.selector.is_some() {
+        return (None, cap_halt);
+    }
+    if rider.is_none() && !tail.is_irrevocable_fold() {
         return (None, cap_halt);
     }
     // The pattern the completion pipeline runs on: a probe's own (fixed
     // at its construction — the walk walked the clause's pattern, the
     // probe's answer pipeline completes against its own), the clause's
-    // for a cap.
-    let path = match &*rider {
-        Rider::Probe(probe) => probe.pattern,
-        Rider::Cap(_) => path,
+    // for a cap, stream, or irrevocable fold.
+    let path = match rider.as_deref() {
+        Some(Rider::Probe(probe)) => probe.pattern,
+        Some(Rider::Cap(_) | Rider::Stream(_)) | None => path,
     };
-    let sink = MatchedSink::new(Some(rider), cap_halt, where_clause, tail, emitted);
+    let sink = MatchedSink::new(rider, cap_halt, where_clause, tail, emitted);
     let halt = sink.halt_cell();
     (Some(GpmEmit { ctx, path, sink }), halt)
 }

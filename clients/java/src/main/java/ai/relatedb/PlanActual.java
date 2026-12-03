@@ -46,6 +46,15 @@ public class PlanActual {
     public String frontierDecline;
     /** The expression-memo counters (ADR-0654); null when no memo was probed on the operator. */
     public PlanMemo memo;
+    /** The vector scans by serving path (ADR-0705); null when no vector scan ran on the operator. */
+    @JsonProperty("vector_scan")
+    public PlanVectorScan vectorScan;
+    /** The ExpandInto probe counters; null when no probe ran on the operator. */
+    @JsonProperty("expand_into")
+    public PlanExpandInto expandInto;
+    /** The HashJoin / SemiMasker counters; null when no join ran on the operator. */
+    @JsonProperty("hash_join")
+    public PlanHashJoin hashJoin;
     public PlanStart start;
     /** Which rung served the clause's MATCH walk, or null when none did. */
     public PlanKernel kernel;

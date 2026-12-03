@@ -381,19 +381,17 @@ impl<'a> ProjectionClass<'a> {
         window_capacity(bounds.skip, bounds.limit).and_then(std::num::NonZeroUsize::new)
     }
 
-    /// Whether a *generated* feed reaching this projection stays generated,
-    /// for exactly three reasons: the aggregation folds it into the group
-    /// table, the ordered window folds it into the bounded heap, and the
-    /// pass-through shape consumes it row by row ([`Self::streams_pass`],
-    /// whose `DISTINCT` first-seen pass — a non-aggregating, unordered
-    /// shape — keeps each row only long enough to decide it). Every row is
-    /// evaluated as it arrives, so folding the generator changes no answer.
-    /// This is the projection's own decision over the bounds it resolved
-    /// once: a parked feed that resolves to no window is collected, not
-    /// folded. [`prepare_input`][super::project::prepare_input] is its one
+    /// Whether a *generated* feed reaching this projection stays generated:
+    /// an aggregating shape without `*` folds into its group table as rows
+    /// arrive ([`ProjectionShape::streams`]), and every non-aggregating
+    /// shape projects each row as it arrives — dropping dead columns before
+    /// buffering into an unlimited `ORDER BY`, folding into a top-k window,
+    /// or streaming through a pass-through page/DISTINCT container. Every
+    /// row is evaluated as it arrives, so folding the generator changes no
+    /// answer. [`prepare_input`][super::project::prepare_input] is its one
     /// reader.
-    pub(crate) fn folds_feed(&self, bounds: PageBounds) -> bool {
-        self.shape.streams() || self.streams_pass() || self.window_keep(bounds).is_some()
+    pub(crate) fn folds_feed(&self) -> bool {
+        self.shape.streams() || !self.shape.aggregating()
     }
 
     /// Whether the clause passes its input through as a stream: the shape's

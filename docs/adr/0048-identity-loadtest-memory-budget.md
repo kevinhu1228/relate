@@ -4,7 +4,8 @@ area: infra
 date: 2026-09-16
 deciders: CypherLite / MemoryDB merge
 name: 0048-identity-loadtest-memory-budget
-status: accepted
+status: superseded
+status_note: by [ADR-0060](./0060-identity-loadtest-baseline-refreeze.md)
 tags:
   - loadtest
 title: Separate identity loadtest memory budget

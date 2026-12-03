@@ -3,7 +3,8 @@ type: adr
 area: engine
 claim: 8d2bd89e103f79165c527a1920b3a108031c9747
 name: 0375-profile-walk-start-and-store-read-kinds
-status: proposed
+status: superseded
+status_note: by [ADR-0397](./0397-reads-cell-legibility.md)
 tags:
   - observability
 title: PROFILE names the walk's start and the store-read kinds

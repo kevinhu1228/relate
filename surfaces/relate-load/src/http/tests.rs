@@ -673,41 +673,64 @@ fn run_query_sends_plain_json_headers() {
     );
 }
 
-/// The typed-parameter write path (ADR-0401): request bodies carry
-/// `Content-Type: TYPED_CONTENT_TYPE` (the v1.2 typed request media
-/// type), responses stay plain JSON, and the returned byte count is the
-/// serialized request body's exact length.
+/// The typed-parameter write path (ADR-0401): request bodies carry the
+/// `Content-Type` the caller's dialect picked — the transport's three
+/// versioned media-type consts, one loop per spelling — responses stay
+/// plain JSON, and the returned byte count is the serialized request
+/// body's exact length.
 #[test]
-fn run_query_typed_params_sends_the_typed_content_type() {
-    let (head, sent_bytes) = assert_request_headers(
-        |creds| {
-            let mut parameters = serde_json::Map::new();
-            parameters.insert(
-                "rows".into(),
-                serde_json::json!([
-                    {"key": {"$type": "String", "_value": "Ada"}}
-                ]),
-            );
-            let (json, body_bytes) = run_query_typed_params(
-                creds,
-                "UNWIND $rows AS row MERGE (n:Person {name: row.key})",
-                &parameters,
-                false,
-            )
-            .unwrap();
-            assert!(json["data"]["values"].is_array());
-            body_bytes
-        },
-        "application/json",
-        TYPED_CONTENT_TYPE,
+fn run_query_typed_params_sends_the_given_media_type() {
+    for media_type in [TYPED_MEDIA_V1_0, TYPED_MEDIA_V1_1, TYPED_MEDIA_V1_2] {
+        let (head, sent_bytes) = assert_request_headers(
+            |creds| {
+                let mut parameters = serde_json::Map::new();
+                parameters.insert(
+                    "rows".into(),
+                    serde_json::json!([
+                        {"key": {"$type": "String", "_value": "Ada"}}
+                    ]),
+                );
+                let (json, body_bytes) = run_query_typed_params(
+                    creds,
+                    "UNWIND $rows AS row MERGE (n:Person {name: row.key})",
+                    &parameters,
+                    media_type,
+                    false,
+                )
+                .unwrap();
+                assert!(json["data"]["values"].is_array());
+                body_bytes
+            },
+            "application/json",
+            media_type,
+        );
+        // The byte count is the exact serialized request body length: the
+        // Content-Length header names it.
+        let content_length: u64 = header_value(&head, "content-length")
+            .expect("a captured head carries content-length")
+            .parse()
+            .expect("content-length is a number");
+        assert_eq!(sent_bytes, content_length, "{media_type}");
+    }
+}
+
+/// The pull path's typed `Accept` ladder is composed of the three
+/// versioned media-type consts — the same spellings the push dialect's
+/// requests carry. Const `&str` concatenation is not stable and a
+/// formatting dependency for one header would cost more than the pin, so
+/// the ladder stays a literal and this test pins its composition: a
+/// version's media type is spelled once, and drift fails here.
+#[test]
+fn the_accept_ladder_is_composed_of_the_three_media_consts() {
+    assert_eq!(
+        TYPED_ACCEPT_HEADER,
+        format!(
+            "{v12};q=1.0, {v11};q=0.9, {v10};q=0.8, application/vnd.neo4j.query;q=0.7",
+            v12 = TYPED_MEDIA_V1_2,
+            v11 = TYPED_MEDIA_V1_1,
+            v10 = TYPED_MEDIA_V1_0
+        )
     );
-    // The byte count is the exact serialized request body length: the
-    // Content-Length header names it.
-    let content_length: u64 = header_value(&head, "content-length")
-        .expect("a captured head carries content-length")
-        .parse()
-        .expect("content-length is a number");
-    assert_eq!(sent_bytes, content_length);
 }
 
 #[test]

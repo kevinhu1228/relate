@@ -121,7 +121,7 @@ fn ontology_op_in_mdbwal01_segment_is_corruption_at_open_replay_and_record_read(
         assert!(matches!(err, Error::Storage(_)), "{err}");
         let msg = err.to_string();
         assert!(
-            msg.contains("ontology op in non-MDBWAL02 WAL segment"),
+            msg.contains("a WAL segment without an ontology magic"),
             "{msg}"
         );
         assert!(msg.contains(path), "{msg}");
@@ -165,6 +165,29 @@ fn ontology_op_in_mdbwal01_segment_is_corruption_at_open_replay_and_record_read(
     let wal = Wal::open(Arc::clone(&vfs) as Arc<dyn Vfs>, "wal", 0).unwrap();
     assert!(wal.ontology_held());
     assert_eq!(wal.replay(0).unwrap()[0].ops, vec![ontology_set()]);
+}
+
+/// The ontology magic a build before ADR-0735 wrote (`MDBWAL02`) keeps its
+/// meaning: its ontology frame replays, the store counts as holding the
+/// ontology, and a further ontology op appends in place without a rotation.
+#[test]
+fn a_legacy_mdbwal02_segment_keeps_its_ontology_meaning() {
+    let payload = serde_json::to_vec(&WalRecord {
+        lsn: 1,
+        commit_ts: 1,
+        ops: vec![ontology_set()],
+    })
+    .unwrap();
+    let vfs = Arc::new(MemoryVfs::new());
+    vfs.create_dir_all("wal").unwrap();
+    write_magic(&*vfs, "wal/00000001.log", b"MDBWAL02", true).unwrap();
+    write_frame(&*vfs, "wal/00000001.log", &payload);
+    let mut wal = Wal::open(Arc::clone(&vfs) as Arc<dyn Vfs>, "wal", 0).unwrap();
+    assert!(wal.ontology_held());
+    assert_eq!(wal.replay(0).unwrap()[0].ops, vec![ontology_set()]);
+    wal.append_commit(2, &[ontology_drop()]).unwrap();
+    assert_eq!(segment_magic(&*vfs, "wal/00000001.log"), *b"MDBWAL02");
+    assert!(!vfs.exists("wal/00000002.log").unwrap());
 }
 
 /// ADR-0120 §3: the 16 MiB document cap is checked at the commit-preflight

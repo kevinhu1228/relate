@@ -18,8 +18,6 @@
 pub enum KernelRungWire {
     /// The unrolled fixed-k chain kernel, `hops` hops.
     Chain { hops: i64 },
-    /// The hub-star candidate-intersection kernel.
-    HubStar,
     /// The frontier-NFA rung over the BFS.
     FrontierNfa,
     /// The per-row walker — every gate's decline.
@@ -30,8 +28,6 @@ impl KernelRungWire {
     /// The chain rung's wire name — a name, never a variant value, so no
     /// hop count is fabricated to reach it.
     pub const CHAIN: &'static str = "chain";
-    /// The hub-star rung's wire name.
-    pub const HUB_STAR: &'static str = "hub-star";
     /// The frontier-NFA rung's wire name.
     pub const FRONTIER_NFA: &'static str = "frontier-nfa";
     /// The per-row walker's wire name.
@@ -39,19 +35,13 @@ impl KernelRungWire {
     /// Every rung name, in vocabulary order — the wire table's one
     /// spelling. `plan_keys::KERNEL_RUNGS` is this list; the executor's
     /// `KernelRung::as_str` reads the same constants.
-    pub const NAMES: [&'static str; 4] = [
-        Self::CHAIN,
-        Self::HUB_STAR,
-        Self::FRONTIER_NFA,
-        Self::WALKER,
-    ];
+    pub const NAMES: [&'static str; 3] = [Self::CHAIN, Self::FRONTIER_NFA, Self::WALKER];
 
     /// The rung's wire name (`const` so the table derives from this match
     /// instead of repeating it).
     pub const fn as_str(self) -> &'static str {
         match self {
             KernelRungWire::Chain { .. } => Self::CHAIN,
-            KernelRungWire::HubStar => Self::HUB_STAR,
             KernelRungWire::FrontierNfa => Self::FRONTIER_NFA,
             KernelRungWire::Walker => Self::WALKER,
         }
@@ -61,8 +51,63 @@ impl KernelRungWire {
     pub const fn hops(self) -> Option<i64> {
         match self {
             KernelRungWire::Chain { hops } => Some(hops),
-            KernelRungWire::HubStar | KernelRungWire::FrontierNfa | KernelRungWire::Walker => None,
+            KernelRungWire::FrontierNfa | KernelRungWire::Walker => None,
         }
+    }
+}
+
+/// Which planner ladder level produced a node's `EstimatedRows`
+/// (ADR-0708): one variant per planner `Estimate` variant, so the
+/// reader can tell a measurement from a default. [`Self::as_str`] is the
+/// vocabulary's one spelling; [`Self::NAMES`] is derived
+/// from it. Not the key statistics' own trust label.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EstimateProvenance {
+    /// A count the store measured: a bound variable, an index equality
+    /// or window, label rows.
+    Measured,
+    /// A sampled `CONTAINS` seed.
+    Sampled,
+    /// Label rows scaled by the key statistics' selectivity (REL8-2249) —
+    /// a statistic, never a default.
+    Statistic,
+    /// The default-selectivity table (ADR-0694) — a default, never a
+    /// measurement.
+    Defaulted,
+}
+
+impl EstimateProvenance {
+    /// Every name, vocabulary order.
+    const VARIANTS: [Self; 4] = [
+        Self::Measured,
+        Self::Sampled,
+        Self::Statistic,
+        Self::Defaulted,
+    ];
+    pub const NAMES: [&'static str; 4] = [
+        Self::VARIANTS[0].as_str(),
+        Self::VARIANTS[1].as_str(),
+        Self::VARIANTS[2].as_str(),
+        Self::VARIANTS[3].as_str(),
+    ];
+
+    /// The wire name (`const` so [`Self::NAMES`] and this match cannot
+    /// drift apart: the pinned test compares them).
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            EstimateProvenance::Measured => "measured",
+            EstimateProvenance::Sampled => "sampled",
+            EstimateProvenance::Statistic => "statistic",
+            EstimateProvenance::Defaulted => "defaulted",
+        }
+    }
+
+    /// The variant a wire name denotes — `None` for a name outside the
+    /// vocabulary (the decoder fails loudly on it).
+    pub fn from_name(name: &str) -> Option<Self> {
+        Self::VARIANTS
+            .into_iter()
+            .find(|provenance| provenance.as_str() == name)
     }
 }
 
@@ -122,6 +167,68 @@ pub struct PlanMetricsWire {
     /// integers together only when one did (the `frontier` presence
     /// rule's).
     pub intx: PlanInTxWire,
+    /// Bound-both-ends ExpandInto probe facts, `Default` = no ExpandInto probe
+    /// was executed on this operator.
+    pub expand_into: PlanExpandIntoWire,
+    /// Composable HashJoin and SemiMasker SIP facts, `Default` = no HashJoin
+    /// was executed on this operator.
+    pub hash_join: PlanHashJoinWire,
+    /// Vector scans by serving path (ADR-0705), `Default` = no vector scan
+    /// ran on this operator.
+    pub vector_scan: PlanVectorScanWire,
+}
+
+/// The composable HashJoin and SemiMasker SIP counters a PROFILE node reports:
+/// the build rows, probe rows examined, and semi-mask rejected candidates.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PlanHashJoinWire {
+    pub build_rows: u64,
+    pub probe_rows: u64,
+    pub semi_mask_rejected: u64,
+}
+
+impl PlanHashJoinWire {
+    /// Whether a HashJoin or SemiMasker ran on the operator — the group's
+    /// one presence rule, the gate the executor counts and the wire emits
+    /// by (`build_rows > 0`): absence is the whole "no join" fact.
+    pub(crate) fn ran(&self) -> bool {
+        self.build_rows > 0
+    }
+}
+
+/// The vector scans a PROFILE node ran, by the path that served each: the
+/// packed matrix (ADR-0705) or the `Value` sweep it declined to.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PlanVectorScanWire {
+    pub matrix: u64,
+    pub value_scan: u64,
+}
+
+impl PlanVectorScanWire {
+    /// Whether a vector scan ran on the operator — the group's one
+    /// presence rule (the executor twin is `VectorScanCounters::ran`): the
+    /// wire emits `VectorScanMatrix` / `VectorScanValue` together only when
+    /// one did, so a scan-free node carries neither.
+    pub(crate) fn ran(&self) -> bool {
+        self.matrix + self.value_scan > 0
+    }
+}
+
+/// The bound-both-ends ExpandInto probe counters a PROFILE node reports:
+/// the probe attempts and the probes that scanned the smaller-degree destination side.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PlanExpandIntoWire {
+    pub probes: u64,
+    pub reversed: u64,
+}
+
+impl PlanExpandIntoWire {
+    /// Whether an ExpandInto probe ran on the operator — the group's one
+    /// presence rule, the gate the executor counts and the wire emits by
+    /// (`probes > 0`): absence is the whole "no probe" fact.
+    pub(crate) fn ran(&self) -> bool {
+        self.probes > 0
+    }
 }
 
 /// The frontier family's run counters a PROFILE node reports (ADR-0478):

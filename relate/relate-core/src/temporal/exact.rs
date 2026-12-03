@@ -126,6 +126,17 @@ pub(super) fn add_exact_nanos(dst: &mut i128, delta: i128) -> Result<()> {
     Ok(())
 }
 
+/// The duration triple the temporal family threads — the three
+/// user-controlled components of a `Temporal::Duration` under one name,
+/// the stored-triple model [`DurationTiers::finish`] folds into and
+/// [`super::arith`]'s extraction and combinators consume.
+#[derive(Clone, Copy)]
+pub(super) struct DurationFields {
+    pub(super) months: i64,
+    pub(super) days: i64,
+    pub(super) nanos: i128,
+}
+
 /// The tiers a duration accumulates into. The ISO numeral parser
 /// ([`super::duration`]), the map constructor ([`super::construct`]), the
 /// duration-pattern parser ([`super::duration_pattern`]) and duration
@@ -168,7 +179,7 @@ impl DurationTiers {
     /// one `double` (ties-to-even, `2^63` saturating to `i64::MAX`) cast to
     /// `long` on its own, and the sub-second lane's nanoseconds join it
     /// only through the seconds remainder.
-    pub(super) fn finish(self) -> Result<(i64, i64, i128)> {
+    pub(super) fn finish(self) -> Result<DurationFields> {
         let fractional = self.months.frac != 0.0
             || self.days.frac != 0.0
             || self.seconds.frac != 0.0
@@ -179,11 +190,11 @@ impl DurationTiers {
             .checked_add(self.sub_second.whole)
             .ok_or_else(range_err)?;
         if !fractional {
-            return Ok((
-                self.months.whole_i64()?,
-                self.days.whole_i64()?,
-                whole_nanos,
-            ));
+            return Ok(DurationFields {
+                months: self.months.whole_i64()?,
+                days: self.days.whole_i64()?,
+                nanos: whole_nanos,
+            });
         }
         let months = self.months.whole as f64 + self.months.frac;
         let months_whole = months.trunc();
@@ -201,11 +212,11 @@ impl DurationTiers {
                 whole_nanos as f64 + (self.seconds.frac + self.sub_second.frac) + second_nanos;
             join_seconds_and_nanos(f64_to_i128_range(seconds_whole)?, nanos)?
         };
-        Ok((
-            f64_to_i64_range(months_whole)?,
-            f64_to_i64_range(days_whole)?,
-            total_nanos,
-        ))
+        Ok(DurationFields {
+            months: f64_to_i64_range(months_whole)?,
+            days: f64_to_i64_range(days_whole)?,
+            nanos: total_nanos,
+        })
     }
 
     /// The total nanoseconds with the seconds lane folded as one `double`
@@ -254,9 +265,9 @@ mod tests {
     fn float_components_fold_down_tiers() {
         let mut tiers = DurationTiers::default();
         tiers.months.add(ExactNumber::Float(1.5), 1).unwrap();
-        let (months, days, nanos) = tiers.finish().unwrap();
-        assert_eq!((months, days), (1, 15));
-        assert_eq!(nanos, (5 * 3600 + 14 * 60 + 33) * 1_000_000_000);
+        let f = tiers.finish().unwrap();
+        assert_eq!((f.months, f.days), (1, 15));
+        assert_eq!(f.nanos, (5 * 3600 + 14 * 60 + 33) * 1_000_000_000);
     }
 
     /// The sub-nanosecond remainder is dropped, as Neo4j's `(long)` cast
@@ -266,7 +277,7 @@ mod tests {
     fn nanosecond_fold_truncates_like_neo4j_long_cast() {
         let mut tiers = DurationTiers::default();
         tiers.sub_second.add_float(1.9).unwrap();
-        assert_eq!(tiers.finish().unwrap().2, 1);
+        assert_eq!(tiers.finish().unwrap().nanos, 1);
     }
 
     #[test]
@@ -277,7 +288,7 @@ mod tests {
             .add(ExactNumber::Int(i128::from(i64::MAX)), NANOS_PER_SECOND)
             .unwrap();
         assert_eq!(
-            tiers.finish().unwrap().2,
+            tiers.finish().unwrap().nanos,
             i128::from(i64::MAX) * 1_000_000_000
         );
     }

@@ -50,43 +50,60 @@ fn fresh_store() -> (tempfile::TempDir, String) {
 }
 
 /// One gate-on `db.ontology.set` of the fixture document into `db`, in the
-/// suite's JSONL output mode. Returns the document value a later `get`
-/// must serve: what the store actually serves back after the `set` — the
-/// codec's canonical form of the fixture — parsed once here, so the later
-/// legs pin that the served form is stable across reopens (the storage
-/// contract), without the test restating the codec's canonical form.
+/// suite's JSONL output mode, opted in through `RELATE_PREVIEW`. Returns
+/// the document value a later `get` must serve: what the store actually
+/// serves back after the `set` — the codec's canonical form of the
+/// fixture — parsed once here, so the later legs pin that the served form
+/// is stable across reopens (the storage contract), without the test
+/// restating the codec's canonical form.
 fn store_ontology(db: &str) -> Value {
+    store_ontology_via(db, &[], GATE_ON)
+}
+
+/// [`store_ontology`] with the opt-in source named: `opt_in` extra argv
+/// (the `--preview` flag form) and `envs` (the variable form) — the one
+/// set + get round trip every opt-in source drives.
+fn store_ontology_via(db: &str, opt_in: &[&str], envs: &[(&str, &str)]) -> Value {
     let document = ontology_document();
     let param = ontology_param(&document);
 
-    let (status, _stdout, stderr) = run_cli(
-        CliRunOptions::new(&[
-            "query",
-            "CALL db.ontology.set($ontology)",
-            "--param",
-            param.as_str(),
-            "--mode",
-            "jsonl",
-            "-d",
-            db,
-        ])
-        .with_envs(GATE_ON),
-    );
+    let mut set = vec![
+        "query",
+        "CALL db.ontology.set($ontology)",
+        "--param",
+        param.as_str(),
+    ];
+    set.extend_from_slice(opt_in);
+    set.extend_from_slice(&["--mode", "jsonl", "-d", db]);
+    let (status, _stdout, stderr) = run_cli(CliRunOptions::new(&set).with_envs(envs));
     assert!(status.success(), "db.ontology.set failed: {stderr}");
 
-    let (status, stdout, stderr) = run_cli(
-        CliRunOptions::new(&[
-            "query",
-            "CALL db.ontology.get('json') YIELD ontology RETURN ontology",
-            "--mode",
-            "jsonl",
-            "-d",
-            db,
-        ])
-        .with_envs(GATE_ON),
-    );
+    let mut get = vec![
+        "query",
+        "CALL db.ontology.get('json') YIELD ontology RETURN ontology",
+    ];
+    get.extend_from_slice(opt_in);
+    get.extend_from_slice(&["--mode", "jsonl", "-d", db]);
+    let (status, stdout, stderr) = run_cli(CliRunOptions::new(&get).with_envs(envs));
     assert!(status.success(), "db.ontology.get failed: {stderr}");
     returned_ontology(&stdout)
+}
+
+/// The suite's one reader of the resolved `relate.preview.ontology`
+/// setting row: the name + description read against `db`, with `extra`
+/// argv (an opt-in flag, `--read-only`), asserted to succeed. Returns the
+/// JSONL output; each test asserts only its own fact about the row.
+fn ontology_setting_row(db: &str, extra: &[&str]) -> String {
+    let mut argv = vec![
+        "query",
+        "SHOW SETTINGS YIELD name, description WHERE name = 'relate.preview.ontology' \
+         RETURN name, description",
+    ];
+    argv.extend_from_slice(extra);
+    argv.extend_from_slice(&["--mode", "jsonl", "-d", db]);
+    let (status, stdout, stderr) = run_cli(CliRunOptions::new(&argv));
+    assert!(status.success(), "SHOW SETTINGS failed: {stderr}");
+    stdout
 }
 
 /// The valid main-shape Ontology Graph Spec 1.0.0 document the tests store
@@ -243,6 +260,48 @@ fn gate_on_stores_reads_and_lists_the_ontology_family() {
     }
 }
 
+/// ADR-0741: the capability listing carries the mirrored ontology row
+/// only under the opt-in. The gate-off leg proves the listing still
+/// answers its always-on rows with no `ontology.*` name; the gate-on leg
+/// answers `ontology.supported.version` with the supported spec version.
+#[test]
+fn list_capabilities_carries_the_ontology_row_only_under_the_opt_in() {
+    let (_dir, db) = fresh_store();
+
+    let (status, stdout, stderr) = run_cli(CliRunOptions::new(&[
+        "query",
+        "CALL dbms.listCapabilities() YIELD name RETURN name",
+        "--mode",
+        "jsonl",
+        "-d",
+        db.as_str(),
+    ]));
+    assert!(status.success(), "the gate-off listing failed: {stderr}");
+    assert!(
+        stdout.contains("cypher.version"),
+        "the always-on rows still answer: {stdout}"
+    );
+    assert!(
+        !stdout.contains("ontology."),
+        "the disabled gate lists no ontology row: {stdout}"
+    );
+
+    let (status, stdout, stderr) = run_cli(
+        CliRunOptions::new(&[
+            "query",
+            "CALL dbms.listCapabilities() YIELD name, value \
+             WHERE name = 'ontology.supported.version' RETURN value",
+            "--mode",
+            "jsonl",
+            "-d",
+            db.as_str(),
+        ])
+        .with_envs(GATE_ON),
+    );
+    assert!(status.success(), "the gate-on listing failed: {stderr}");
+    assert_eq!(stdout.trim_end(), "{\"value\":\"1.1.0\"}");
+}
+
 #[test]
 fn reopening_the_same_store_respects_the_gate() {
     let (_dir, db) = fresh_store();
@@ -302,5 +361,141 @@ fn unknown_preview_feature_fails_open_naming_the_known_features() {
     assert!(
         stderr.contains("known features:") && stderr.contains("ontology"),
         "expected the known-features list to name `ontology`, got: {stderr}"
+    );
+}
+
+/// ADR-0719's typed carrier: `--preview NAME[,NAME]` opts one run in,
+/// with no `RELATE_PREVIEW` — the set + get round trip serves the
+/// document.
+#[test]
+fn the_preview_flag_opts_one_run_in() {
+    let (_dir, db) = fresh_store();
+    let served = store_ontology_via(&db, &["--preview", "ontology"], &[]);
+    // The served form is the codec's canonical rendering of the set
+    // document (store_ontology's own doc: never restate the canonical
+    // form) — pin the identity, not the bytes.
+    assert_eq!(
+        served.get("id").and_then(Value::as_str),
+        Some("example"),
+        "the round-trip serves the set document"
+    );
+}
+
+/// `SHOW SETTINGS` (an administration command) reports the flag run's
+/// resolved row, and its description carries the provenance (ADR-0719):
+/// the row names the typed opt-in.
+#[test]
+fn show_settings_reports_the_flag_row_and_its_provenance() {
+    let (_dir, db) = fresh_store();
+    let stdout = ontology_setting_row(&db, &["--preview", "ontology"]);
+    assert!(
+        stdout.contains("relate.preview.ontology"),
+        "the resolved row is reported: {stdout}"
+    );
+    assert!(
+        stdout.contains("enabled by the typed opt-in"),
+        "the row's description names its source: {stdout}"
+    );
+}
+
+/// Without any source the row is absent — an off feature is named by
+/// nothing — and the family stays gated.
+#[test]
+fn without_any_source_no_row_is_reported_and_the_family_is_gated() {
+    let (_dir, db) = fresh_store();
+    let stdout = ontology_setting_row(&db, &[]);
+    assert!(!stdout.contains("relate.preview"), "{stdout}");
+    let (status, _stdout, stderr) = run_cli(CliRunOptions::new(&[
+        "query",
+        "CALL db.ontology.get()",
+        "--mode",
+        "jsonl",
+        "-d",
+        db.as_str(),
+    ]));
+    assert_disabled(status, &stderr);
+}
+
+/// ADR-0719's store-committed source: a `relate.yaml` with
+/// `preview: [ontology]` at the store's root declares the surface —
+/// every plain run against that store resolves it, no environment, no
+/// flag: the store is the source.
+#[test]
+fn the_stores_relate_yaml_declares_the_surface() {
+    let (_dir, db) = fresh_store();
+    // Create the store first (a plain run), then commit the config
+    // beside its files: an unknown root file is invisible to the
+    // native codec's walk, sweep and checkpoint alike.
+    let (status, _stdout, stderr) = run_cli(CliRunOptions::new(&[
+        "query",
+        "RETURN 1 AS n",
+        "--mode",
+        "jsonl",
+        "-d",
+        db.as_str(),
+    ]));
+    assert!(status.success(), "the store exists: {stderr}");
+    std::fs::write(
+        std::path::Path::new(&db).join("relate.yaml"),
+        "version: 1\npreview:\n  - ontology\n",
+    )
+    .unwrap();
+
+    let (status, stdout, stderr) = run_cli(CliRunOptions::new(&[
+        "query",
+        "SHOW PROCEDURES YIELD name",
+        "--mode",
+        "jsonl",
+        "-d",
+        db.as_str(),
+    ]));
+    assert!(status.success(), "{stderr}");
+    assert!(
+        stdout.contains("db.ontology.get"),
+        "the store's declaration opts every plain run in: {stdout}"
+    );
+    let stdout = ontology_setting_row(&db, &[]);
+    assert!(
+        stdout.contains("relate.preview.ontology"),
+        "the resolved row is reported: {stdout}"
+    );
+    // The provenance (ADR-0719): no env, no flag — the store's own
+    // declaration is the named source.
+    assert!(
+        stdout.contains("enabled by the store's relate.yaml"),
+        "the row's description names the store's declaration: {stdout}"
+    );
+}
+
+/// ADR-0719 decision 8: a `.rl` bundle's contract changes through a
+/// `relate.yaml` beside it — a writable run imports it in-band and
+/// renames it `relate.loaded.yaml`; a read-only run then resolves the
+/// bundle's own copy with no sidecar in sight.
+#[test]
+fn a_bundle_imports_the_relate_yaml_beside_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let bundle = dir.path().join("portable.rl");
+    let bundle = bundle.to_str().unwrap();
+    std::fs::write(
+        dir.path().join("relate.yaml"),
+        "version: 1\npreview:\n  - ontology\n",
+    )
+    .unwrap();
+    let (status, _stdout, stderr) = run_cli(CliRunOptions::new(&[
+        "query",
+        "RETURN 1 AS n",
+        "--mode",
+        "jsonl",
+        "-d",
+        bundle,
+    ]));
+    assert!(status.success(), "the writable run imports: {stderr}");
+    assert!(!dir.path().join("relate.yaml").exists());
+    assert!(dir.path().join("relate.loaded.yaml").exists());
+
+    let stdout = ontology_setting_row(bundle, &["--read-only"]);
+    assert!(
+        stdout.contains("relate.preview.ontology"),
+        "the imported contract persisted in-band: {stdout}"
     );
 }

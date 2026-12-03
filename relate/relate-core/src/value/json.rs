@@ -3,6 +3,55 @@
 //! impls behind the canonical tagged encoder.
 
 use super::*;
+use relate_model::value::{non_finite_float_text_of, parse_non_finite_float_text};
+
+fn malformed(expected: &str) -> crate::Error {
+    crate::Error::storage(format!("malformed tagged value: expected {expected}"))
+}
+
+/// The tagged `"vector"` entry, after the depth guard: the packed buffer
+/// (ADR-0735 — family tag, dimension, base64 bytes, decoded and checked once
+/// by the model's codec) or the element list every earlier store wrote
+/// (each entry through the scalar tagged decode at `element_depth`, then
+/// packed per family behind the checked constructor, ADR-0706).
+fn decode_tagged_vector(
+    obj: &serde_json::Map<String, serde_json::Value>,
+    element_depth: u32,
+) -> crate::Result<Value> {
+    let coord = obj
+        .get("coord")
+        .and_then(|x| x.as_str())
+        .and_then(VectorCoordKind::from_canonical_name)
+        .ok_or_else(|| crate::Error::storage("invalid vector coordinate type"))?;
+    let coords = match obj.get("v") {
+        Some(serde_json::Value::String(bytes)) => {
+            let family = obj
+                .get("fam")
+                .and_then(|x| x.as_str())
+                .ok_or_else(|| malformed("\"vector\" with a string \"fam\""))?;
+            let dim = obj
+                .get("dim")
+                .and_then(|x| x.as_u64())
+                .and_then(|d| usize::try_from(d).ok())
+                .ok_or_else(|| malformed("\"vector\" with an integer \"dim\""))?;
+            relate_model::decode_durable(coord, family, dim, bytes)
+                .map_err(|e| crate::Error::storage(e.to_string()))?
+        }
+        Some(serde_json::Value::Array(xs)) => {
+            let values = xs
+                .iter()
+                .map(|x| Value::from_json_tagged_at(x, element_depth))
+                .collect::<crate::Result<Vec<_>>>()?;
+            pack_decoded_values(coord, &values).map_err(crate::Error::storage)?
+        }
+        _ => {
+            return Err(malformed(
+                "\"vector\" with an array or a base64 string \"v\"",
+            ))
+        }
+    };
+    Ok(Value::vector(coord, coords))
+}
 
 impl Value {
     /// The tagged `{"t":..., "v":...}` JSON form. Built from the canonical
@@ -23,9 +72,6 @@ impl Value {
     /// nested past [`MAX_VALUE_DEPTH`] is rejected with a typed storage
     /// error instead of driving the recursive decoder off the stack.
     fn from_json_tagged_at(v: &serde_json::Value, depth: u32) -> crate::Result<Value> {
-        fn malformed(expected: &str) -> crate::Error {
-            crate::Error::storage(format!("malformed tagged value: expected {expected}"))
-        }
         fn too_deep() -> crate::Error {
             crate::Error::storage(value_depth_exceeded("tagged value"))
         }
@@ -48,14 +94,17 @@ impl Value {
                     .and_then(|x| x.as_i64())
                     .ok_or_else(|| malformed("\"int\" with an integer \"v\""))?,
             ),
-            "float" => Value::Float(match obj.get("v") {
-                Some(serde_json::Value::String(s)) if s == "NaN" => f64::NAN,
-                Some(serde_json::Value::String(s)) if s == "Infinity" => f64::INFINITY,
-                Some(serde_json::Value::String(s)) if s == "-Infinity" => f64::NEG_INFINITY,
-                other => other
-                    .and_then(|x| x.as_f64())
-                    .ok_or_else(|| malformed("\"float\" with a number \"v\""))?,
-            }),
+            // The three non-finite spellings are the one table
+            // `parse_non_finite_float_text` owns (the same fact the
+            // writer consults); any other string, like a JSON number
+            // that is not one, is malformed — one refusal for both.
+            "float" => {
+                let parsed = match obj.get("v") {
+                    Some(serde_json::Value::String(s)) => parse_non_finite_float_text(s),
+                    other => other.and_then(|x| x.as_f64()),
+                };
+                Value::Float(parsed.ok_or_else(|| malformed("\"float\" with a number \"v\""))?)
+            }
             "string" => Value::String(
                 obj.get("v")
                     .and_then(|x| x.as_str())
@@ -132,23 +181,7 @@ impl Value {
                 let Some(next) = next_depth(depth) else {
                     return Err(too_deep());
                 };
-                let coord = obj
-                    .get("coord")
-                    .and_then(|x| x.as_str())
-                    .and_then(VectorCoordKind::from_canonical_name)
-                    .ok_or_else(|| crate::Error::storage("invalid vector coordinate type"))?;
-                let xs = obj
-                    .get("v")
-                    .and_then(|x| x.as_array())
-                    .ok_or_else(|| malformed("\"vector\" with an array \"v\""))?;
-                let values = xs
-                    .iter()
-                    .map(|x| Value::from_json_tagged_at(x, next))
-                    .collect::<crate::Result<Vec<_>>>()?;
-                Value::Vector {
-                    coord,
-                    values: values.into(),
-                }
+                decode_tagged_vector(obj, next)?
             }
             other => return Err(crate::Error::storage(format!("unknown type tag {other:?}"))),
         })
@@ -209,14 +242,19 @@ impl Value {
             Value::Point(p) => json!({
                 "_type": "point", "srid": p.srid, "x": p.x, "y": p.y, "z": p.z
             }),
-            Value::Vector { coord, values } => {
-                let Some(next) = next_depth(depth) else {
-                    return serde_json::Value::Null;
-                };
+            Value::Vector { coord, coords } => {
+                // No depth: the packed coordinates are scalars, nothing
+                // recurses.
                 json!({
                     "_type": "vector",
                     "coordinateType": coord.canonical_name(),
-                    "values": values.iter().map(|v| v.to_json_plain_at(next)).collect::<Vec<_>>()
+                    // The per-`Value` scalars these replaced encoded as
+                    // plain JSON numbers; the packed read (ADR-0706) is
+                    // the same encoding.
+                    "values": coords.iter().map(|c| match c {
+                        Coord::I(n) => json!(n),
+                        Coord::F(f) => json!(f),
+                    }).collect::<Vec<_>>()
                 })
             }
         }
@@ -287,15 +325,28 @@ impl Value {
                             .and_then(|x| x.as_str())
                             .and_then(VectorCoordKind::from_canonical_name)
                         {
-                            let values: Vec<Value> = o
-                                .get("values")
-                                .and_then(|x| x.as_array())
-                                .map(|xs| xs.iter().map(Value::from_json_plain).collect())
-                                .unwrap_or_default();
-                            return Value::Vector {
-                                coord,
-                                values: values.into(),
+                            // A missing or non-array `values` is not a
+                            // vector — fall through to the plain-map path
+                            // (an explicit `[]` stays the legitimate
+                            // empty vector).
+                            let Some(values) = o.get("values").and_then(|x| x.as_array()) else {
+                                return Value::Map(
+                                    o.iter()
+                                        .map(|(k, v)| (k.clone(), Value::from_json_plain(v)))
+                                        .collect::<BTreeMap<_, _>>()
+                                        .into(),
+                                );
                             };
+                            let values: Vec<Value> =
+                                values.iter().map(Value::from_json_plain).collect();
+                            // Best-effort decoder: a shape the packed
+                            // invariant rejects (ADR-0706) falls back to
+                            // this decoder's own unrecognized-tag path —
+                            // the plain map — instead of a panic or a
+                            // malformed Vector.
+                            if let Ok(coords) = pack_decoded_values(coord, &values) {
+                                return Value::vector(coord, coords);
+                            }
                         }
                     }
                     _ => {}
@@ -388,29 +439,17 @@ struct TaggedRef<'a>(&'a Value);
 impl serde::Serialize for TaggedRef<'_> {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         use serde::ser::SerializeMap;
-        let mut m = serializer.serialize_map(Some(2))?;
+        // The arms write two entries except the vector arm's five
+        // ("coord"/"dim"/"fam"/"t"/"v"), so no fixed arity is declared.
+        let mut m = serializer.serialize_map(None)?;
         match self.0 {
             Value::Null => m.serialize_entry("t", "null")?,
             Value::Bool(b) => {
                 m.serialize_entry("t", "bool")?;
                 m.serialize_entry("v", b)?;
             }
-            Value::Int(i) => {
-                m.serialize_entry("t", "int")?;
-                m.serialize_entry("v", i)?;
-            }
-            Value::Float(f) => {
-                m.serialize_entry("t", "float")?;
-                if f.is_nan() {
-                    m.serialize_entry("v", "NaN")?;
-                } else if *f == f64::INFINITY {
-                    m.serialize_entry("v", "Infinity")?;
-                } else if *f == f64::NEG_INFINITY {
-                    m.serialize_entry("v", "-Infinity")?;
-                } else {
-                    m.serialize_entry("v", f)?;
-                }
-            }
+            Value::Int(i) => write_tagged_number(&mut m, Coord::I(*i))?,
+            Value::Float(f) => write_tagged_number(&mut m, Coord::F(*f))?,
             Value::String(s) => write_tagged_str(&mut m, s)?,
             Value::Uuid(u) => {
                 m.serialize_entry("t", "uuid")?;
@@ -453,12 +492,18 @@ impl serde::Serialize for TaggedRef<'_> {
                 m.serialize_entry("t", "point")?;
                 m.serialize_entry("v", &TaggedPointRef(p))?;
             }
-            Value::Vector { coord, values } => {
-                // serde_json's Map is a BTreeMap: keys serialize sorted, so
-                // "coord" precedes "t". Match the historical bytes.
+            Value::Vector { coord, coords } => {
+                // The packed buffer is the durable form (ADR-0735): the
+                // family-tagged little-endian bytes as base64, one string,
+                // not a tagged JSON number per coordinate. Keys are written
+                // in sorted order, the order a BTreeMap-backed tree emits,
+                // so the streamed bytes and `to_json_tagged` agree.
+                let (family, bytes) = coords.to_durable();
                 m.serialize_entry("coord", coord.canonical_name())?;
+                m.serialize_entry("dim", &coords.len())?;
+                m.serialize_entry("fam", family)?;
                 m.serialize_entry("t", "vector")?;
-                m.serialize_entry("v", &TaggedListRef(values))?;
+                m.serialize_entry("v", &bytes)?;
             }
         }
         m.end()
@@ -523,6 +568,30 @@ impl<'de> serde::Deserialize<'de> for Value {
     }
 }
 
+/// The tagged number vocabulary (`{"t": "int"/"float", "v": …}`) — one
+/// spelling for `TaggedRef`'s scalar arms and the packed-coordinate
+/// encoder (ADR-0706), including the non-finite float spellings: the
+/// one table the reader side also consults, so the durable bytes and
+/// the decode policy cannot drift apart.
+fn write_tagged_number<M: serde::ser::SerializeMap>(m: &mut M, c: Coord) -> Result<(), M::Error> {
+    match c {
+        Coord::I(n) => {
+            m.serialize_entry("t", "int")?;
+            m.serialize_entry("v", &n)?;
+        }
+        Coord::F(f) => {
+            m.serialize_entry("t", "float")?;
+            // The table's own Option is the finite/non-finite split —
+            // one discrimination, no re-derived guard, same bytes.
+            match non_finite_float_text_of(f) {
+                Some(spelling) => m.serialize_entry("v", spelling)?,
+                None => m.serialize_entry("v", &f)?,
+            }
+        }
+    }
+    Ok(())
+}
+
 fn map_to_json_plain<'a>(
     m: impl IntoIterator<Item = (&'a String, &'a Value)>,
     depth: u32,
@@ -566,4 +635,37 @@ fn rel_json(r: &Relationship, depth: u32) -> serde_json::Value {
         "type": r.rel_type,
         "properties": map_to_json_plain(r.properties.iter(), next),
     })
+}
+
+/// Decode-side packing (ADR-0706): scalars a tagged/plain JSON decode
+/// produced, validated per `coord` kind and packed into the family
+/// buffer. The storage path fails closed on a crafted document (the
+/// `Vec<Value>` decode this replaces accepted inconsistent coordinates
+/// and let the encoder reject them later); the lenient
+/// `from_json_plain` path treats an `Err` as an unrecognized shape.
+pub fn pack_decoded_values(
+    coord: VectorCoordKind,
+    values: &[Value],
+) -> Result<VectorCoords, String> {
+    // The decode-side classification (fail-closed with this codec's own
+    // error detail), landing in the ONE family-selection policy
+    // (ADR-0706's `VectorCoords::from_coords`) — the family mapping, the
+    // empty vector and the one-family rule have their single spelling
+    // there.
+    let reject = |what: &str| format!("vector {what}");
+    let mut tokens = Vec::with_capacity(values.len());
+    for v in values {
+        let token = match v {
+            Value::Int(n) => Coord::I(*n),
+            Value::Float(f) => Coord::F(*f),
+            _ => return Err(reject("coordinate is not a number")),
+        };
+        // The ONE per-coordinate rule (`Coord::conforms_to`).
+        token
+            .conforms_to(coord)
+            .map_err(|message| reject(&message))?;
+        tokens.push(token);
+    }
+    VectorCoords::from_coords(coord, tokens.into_iter())
+        .ok_or_else(|| reject("coordinates mix integer and float forms"))
 }

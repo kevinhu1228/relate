@@ -6,6 +6,9 @@ use std::path::{Path, PathBuf};
 use relate::test_opts::{count, read_only, set_fail_after_dest, writable};
 use relate::{CloneOptions, Database, Error, OpenOptions, SnapshotCodecKind, Value};
 use relate_storage::parse_uri_opening;
+
+use crate::common;
+use common::store::{preview_rows, write_store_config};
 use relate_test_support::{uri, walk_tree, ClearOnDrop};
 
 fn seed_source(dir: &Path) -> PathBuf {
@@ -678,4 +681,148 @@ fn a_markdown_source_transcodes_without_a_body_config() {
     .unwrap();
     let reader = Database::open_with(uri(&dst), read_only()).unwrap();
     assert_eq!(count(&reader, "Person"), 1);
+}
+
+/// ADR-0719: the clone carries the source's committed config — the
+/// file's exact bytes — into the destination it creates. The `.rl`
+/// bundle's in-band inode is the portable form: the opened bundle
+/// resolves the carried contract with no environment and no typed
+/// opt-in, exactly as a directory store resolves its root file; and a
+/// source with no config invents none.
+#[test]
+fn the_clone_carries_the_config_in_band_into_a_bundle() {
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("src");
+    let writer = Database::open_with(uri(&src), writable()).unwrap();
+    writer
+        .connect()
+        .unwrap()
+        .execute("CREATE (:Seed {name: 'ada'})")
+        .unwrap();
+    drop(writer);
+    write_store_config(&src, "version: 1\npreview:\n  - ontology\n");
+
+    let bundle = dir.path().join("backup.rl");
+    Database::clone(uri(&src), uri(&bundle), CloneOptions::default()).unwrap();
+
+    let cloned = Database::open_with(uri(&bundle), read_only()).unwrap();
+    assert_eq!(
+        preview_rows(&cloned),
+        ["relate.preview.ontology"],
+        "the carried contract resolves in-band"
+    );
+    let mut conn = cloned.connect().unwrap();
+    let total = common::count(&mut conn, "SHOW PROCEDURES YIELD name RETURN count(*) AS n");
+    assert_eq!(
+        common::count(
+            &mut conn,
+            "SHOW PROCEDURES YIELD name WHERE name STARTS WITH 'db.ontology.' \
+             RETURN count(*) AS n",
+        ),
+        4,
+        "the gated family is listed under the carried opt-in (of {total} rows)"
+    );
+    drop(conn);
+    assert_eq!(count(&cloned, "Seed"), 1, "the data arrived");
+
+    // The control: a source with no config clones to no config — the
+    // carry never invents a file.
+    let bare = dir.path().join("bare");
+    let bare_writer = Database::open_with(uri(&bare), writable()).unwrap();
+    bare_writer.connect().unwrap().execute("CREATE ()").unwrap();
+    drop(bare_writer);
+    let bare_bundle = dir.path().join("bare.rl");
+    Database::clone(uri(&bare), uri(&bare_bundle), CloneOptions::default()).unwrap();
+    let bare_cloned = Database::open_with(uri(&bare_bundle), read_only()).unwrap();
+    assert!(
+        preview_rows(&bare_cloned).is_empty(),
+        "no config, no invented file"
+    );
+}
+
+/// The same carry into a native directory destination: the bytes land
+/// verbatim in the fresh root — comments and all — and the
+/// destination's own open resolves them.
+#[test]
+fn the_clone_carries_the_config_verbatim_into_a_native_destination() {
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("src");
+    let dst = dir.path().join("dst");
+    let writer = Database::open_with(uri(&src), writable()).unwrap();
+    writer.connect().unwrap().execute("CREATE ()").unwrap();
+    drop(writer);
+    let config = "# the store's declared contract\nversion: 1\npreview:\n  - ontology\n";
+    write_store_config(&src, config);
+
+    Database::clone(uri(&src), uri(&dst), CloneOptions::default()).unwrap();
+    assert_eq!(
+        fs::read(dst.join(relate_core::STORE_CONFIG_FILE)).unwrap(),
+        config.as_bytes(),
+        "the carry is verbatim — the comment survives"
+    );
+    let cloned = Database::open_with(uri(&dst), read_only()).unwrap();
+    assert_eq!(preview_rows(&cloned), ["relate.preview.ontology"]);
+}
+
+/// ADR-0719: a markdown clone carries the committed ontology file its
+/// source resolves, at the same path — the located file a carried
+/// `markdown.ontology` names, and a fixed root spelling alike — so the
+/// clone opens with its committed schema instead of refusing a locator
+/// that names nothing.
+#[test]
+fn a_markdown_clone_carries_the_committed_ontology_file() {
+    use common::store::opts;
+    use common::vault::{committed_vault, vault_note, ONTOLOGY};
+
+    let dir = tempfile::tempdir().unwrap();
+    // Each case: its committed path, and the config declaring it (none
+    // for the fixed spelling).
+    for (name, committed, config) in [
+        (
+            "located",
+            "schema/vault.yaml",
+            Some("version: 1\nmarkdown:\n  ontology: schema/vault.yaml\n"),
+        ),
+        ("fixed", "ontology.yaml", None),
+    ] {
+        let src = dir.path().join(format!("{name}-src"));
+        committed_vault(&src, committed);
+        if let Some(config) = config {
+            write_store_config(&src, config);
+        }
+        drop(Database::open_with(uri(&src), opts(SnapshotCodecKind::Markdown)).unwrap());
+
+        let dst = dir.path().join(format!("{name}-dst"));
+        Database::clone(uri(&src), uri(&dst), CloneOptions::default()).unwrap();
+        assert_eq!(
+            fs::read(dst.join(committed)).unwrap(),
+            ONTOLOGY.as_bytes(),
+            "{name}: the committed file travels verbatim"
+        );
+        let cloned = Database::open_with(uri(&dst), read_only()).unwrap();
+        assert_eq!(
+            common::count(
+                &mut cloned.connect().unwrap(),
+                "SHOW INDEXES YIELD name WHERE name = 'title_range' RETURN count(*) AS n",
+            ),
+            1,
+            "{name}: the clone applies the carried schema"
+        );
+    }
+
+    // A locator naming a missing file refuses the clone with the open's
+    // own refusal, before any destination is left behind.
+    let src = dir.path().join("broken-src");
+    vault_note(&src, "Person", "Ada");
+    drop(Database::open_with(uri(&src), opts(SnapshotCodecKind::Markdown)).unwrap());
+    write_store_config(&src, "version: 1\nmarkdown:\n  ontology: missing.yaml\n");
+    let dst = dir.path().join("broken-dst");
+    let refused = Database::clone(uri(&src), uri(&dst), CloneOptions::default())
+        .expect_err("the locator names nothing")
+        .to_string();
+    assert!(
+        refused.contains("the markdown.ontology locator names 'missing.yaml'"),
+        "{refused}"
+    );
+    assert!(!dst.exists(), "the refused clone leaves nothing behind");
 }

@@ -4,7 +4,7 @@ area: engine
 date: 2026-09-28
 deciders: CypherLite maintainers
 name: 0127-store-version-compatibility
-status: proposed
+status: accepted
 tags:
   - storage
 title: "Store-version compatibility contract: migrate-on-open, hands-off, forward-only"

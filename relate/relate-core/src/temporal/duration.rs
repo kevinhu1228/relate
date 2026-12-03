@@ -4,8 +4,8 @@
 
 use crate::{Error, Result};
 
-use super::arith::negate_fields;
 use super::exact::{DurationTiers, ExactAccumulator};
+use super::zone::split_leading_sign;
 use super::{
     decimal_comma_as_dot, range_err, DurationField, Temporal, MONTHS_PER_YEAR, NANOS_PER_HOUR,
     NANOS_PER_MINUTE, NANOS_PER_SECOND,
@@ -30,14 +30,16 @@ pub(super) fn parse_duration_iso(input: &str) -> Result<Temporal> {
     // quotes the caller's own spelling.
     let s = decimal_comma_as_dot(input);
     let raw = s.trim();
-    let (neg, body) = match raw.strip_prefix('-') {
-        Some(rest) => (true, rest),
-        None => (false, raw.strip_prefix('+').unwrap_or(raw)),
-    };
     // Neo4j's ISO duration pattern is case-insensitive (`P5d`, `p1dt2h`), so
     // the body folds once here: the designator, the time marker and the unit
     // letters are plain upper-case matches below and in the scanner, never a
     // per-letter case pair.
+    //
+    // One optional sign, through the one leading-sign rule the offset
+    // grammar shares ([`split_leading_sign`]): a leading `-` negates, a
+    // leading `+` is consumed, and anything else keeps the body as
+    // written.
+    let (neg, body) = split_leading_sign(raw);
     let folded = body.to_ascii_uppercase();
     let Some(body) = folded.strip_prefix('P') else {
         return Err(Error::ty(format!("cannot parse duration '{input}'")));
@@ -49,9 +51,9 @@ pub(super) fn parse_duration_iso(input: &str) -> Result<Temporal> {
     // The ISO grammar is case-insensitive (Neo4j compiles it with
     // CASE_INSENSITIVE), so `PT1h` and `P1dt2h` name the same components as
     // their uppercase spellings.
-    let (date, time) = match body.find('T') {
-        Some(at) if at + 1 == body.len() => return Err(invalid_duration_time()),
-        Some(at) => (&body[..at], Some(&body[at + 1..])),
+    let (date, time) = match body.split_once('T') {
+        Some((_, "")) => return Err(invalid_duration_time()),
+        Some((date, time)) => (date, Some(time)),
         None => (body, None),
     };
     if date.is_empty() && time.is_none() {
@@ -69,17 +71,15 @@ pub(super) fn parse_duration_iso(input: &str) -> Result<Temporal> {
             parse_duration_part(t, Part::Time, &mut tiers, &mut decimal_seen)?;
         }
     }
-    let (mut months, mut days, mut nanos) = tiers.finish()?;
-    if neg {
-        (months, days, nanos) = negate_fields(months, days, nanos)?;
-    }
+    let f = tiers.finish()?;
+    let f = if neg { f.negated()? } else { f };
     // The stored triple's range contract, shared with every duration
     // producer: Neo4j rejects a duration whose average length in seconds
     // does not fit the stored second count (`P3507324295524M`,
     // `PT2562047788015216H`). The ISO spelling is exact, so it also rejects
     // the `2^63`-second image rounding keeps alive for scaling
     // (`PT9223372036854775808S`).
-    Temporal::duration_checked_exact(months, days, nanos)
+    f.to_temporal_exact()
 }
 
 /// Which half of the ISO spelling a component run belongs to — the tier

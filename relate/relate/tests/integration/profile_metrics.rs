@@ -11,39 +11,40 @@ use crate::common;
 
 use relate::Value;
 
-use common::{connection, plan};
+use common::connection;
+use common::plan::plan;
 
-/// The hops of a whole plan tree — [`common::tree_metric`] over the
+/// The hops of a whole plan tree — [`common::plan::tree_metric`] over the
 /// clause arms' hop reads (the allReduce pruning test's helper, spelled
 /// once for its sibling tests).
 fn tree_hops(node: &relate::PlanNode) -> u64 {
-    common::tree_metric(node, |m| m.reads.hops)
+    common::plan::tree_metric(node, |m| m.reads.hops)
 }
 
 /// The frontier levels of a whole plan tree (the `tree_hops` idiom): the
 /// clause the frontier family served reports its BFS levels, every other
 /// clause — and every clause the family declined — reports 0.
 fn tree_frontier_levels(node: &relate::PlanNode) -> u64 {
-    common::tree_metric(node, |m| m.frontier.levels)
+    common::plan::tree_metric(node, |m| m.frontier.levels)
 }
 
 /// The neighbor walks of a whole plan tree (the `tree_hops` idiom): each
 /// node's metrics are its own clause arm's store reads, so the sum is
 /// the statement's walk total.
 fn tree_walks(node: &relate::PlanNode) -> u64 {
-    common::tree_metric(node, |m| m.reads.neighbor_walks)
+    common::plan::tree_metric(node, |m| m.reads.neighbor_walks)
 }
 
 /// The rows one clause operator's PROFILE record reports — the one shape
 /// the streamed-clause pins share: run the PROFILE statement, find the
-/// operator's node ([`common::find_node`], ADR-0359's shared lookup), read
+/// operator's node ([`common::plan::find_node`], ADR-0359's shared lookup), read
 /// its `metrics.rows`.
 fn clause_rows(conn: &mut relate::Connection, query: &str, operator: &str) -> u64 {
     let result = common::run(conn, query);
     let tree = plan(&result);
-    let node =
-        common::find_node(tree, operator).unwrap_or_else(|| panic!("the {operator} clause node"));
-    node.metrics
+    let node = common::plan::find_node(tree, operator)
+        .unwrap_or_else(|| panic!("the {operator} clause node"));
+    common::plan::metrics(node)
         .unwrap_or_else(|| panic!("the {operator}'s metrics"))
         .rows
 }
@@ -259,8 +260,8 @@ fn profile_flags_a_ten_x_estimate_skew_with_the_typed_warning() {
     let tree = plan(&result);
     // The scan: estimated at the label count (25), one actual row — a
     // 25.0x overshoot flagged by the typed warning.
-    let scan = common::find_node(tree, "NodeByLabelScan").expect("the scan");
-    assert_eq!(scan.estimated_rows, Some(25), "{tree:?}");
+    let scan = common::plan::find_node(tree, "NodeByLabelScan").expect("the scan");
+    assert_eq!(scan.estimated_rows(), Some(25), "{tree:?}");
     let scan_metrics = scan.metrics.expect("the scan's metrics");
     assert_eq!(scan_metrics.rows, 1, "{scan_metrics:?}");
     assert_eq!(
@@ -271,7 +272,7 @@ fn profile_flags_a_ten_x_estimate_skew_with_the_typed_warning() {
     // A matching estimate: every person, no filter — no warning.
     let matched = conn.query("PROFILE MATCH (n:Person) RETURN n").unwrap();
     let matched_scan =
-        common::find_node(plan(&matched), "NodeByLabelScan").expect("the matched scan");
+        common::plan::find_node(plan(&matched), "NodeByLabelScan").expect("the matched scan");
     assert!(
         matched_scan.warnings.is_empty(),
         "a matching estimate carries no warning: {matched_scan:?}"
@@ -301,7 +302,7 @@ fn profile_names_the_walks_start_and_the_read_kinds() {
         )
         .unwrap();
     let tree = plan(&result);
-    let expand = common::find_node(tree, "Expand").expect("the expansion");
+    let expand = common::plan::find_node(tree, "Expand").expect("the expansion");
     let metrics = expand.metrics.expect("PROFILE metrics");
     let start = metrics.start.expect("a walk ran: its start is named");
     assert!(
@@ -345,13 +346,15 @@ fn profile_reports_the_folds_exact_walk_count() {
         .unwrap();
     assert_eq!(result.rows, vec![vec![Value::Int(1)]]);
     let tree = plan(&result);
-    // The fold's walk: hop 1's anchors are the three Person candidates —
-    // the outgoing KNOWS rels walked are A->B and B->C (2) — and hop 2
-    // continues from the accepted ends: B->C from b=B, none from b=C
-    // (1). Three relationships walked in total, zero hop expansions (the
-    // path fold counts the `hops` kind per expansion step past the
-    // first, which its anchored collect never spells).
-    assert_eq!(tree_walks(tree), 3, "the fold walked three rels: {tree:?}");
+    // The two-hop degree-product pass (ADR-0739) checks each middle Person
+    // candidate's typed degree in O(1): A has in-degree 0 (1), B has
+    // in-degree 1 and out-degree 1 (2), C has in-degree 1 and out-degree 0
+    // (2) — five degree lookups in total, zero hop expansions.
+    assert_eq!(
+        tree_walks(tree),
+        5,
+        "the degree-product pass performed five degree lookups: {tree:?}"
+    );
     assert_eq!(
         tree_hops(tree),
         0,
@@ -368,7 +371,7 @@ fn an_explain_tree_names_no_start_and_carries_no_reads() {
         .query("EXPLAIN MATCH (a:Person)-[:KNOWS]->(b) RETURN b")
         .unwrap();
     let tree = plan(&result);
-    let expand = common::find_node(tree, "Expand").expect("the expansion");
+    let expand = common::plan::find_node(tree, "Expand").expect("the expansion");
     assert!(expand.metrics.is_none(), "EXPLAIN carries no metrics");
 }
 
@@ -533,7 +536,7 @@ fn profile_marks_the_batch_scan_filter_chain() {
         "the batch chain answers the filtered count"
     );
     let tree = plan(&result);
-    let scan = common::find_node(tree, "NodeByLabelScan").expect("the scan operator");
+    let scan = common::plan::find_node(tree, "NodeByLabelScan").expect("the scan operator");
     let metrics = scan.metrics.expect("the scan's metrics");
     assert!(metrics.batched, "the scan ran the batch chain: {metrics:?}");
     // The walk-start fact keeps naming itself (LABS-369): the chain's
@@ -548,23 +551,12 @@ fn profile_marks_the_batch_scan_filter_chain() {
     let root = tree.metrics.expect("the root's metrics");
     assert!(!root.batched, "the projection never batches: {root:?}");
     // The wire emits the fact with the metric set, only when true.
-    let wire = scan.to_value();
-    let Value::Map(node) = &wire else {
-        panic!("the wire node is a map");
-    };
-    let Value::Map(args) = node.get(plan_keys::ARGS).expect("the args map") else {
-        panic!("the args are a map");
-    };
-    assert_eq!(args.get(plan_keys::BATCHED), Some(&Value::Bool(true)));
-    let root_wire = tree.to_value();
-    let Value::Map(root_node) = &root_wire else {
-        panic!("the root wire node is a map");
-    };
-    let Value::Map(root_args) = root_node.get(plan_keys::ARGS).expect("the root args") else {
-        panic!("the root args are a map");
-    };
+    assert_eq!(
+        common::wire_arg(scan, plan_keys::BATCHED),
+        Some(Value::Bool(true))
+    );
     assert!(
-        root_args.get(plan_keys::BATCHED).is_none(),
+        common::wire_arg(tree, plan_keys::BATCHED).is_none(),
         "a declined operator emits no {} key",
         plan_keys::BATCHED
     );
@@ -594,7 +586,7 @@ fn profile_counts_the_batch_filters_zone_skips() {
         "the zone-skipped filter answers the full filter's count"
     );
     let tree = plan(&result);
-    let scan = common::find_node(tree, "NodeByLabelScan").expect("the scan operator");
+    let scan = common::plan::find_node(tree, "NodeByLabelScan").expect("the scan operator");
     let metrics = scan.metrics.expect("the scan's metrics");
     assert!(metrics.batched, "the scan ran the batch chain: {metrics:?}");
     assert_eq!(metrics.zone_skips, 2, "two chunks skipped: {metrics:?}");
@@ -603,23 +595,12 @@ fn profile_counts_the_batch_filters_zone_skips() {
     let root = tree.metrics.expect("the root's metrics");
     assert_eq!(root.zone_skips, 0, "the projection never skips: {root:?}");
     // The wire emits the count with the metric set, only when nonzero.
-    let wire = scan.to_value();
-    let Value::Map(node) = &wire else {
-        panic!("the wire node is a map");
-    };
-    let Value::Map(args) = node.get(plan_keys::ARGS).expect("the args map") else {
-        panic!("the args are a map");
-    };
-    assert_eq!(args.get(plan_keys::ZONE_SKIPS), Some(&Value::Int(2)));
-    let root_wire = tree.to_value();
-    let Value::Map(root_node) = &root_wire else {
-        panic!("the root wire node is a map");
-    };
-    let Value::Map(root_args) = root_node.get(plan_keys::ARGS).expect("the root args") else {
-        panic!("the root args are a map");
-    };
+    assert_eq!(
+        common::wire_arg(scan, plan_keys::ZONE_SKIPS),
+        Some(Value::Int(2))
+    );
     assert!(
-        root_args.get(plan_keys::ZONE_SKIPS).is_none(),
+        common::wire_arg(tree, plan_keys::ZONE_SKIPS).is_none(),
         "an operator that skipped nothing emits no {} key",
         plan_keys::ZONE_SKIPS
     );
@@ -774,4 +755,68 @@ fn profile_reports_expression_allocation_bytes_beside_memory_bytes() {
         *expression_built_bytes as u64, root.expression_built_bytes,
         "{args:?}"
     );
+}
+
+/// Bound-both-ends ExpandInto probes and reversed probes are emitted on the
+/// PROFILE wire node when nonzero, and omitted when zero.
+#[test]
+fn profile_reports_expand_into_probes_and_reversed() {
+    let mut conn = connection();
+    conn.query("CREATE (h:Hub {id: 0})-[:CONNECTED]->(l:Leaf {id: 1}), (l)-[:OTHER]->(:Dummy)")
+        .unwrap();
+    conn.query(
+        "MATCH (h:Hub {id: 0}) UNWIND range(2, 50) AS i CREATE (h)-[:CONNECTED]->(:Dummy {id: i})",
+    )
+    .unwrap();
+    let result = conn
+        .query(
+            "PROFILE MATCH (h:Hub), (l:Leaf) WHERE h.id = 0 AND l.id = 1 MATCH (h)-[:CONNECTED]->(l) RETURN h.id, l.id",
+        )
+        .unwrap();
+    let tree = plan(&result);
+    let target = common::plan::find_node(tree, "Expand").expect("the expand operator");
+    let Some(Value::Int(probes)) = common::wire_arg(target, plan_keys::EXPAND_INTO_PROBES) else {
+        panic!("ExpandIntoProbes is integer");
+    };
+    assert!(probes > 0);
+    let Some(Value::Int(reversed)) = common::wire_arg(target, plan_keys::EXPAND_INTO_REVERSED)
+    else {
+        panic!("ExpandIntoReversed is integer");
+    };
+    assert!(reversed > 0);
+}
+
+/// Composable HashJoin and SemiMasker SIP metrics are emitted together on the PROFILE wire node.
+#[test]
+fn profile_reports_hash_join_build_probe_and_semi_mask_rejected() {
+    let mut conn = connection();
+    conn.query("UNWIND range(0, 199) AS i CREATE (h:H {id: i})")
+        .unwrap();
+    conn.query("MATCH (h:H) UNWIND range(0, 9) AS j CREATE (:A)-[:RA]->(h)")
+        .unwrap();
+    conn.query("MATCH (h:H) UNWIND range(0, 9) AS j CREATE (:B)-[:RB]->(h)")
+        .unwrap();
+    conn.query("UNWIND range(200, 399) AS i CREATE (h:H {id: i}) CREATE (:B)-[:RB]->(h)")
+        .unwrap();
+
+    let result = conn
+        .query(
+            "PROFILE MATCH (a:A)-[:RA]->(h:H), (b:B)-[:RB]->(h:H) \
+             RETURN h.id AS hid, a.id AS aid, b.id AS bid ORDER BY hid, aid, bid",
+        )
+        .unwrap();
+    let tree = plan(&result);
+    let target = common::plan::find_node(tree, "Expand").expect("the expand operator");
+    let Some(Value::Int(build)) = common::wire_arg(target, plan_keys::HASH_JOIN_BUILD_ROWS) else {
+        panic!("HashJoinBuildRows is integer");
+    };
+    assert!(build >= 200);
+    let Some(Value::Int(probe)) = common::wire_arg(target, plan_keys::HASH_JOIN_PROBE_ROWS) else {
+        panic!("HashJoinProbeRows is integer");
+    };
+    assert!(probe > 0);
+    let Some(Value::Int(rejected)) = common::wire_arg(target, plan_keys::SEMI_MASK_REJECTED) else {
+        panic!("SemiMaskRejected is integer");
+    };
+    assert!(rejected > 0);
 }

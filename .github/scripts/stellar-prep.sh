@@ -24,7 +24,9 @@
 #                                   catches what the delta touches; the
 #                                   full round (carried ledger + expansion
 #                                   + shards) is still mandatory before
-#                                   every push.
+#                                   the push that opens a PR. Once the PR
+#                                   is open, skip local rounds: CI's
+#                                   round reviews every push.
 #
 # model/post env: BASE_SHA HEAD_SHA REPO PR_NUMBER GH_TOKEN
 # local env: none — the repo's own remote and gh auth serve the fetches

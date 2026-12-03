@@ -185,6 +185,12 @@ fn test_each_compiled_in_command_has_its_own_help() {
             aliases: &[],
         },
         HelpCase {
+            word: "import",
+            synopsis: "Usage: relate import",
+            needles: &["--nodes", "--relationships", "--on-error", "--check"],
+            aliases: &[],
+        },
+        HelpCase {
             word: "push",
             synopsis: "Usage: relate push",
             needles: &[
@@ -676,6 +682,8 @@ fn test_usage_errors_are_scoped_to_their_command() {
     const TELEMETRY_HINT: &str = "Run 'relate telemetry --help' for more information.";
     const PULL: &str = "Usage: relate pull [--from FILE] --query Q [--param N=V] [--allow-plaintext] --database PATH";
     const PULL_HINT: &str = "Run 'relate pull --help' for more information.";
+    const IMPORT: &str = "Usage: relate import --database PATH --nodes TAG=FILE[,FILE...] [--nodes ...] [--relationships TYPE=FILE[,FILE...] ...] [--on-error fail|skip] [--null TEXT] [--graph-type] [--check] [--json] [--pretty] [--max-rows N]";
+    const IMPORT_HINT: &str = "Run 'relate import --help' for more information.";
     const PUSH: &str = "Usage: relate push --to CREDS --database PATH [--query Q | --labels L1,L2 | --types T1,T2] [--batch-size N] [--nodes-update POLICY] [--rels-update POLICY] [--updated-at NAME[,NAME]] [--rel-mode MODE] [--merge-key LABEL:PROP[,PROP]] [--rel-key TYPE:PROP[,PROP]] [--unkeyed-labels ACTION] [--dry-run] [--json] [--allow-plaintext]";
     const PUSH_HINT: &str = "Run 'relate push --help' for more information.";
     const INFO: &str = "Usage: relate info --database PATH [--json]";
@@ -771,6 +779,12 @@ fn test_usage_errors_are_scoped_to_their_command() {
             ],
             usage: PULL,
             hint: PULL_HINT,
+        },
+        UsageCase {
+            compiled_in: cfg!(feature = "import"),
+            args: &["import", "--bogus", "--database", "./graph"],
+            usage: IMPORT,
+            hint: IMPORT_HINT,
         },
         UsageCase {
             compiled_in: cfg!(feature = "push"),
@@ -872,5 +886,33 @@ fn test_command_help_emits_the_help_events_and_no_command_event() {
     assert!(
         !events.iter().any(|e| e["event"] == "RELATE-CLI_COMMAND"),
         "per-command help must not emit COMMAND: {events:?}"
+    );
+}
+
+/// The agent-mode top-level help ends with the feedback footer; a person's
+/// run has neither the agent surface's rows nor the footer (ADR-0588 §3,
+/// revised).
+#[test]
+fn test_agent_mode_help_carries_the_feedback_footer_and_a_persons_does_not() {
+    let home = tempdir();
+
+    let agent = Opts::new(&["--help"])
+        .in_home(home.path())
+        .with_envs(&[("RELATE_AGENT_MODE", "1")]);
+    let (status, stdout, stderr) = run_cli(agent);
+    assert!(status.success(), "{stderr}");
+    let last = stdout.lines().last().unwrap_or_default();
+    assert!(
+        last.starts_with("Agent runs: report failing or confusing commands before moving on")
+            && last.contains("only after their approval")
+            && last.ends_with("'relate agent-feedback'."),
+        "the agent footer is the help's last line, composed from the one rule: {last}"
+    );
+
+    let (status, stdout, stderr) = run_cli(Opts::new(&["--help"]).in_home(home.path()));
+    assert!(status.success(), "{stderr}");
+    assert!(
+        !stdout.contains("Agent runs: report failing"),
+        "a person's help carries no footer: {stdout}"
     );
 }

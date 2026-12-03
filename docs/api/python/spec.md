@@ -13,7 +13,16 @@ conn.execute("RETURN 1 AS n")
 `relate::Database`. Pass `read_only=True` (`connect`, `Connection`, and
 `Database`) to load once and refuse writes and checkpoints (ADR-0136) — a
 missing store is an error; the default stays writable and creates a missing
-store at open. `close`,
+store at open. Pass `preview="name[,name]"` (`connect`, `Connection`, and
+`Database`; keyword-only) for the typed preview opt-in (ADR-0719) — the
+same grammar as `RELATE_PREVIEW`, unioned once at the open with the
+variable and the store-committed `relate.yaml` `preview:` list (for a
+`.rl` bundle, its in-band copy: a writable open imports a `relate.yaml`
+beside the bundle and renames it `relate.loaded.yaml`; `read_only=True`
+ignores it); a bad name fails the construction with the engine's
+fail-closed error, and the opt-in survives `reset()`. `SHOW SETTINGS` reports the resolved
+rows (`relate.preview.<name>`, enabled features only).
+`close`,
 `reset`, `flush`, and dropping a read-only handle skip checkpoint.
 Empty directories honor `RELATE_SNAPSHOT_FORMAT`.
 See the user book [Python Library](../../reference/python-library.md).
@@ -52,7 +61,7 @@ with string keys, referenced as `$name` in the query. Value conversion:
 | `datetime.datetime` / `date` / `time` / `timedelta` | the matching temporal value (`timedelta` normalizes hours into days itself: `timedelta(hours=36)` binds as `P1DT12H`) |
 | `relate.Duration` | `DURATION`, losslessly — months, days, seconds and nanoseconds as given (ADR-0502 §1) |
 | `relate.Vector` (as returned by a query) | `VECTOR`, unchanged |
-| `uuid.UUID` | `STRING`, canonical lowercase hyphenated form (CIP-246: UUIDs stay strings on this surface) |
+| `uuid.UUID` | the `UUID` kind, parsed from its canonical text (ADR-0747) — and results return `uuid.UUID` |
 | `bytes`, `bytearray` (incl. the PEP 249 `Binary` constructor) | `LIST<INTEGER>` of byte values 0–255 — the lossless form on this surface (the engine's statement-scoped byte array, ADR-0327, is reached only through Bolt) |
 | `list`, `tuple` | `LIST` (nested values convert recursively) |
 | `dict` | `MAP` — always; see points below |
@@ -62,6 +71,8 @@ Points are explicit-only: a plain dict with `srid`/`x`/`y` (or
 `longitude`/`latitude`) keys is an ordinary `MAP`, never silently
 reinterpreted as a point. Build a point with `relate.Point(srid, x, y)`
 (the shape returned points already have) or in Cypher via `point($coords)`.
+Points compare by SRID and coordinates, and `hash()` agrees with `==` (`-0.0`
+and `0.0` hash alike), so a `Point` works as a dict key or set member.
 
 Returned maps keep the engine's key order: the converter walks the engine's
 ordered map and inserts into the Python `dict` in that order (dicts are
@@ -181,6 +192,29 @@ opt-in, connecting to it or switching to it fails with the same
   `Cannot change the namespace while a transaction is open.`
   (`OperationalError`).
 
+## Memory charge (ADR-0042)
+
+- `Connection.memory_usage() -> MemoryUsage` — the engine's logical memory
+  charge, a `(used, limit)` named tuple of `int` bytes and `Optional[int]`.
+  `used` is the live graph plus index logical size across every namespace
+  (ADR-0042: a string or vector payload is a 16-byte header plus its
+  bytes, so a FLOAT32 vector of `d` coordinates is `16 + 4·d`, FLOAT16 is
+  `16 + 2·d`); it is the meter `RELATE_LOGICAL_GRAPH_SIZE_LIMIT` is enforced
+  on, not process RSS — it leaves out allocator slack, the transient load
+  peak and scan accelerators. `limit` is that configured cap, `None` when
+  unlimited.
+- A closed connection raises `ProgrammingError`; a poisoned or fenced store
+  raises `OperationalError`. The value is the same number as the Rust
+  `Database::memory_usage`.
+
+```python
+conn = relate.connect(":memory:")
+before = conn.memory_usage().used
+conn.execute("CREATE (:Doc {e: vector([1.0, 2.0, 3.0, 4.0], 4, FLOAT32)})")
+used, limit = conn.memory_usage()
+assert used > before and limit is None
+```
+
 ## Statement timeout (ADR-0692)
 
 - `Connection.statement_timeout` — the per-statement budget in seconds
@@ -267,8 +301,8 @@ are stamped at the end of execution):
   `"relate.plan/v1"`, `profiled` says whether the tree carries runtime
   metrics, `statement` is the echoed statement text (the `EXPLAIN`/`PROFILE`
   preamble removed), and `root` is the operator tree — each node
-  `{operator, details, identifiers, estimated_rows, actual, children,
-  warnings}`. `actual` is `None` on an `EXPLAIN` tree and otherwise
+  `{operator, details, identifiers, estimated_rows, estimate_provenance,
+  actual, children, warnings}`. `actual` is `None` on an `EXPLAIN` tree and otherwise
   `{rows, time_ms, total_time_ms, db_hits, memory_bytes, expression_built_bytes,
   hops, neighbor_walks, node_reads, seek_ms, walk_ms, loops, batched,
   zone_skips, start}` — plus `memo` only when a memo was probed on the
@@ -276,7 +310,13 @@ are stamped at the end of execution):
   `CALL { … } IN TRANSACTIONS` whose arm ran batches (REL8-2047:
   `{batches, committed, rolled_back, peak_input_rows_bytes,
   peak_output_rows_bytes, peak_scratch_bytes, peak_wal_bytes}` — the batch
-  counters and per-batch peaks)
+  counters and per-batch peaks), and the operator-specific counter groups,
+  each only when its operator ran on the node: `vector_scan`
+  (`{matrix, value_scan}`: the vector scans by the path that served each —
+  the packed matrix of ADR-0705 or the value sweep it declined to, so
+  `{matrix: 0, value_scan: 1}` says the matrix declined), `expand_into`
+  (`{probes, reversed}`) and `hash_join`
+  (`{build_rows, probe_rows, semi_mask_rejected}`)
   (`batched` says whether the operator ran the ADR-0468 batch
   scan/filter/project chain — `False` on every operator the chain
   declined; `zone_skips` counts that chain's filter's zone skips —
@@ -345,7 +385,7 @@ in the driver): same recursion, but every graph value keeps its structure.
 
 `dict(node)` and `dict(relationship)` (also `**node`) give just the property
 dict, as in the Neo4j driver: a `Node` and a `Relationship` expose `keys()`,
-`items()` and `[]` over their properties.
+`items()`, `[]` and `in` over their properties.
 
 `Node.to_dict()`, `Relationship.to_dict()` and `Path.to_dict()` return the
 same shapes on their own. Properties always sit under `"properties"`, so a
@@ -464,9 +504,14 @@ foreign thread with the same typed error, and the deferred cleanup — the nativ
 then runs from that thread; no unraisable exception is
 emitted.
 
-The GIL is released around the engine call (`execute` / `execute_arrow`), so
-other Python threads make progress while a query runs; the constraint is
-affinity, not serialization. One connection per thread works for `:memory:`; a
+The GIL is released around the engine calls that move a whole store (GH
+#1017): the query call (`execute` / `execute_arrow`), the store open behind
+`connect()` / `reset()`, the checkpoint behind `flush()` / `close()`, and
+the in-memory-graph teardown at `close()` — so other Python threads make
+progress while any of them runs. Transaction control and the introspection
+calls still hold it (`commit()` fsyncs the WAL under the GIL); the
+constraint elsewhere is affinity, not serialization. One connection per
+thread works for `:memory:`; a
 second writable open of a file-backed store is refused by the writer lease
 (ADR-0136), so a shared file store means one owning connection per process (or
 a read-only handle beside a writer).
@@ -568,6 +613,7 @@ typed cross-thread refusal, per-thread connections, foreign-thread drop),
 [`result_metadata.py`](examples/result_metadata.py) (QueryResult `namespace` /
 `query_type` and the query `notifications` list),
 [`result_graph.py`](examples/result_graph.py) (`cursor.graph()` extraction),
+[`memory_usage.py`](examples/memory_usage.py) (the logical memory charge),
 [`engine_facts.py`](examples/engine_facts.py) (error classification,
 bookmarks, lossless `Duration`, typed `Vector`, `elementId()` element ids),
 [`temporal_fidelity.py`](examples/temporal_fidelity.py) (nanoseconds and

@@ -3,7 +3,8 @@ type: adr
 area: engine
 claim: dd027d24e2a5cb4acd660cd567008ab773573d26
 name: 0344-query-plan-node-tree-and-per-operator-metrics
-status: accepted
+status: superseded
+status_note: by [ADR-0400](./0400-plan-table-presentation-lives-with-consumer.md)
 tags:
   - observability
   - planner

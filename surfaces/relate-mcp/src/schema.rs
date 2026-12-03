@@ -225,7 +225,11 @@ fn value_type(value: &Value) -> Option<&'static str> {
         Value::Path(_) => Some("Path"),
         Value::Temporal(_) => Some("Temporal"),
         Value::Point(_) => Some("Point"),
-        Value::Uuid(_) => Some("String"),
+        // The sample reports the kind's own type name (ADR-0747) — the
+        // one rule the other kinds above already follow; the tool
+        // result's JSON form is the model's wire encoding, not the
+        // sample's vocabulary.
+        Value::Uuid(_) => Some("UUID"),
         // A byte array is never stored (ADR-0327); off Bolt it crosses as
         // LIST<INTEGER>, so it would sample as a List.
         Value::Bytes(_) => Some("List"),

@@ -6,7 +6,7 @@ use std::collections::BTreeMap;
 use relate_core::{CancelToken, Error, QueryClockGuard, Result, Value};
 use relate_ir::{Clause, LabelExpr};
 use relate_names::{SmallName, Token};
-use relate_planner::{clause_mutates_store, clause_projects_rows, plan_any_clause, LogicalPlan};
+use relate_planner::{clause_mutates_store, clause_writes_store, plan_any_clause, LogicalPlan};
 
 use crate::metrics::{PlanMetricsSink, PlanMetricsSite};
 
@@ -22,9 +22,9 @@ use crate::overlay::ExecGraph;
 use crate::procedure_registry::call_writes_store;
 use crate::StatementEffect;
 pub(crate) use profiling::{
-    arm_store_profiling, count_frontier, count_neighbor_walks, count_zone_skip, record_memos,
-    record_walk_start, restore_store_profiling, take_walk_start, DeltaSnapshot, StageDelta,
-    WalkStartSwap, WalkTallies,
+    arm_store_profiling, count_frontier, count_neighbor_walks, count_vector_scan, count_zone_skip,
+    record_memos, record_walk_start, restore_store_profiling, take_walk_start, DeltaSnapshot,
+    StageDelta, WalkStartSwap, WalkTallies,
 };
 #[cfg(test)]
 pub(crate) use profiling::{
@@ -49,6 +49,7 @@ pub(crate) mod chunk;
 pub(crate) mod classification;
 mod clause_arms;
 pub(crate) mod compose;
+mod conditional_branches;
 pub(crate) mod constraint_validation;
 pub(crate) mod create;
 pub(crate) mod ddl;
@@ -57,7 +58,11 @@ pub(crate) mod ddl_options;
 pub(crate) mod dispatch;
 pub(crate) mod exists_probe;
 pub(crate) mod expand;
+pub(crate) mod expand_into;
+#[cfg(test)]
+mod expand_into_tests;
 mod expr_safety;
+
 pub(crate) mod far_probe;
 pub(crate) mod feed;
 pub(crate) mod fulltext;
@@ -71,19 +76,29 @@ mod plan_grade;
 mod profile_chain;
 mod profile_tick;
 mod read;
-// The LABS-348 hub join — the whole family (gate, join, row-shape
-// helpers, test hooks), invoked by the driver at its pattern-0→
-// pattern-1 boundary (`match_clause::match_paths`) over the caller's
-// own pattern-0 rows.
-pub(crate) mod hub_join;
+// Composable HashJoin and SemiMasker SIP (subsuming hub_join).
+pub(crate) mod join;
+pub(crate) use join as hash_join;
+pub(crate) use join::cross as hash_join_cross;
+pub(crate) use join::semi_mask;
+pub(crate) use join::varlen as hash_join_varlen;
+// Frontier NFA and BFS traversal engine (ADR-0478).
+pub(crate) mod frontier;
 // ADR-0473 (LABS-644): the contracted traversal kernels — structural
 // matcher, cost gate, chain and hub-star operators over the substrate.
+pub(crate) mod degree_count;
+#[cfg(test)]
+mod degree_count_tests;
 pub(crate) mod kernels;
 pub(crate) mod match_cap;
 pub(crate) mod match_chain;
 pub(crate) mod match_clause;
 pub(crate) mod match_consumer;
 pub(crate) mod match_folds;
+pub(crate) mod morsel_agg;
+mod morsel_agg_types;
+pub(crate) mod morsel_cross_filter;
+pub(crate) mod morsel_pipeline;
 pub(crate) mod named_path;
 // The one engine fork (`match_one_path`) every per-path consumer routes
 // through — the driver's pattern loop (match_clause), the hub join's
@@ -102,6 +117,9 @@ pub(crate) mod property_defaults;
 pub(crate) mod pushdown;
 pub(crate) mod rel_seek;
 pub(crate) mod rider;
+mod row_production;
+#[cfg(test)]
+mod row_production_tests;
 pub(crate) mod scope;
 pub(crate) mod search;
 pub(crate) mod search_filters;
@@ -116,6 +134,7 @@ pub(crate) mod top_k;
 pub(crate) mod union;
 pub(crate) mod unwind;
 pub(crate) mod vector;
+pub(crate) mod walk_plans;
 pub(crate) mod write;
 
 pub use catalog_show::catalog_create_statements;
@@ -162,9 +181,8 @@ pub(crate) fn read_path_rejection(c: &Clause) -> Option<&'static str> {
 ///   and cannot mutate the store.
 pub(crate) fn mutates_store(clause: &Clause) -> bool {
     match clause {
-        Clause::LoadCsv { .. } => false,
         Clause::Call { name, .. } => name.with_str(call_writes_store),
-        other => clause_mutates_store(other),
+        other => clause_writes_store(other),
     }
 }
 
@@ -178,12 +196,15 @@ pub(crate) fn mutates_store(clause: &Clause) -> bool {
 /// untaken branch — is therefore still an attempt, which is the same
 /// short-circuit the empty top-level pipeline is made of. Both statement
 /// boundaries that name an effect record it here — the write path and the
-/// read admission — so the fact has one source on every route.
+/// read admission — so the fact has one source on every route. The READ
+/// access-mode gate (ADR-0742, `relate::gate`) asks the same question, so
+/// it is exported from this module, the one that owns `mutates_store` —
+/// the clause-level callback the walk applies.
 ///
 /// The planner's [`clause_mutates_store`] answers each clause; the two shapes
 /// whose answer lives at this layer are decided by [`mutates_store`], which
 /// this walk applies clause by clause.
-pub(crate) fn plan_mutates_store(plan: &LogicalPlan) -> bool {
+pub fn plan_mutates_store(plan: &LogicalPlan) -> bool {
     plan_any_clause(plan, &mut mutates_store)
 }
 
@@ -208,6 +229,7 @@ pub(crate) fn declare_plan_names(graph: &ExecGraph<'_>, plan: &LogicalPlan) {
     });
 }
 
+use crate::ctx::PartStrategies;
 use constraint_validation::validate_constraints;
 use dispatch::run_clauses;
 use scope::visible_keys;
@@ -379,12 +401,25 @@ pub struct ReadAdmission<'a> {
     pub ontology_document: Option<&'a str>,
 }
 
-/// The write boundary a batch of writes closes with, in order: the graph
-/// type's property default values, then the constraint validation. One
-/// home beside the write pipeline — the statement boundary
-/// ([`execute`]) and the `CALL { … } IN TRANSACTIONS` batch attempt both
-/// call it, so the two cannot drift.
+/// The delete step of every write boundary: the `DeleteConnectedNode`
+/// check of each node deleted while still related (ADR-0760). Its own home
+/// so an entry that defers the rest of the boundary
+/// ([`execute_unvalidated`]) still closes the statement's delete
+/// semantics, without restating the boundary's step order.
+fn close_delete_boundary(graph: &ExecGraph<'_>) -> Result<()> {
+    graph.check_connected_deletes()
+}
+
+/// The write boundary a batch of writes closes with, in order: the
+/// uniqueness violation a write recorded when it landed (ADR-0765 — the
+/// write-time check, so it outranks every commit-time check), the delete
+/// boundary ([`close_delete_boundary`]), the graph type's property default
+/// values, then the constraint validation. One home beside the write
+/// pipeline — the statement boundary ([`execute`]) and the `CALL { … } IN
+/// TRANSACTIONS` batch attempt both call it, so the two cannot drift.
 pub(crate) fn close_write_boundary(graph: &ExecGraph<'_>) -> Result<()> {
+    graph.check_unique_writes()?;
+    close_delete_boundary(graph)?;
     property_defaults::apply_property_defaults(graph)?;
     validate_constraints(graph)
 }
@@ -418,6 +453,7 @@ pub(crate) fn execute_unvalidated(
     request: &ExecRequest<'_>,
 ) -> Result<QueryResult> {
     let (result, attempted) = run_statement(graph, request)?;
+    close_delete_boundary(graph)?;
     finish_statement(result, graph, attempted)
 }
 
@@ -437,7 +473,7 @@ fn run_statement(graph: &ExecGraph<'_>, request: &ExecRequest<'_>) -> Result<(Qu
         request.plan,
         vec![entry.root],
         request.plan_metrics,
-        |part_clauses, part_seeds, site| {
+        |part_clauses, part_seeds, site, strategies| {
             let (mut rows, last) = run_clauses(
                 graph,
                 part_clauses,
@@ -445,6 +481,7 @@ fn run_statement(graph: &ExecGraph<'_>, request: &ExecRequest<'_>) -> Result<(Qu
                 part_seeds,
                 entry.ctx,
                 site,
+                Some(strategies),
             )?;
             Ok(call::concluding_part_result(
                 graph,
@@ -702,23 +739,43 @@ fn walk_statement(
     plan: &LogicalPlan,
     seeds: Vec<Row>,
     sink: Option<&dyn PlanMetricsSink>,
-    run_part: impl Fn(&[Clause], Vec<Row>, Option<PlanMetricsSite<'_>>) -> Result<QueryResult>,
+    run_part: impl Fn(
+        &[Clause],
+        Vec<Row>,
+        Option<PlanMetricsSite<'_>>,
+        PartStrategies<'_>,
+    ) -> Result<QueryResult>,
 ) -> Result<QueryResult> {
     fn walk_stages(
         plan: &LogicalPlan,
         stage: usize,
         seeds: Vec<Row>,
         sink: Option<&dyn PlanMetricsSink>,
-        run_part: &impl Fn(&[Clause], Vec<Row>, Option<PlanMetricsSite<'_>>) -> Result<QueryResult>,
+        run_part: &impl Fn(
+            &[Clause],
+            Vec<Row>,
+            Option<PlanMetricsSite<'_>>,
+            PartStrategies<'_>,
+        ) -> Result<QueryResult>,
     ) -> Result<QueryResult> {
         let site = |part: usize| sink.map(|sink| PlanMetricsSite::at(sink, stage, part));
         // A stage with one part consumes the seeds. Later parts of a UNION
         // each need the same bag, so those plans still clone it.
         let result = if plan.parts.len() == 1 {
-            run_part(plan.parts[0].as_slice(), seeds, site(0))?
+            run_part(
+                plan.parts[0].as_slice(),
+                seeds,
+                site(0),
+                PartStrategies::for_part(plan, 0),
+            )?
         } else {
             union::fold_parts(plan, |part, part_clauses| {
-                run_part(part_clauses, seeds.clone(), site(part))
+                run_part(
+                    part_clauses,
+                    seeds.clone(),
+                    site(part),
+                    PartStrategies::for_part(plan, part),
+                )
             })?
         };
         match &plan.next {
@@ -756,69 +813,14 @@ pub(crate) fn next_seeds<'p>(
     parts: impl Iterator<Item = &'p [Clause]>,
 ) -> Vec<Row> {
     let mut seeds = result_seed_rows(result);
-    if seeds.is_empty() && parts_have_unit_output(parts) {
+    if seeds.is_empty() && row_production::parts_have_unit_output(parts) {
         seeds.push(Row::new());
     }
     seeds
 }
 
-/// Whether a finished stage seeds the next `NEXT` stage with one unit row
-/// when its own result is empty (ADR-0287). Data-write parts
-/// (`CREATE`/`MERGE`/`DELETE`/`SET`/`REMOVE`/`FOREACH`/`CALL { … }`) and
-/// `FINISH` count, and so do schema/admin DDL parts — the IR-native
-/// index/constraint variants outright, and `Clause::Catalog` exactly when
-/// the canonical `relate-front` predicate says the command is NOT
-/// row-producing. Row-producing catalog commands (the SHOW family and
-/// `TERMINATE TRANSACTIONS`) keep their row semantics: they seed the next
-/// stage from their projected rows, never with a unit row.
-fn parts_have_unit_output<'p>(mut parts: impl Iterator<Item = &'p [Clause]>) -> bool {
-    parts.all(|part| part.last().is_some_and(unit_output_clause))
-}
-
-/// Whether the clause concluding a part makes that part unit output: an
-/// empty result still seeds the next `NEXT` stage with one row (ADR-0287).
-/// [`clause_spills_rows`] decides it, plus the one arm this seeding policy
-/// adds over that classification: `CALL { … }` is a data write in the
-/// ADR-0287 vocabulary, even though its merged rows are a statement result
-/// of its own.
-fn unit_output_clause(clause: &Clause) -> bool {
-    matches!(clause, Clause::CallSubquery { .. }) || !clause_spills_rows(clause)
-}
-
-/// Whether the clause concluding a part spills statement rows when it runs
-/// — the planner's published [`clause_projects_rows`] table plus the one
-/// refinement only this layer can make: a `WHEN`/`ELSE` conditional whose
-/// branch bodies are all unit output spills no rows (the per-row driver's
-/// buckets stay empty), so it projects none. Every concluding-clause
-/// policy reads this one answer — the `CALL { … }` merge policy
-/// ([`part_projects_rows`]), a conditional branch body's row-lessness and
-/// the NEXT-stage seeding policy ([`unit_output_clause`]) — so a unit
-/// conditional body is a unit body everywhere: its caller's outer rows
-/// pass through, never drop, and its `IN TRANSACTIONS` iterations report
-/// their status rows.
-fn clause_spills_rows(clause: &Clause) -> bool {
-    if !clause_projects_rows(clause) {
-        return false;
-    }
-    match clause {
-        Clause::Conditional {
-            branches,
-            else_query,
-        } => call::conditional_produces_rows(branches, else_query.as_deref()),
-        _ => true,
-    }
-}
-
-/// Whether a part (one UNION arm) projects statement rows of its own — the
-/// one classification over the concluding-clause vocabulary
-/// ([`clause_spills_rows`]: the planner table plus the all-unit
-/// conditional refinement), read by the `CALL { … }` merge policy and by a
-/// conditional branch body's row-lessness (and, through
-/// [`unit_output_clause`], by the NEXT-stage seeding policy).
-pub(crate) fn part_projects_rows(clauses: &[Clause]) -> bool {
-    clauses.last().is_none_or(clause_spills_rows)
-}
-
+#[cfg(test)]
+mod aggregate_avg_tests;
 #[cfg(test)]
 mod aggregate_charge_tests;
 #[cfg(test)]
@@ -883,6 +885,10 @@ mod match_fold_tests;
 #[cfg(test)]
 mod match_memory_tests;
 #[cfg(test)]
+mod morsel_agg_tests;
+#[cfg(test)]
+mod morsel_pipeline_tests;
+#[cfg(test)]
 mod nested_eval_tests;
 #[cfg(test)]
 mod one_hop_fold_tests;
@@ -920,12 +926,12 @@ mod shortest_expression_tests;
 #[cfg(test)]
 mod shortest_path_tests;
 #[cfg(test)]
-mod stream_agg_tests;
-#[cfg(test)]
 mod subquery_eval_tests;
 #[cfg(test)]
 pub(crate) mod test_support;
 #[cfg(test)]
 mod text_seek_tests;
+#[cfg(test)]
+mod walk_plans_tests;
 #[cfg(test)]
 mod write_tests;

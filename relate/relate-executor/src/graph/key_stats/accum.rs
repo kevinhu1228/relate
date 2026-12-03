@@ -2,28 +2,24 @@
 //! sum, a distinct sketch and a heavy-hitter summary.
 
 use std::cmp::Ordering;
+use std::mem::Discriminant;
 
 use relate_core::Value;
 use relate_model::canonical_key::cmp_i64_f64;
 use relate_planner::{KeyStats, Provenance};
 
-use super::gate::{Admission, KeyClass};
+use super::gate::KeyClass;
 use super::sketch::{Hll, TopK};
 use crate::graph::declared::{order_key, OrderKey};
 
 /// What a key's order-comparable values share, so a minimum and a maximum
 /// mean something: numbers compare with numbers, a `DATE` with a `DATE`.
 /// Strings and keyless values (points, uuids, references) have no range.
+/// Derived from the [`OrderKey`] variant, so it never repeats the list.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Family {
-    Bool,
     Number,
-    Date,
-    LocalTime,
-    Time,
-    LocalDateTime,
-    DateTime,
-    Duration,
+    Other(Discriminant<OrderKey>),
 }
 
 /// A number as the range orders it: an integer or a float, compared
@@ -72,28 +68,29 @@ enum RangeKey {
     Other(OrderKey),
 }
 
-/// The family and key of an order-comparable value; `None` for a value
-/// with no range (a string, a point, a uuid, a reference).
-fn range_key(value: &Value) -> Option<(Family, RangeKey)> {
-    let key = match value {
-        Value::Int(i) => return Some((Family::Number, RangeKey::Number(Num::Int(*i)))),
-        Value::Float(f) => return Some((Family::Number, RangeKey::Number(Num::Float(*f)))),
-        _ => order_key(value)?,
-    };
-    let family = match key {
-        OrderKey::Bool(_) => Family::Bool,
-        OrderKey::Date(_) => Family::Date,
-        OrderKey::LocalTime(_) => Family::LocalTime,
-        OrderKey::Time(_) => Family::Time,
-        OrderKey::LocalDateTime(_) => Family::LocalDateTime,
-        OrderKey::DateTime(_) => Family::DateTime,
-        OrderKey::Duration(..) => Family::Duration,
+impl RangeKey {
+    fn family(&self) -> Family {
+        match self {
+            RangeKey::Number(_) => Family::Number,
+            RangeKey::Other(key) => Family::Other(std::mem::discriminant(key)),
+        }
+    }
+}
+
+/// The key of an order-comparable value; `None` for a value with no range
+/// (a string, a point, a uuid, a reference).
+fn range_key(value: &Value) -> Option<RangeKey> {
+    match value {
+        Value::Int(i) => Some(RangeKey::Number(Num::Int(*i))),
+        Value::Float(f) => Some(RangeKey::Number(Num::Float(*f))),
         // Numbers are keyed from their value above, and a string has no
-        // range: neither reaches this match from a `Value` that is not an
-        // `Int` or a `Float`.
-        OrderKey::Int(_) | OrderKey::Float(_) | OrderKey::String(_) => return None,
-    };
-    Some((family, RangeKey::Other(key)))
+        // range: neither reaches the `Other` arm from a `Value` that is not
+        // an `Int` or a `Float`.
+        _ => match order_key(value)? {
+            OrderKey::Int(_) | OrderKey::Float(_) | OrderKey::String(_) => None,
+            key => Some(RangeKey::Other(key)),
+        },
+    }
 }
 
 /// The range of a key: tracking one family, or switched off once a value
@@ -101,7 +98,6 @@ fn range_key(value: &Value) -> Option<(Family, RangeKey)> {
 enum Range {
     Empty,
     Tracking {
-        family: Family,
         min: (RangeKey, Value),
         max: (RangeKey, Value),
     },
@@ -110,24 +106,21 @@ enum Range {
 
 impl Range {
     fn observe(&mut self, value: &Value) {
-        let Some((family, key)) = range_key(value) else {
+        let Some(key) = range_key(value) else {
             *self = Range::Off;
             return;
         };
         match self {
             Range::Empty => {
                 *self = Range::Tracking {
-                    family,
                     min: (key.clone(), value.clone()),
                     max: (key, value.clone()),
                 };
             }
-            Range::Tracking {
-                family: tracked,
-                min,
-                max,
-            } => {
-                if *tracked != family {
+            Range::Tracking { min, max } => {
+                // Both ends are of the tracked family: it is fixed by the
+                // first value.
+                if min.0.family() != key.family() {
                     *self = Range::Off;
                 } else if key < min.0 {
                     *min = (key, value.clone());
@@ -142,9 +135,8 @@ impl Range {
 
 /// One key's running statistics over a label's live nodes.
 pub(super) struct Accum {
-    /// Admitted values that were text: a key with any is a text key for
-    /// the budget's priority.
-    text_values: u64,
+    /// The budget priority: structured until one text value arrives.
+    class: KeyClass,
     admitted: u64,
     hll: Hll,
     top: TopK,
@@ -157,7 +149,7 @@ pub(super) struct Accum {
 impl Accum {
     pub(super) fn new() -> Self {
         Self {
-            text_values: 0,
+            class: KeyClass::Structured,
             admitted: 0,
             hll: Hll::new(),
             top: TopK::default(),
@@ -170,20 +162,18 @@ impl Accum {
 
     /// The key's budget priority: structured until one text value arrives.
     pub(super) fn class(&self) -> KeyClass {
-        if self.text_values == 0 {
-            KeyClass::Structured
-        } else {
-            KeyClass::Text
-        }
+        self.class
     }
 
     pub(super) fn admitted(&self) -> u64 {
         self.admitted
     }
 
-    pub(super) fn observe(&mut self, value: &Value, admission: Admission, hash: u64) {
+    pub(super) fn observe(&mut self, value: &Value, class: KeyClass, hash: u64) {
         self.admitted += 1;
-        self.text_values += u64::from(admission == Admission::Text);
+        if class == KeyClass::Text {
+            self.class = KeyClass::Text;
+        }
         self.hll.insert(hash);
         self.top.observe(hash, value);
         self.range.observe(value);
@@ -203,7 +193,7 @@ impl Accum {
     /// The published form: `declined` values of this key were not read.
     pub(super) fn finish(self, declined: u64) -> KeyStats {
         let (min, max) = match self.range {
-            Range::Tracking { min, max, .. } => (Some(min.1), Some(max.1)),
+            Range::Tracking { min, max } => (Some(min.1), Some(max.1)),
             Range::Empty | Range::Off => (None, None),
         };
         KeyStats {

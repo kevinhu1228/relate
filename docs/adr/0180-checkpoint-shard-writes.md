@@ -4,7 +4,8 @@ area: engine
 date: 2026-10-06
 deciders: CypherLite maintainers
 name: 0180-checkpoint-shard-writes
-status: accepted
+status: superseded
+status_note: by [ADR-0183](./0183-coalesce-checkpoint-shards.md)
 tags:
   - checkpoint
   - parquet

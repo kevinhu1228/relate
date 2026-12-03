@@ -1,164 +1,50 @@
 "use strict";
 
 const koffi = require("koffi");
-const fs = require("fs");
+const { lib } = require("./loader");
+const {
+  free_string,
+  database_open,
+  database_open_read_only,
+  database_close,
+  connect_namespace,
+  conn_set_namespace,
+  conn_set_statement_timeout,
+  disconnect,
+  query_params,
+  result_is_error,
+  result_error_json,
+  result_bookmark,
+  column_count,
+  row_count,
+  column_name,
+  result_query_type,
+  result_namespace,
+  result_stats,
+  result_notifications,
+  result_plan_json,
+  result_elapsed_ms,
+  result_parse_ms,
+  result_plan_ms,
+  result_execute_ms,
+  destroy_result,
+  checkpoint,
+  conn_begin,
+  conn_commit,
+  conn_rollback,
+  value_at,
+} = require("./abi");
 const { ResultGraph, collectGraphEntities } = require("./graph");
 const createValueCodec = require("./values");
 const {
   RelateError,
   abiViolation,
   clientRefusalError,
+  ClosedError,
+  SyncRefusalError,
   errorFromJson,
 } = require("./errors");
 const { decodeQueryType, decodeNamespace } = require("./metadata");
-const path = require("path");
-
-// Platform support, keyed by `${process.platform}-${process.arch}`; a key
-// absent from the table is a combination release.yml does not build and
-// resolves through UNKNOWN_PLATFORM below. `lib` is the single library
-// filename release.yml ships into the platform package's lib/ directory;
-// `repoExts` is the wider extension list the repo target/ fallback probes
-// (a darwin repo build can produce .so from cross-builds). `repoBase`
-// overrides the `librelate_ffi` filename stem the repo fallback probes
-// — cargo names the Windows DLL relate_ffi.dll (no lib prefix). The npm
-// platform package name is derived from the key:
-// `@relate/relate-${key}` (ADR-0562).
-const PLATFORMS = {
-  "linux-x64": { lib: "librelate_ffi.so", repoExts: ["so"] },
-  "linux-arm64": { lib: "librelate_ffi.so", repoExts: ["so"] },
-  "darwin-x64": { lib: "librelate_ffi.dylib", repoExts: ["dylib", "so"] },
-  "darwin-arm64": { lib: "librelate_ffi.dylib", repoExts: ["dylib", "so"] },
-  "win32-x64": { lib: "relate_ffi.dll", repoBase: "relate_ffi", repoExts: ["dll"] },
-};
-
-// Fallback entry for a platform/arch release.yml does not build: no
-// platform package exists to probe (lib: null skips that stage), and the
-// repo fallback probes every extension under the default filename stem.
-const UNKNOWN_PLATFORM = { lib: null, repoBase: "librelate_ffi", repoExts: ["so", "dylib", "dll"] };
-
-function findLib() {
-  // (a) Explicit override.
-  if (process.env.RELATE_LIB) return process.env.RELATE_LIB;
-  const key = `${process.platform}-${process.arch}`;
-  const { lib, repoBase = "librelate_ffi", repoExts } = PLATFORMS[key] ?? UNKNOWN_PLATFORM;
-  // The platform package name; the placeholder form names the shape when
-  // this platform/arch has no published package.
-  const pkg = lib ? `@relate/relate-${key}` : "@relate/relate-<platform>-<arch>";
-  // (b) The platform optionalDependency (published npm installs). A missing
-  // package is not an error; keep looking. Only the shipped lib filename is
-  // probed; the wider repo-fallback list lives in repoExts.
-  if (lib) {
-    try {
-      const pkgDir = path.dirname(require.resolve(`${pkg}/package.json`));
-      const p = path.join(pkgDir, "lib", lib);
-      if (fs.existsSync(p)) return p;
-    } catch {
-      // Platform package not installed; fall through to the repo build.
-    }
-  }
-  // (c) Repo build output (development fallback).
-  const root = path.resolve(__dirname, "../..");
-  for (const dir of ["debug", "release"]) {
-    for (const ext of repoExts) {
-      const p = path.join(root, "target", dir, `${repoBase}.${ext}`);
-      if (fs.existsSync(p)) return p;
-    }
-  }
-  throw new Error(
-    "librelate_ffi not found; looked in " +
-      "(1) the RELATE_LIB environment variable, " +
-      `(2) the platform package ${pkg} (lib/ directory), ` +
-      "(3) the repo target/debug and target/release directories. " +
-      "Set RELATE_LIB to the library path."
-  );
-}
-
-const lib = koffi.load(findLib());
-
-// ABI v2 gate (ADR-0502): resolve the version symbol before anything else.
-// A library without it predates the version symbol; a library with a
-// different version is one this client was never built against. Failing
-// here names the problem instead of a missing walker symbol surfacing
-// later at the first query.
-let abi_version;
-try {
-  abi_version = lib.func("int relate_abi_version()");
-} catch {
-  throw new Error(
-    "incompatible librelate_ffi: no relate_abi_version symbol " +
-      "(the library predates the ABI version symbol); this client requires ABI v2"
-  );
-}
-if (abi_version() !== 2) {
-  throw new Error(
-    `incompatible librelate_ffi: ABI version ${abi_version()}; this client requires 2`
-  );
-}
-
-const free_string = lib.func("void relate_free_string(void *s)");
-const database_open = lib.func(
-  "int relate_database_open(str uri, _Out_ void **out, _Out_ void **err)"
-);
-const database_open_read_only = lib.func(
-  "int relate_database_open_read_only(str uri, _Out_ void **out, _Out_ void **err)"
-);
-const database_close = lib.func("int relate_database_close(void *db)");
-// Canonical entry points only (ADR-0220): relate_connect_namespace with a
-// NULL name is the one connect; relate_query_params is the one query.
-// The v1 aliases stay in no build this client loads.
-const connect_namespace = lib.func(
-  "int relate_connect_namespace(void *db, str name, _Out_ void **out, _Out_ void **err)"
-);
-const conn_set_namespace = lib.func(
-  "int relate_conn_set_namespace(void *conn, str name, _Out_ void **err)"
-);
-const conn_set_statement_timeout = lib.func(
-  "int relate_conn_set_statement_timeout(void *conn, uint64 timeout_ms, _Out_ void **err)"
-);
-const disconnect = lib.func("int relate_disconnect(void *conn)");
-const query_params = lib.func(
-  "int relate_query_params(void *conn, str cypher, void *params, _Out_ void **out, _Out_ void **err)"
-);
-const result_is_error = lib.func("uint8_t relate_result_is_error(void *r)");
-// Result-owned `str` returns (koffi copies them during marshalling): the
-// error shape, the bookmark, column names, metadata.
-const result_error_json = lib.func("str relate_result_error_json(void *r)");
-const result_bookmark = lib.func("str relate_result_bookmark(void *r)");
-const column_count = lib.func("int64 relate_column_count(void *r)");
-const row_count = lib.func("int64 relate_row_count(void *r)");
-const column_name = lib.func("str relate_column_name(void *r, int64 col)");
-const result_query_type = lib.func("str relate_result_query_type(void *r)");
-const result_namespace = lib.func("str relate_result_namespace(void *r)");
-const result_stats = lib.func("str relate_result_stats(void *r)");
-// The statement's query notifications (ADR-0363) as a JSON array string in
-// the engine-native shape (code, gql_status, severity, category, title,
-// description, remedy, plus operator_id on operator-scoped kinds). The array
-// is always present — `[]` on a plain run.
-const result_notifications = lib.func("str relate_result_notifications(void *r)");
-// The statement's structured plan (LABS-418, ADR-0381) as a
-// `relate.plan/v1` JSON document, or NULL when the statement carried no
-// plan (a plain run).
-const result_plan_json = lib.func("str relate_result_plan_json(void *r)");
-const result_elapsed_ms = lib.func("double relate_result_elapsed_ms(void *r)");
-// The statement's phase split (ADR-0491): three disjoint sub-windows of the
-// elapsed total above, measured always-on by the engine.
-const result_parse_ms = lib.func("double relate_result_parse_ms(void *r)");
-const result_plan_ms = lib.func("double relate_result_plan_ms(void *r)");
-const result_execute_ms = lib.func("double relate_result_execute_ms(void *r)");
-const destroy_result = lib.func("void relate_destroy_result(void *r)");
-const checkpoint = lib.func("int relate_checkpoint(void *db, _Out_ void **err)");
-const conn_begin = lib.func("int relate_conn_begin(void *conn, _Out_ void **err)");
-// Commit rides the status convention (ADR-0510): the status first, the
-// caller-owned bookmark (ADR-0502 §7) through a bookmark_out out-array —
-// decode then free, never a `str` return, which koffi would copy while the
-// native string leaks — and the error shape through the trailing error
-// out-param, the same two-out-array shape as connect_namespace.
-const conn_commit = lib.func(
-  "int relate_conn_commit(void *conn, _Out_ void **bm, _Out_ void **err)"
-);
-const conn_rollback = lib.func("int relate_conn_rollback(void *conn, _Out_ void **err)");
-const value_at = lib.func("void *relate_value_at(void *r, int64 row, int64 col)");
-
 // The two directions of the typed value channel (values.js): the walker
 // decode for cells, the builder for parameters, one class vocabulary.
 const {
@@ -292,6 +178,48 @@ class ResultNotSingleError extends Error {
   }
 }
 
+// --- Handle lifecycle (the ABI's ownership rules, ADR-0502) ----------------
+//
+// The ABI hands both handle types to the caller (docs/api/c/spec.md,
+// Ownership rules): relate_database_close and relate_disconnect release
+// them. The client mirrors the Go client's Close and the Java client's
+// close — idempotent, every method on a closed handle refuses with
+// ClosedError — and holds the same GC backstop its siblings do (Go's
+// SetFinalizer, Python's __del__): a handle garbage-collected without
+// close() is closed by the registry below, so a forgotten Database
+// still releases its store. The registry is a safety net, never a
+// release mechanism — close() is the deterministic path, and the one
+// way a file store becomes reopenable in this process.
+
+/// The closed-guard every method but close() itself opens with: a call
+/// after close() refuses with ClosedError naming the handle kind
+/// (close() is the idempotent no-op). The null handle is close()'s own
+/// marker for "already freed" — a native NULL never reaches the FFI
+/// from a closed handle.
+function refuseIfClosed(handle, what) {
+  if (handle === null) throw new ClosedError(`${what} is closed`);
+}
+
+/// One registry backs both handle types: the held value is the one free
+/// call for the collected handle. close() unregisters before it frees,
+/// so each native handle is freed exactly once — by close() when the
+/// caller runs it, else by the registry once no reference to the
+/// wrapper remains.
+const finalizers = new FinalizationRegistry((free) => free());
+
+/// The one idempotent release both close() methods run: refuse a second
+/// call, null the handle (every method's closed-guard marker) before
+/// the FFI call, unregister the finalizer, then free the captured
+/// handle — the exactly-once ordering the registry's contract above
+/// states, written once instead of once per handle type.
+function releaseHandle(wrapper, free) {
+  const handle = wrapper.handle;
+  if (handle === null) return;
+  wrapper.handle = null;
+  finalizers.unregister(wrapper);
+  free(handle);
+}
+
 /// The metadata of one executed statement, as the Neo4j driver's
 /// ResultSummary: the 11 mutation `counters` (the bundle's `stats`), the
 /// resolved `namespace` and `queryType` (ADR-0285), `elapsedMs` — the
@@ -405,6 +333,7 @@ class Result {
 class Database {
   constructor(handle) {
     this.handle = handle;
+    finalizers.register(this, () => database_close(handle), this);
   }
   // open(uri, { readOnly: true }) loads once and refuses writes (ADR-0136).
   // Omitting the options keeps the writable open.
@@ -420,6 +349,7 @@ class Database {
   // is equivalent to connect("neo4j"): a null name reaches the ABI as NULL,
   // which relate_connect_namespace treats as "neo4j" (ADR-0220).
   connect(namespace) {
+    refuseIfClosed(this.handle, "database");
     const out = [null];
     const err = [null];
     const rc = connect_namespace(
@@ -432,8 +362,19 @@ class Database {
     return new Connection(out[0]);
   }
   checkpoint() {
+    refuseIfClosed(this.handle, "database");
     const err = [null];
     if (checkpoint(this.handle, err) !== 0) throw takeError("checkpoint", err);
+  }
+  // close() frees the database handle: idempotent, and the one way a
+  // file store becomes reopenable in this process (the engine's
+  // shutdown checkpoints a writable store and releases the writer
+  // lease). Connections hold the engine, so a live connection outlives
+  // this close and the store releases when the last one disconnects —
+  // close connections first for a prompt release. Every method but
+  // close() itself on a closed database refuses with ClosedError.
+  close() {
+    releaseHandle(this, database_close);
   }
 }
 
@@ -546,31 +487,61 @@ class Connection {
     this.handle = handle;
     // The one async-state owner: the serial executor. Its queue serializes
     // async calls against each other, and its busy() covers the one
-    // overlap the queue cannot see — a synchronous call (query, begin,
-    // commit, rollback, setNamespace) running on the main thread while a
-    // queued async call's FFI call is still on koffi's worker thread.
-    this._serial = new SerialExecutor();
+    // overlap the queue cannot see — a synchronous call running on the
+    // main thread while a queued async call's FFI call is still on
+    // koffi's worker thread.
+    const serial = new SerialExecutor();
+    this._serial = serial;
+    // The finalizer's held closure retains the serial executor, never
+    // `this` (the registry must not root the wrapper): while an async
+    // task is queued or in flight the executor's chain roots this
+    // connection, so the registry cannot fire under koffi's worker
+    // thread — the fire-and-forget case, a promise its caller dropped,
+    // is exactly when it otherwise would (a use-after-free the security
+    // round caught). Idle, the chain is the resolved seed and the
+    // connection is collectable.
+    finalizers.register(
+      this,
+      () => {
+        void serial; // the retention itself — see the comment above
+        disconnect(handle);
+      },
+      this
+    );
   }
 
   /// The one async-overlap policy for every synchronous FFI call on this
   /// connection: refuse definedly, not a silent contract break — one call
   /// at a time is the ABI's connection contract, and the in-flight async
-  /// call owns the connection right now. clientRefusalError (errors.js) is
-  /// the one RelateError built without the ABI's error shape.
+  /// call owns the connection right now. SyncRefusalError (errors.js) is
+  /// this refusal's own type — a RelateError built without the ABI's
+  /// error shape, caught with instanceof like ClosedError.
   _refuseWhileAsyncInFlight(op) {
     if (this._serial.busy()) {
-      throw clientRefusalError(
+      throw new SyncRefusalError(
         `a synchronous ${op} cannot start while an async query is in flight on this connection`
       );
     }
+  }
+
+  /// The one guard prologue every synchronous method opens with, in the
+  /// one order: the closed-handle refusal, then the in-flight refusal,
+  /// then the method's own argument validation — so which refusal a
+  /// misused call gets never depends on the method. The async path
+  /// guards the closed handle only (queryAsync above); close() keeps
+  /// its own shape — the in-flight refusal in front of the idempotent
+  /// release, never a closed-handle throw on a second close.
+  _refuseSync(op) {
+    refuseIfClosed(this.handle, "connection");
+    this._refuseWhileAsyncInFlight(op);
   }
 
   // query(cypher, params?) — the documented primary form — or the
   // tagged-template form (ADR-0222): conn.query`MATCH (p {name: ${name}})
   // RETURN p`. The tag lowers to the params path before the C ABI boundary.
   query(cypher, ...rest) {
+    this._refuseSync("query");
     const { text, params } = resolveQueryArgs(cypher, rest);
-    this._refuseWhileAsyncInFlight("query");
     return this._querySync(text, params);
   }
 
@@ -581,6 +552,10 @@ class Connection {
   /// slot lost exactly these. Overlapping calls on one connection are
   /// serialized (one call at a time is the ABI's connection contract).
   queryAsync(cypher, ...rest) {
+    // The closed-handle refusal only: an async call overlapping an
+    // in-flight one queues through the serial executor — exactly what
+    // it exists for — and never takes the sync-call refusal.
+    refuseIfClosed(this.handle, "connection");
     const { text, params } = resolveQueryArgs(cypher, rest);
     return this._serial.run(() => this._queryAsync(text, params));
   }
@@ -601,6 +576,12 @@ class Connection {
   }
 
   _queryAsync(text, params) {
+    // The queue may start this task after close() freed the handle —
+    // close refuses only while a task is in flight, so a task still
+    // waiting in the queue at close time starts here against a null
+    // handle. Refuse with the same ClosedError instead of handing the
+    // engine a NULL.
+    refuseIfClosed(this.handle, "connection");
     // Fresh out-arrays per call: sharing them between concurrent calls races.
     const out = [null];
     const err = [null];
@@ -627,7 +608,7 @@ class Connection {
   }
 
   begin() {
-    this._refuseWhileAsyncInFlight("begin");
+    this._refuseSync("begin");
     const err = [null];
     if (conn_begin(this.handle, err) !== 0) throw takeError("begin", err);
   }
@@ -641,7 +622,7 @@ class Connection {
   /// commit, so a failure never masquerades as null (a retryable one
   /// belongs in the caller's retry loop).
   commit() {
-    this._refuseWhileAsyncInFlight("commit");
+    this._refuseSync("commit");
     const bm = [null];
     const err = [null];
     if (conn_commit(this.handle, bm, err) !== 0) throw takeError("commit", err);
@@ -653,7 +634,7 @@ class Connection {
   }
 
   rollback() {
-    this._refuseWhileAsyncInFlight("rollback");
+    this._refuseSync("rollback");
     const err = [null];
     if (conn_rollback(this.handle, err) !== 0) throw takeError("rollback", err);
   }
@@ -662,7 +643,7 @@ class Connection {
   // (ADR-0117). Case-insensitive; rejects while an explicit transaction is
   // open.
   setNamespace(name) {
-    this._refuseWhileAsyncInFlight("setNamespace");
+    this._refuseSync("setNamespace");
     const err = [null];
     if (conn_set_namespace(this.handle, String(name), err) !== 0) {
       throw takeError("conn_set_namespace", err);
@@ -675,7 +656,7 @@ class Connection {
   // Neo.ClientError.Transaction.TransactionTimedOutClientConfiguration; the
   // connection stays usable. 0 clears the bound (the default: none).
   setStatementTimeout(milliseconds) {
-    this._refuseWhileAsyncInFlight("setStatementTimeout");
+    this._refuseSync("setStatementTimeout");
     if (!Number.isSafeInteger(milliseconds) || milliseconds < 0) {
       throw clientRefusalError(
         "setStatementTimeout takes a non-negative integer number of milliseconds"
@@ -685,6 +666,18 @@ class Connection {
     if (conn_set_statement_timeout(this.handle, milliseconds, err) !== 0) {
       throw takeError("conn_set_statement_timeout", err);
     }
+  }
+
+  // close() disconnects the session: an open transaction is rolled back
+  // first (the engine's behavior on disconnect). Idempotent; every
+  // method but close() itself on a closed connection refuses with
+  // ClosedError. A synchronous close refuses while an async query is in
+  // flight — the same defined refusal as every other synchronous call,
+  // because it must not free the handle under the worker thread's call
+  // — so await the query, then close.
+  close() {
+    this._refuseWhileAsyncInFlight("close");
+    releaseHandle(this, disconnect);
   }
 }
 
@@ -696,6 +689,8 @@ module.exports = {
   ResultGraph,
   ResultNotSingleError,
   RelateError,
+  ClosedError,
+  SyncRefusalError,
   CypherFloat,
   CypherDate,
   CypherTime,

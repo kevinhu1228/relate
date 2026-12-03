@@ -53,6 +53,11 @@ fn run_batched(g: &Graph, cypher: &str, budget: u64) -> crate::graph::QueryStats
     stats
 }
 
+/// Four `(:A)-[:R]->(:B)` pairs and the mixed `DETACH DELETE` over them: the
+/// shared fixture of the relationship-first target order and its batched run.
+const MIXED_SEED: &str = "UNWIND range(1, 4) AS i CREATE (:A {id: i})-[:R]->(:B {id: i})";
+const MIXED_DELETE: &str = "MATCH (n), ()-[r]->() DETACH DELETE n, r";
+
 mod detection {
     use super::*;
 
@@ -235,6 +240,19 @@ mod execution {
         assert_eq!(r.rows, vec![vec![Value::Int(16)]]);
     }
 
+    /// A mixed `DETACH DELETE n, r` batched over several chunks deletes
+    /// everything, with the unbatched run's stats.
+    #[test]
+    fn batched_mixed_detach_delete_deletes_everything() {
+        let g = Graph::default();
+        seed(&g, MIXED_SEED);
+        let stats = run_batched(&g, MIXED_DELETE, 3);
+        assert_eq!(stats.relationships_deleted, 4);
+        assert_eq!(stats.nodes_deleted, 8);
+        let r = exec_cypher(&g, "MATCH (n) RETURN count(n) AS c");
+        assert_eq!(r.rows, vec![vec![Value::Int(0)]]);
+    }
+
     #[test]
     fn rename_swap_deletes_the_swapped_set_only() {
         let g = Graph::default();
@@ -272,6 +290,31 @@ mod execution {
         assert_eq!(r.rows, vec![vec![Value::Int(3)]]);
     }
 
+    /// Each chunk commits on its own, so it closes the commit-time
+    /// `DeleteConnectedNode` check itself (ADR-0760): a relationship a
+    /// concurrent writer adds after the preflight fails the chunk before
+    /// its commit, never deferring past it.
+    #[test]
+    fn a_chunk_closes_the_connected_node_check_before_it_commits() {
+        let g = Graph::default();
+        seed(&g, "CREATE (:N {id: 1}), (:N {id: 2})");
+        let bulk = analyze("MATCH (n:N) DELETE n").expect("eligible bulk write");
+        let pin = g.pin_now().unwrap();
+        let targets = bulk
+            .collect_targets(&g, pin.ts())
+            .unwrap()
+            .expect("no constraints");
+        drop(pin);
+        seed(&g, "MATCH (a:N {id: 1}) CREATE (a)-[:LATE]->(:M)");
+        let scratch = write_scratch(&g);
+        let view = ExecGraph::write(&g, &scratch);
+        let mut cursor = BulkCursor::default();
+        let err = bulk
+            .execute_chunk(&view, &targets, &mut cursor, 100, &BTreeMap::new())
+            .unwrap_err();
+        assert!(err.to_string().contains("DeleteConnectedNode"), "{err}");
+    }
+
     #[test]
     fn constrained_catalog_falls_back() {
         let g = Graph::default();
@@ -286,6 +329,32 @@ mod execution {
 
 mod delete_pairing {
     use super::*;
+
+    /// The target list follows the clause's own whole-clause order
+    /// (ADR-0676): every relationship target before any node target.
+    #[test]
+    fn mixed_delete_targets_list_relationships_before_nodes() {
+        let g = Graph::default();
+        seed(&g, MIXED_SEED);
+        let bulk = analyze(MIXED_DELETE).expect("eligible bulk write");
+        let view = ExecGraph::read_at(&g, g.commit_ts());
+        let named: HashSet<String> = bulk.factors.iter().map(|f| f.var.clone()).collect();
+        let ids = [view.all_node_ids(), view.all_rel_ids()];
+        let run::TargetsInner::Delete { entities, .. } = bulk
+            .collect_delete_targets(&view, true, &named, &ids)
+            .unwrap()
+        else {
+            panic!("a DELETE collects DELETE targets");
+        };
+        let first_node = entities
+            .iter()
+            .position(|e| matches!(e, run::BulkEntity::Node { .. }))
+            .expect("node targets");
+        assert_eq!(first_node, 4, "the four relationships lead: {entities:?}");
+        assert!(entities[first_node..]
+            .iter()
+            .all(|e| matches!(e, run::BulkEntity::Node { .. })));
+    }
 
     #[test]
     #[should_panic(expected = "pairs each factor with exactly one id list")]

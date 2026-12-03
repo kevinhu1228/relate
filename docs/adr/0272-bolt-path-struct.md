@@ -4,7 +4,8 @@ area: surface
 date: 2026-09-29
 deciders: CypherLite maintainers
 name: 0272-bolt-path-struct
-status: accepted
+status: superseded
+status_note: by [ADR-0325](./0325-bolt-temporal-results-as-packstream-structs.md) and [ADR-0326](./0326-bolt-point-results-as-packstream-structs.md)
 tags:
   - bolt
 title: Bolt Path values encode as a PackStream structure

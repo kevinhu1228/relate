@@ -4,7 +4,7 @@ area: engine
 date: 2026-10-06
 deciders: CypherLite maintainers (review of the [ADR-0171](./0171-lazy-per-label-snapshot-probe.md)/[ADR-0172](./0172-incremental-constraint-validation.md) branch)
 name: 0173-overlay-owned-redo-log-and-scratch-index
-status: proposed
+status: accepted
 tags:
   - index
   - write-path

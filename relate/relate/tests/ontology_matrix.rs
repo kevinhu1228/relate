@@ -245,12 +245,12 @@ fn bundle_procedure_matrix_compiled_codecs() {
 }
 
 /// ADR-0120 §4/§8 through the procedure path: the first `db.ontology.set`
-/// rotates the active WAL segment to `MDBWAL02`; segments created while
-/// the ontology is held stay `MDBWAL02`; after `db.ontology.drop()` +
-/// checkpoint + WAL recycle the manifest is format_version 5 (Parquet) /
-/// graph.json carries no `ontology` field at value_encoding 2 (JSON), the
+/// rotates the active WAL segment to `MDBWAL04`; segments created while
+/// the ontology is held stay `MDBWAL04`; after `db.ontology.drop()` +
+/// checkpoint + WAL recycle the manifest is format_version 7 (Parquet) /
+/// graph.json carries no `ontology` field at value_encoding 4 (JSON), the
 /// markdown sidecar manifest publishing the ontology by the JSON
-/// envelope's inline rule (ADR-0406 §3), and new segments are `MDBWAL01`
+/// envelope's inline rule (ADR-0406 §3), and new segments are `MDBWAL03`
 /// again.
 ///
 /// `ontology_store.rs` pins the same transitions through the facade; this
@@ -265,20 +265,20 @@ fn procedure_driven_format_transitions() {
 
         let db = Database::open_with(&uri, opts(codec)).unwrap();
         let mut conn = db.connect().unwrap();
-        // A fresh store is the plain format: one MDBWAL01 segment.
-        assert_eq!(magics(dir.path(), codec), vec![*b"MDBWAL01"]);
+        // A fresh store is the plain format: one MDBWAL03 segment.
+        assert_eq!(magics(dir.path(), codec), vec![*b"MDBWAL03"]);
 
-        // The first set rotates the active segment to MDBWAL02, before any
+        // The first set rotates the active segment to MDBWAL04, before any
         // checkpoint runs.
         set_doc(&mut conn, DOC_YAML).unwrap();
         let segments = segment_magics(dir.path(), codec);
         assert_eq!(
             segments.last().unwrap().1,
-            *b"MDBWAL02",
-            "the first set rotated the active segment to MDBWAL02: {segments:?}"
+            *b"MDBWAL04",
+            "the first set rotated the active segment to MDBWAL04: {segments:?}"
         );
 
-        // Segments created while the ontology is held stay MDBWAL02, and
+        // Segments created while the ontology is held stay MDBWAL04, and
         // the checkpoint publishes the ontology. The node carries a
         // `name` because the markdown leg needs it: every vault node
         // needs its label's unique key property (ADR-0406 §2).
@@ -286,8 +286,8 @@ fn procedure_driven_format_transitions() {
             .unwrap();
         db.checkpoint().unwrap();
         assert!(
-            magics(dir.path(), codec).iter().all(|m| m == b"MDBWAL02"),
-            "every segment is MDBWAL02 while the ontology is held"
+            magics(dir.path(), codec).iter().all(|m| m == b"MDBWAL04"),
+            "every segment is MDBWAL04 while the ontology is held"
         );
         assert_checkpoint_format(dir.path(), codec, ExpectedOntology::Held);
 
@@ -296,13 +296,13 @@ fn procedure_driven_format_transitions() {
         conn.query("CALL db.ontology.drop()").unwrap();
         db.checkpoint().unwrap();
         assert_checkpoint_format(dir.path(), codec, ExpectedOntology::Absent);
-        assert_eq!(magics(dir.path(), codec), vec![*b"MDBWAL01"]);
+        assert_eq!(magics(dir.path(), codec), vec![*b"MDBWAL03"]);
 
-        // Segments created after the recycle are MDBWAL01 again.
+        // Segments created after the recycle are MDBWAL03 again.
         conn.query("CREATE (:Widget {id: 2, name: 'Widget2'})")
             .unwrap();
         let segments = segment_magics(dir.path(), codec);
-        assert_eq!(segments.last().unwrap().1, *b"MDBWAL01");
+        assert_eq!(segments.last().unwrap().1, *b"MDBWAL03");
 
         // And the empty state survives a reopen, observed through Cypher.
         drop(conn);
@@ -310,6 +310,6 @@ fn procedure_driven_format_transitions() {
         let db = Database::open_with(&uri, opts(codec)).unwrap();
         let mut conn = db.connect().unwrap();
         assert_eq!(get_doc(&mut conn, GET_YAML), Value::Null);
-        assert_eq!(magics(dir.path(), codec), vec![*b"MDBWAL01"]);
+        assert_eq!(magics(dir.path(), codec), vec![*b"MDBWAL03"]);
     }
 }

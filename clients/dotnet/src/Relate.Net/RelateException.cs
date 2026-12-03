@@ -24,8 +24,11 @@ public enum ErrorStage
 
 /// <summary>
 /// The exception thrown when relate reports a failure. It carries the Neo4j-compatible status
-/// <see cref="Code"/>, the ISO GQL <see cref="GqlStatus"/>, the failing <see cref="Stage"/> and
-/// whether the operation <see cref="IsRetryable">may be retried</see>.
+/// <see cref="Code"/>, the ISO GQL <see cref="GqlStatus"/>, the failing <see cref="Stage"/>, the
+/// machine-readable binding <see cref="Kind"/> and whether the operation
+/// <see cref="IsRetryable">may be retried</see>. The <see cref="Exception.Message"/> is the
+/// engine's own text for every engine error — including the internal stage's storage, locked and
+/// IO messages, which name the store the caller itself supplied.
 /// </summary>
 public class RelateException : Exception
 {
@@ -41,26 +44,33 @@ public class RelateException : Exception
     {
     }
 
-    /// <summary>Creates an exception with the given message and inner exception.</summary>
+    /// <summary>Creates an exception with the given message and inner exception — a client-side failure the engine never classified.</summary>
     public RelateException(string message, Exception? innerException)
-        : this(message, code: string.Empty, gqlStatus: string.Empty, ErrorStage.Unknown, isRetryable: false, innerException)
+        : this(message, code: string.Empty, gqlStatus: string.Empty, ErrorStage.Unknown,
+            isRetryable: false, kind: string.Empty, innerException)
     {
     }
 
-    /// <summary>Creates an exception with full relate error details.</summary>
-    public RelateException(string message, string code, string gqlStatus, ErrorStage stage, bool isRetryable)
-        : this(message, code, gqlStatus, stage, isRetryable, innerException: null)
-    {
-    }
-
-    /// <summary>Creates an exception with full relate error details and an inner exception.</summary>
-    public RelateException(string message, string code, string gqlStatus, ErrorStage stage, bool isRetryable, Exception? innerException)
+    /// <summary>
+    /// Creates an exception with full relate error details. Every parameter past the message is
+    /// optional with the "not classified" default, so the one signature serves every call shape
+    /// the client uses — no ladder of delegating constructors re-spelling the defaults.
+    /// </summary>
+    public RelateException(
+        string message,
+        string code = "",
+        string gqlStatus = "",
+        ErrorStage stage = ErrorStage.Unknown,
+        bool isRetryable = false,
+        string kind = "",
+        Exception? innerException = null)
         : base(message, innerException)
     {
         Code = code;
         GqlStatus = gqlStatus;
         Stage = stage;
         IsRetryable = isRetryable;
+        Kind = kind;
     }
 
     /// <summary>The Neo4j-compatible status code, e.g. <c>Neo.ClientError.Statement.SyntaxError</c>.</summary>
@@ -74,6 +84,13 @@ public class RelateException : Exception
 
     /// <summary><see langword="true"/> when retrying the same operation may succeed (for example a transient conflict).</summary>
     public bool IsRetryable { get; }
+
+    /// <summary>
+    /// The machine-readable binding kind (ADR-0745), e.g. <c>StorageError</c>, <c>SyntaxError</c>,
+    /// <c>WriteConflict</c>: the failure class to branch on without parsing the message. Empty on
+    /// a non-ABI failure.
+    /// </summary>
+    public string Kind { get; }
 
     /// <inheritdoc />
     public override string ToString() =>
@@ -98,14 +115,27 @@ public class RelateException : Exception
             JsonValues.RequiredString(root, "message", Document(operation)),
             JsonValues.RequiredString(root, "code", Document(operation)),
             JsonValues.RequiredString(root, "gql_status", Document(operation)),
-            JsonValues.RequiredString(root, "stage", Document(operation)) switch
-            {
-                "compile" => ErrorStage.Compile,
-                "runtime" => ErrorStage.Runtime,
-                "internal" => ErrorStage.Internal,
-                string other => throw new FormatException($"The {Document(operation)} has an unknown stage '{other}'."),
-            },
-            JsonValues.RequiredBoolean(root, "retryable", Document(operation)));
+            ReadStage(root, operation),
+            JsonValues.RequiredBoolean(root, "retryable", Document(operation)),
+            JsonValues.RequiredString(root, "kind", Document(operation)),
+            innerException: null);
+    }
+
+    /// <summary>
+    /// Reads and validates the error document's <c>stage</c> wire name — the closed
+    /// three-name vocabulary, with an unknown name refused by name, the same refusal the
+    /// Go, Java, JS and Swift decodes make.
+    /// </summary>
+    private static ErrorStage ReadStage(JsonElement root, string operation)
+    {
+        return JsonValues.RequiredString(root, "stage", Document(operation)) switch
+        {
+            "compile" => ErrorStage.Compile,
+            "runtime" => ErrorStage.Runtime,
+            "internal" => ErrorStage.Internal,
+            string other => throw new FormatException(
+                $"The {Document(operation)} has an unknown stage '{other}'."),
+        };
     }
 
     private static string Document(string operation) => $"error document from '{operation}'";

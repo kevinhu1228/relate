@@ -49,30 +49,24 @@ impl OntologySlot {
     }
 }
 
-/// The `Shared`-slot half of the committed schema (ADR-0649): the
-/// committed document becomes the store's ontology state
-/// (`db.ontology.get` serves it) and the set/drop refusal follows the
-/// committed source's presence.
-pub(crate) fn install_state(shared: &Shared, document: String) {
-    shared.ontology.set(Some(document));
-    shared.committed_ontology.store(true, Ordering::Release);
-}
-
-/// The reload twin of [`install_state`]: the handle's store no longer
-/// carries a committed schema (the file was removed, and the reload
-/// read `committed == None`), so the document state stays whatever
-/// the reload installed and the set/drop refusal lifts. Both flag
-/// writes live here, in the module that owns the slot and the flag —
-/// never as raw atomic stores at call sites.
-pub(crate) fn clear_state(shared: &Shared) {
-    shared.committed_ontology.store(false, Ordering::Release);
+/// The committed-source flag (ADR-0649 as re-cut by ADR-0719): the
+/// set/drop refusal follows the committed source's **presence** — the
+/// file is the schema's source even while its document state is not
+/// installed, so no procedure or facade path swaps a document in beside
+/// it. Set when the store the handle serves carries a committed schema,
+/// cleared when a follow reload reads none. The document slot itself is
+/// never written here: it installs together with the WAL's segment-magic
+/// flag ([`install_ontology_state`] on a reload, `Shared::new` on open),
+/// from [`crate::committed::installed_document`].
+pub(crate) fn set_committed_source(shared: &Shared, present: bool) {
+    shared.committed_ontology.store(present, Ordering::Release);
 }
 
 /// The set/drop refusal the commit preflight consults: a store whose
 /// ontology document comes from a committed file does not accept
 /// procedure- or API-sourced document swaps. The flag's whole
 /// protocol lives in this module — the Acquire load here pairs the
-/// Release stores in [`install_state`]/[`clear_state`].
+/// Release store in [`set_committed_source`].
 pub(crate) fn refuse_ontology_swap(shared: &Shared) -> Result<()> {
     if shared.committed_ontology.load(Ordering::Acquire) {
         // A statement-level semantic rejection (the authored class, the
@@ -103,7 +97,7 @@ impl Database {
     /// transaction mixing rule an admission gate in
     /// `Connection::gates_classify_under_guard`, ADR-0667). After the
     /// commit is durable and applied, the stored document and the WAL's
-    /// `MDBWAL02` segment-magic state are updated atomically with the
+    /// `MDBWAL04` segment-magic state are updated atomically with the
     /// commit (ADR-0120 §2/§4).
     ///
     /// The document is validated before any WAL write; an invalid
@@ -121,7 +115,7 @@ impl Database {
     /// [`Self::commit_ontology_set`], this is the direct facade; the
     /// `db.ontology.drop` procedure reaches the same commit pipeline
     /// through the statement's redo. After the commit, the document
-    /// state is cleared and new WAL segments are `MDBWAL01` again.
+    /// state is cleared and new WAL segments are `MDBWAL03` again.
     #[doc(hidden)]
     pub fn commit_ontology_drop(&self) -> Result<()> {
         self.commit_ontology_op(RedoOp::OntologyDrop {

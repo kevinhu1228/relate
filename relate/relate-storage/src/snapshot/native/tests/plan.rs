@@ -24,22 +24,21 @@ enum Planned {
     Unit(Range<usize>, Vec<(i64, i64)>),
 }
 
-/// Plan `slots` over `all_ids` around `dirty` for `kind` at `target`
-/// bytes under `rewrite`. The graph is empty, so no id costs decoded
-/// bytes: only the width, the manifest and the row cap decide.
-fn plan(
-    rewrite: Rewrite,
-    kind: Kind,
-    target: u64,
-    slots: &[Slot],
-    all_ids: &[i64],
-    dirty: &[i64],
-) -> Vec<Planned> {
+/// The ids a plan covers: every live id, and the dirty ones among them.
+struct Ids<'a> {
+    all: &'a [i64],
+    dirty: &'a [i64],
+}
+
+/// Plan `slots` over `ids` for `kind` at `target` bytes under `rewrite`.
+/// The graph is empty, so no id costs decoded bytes: only the width, the
+/// manifest and the row cap decide.
+fn plan(rewrite: Rewrite, kind: Kind, target: u64, slots: &[Slot], ids: Ids<'_>) -> Vec<Planned> {
     let store = memory_store();
     let graph = Graph::default();
     let mut owned = Vec::new();
     let ctx = ShardWrite::new(&store, &graph, 1, target, rewrite, &mut owned);
-    let steps = plan_units(&ctx, kind, slots, all_ids, dirty).unwrap();
+    let steps = plan_units(&ctx, kind, slots, ids.all, ids.dirty).unwrap();
     steps
         .into_iter()
         .map(|step| match step {
@@ -86,8 +85,10 @@ fn kept_files_over_one_file_together_stay_apart() {
                     kind,
                     target,
                     &pair(rows, 5_000),
-                    &[0, mid],
-                    &[dirty],
+                    Ids {
+                        all: &[0, mid],
+                        dirty: &[dirty],
+                    },
                 );
                 let expected = if joins { merged() } else { apart(dirty) };
                 assert_eq!(planned, expected, "{kind:?} {rows} rows");
@@ -102,8 +103,10 @@ fn kept_files_over_one_file_together_stay_apart() {
                 Kind::Node,
                 target,
                 &pair(1, bytes),
-                &[0, mid],
-                &[dirty],
+                Ids {
+                    all: &[0, mid],
+                    dirty: &[dirty],
+                },
             );
             let expected = if joins { merged() } else { apart(dirty) };
             assert_eq!(planned, expected, "{bytes} bytes");
@@ -117,9 +120,27 @@ fn an_incremental_rewrite_absorbs_no_neighbour() {
     // Small files that a coalescing plan merges around a dirty id.
     let slots = [(0, mid), (mid, 2 * mid)].map(|(lo, hi)| Slot::Kept(node_part(lo, hi, 1, 1)));
     let ids = [0, mid];
-    let merged = plan(Rewrite::Coalesce, Kind::Node, 10_000, &slots, &ids, &[0]);
+    let merged = plan(
+        Rewrite::Coalesce,
+        Kind::Node,
+        10_000,
+        &slots,
+        Ids {
+            all: &ids,
+            dirty: &[0],
+        },
+    );
     assert_eq!(merged, [Planned::Unit(0..2, vec![(0, 2 * mid)])]);
-    let alone = plan(Rewrite::Incremental, Kind::Node, 10_000, &slots, &ids, &[0]);
+    let alone = plan(
+        Rewrite::Incremental,
+        Kind::Node,
+        10_000,
+        &slots,
+        Ids {
+            all: &ids,
+            dirty: &[0],
+        },
+    );
     let expected = [
         Planned::Unit(0..1, vec![(0, mid)]),
         Planned::Keep(mid, 2 * mid),
@@ -139,8 +160,10 @@ fn invisible_ids_cost_nothing_and_width_alone_cuts_nothing() {
         Kind::Node,
         MAX_FILE,
         &wide_slot,
-        &ids,
-        &[],
+        Ids {
+            all: &ids,
+            dirty: &[],
+        },
     );
     assert_eq!(planned, [Planned::Unit(0..1, vec![(0, 3_000_000)])]);
     let narrow = [Slot::Window(0..MAX_WINDOW)];
@@ -149,8 +172,10 @@ fn invisible_ids_cost_nothing_and_width_alone_cuts_nothing() {
         Kind::Node,
         MAX_FILE,
         &narrow,
-        &ids[..1_000],
-        &[],
+        Ids {
+            all: &ids[..1_000],
+            dirty: &[],
+        },
     );
     assert_eq!(planned, [Planned::Unit(0..1, vec![(0, MAX_WINDOW)])]);
 }

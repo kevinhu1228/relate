@@ -3,7 +3,8 @@ type: adr
 area: surface
 claim: 71e4363e046303fb89ee1174f735c09a9b6509b1
 name: 0433-reinstate-swift-surface
-status: proposed
+status: superseded
+status_note: by [ADR-0596](./0596-swift-idiomatic-layer.md)
 tags:
   - clients
 title: Reinstate the Swift surface for iOS and macOS

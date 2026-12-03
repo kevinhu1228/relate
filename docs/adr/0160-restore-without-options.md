@@ -4,7 +4,8 @@ area: engine
 date: 2026-10-03
 deciders: CypherLite maintainers
 name: 0160-restore-without-options
-status: accepted
+status: superseded
+status_note: by [ADR-0282](./0282-clone-covers-dir-bundle-matrix.md)
 tags:
   - storage
 title: Restore from a `.cl` bundle takes no options

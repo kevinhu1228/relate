@@ -148,6 +148,12 @@ pub struct RelPattern {
     /// engine can apply `where_expr` per traversed edge for the CIP-28 form
     /// without changing the legacy matcher's (TCK-tested) behavior.
     pub quantified: bool,
+    /// Whether the type list used the deprecated repeated-colon separator
+    /// (`[:R|:T]`) instead of the plain bar (`[:R|T]`). Only legal on a bare
+    /// type list; the parser rejects it beside a variable, inline
+    /// properties or a hop bound, so a set flag is always a deprecation
+    /// fact, never a semantic difference.
+    pub legacy_type_separator: bool,
 }
 
 impl RelPattern {

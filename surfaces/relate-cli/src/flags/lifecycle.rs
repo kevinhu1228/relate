@@ -34,6 +34,7 @@ pub(crate) const COMMAND_WORDS: &[&str] = &[
     "agent-feedback",
     "pull",
     "push",
+    "import",
     "run",
     "info",
     "serve",
@@ -87,6 +88,11 @@ pub(crate) enum LifecycleCommand {
     /// (ADR-0401): pull's mirror, constraint-keyed MERGE, batched UNWIND.
     #[cfg(feature = "push")]
     Push { cmd: crate::push_cmd::PushCmd },
+    /// `relate import --database PATH --nodes TAG=FILE... [--relationships
+    /// TYPE=FILE...] [--on-error fail|skip] [--check]` (ADR-0724): bulk
+    /// build of a new store from CSV/Parquet files.
+    #[cfg(feature = "import")]
+    Import { cmd: crate::import_cmd::ImportCmd },
     /// `relate clone [--wal-dir DIR] [--to-snapshot-format F] SOURCE DEST`
     /// (ADR-0156, ADR-0282, ADR-0163). Built into every CLI bundle.
     Clone { cmd: crate::clone_cmd::CloneCmd },
@@ -165,6 +171,8 @@ impl LifecycleCommand {
             Self::Pull { .. } => Some(HelpTopic::Pull),
             #[cfg(feature = "push")]
             Self::Push { .. } => Some(HelpTopic::Push),
+            #[cfg(feature = "import")]
+            Self::Import { .. } => Some(HelpTopic::Import),
             Self::Clone { .. } => Some(HelpTopic::Clone),
             #[cfg(feature = "extensions")]
             Self::Run { .. } => Some(HelpTopic::Run),
@@ -193,6 +201,31 @@ impl LifecycleCommand {
                 action: crate::telemetry_cmd::TelemetryAction::Off,
             } => true,
             _ => false,
+        }
+    }
+
+    /// The sub-action word the `RELATE-CLI_COMMAND` event reports, derived
+    /// from the parsed command before dispatch consumes it. Static because
+    /// [`crate::telemetry::Event::Command`] stores `&'static str` — never a user
+    /// chosen name (ADR-0079 anonymity): `run` reports `extension`
+    /// (ADR-0429 §9), not the installed package. `None` for commands with
+    /// no action and for `feedback`, whose action is known only after its
+    /// grammar parses behind the mode gate.
+    pub(crate) fn action_label(&self) -> Option<&'static str> {
+        match self {
+            #[cfg(feature = "skill")]
+            Self::Skill { args } => Some(args.action.as_str()),
+            #[cfg(feature = "upgrade")]
+            Self::Upgrade { opts } => opts.check.then_some("check"),
+            #[cfg(feature = "telemetry")]
+            Self::Telemetry { action } => Some(action.as_str()),
+            #[cfg(feature = "extensions")]
+            Self::Run { .. } => Some("extension"),
+            #[cfg(feature = "agent-context")]
+            Self::AgentContext { command } => command.map(|spec| spec.word),
+            #[cfg(feature = "extensions")]
+            Self::Extension { action } => Some(action.as_str()),
+            _ => None,
         }
     }
 
@@ -311,6 +344,15 @@ pub(super) fn parse_lifecycle_command(
         #[cfg(feature = "push")]
         "push" => help_or(HelpTopic::Push, rest, || {
             parse_push_command(rest, namespace)
+        }),
+        #[cfg(feature = "import")]
+        "import" => help_or(HelpTopic::Import, rest, || {
+            parse_args_or_usage_error(
+                HelpTopic::Import,
+                rest,
+                crate::import_cmd::parse_import_args,
+                |cmd| LifecycleCommand::Import { cmd },
+            )
         }),
         "clone" => help_or(HelpTopic::Clone, rest, || parse_clone_command(rest)),
         #[cfg(feature = "extensions")]

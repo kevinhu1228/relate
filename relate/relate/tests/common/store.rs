@@ -132,8 +132,8 @@ pub fn wal_frame(payload: &[u8]) -> Vec<u8> {
 /// verbatim (ADR-0120 §3/§4) — the raw path a pre-bump binary's store carries
 /// a document the public `set` would now refuse. `spec` is JSON-escaped by
 /// the serializer, so any document syntax can be planted. The receiving
-/// segment must carry the `MDBWAL02` ontology magic (ADR-0120 §4): the
-/// scanner rejects an ontology op in an `MDBWAL01` segment.
+/// segment must carry an ontology magic (ADR-0120 §4): the scanner rejects
+/// an ontology op in any other segment — [`plant_ontology_record`] stamps it.
 pub fn ontology_set_frame(lsn: u64, commit_ts: u64, spec: &str) -> Vec<u8> {
     let payload = serde_json::json!({
         "lsn": lsn,
@@ -142,4 +142,47 @@ pub fn ontology_set_frame(lsn: u64, commit_ts: u64, spec: &str) -> Vec<u8> {
     })
     .to_string();
     wal_frame(payload.as_bytes())
+}
+
+/// Commit a store config file (ADR-0719) at `dir`'s root, under the one
+/// spelling the engine reads — every relate.yaml fixture writes through
+/// here.
+pub fn write_store_config(dir: &std::path::Path, config: &str) {
+    std::fs::write(dir.join(relate_core::STORE_CONFIG_FILE), config).unwrap();
+}
+
+/// The resolved `relate.preview.*` rows `SHOW SETTINGS` reports, sorted —
+/// the one reader of the store's resolved preview surface (ADR-0719).
+pub fn preview_rows(db: &relate::Database) -> Vec<String> {
+    let result = db
+        .connect()
+        .unwrap()
+        .query(
+            "SHOW SETTINGS YIELD name WHERE name STARTS WITH 'relate.preview.' \
+             RETURN name ORDER BY name",
+        )
+        .unwrap();
+    result
+        .rows
+        .iter()
+        .map(|row| row[0].as_string().expect("a name").to_string())
+        .collect()
+}
+
+/// Plant `document` as the next WAL commit of a freshly seeded store (the
+/// seeded commits are lsn 1, checkpointed, and lsn 2, tailed): the one way a
+/// stored document bypasses every public writer's validation. ADR-0120 §4:
+/// an ontology op is only ever written to an ontology-magic segment, so the
+/// active segment is re-stamped with the current ontology magic first. The
+/// one planting recipe — a magic or format bump edits only this function.
+pub fn plant_ontology_record(uri: &std::path::Path, document: &str) {
+    use relate_storage::{read_to_vec, VfsOpen};
+    let vfs = store_vfs(uri);
+    let segment = active_segment(&*vfs);
+    let mut bytes = read_to_vec(&*vfs, &segment).unwrap();
+    bytes[..8].copy_from_slice(relate_storage::ONTOLOGY_MAGIC);
+    bytes.extend_from_slice(&ontology_set_frame(3, 3, document));
+    let mut file = vfs.open(&segment, VfsOpen::create_truncate()).unwrap();
+    file.write_all(&bytes).unwrap();
+    file.sync_all().unwrap();
 }

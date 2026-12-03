@@ -4,7 +4,7 @@ area: engine
 date: 2026-10-02
 deciders: CypherLite maintainers
 name: 0156-directory-clone
-status: proposed
+status: accepted
 tags:
   - load
   - storage

@@ -4,7 +4,7 @@ area: engine
 date: 2026-09-24
 deciders: CypherLite maintainers
 name: 0095-durable-checkpoint-schema-theater
-status: proposed
+status: accepted
 tags:
   - catalog
   - checkpoint

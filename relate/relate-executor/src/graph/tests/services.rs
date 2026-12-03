@@ -1,6 +1,6 @@
 use super::*;
 
-use relate_core::PreviewFeatures;
+use relate_core::{PreviewFeatures, PreviewSources};
 
 use crate::csv::CsvPolicy;
 
@@ -24,7 +24,7 @@ fn configure_load_csv_applies_policy_before_sharing() {
 fn install_databases_from_carries_only_the_durable_catalog() {
     let mut store = Graph::default();
     store.configure_load_csv(CsvPolicy::new(None, Some(1024)).unwrap());
-    store.configure_preview(PreviewFeatures::none());
+    store.configure_preview(PreviewSources::default());
     store.databases().put_database("neo4j", 25, false);
     store.register_procedure(Procedure {
         name: "test.proc".into(),
@@ -104,5 +104,5 @@ fn configure_preview_after_share_services_from_fails_loudly() {
     let store = Graph::default();
     let mut graph = Graph::default();
     graph.share_services_from(&store);
-    graph.configure_preview(PreviewFeatures::none());
+    graph.configure_preview(PreviewSources::default());
 }

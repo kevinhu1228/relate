@@ -32,6 +32,22 @@ use std::hash::Hash;
 /// unique and presizes ([`PairPostings::presize`]).
 pub(super) const PRESIZE_PREFIX: usize = 1024;
 
+/// A prefix looks like a unique key when its buckets are at least this
+/// percentage of its posted ids: a few repeats (a near-key with stray
+/// duplicates) still presize, a low-cardinality key never does.
+const PRESIZE_UNIQUE_PERCENT: usize = 90;
+
+/// The statistics' distinct estimate is about 3% off; reserving it plus
+/// `1 / PRESIZE_MARGIN_DIVISOR` (5%) covers that error.
+const PRESIZE_MARGIN_DIVISOR: usize = 20;
+
+/// A `Many` list shrinks after a removal once its capacity exceeds
+/// `SHRINK_FACTOR * len + SHRINK_SLACK`: the slack keeps a small list from
+/// reallocating on every removal, the factor bounds the waste of a large
+/// one at a constant multiple.
+const SHRINK_FACTOR: usize = 2;
+const SHRINK_SLACK: usize = 8;
+
 /// One bucket's word. A non-negative value is the bucket's only id; a
 /// negative value is `!i`, the index `i` of the bucket's ids in the
 /// table's [`Slab`] (two or more ids, ascending). A persisted node id is
@@ -77,7 +93,36 @@ impl Slot {
     fn ids<'a>(&'a self, slab: &'a Slab) -> &'a [NodeId] {
         match self.kind() {
             SlotKind::One(_) => std::slice::from_ref(&self.0),
-            SlotKind::Many(index) => &slab.lists[index],
+            SlotKind::Many(index) => slab.list(index),
+        }
+    }
+
+    /// Add `id` to the bucket: a second distinct id promotes a lone slot to
+    /// a slab list, a present id changes nothing.
+    fn insert(&mut self, id: NodeId, slab: &mut Slab) {
+        match self.kind() {
+            SlotKind::One(held) if held == id => {}
+            SlotKind::One(held) => {
+                let pair = if held < id { [held, id] } else { [id, held] };
+                *self = slab.alloc(pair.to_vec());
+            }
+            SlotKind::Many(index) => slab.insert_sorted(index, id),
+        }
+    }
+
+    /// Remove `id` from the bucket: a list that shrinks to one id demotes
+    /// the slot to that id inline. Returns `true` when the bucket is now
+    /// empty (the caller drops it); an absent id changes nothing.
+    fn remove(&mut self, id: NodeId, slab: &mut Slab) -> bool {
+        match self.kind() {
+            SlotKind::One(held) if held == id => true,
+            SlotKind::One(_) => false,
+            SlotKind::Many(index) => {
+                if let Some(only) = slab.remove_sorted(index, id) {
+                    *self = Slot::one(only);
+                }
+                false
+            }
         }
     }
 }
@@ -100,9 +145,35 @@ impl Slab {
         Slot::many(index)
     }
 
-    fn release(&mut self, index: usize) {
-        self.lists[index] = Vec::new();
-        self.free.push(index);
+    fn list(&self, index: usize) -> &[NodeId] {
+        &self.lists[index]
+    }
+
+    fn insert_sorted(&mut self, index: usize, id: NodeId) {
+        let ids = &mut self.lists[index];
+        if let Err(at) = ids.binary_search(&id) {
+            ids.insert(at, id);
+        }
+    }
+
+    /// Remove `id` from list `index`. When one id survives, the list is
+    /// released for reuse and that id is returned for the bucket to hold
+    /// inline.
+    fn remove_sorted(&mut self, index: usize, id: NodeId) -> Option<NodeId> {
+        let ids = &mut self.lists[index];
+        let at = ids.binary_search(&id).ok()?;
+        ids.remove(at);
+        if let [only] = ids.as_slice() {
+            let only = *only;
+            self.lists[index] = Vec::new();
+            self.free.push(index);
+            Some(only)
+        } else {
+            if ids.capacity() > SHRINK_FACTOR * ids.len() + SHRINK_SLACK {
+                ids.shrink_to_fit();
+            }
+            None
+        }
     }
 
     fn shrink_to_fit(&mut self) {
@@ -120,17 +191,19 @@ struct Table<K> {
     slab: Slab,
 }
 
-impl<K: Eq + Hash> Table<K> {
-    /// Reserve room for `additional` more buckets.
-    fn reserve(&mut self, additional: usize) {
-        self.map.reserve(additional);
-    }
-
-    fn new() -> Self {
+impl<K> Default for Table<K> {
+    fn default() -> Self {
         Self {
             map: seeded_map(),
             slab: Slab::default(),
         }
+    }
+}
+
+impl<K: Eq + Hash> Table<K> {
+    /// Reserve room for `additional` more buckets.
+    fn reserve(&mut self, additional: usize) {
+        self.map.reserve(additional);
     }
 
     fn post(&mut self, key: K, id: NodeId) {
@@ -139,19 +212,7 @@ impl<K: Eq + Hash> Table<K> {
             "a posted node id is a persisted, non-negative id, got {id}"
         );
         let slot = self.map.entry(key).or_insert_with(|| Slot::one(id));
-        match slot.kind() {
-            SlotKind::One(held) if held == id => {}
-            SlotKind::One(held) => {
-                let pair = if held < id { [held, id] } else { [id, held] };
-                *slot = self.slab.alloc(pair.to_vec());
-            }
-            SlotKind::Many(index) => {
-                let ids = &mut self.slab.lists[index];
-                if let Err(at) = ids.binary_search(&id) {
-                    ids.insert(at, id);
-                }
-            }
-        }
+        slot.insert(id, &mut self.slab);
     }
 
     /// Remove `id` from `key`'s bucket. The bucket demotes to one inline
@@ -161,25 +222,8 @@ impl<K: Eq + Hash> Table<K> {
         let Some(slot) = self.map.get_mut(key) else {
             return;
         };
-        match slot.kind() {
-            SlotKind::One(held) => {
-                if held == id {
-                    self.map.remove(key);
-                }
-            }
-            SlotKind::Many(index) => {
-                let ids = &mut self.slab.lists[index];
-                if let Ok(at) = ids.binary_search(&id) {
-                    ids.remove(at);
-                    if let [only] = ids.as_slice() {
-                        let only = *only;
-                        self.slab.release(index);
-                        *slot = Slot::one(only);
-                    } else if ids.capacity() > 2 * ids.len() + 8 {
-                        ids.shrink_to_fit();
-                    }
-                }
-            }
+        if slot.remove(id, &mut self.slab) {
+            self.map.remove(key);
         }
     }
 
@@ -213,19 +257,10 @@ impl<K: Eq + Hash> Table<K> {
 
 /// Property value → ids for one lazy pair. Integer-equivalent values key
 /// the `i64` table; every other value keys the general one.
-#[derive(Debug)]
+#[derive(Debug, Default)]
 pub(super) struct PairPostings {
     ints: Table<i64>,
     others: Table<GroupKey>,
-}
-
-impl Default for PairPostings {
-    fn default() -> Self {
-        Self {
-            ints: Table::new(),
-            others: Table::new(),
-        }
-    }
 }
 
 impl PairPostings {
@@ -287,19 +322,35 @@ impl PairPostings {
         if prefix == 0 || total <= prefix {
             return;
         }
-        if let Some(distinct) = distinct {
-            let distinct = usize::try_from(distinct).unwrap_or(usize::MAX);
-            let want = distinct.saturating_add(distinct / 20).min(total);
-            self.reserve_in_busiest(|held| want.saturating_sub(held));
+        let Some(estimate) = self.final_distinct_estimate(prefix, total, distinct) else {
             return;
+        };
+        self.reserve_in_busiest(|held| estimate.saturating_sub(held));
+    }
+
+    /// The one estimate of the build's final distinct count `presize` sizes
+    /// from, capped at `total`: the published `distinct` plus its margin
+    /// when there is one, otherwise the prefix's bucket count scaled to
+    /// `total` when the prefix looks unique, otherwise `None` (nothing to
+    /// reserve). The published count saturates in `u64` first: a count above
+    /// `total` is capped by `total` anyway.
+    fn final_distinct_estimate(
+        &self,
+        prefix: usize,
+        total: usize,
+        distinct: Option<u64>,
+    ) -> Option<usize> {
+        if let Some(distinct) = distinct {
+            let capped = distinct.min(total as u64);
+            let want = capped.saturating_add(capped / PRESIZE_MARGIN_DIVISOR as u64);
+            return Some(want.min(total as u64) as usize);
         }
         let buckets = self.ints.len() + self.others.len();
         let ids = self.ints.posted() + self.others.posted();
-        if buckets == 0 || buckets * 10 < ids * 9 {
-            return;
+        if buckets == 0 || buckets * 100 < ids * PRESIZE_UNIQUE_PERCENT {
+            return None;
         }
-        let rest = total - prefix;
-        self.reserve_in_busiest(|held| held.saturating_mul(rest) / prefix);
+        Some((buckets.saturating_mul(total) / prefix).min(total))
     }
 
     /// The two tables' bucket capacities, `(integer, general)`: what a

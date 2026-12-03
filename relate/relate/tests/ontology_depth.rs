@@ -19,10 +19,10 @@ mod common;
 use std::collections::BTreeMap;
 
 use relate::{Database, Value};
-use relate_storage::{read_to_vec, SnapshotCodecKind, VfsOpen};
+use relate_storage::SnapshotCodecKind;
 
 use common::err_text;
-use common::store::{active_segment, ontology_set_frame, seed_store, store_vfs};
+use common::store::{plant_ontology_record, seed_store};
 
 /// The typed error text the depth pre-screen raises (`OntologyError`).
 const DEPTH_ERROR: &str = "nesting exceeds the 128-level depth limit";
@@ -60,21 +60,8 @@ fn deep_ontology_in_wal_fails_open_with_typed_error() {
     let uri = dir.path().join("db");
     seed_store(&uri, SnapshotCodecKind::Json);
 
-    {
-        let vfs = store_vfs(&uri);
-        let segment = active_segment(&*vfs);
-        let mut bytes = read_to_vec(&*vfs, &segment).unwrap();
-        // ADR-0120 §4: an ontology op is only ever written to an
-        // `MDBWAL02` segment — the scanner rejects it otherwise — so the
-        // hand-crafted segment carries the ontology magic.
-        bytes[..8].copy_from_slice(b"MDBWAL02");
-        // The seeded commits are lsn 1 (checkpointed) and lsn 2 (tailed);
-        // the planted ontology commit is the next record.
-        bytes.extend_from_slice(&ontology_set_frame(3, 3, &deep_yaml()));
-        let mut file = vfs.open(&segment, VfsOpen::create_truncate()).unwrap();
-        file.write_all(&bytes).unwrap();
-        file.sync_all().unwrap();
-    }
+    // The planted ontology commit is the next record after the seeded ones.
+    plant_ontology_record(&uri, &deep_yaml());
 
     // Open must fail with the typed depth error from replaying the
     // planted document — not a stack-overflow abort. Two attempts: the

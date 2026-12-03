@@ -4,9 +4,14 @@
 //! (stellar REL8-2030 F-1-2).
 
 use super::aggregate_tests::{run, run_result};
-use super::test_support::{distinct_percentile, group_with_vals, group_with_xs, percentile_fn};
+use super::test_support::{
+    distinct_percentile, error_of, group_with_vals, group_with_xs, percentile_fn, try_exec_cypher,
+    try_exec_cypher_params,
+};
+use crate::graph::Graph;
 use relate_core::{Error, Value};
 use relate_ir::Expr;
+use std::collections::BTreeMap;
 
 /// The percentile argument's two failures are distinct: a non-numeric value
 /// is the wrong-type class, a number outside [0, 1] the `NumberOutOfRange`
@@ -41,6 +46,80 @@ fn percentile_over_an_empty_group_is_null() {
     for name in ["percentileCont", "percentileDisc"] {
         assert_eq!(run(&[], &percentile_fn(name, 0.5)), Value::Null, "{name}");
     }
+}
+
+/// REL8-2617: a percentile argument that reads no variable is validated
+/// once per aggregation, at discovery — before any row lands, so an empty
+/// input still rejects the argument the per-group finish rejects with
+/// rows. A keyed projection over an emptied input has no group to finish;
+/// the argument is the aggregation's either way. The boundaries and every
+/// other valid argument keep the null answer an empty group reports.
+#[test]
+fn percentile_argument_is_validated_over_an_empty_input() {
+    let g = Graph::default();
+    for statement in [
+        "UNWIND [] AS x RETURN percentileCont(x, 1.5) AS c",
+        "UNWIND [] AS x RETURN percentileDisc(x, -1) AS c",
+        // A negated or compounded literal reads no variable either.
+        "UNWIND [] AS x RETURN percentileCont(x, 0.5 + 1.0) AS c",
+        "UNWIND [] AS x RETURN x, percentileDisc(x, 2) AS c",
+    ] {
+        let error = try_exec_cypher(&g, statement)
+            .err()
+            .unwrap_or_else(|| panic!("`{statement}` must be refused"));
+        assert!(
+            matches!(error, Error::ArgumentValue { .. }),
+            "`{statement}`: {error}"
+        );
+        assert!(
+            error.to_string().contains("NumberOutOfRange: percentile"),
+            "`{statement}`: {error}"
+        );
+    }
+    // A row-invariant argument whose evaluation errors raises the error
+    // over an empty input too — no group exists to re-raise it per row.
+    assert!(error_of(try_exec_cypher(
+        &g,
+        "UNWIND [] AS x RETURN percentileCont(x, 1/0) AS c"
+    ))
+    .contains("/ by zero"));
+    for statement in [
+        "UNWIND [] AS x RETURN percentileCont(x, 0.0) AS c",
+        "UNWIND [] AS x RETURN percentileCont(x, 0.5) AS c",
+        "UNWIND [] AS x RETURN percentileDisc(x, 1.0) AS c",
+        // An argument that reads a variable keeps the per-group check: an
+        // empty group has no row to ask, so no percentile to report.
+        "UNWIND [] AS x RETURN percentileCont(x, x) AS c",
+    ] {
+        let result = try_exec_cypher(&g, statement).unwrap_or_else(|e| panic!("{statement}: {e}"));
+        assert_eq!(result.rows, vec![vec![Value::Null]], "`{statement}`");
+    }
+}
+
+/// REL8-2617: the argument can be a run-time value — a bound parameter is
+/// validated over an empty input by the value it carries, the same
+/// rejection the per-group finish raises with rows.
+#[test]
+fn percentile_argument_parameter_is_validated_over_an_empty_input() {
+    let g = Graph::default();
+    let mut params = BTreeMap::new();
+    params.insert("p".to_string(), Value::Float(1.5));
+    let error = try_exec_cypher_params(
+        &g,
+        "UNWIND [] AS x RETURN percentileCont(x, $p) AS c",
+        &params,
+    )
+    .err()
+    .expect("the out-of-range parameter is refused");
+    assert!(matches!(error, Error::ArgumentValue { .. }), "{error}");
+    params.insert("p".to_string(), Value::Float(0.5));
+    let result = try_exec_cypher_params(
+        &g,
+        "UNWIND [] AS x RETURN percentileCont(x, $p) AS c",
+        &params,
+    )
+    .expect("a valid parameter stays accepted");
+    assert_eq!(result.rows, vec![vec![Value::Null]]);
 }
 
 /// LABS-709: the percentile sample sorts with the engine's total order

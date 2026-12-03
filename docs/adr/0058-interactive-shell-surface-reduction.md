@@ -4,7 +4,8 @@ area: cli
 date: 2026-09-17
 deciders: CypherLite maintainers
 name: 0058-interactive-shell-surface-reduction
-status: proposed
+status: superseded
+status_note: by [ADR-0073](./0073-interactive-cli-line-editing.md)
 tags:
   - repl
 title: Interactive shell surface reduced to six dot-commands

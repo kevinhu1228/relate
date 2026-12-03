@@ -33,7 +33,8 @@ use crate::reply::{
     ResponseMediaType,
 };
 use crate::stream::{write_chunked_head, ByteCount, ChunkedBody, STREAM_THRESHOLD_BYTES};
-use crate::v2_envelope::{streamed as envelope, RowView};
+use crate::v2_envelope::streamed as envelope;
+use crate::v2_json::RowView;
 use crate::v2_json::{refuse_entities_without_element_ids, Form};
 
 /// How a pending statement's reply left [`serve`].

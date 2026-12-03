@@ -14,6 +14,10 @@
     <title>Relate</title>
     <authors>Relate maintainers</authors>
     <projectUrl>https://relatedb.ai</projectUrl>
+    <iconUrl>https://relatedb.ai/apple-touch-icon.png</iconUrl>
+    <docsUrl>https://relatedb.ai</docsUrl>
+    <bugTrackerUrl>https://github.com/relatedb/relate/issues</bugTrackerUrl>
+    <projectSourceUrl>https://github.com/relatedb/relate</projectSourceUrl>
     <licenseUrl>https://spdx.org/licenses/Apache-2.0.html</licenseUrl>
     <requireLicenseAcceptance>false</requireLicenseAcceptance>
     <summary>Embedded openCypher graph database with a single-binary CLI.</summary>
@@ -22,6 +26,7 @@ with openCypher. This package installs the Authenticode-signed Windows
 x86-64 CLI (`relate.exe`) and verifies the download's SHA-256 against the
 release's SSHSIG-signed SHA256SUMS before installing.</description>
     <tags>graph database cypher neo4j cli</tags>
+    <releaseNotes>https://github.com/relatedb/relate/releases/tag/v$version$</releaseNotes>
   </metadata>
   <files>
     <file src="tools\**" target="tools" />

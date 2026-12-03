@@ -98,13 +98,14 @@ fn graph_type_derivation_from_a_spec_shape_example() {
         }
     );
 
-    // The `key` flags become named single-property definitions and the
-    // explicit object keeps its own name: three definitions, none
+    // The constraint definitions — the document's explicit object first,
+    // keeping its own name, then each node's decode-derived flag entry
+    // under the library's generated name: three definitions, none
     // dropped.
     assert_eq!(body.constraints.len(), 3);
     assert_eq!(
         body.constraints[0].name.as_ref(),
-        Some(&SmallName::from_name("id_person_key"))
+        Some(&SmallName::from_name("person_id_key"))
     );
     assert_eq!(body.constraints[0].properties, ["id"]);
     assert_eq!(
@@ -113,11 +114,11 @@ fn graph_type_derivation_from_a_spec_shape_example() {
     );
     assert_eq!(
         body.constraints[1].name.as_ref(),
-        Some(&SmallName::from_name("person_id_key"))
+        Some(&SmallName::from_name("id_Person_key"))
     );
     assert_eq!(
         body.constraints[2].name.as_ref(),
-        Some(&SmallName::from_name("id_company_key"))
+        Some(&SmallName::from_name("id_Company_key"))
     );
     assert!(body.drop_constraint_names.is_empty());
     assert!(mapping.skipped.is_empty());
@@ -131,8 +132,10 @@ fn the_validation_only_example_is_not_silently_converted() {
     // The first failure names the relationship entry whose `from`
     // endpoint carries neither a node nor a label.
     assert!(
-        err.to_string()
-            .contains("Ontology relationship 'empty-targets' references unknown 'from' node ''."),
+        err.to_string().contains(
+            "Ontology relationship 'empty-targets' has a 'from' target naming neither a \
+             node nor a label; a target names a node or a label"
+        ),
         "{err}"
     );
 }
@@ -232,8 +235,10 @@ fn label_only_endpoints_convert_and_bare_endpoints_fail() {
          \"empty\":{\"type\":\"E\",\"from\":{\"node\":\"N\"},\"to\":{}}}",
     );
     assert!(
-        err.to_string()
-            .contains("Ontology relationship 'empty' references unknown 'to' node ''."),
+        err.to_string().contains(
+            "Ontology relationship 'empty' has a 'to' target naming neither a node nor a \
+             label; a target names a node or a label"
+        ),
         "{err}"
     );
 }
@@ -261,18 +266,16 @@ fn nullable_and_empty_main_forms_validate_but_fail_loudly_at_apply() {
         "{err}"
     );
 
-    // An empty constraint property list: accepted at validation, loud at
-    // apply.
-    let doc = parse_ontology_document(
-        json_doc(
-            ",\"nodes\":{\"N\":{\"label\":\"N\",\"constraints\":{\"c\":{\"type\":\"EXISTS\",\"properties\":[]}}}}",
-        )
-        .as_bytes(),
-    )
-    .expect("an empty constraint property list is spec-valid");
-    let err = to_graph_type_body(&doc).expect_err("a graph-type constraint needs a property");
-    assert!(err.to_string().contains("constraint 'c'"), "{err}");
-    assert!(err.to_string().contains("no properties"), "{err}");
+    // An empty constraint property list: the library's core validation
+    // refuses it at the parse (ADR-0744 §4 — the old apply-time refusal
+    // is the validation's now), with its own row.
+    let text = crate::support::refused(&json_doc(
+        ",\"nodes\":{\"N\":{\"label\":\"N\",\"constraints\":{\"c\":{\"type\":\"EXISTS\",\"properties\":[]}}}}",
+    ));
+    assert!(
+        text.contains("Node existence constraint 'c' must have exactly one property."),
+        "{text}"
+    );
 
     // A purely descriptive empty-named property is carried and reported
     // skipped; one that declares a type fails loudly.

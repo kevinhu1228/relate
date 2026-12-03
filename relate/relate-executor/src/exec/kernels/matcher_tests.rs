@@ -39,13 +39,6 @@ fn family_of(cypher: &str) -> Option<&'static str> {
         &conjuncts,
     ) {
         Some(Contract::Chain(_)) => Some("chain"),
-        Some(Contract::HubStar(contract)) => {
-            if contract.shared_terminal {
-                Some("hub-star (shared terminal)")
-            } else {
-                Some("hub-star")
-            }
-        }
         None => None,
     }
 }
@@ -79,67 +72,63 @@ fn matched_plan_shapes() {
          WHERE o.name = 'MIT' RETURN a",
         "chain",
     );
-    // (b) The open hub-star (q19/q01/q26): two one-hop comma patterns
-    // sharing a hub, endpoint predicates.
-    matched(
-        "MATCH (c:Comment)-[:hasTag]->(t:Tag), (c)-[:locatedIn]->(l:Place) \
-         WHERE t.name CONTAINS 'x' RETURN l",
-        "hub-star",
-    );
-    // (b) The bounded cycle (q30): a shared terminal.
-    matched(
-        "MATCH (c:Comment)-[:hasCreator]->(p:Person), \
-         (c)-[:replyOf]->(post:Post)-[:postHasCreator]->(p) RETURN c",
-        "hub-star (shared terminal)",
-    );
-    // A 2-hop side against a 1-hop side, sharing the terminal.
-    matched(
-        "MATCH (c)-[:a]->(t:Tag), (c)-[:b]->(mid:Post)-[:d]->(t) RETURN c",
-        "hub-star (shared terminal)",
-    );
-    // The hub at the last end of one pattern (mixed orientation).
-    matched(
-        "MATCH (c:Comment)-[:hasTag]->(t:Tag), (l:Place)-[:locatedIn]->(c) RETURN c",
-        "hub-star",
-    );
     // A fully anonymous chain is the family (stellar B11): no element
     // names anything, so the breaker's projection is empty — one empty
     // row per complete binding. Both spellings; the labeled one is the
     // shape the cost gate engages (a bare start is unmeasurable).
     matched("MATCH ()-[:x]->()-[:y]->() RETURN 1", "chain");
     matched("MATCH (:X)-[:x]->(:Y)-[:y]->(:Z) RETURN 1", "chain");
+    // Multi-entry property maps, multi-predicate conjunctions, and OR/NOT on
+    // one variable compile via `Prog::Bytecode` (ADR-0720).
+    matched(
+        "MATCH (a:Person {ID: 7, k: 1})-[:x]->(b)-[:y]->(c) RETURN a",
+        "chain",
+    );
+    matched(
+        "MATCH (a)-[:x]->(b)-[:y]->(c) WHERE b.k > 1 AND b.j < 2 RETURN a",
+        "chain",
+    );
+    matched(
+        "MATCH (a)-[:x]->(b)-[:y]->(c) WHERE b.k = 1 OR NOT b.j IS NULL RETURN a",
+        "chain",
+    );
+    // 1-hop, 5+ hops, cyclic patterns, and disjunctive static rel types
+    // match the composable morsel pipeline:
+    matched("MATCH (a)-[:x]->(b) RETURN a", "chain");
+    matched(
+        "MATCH (a)-[:x]->(b)-[:y]->(c)-[:z]->(d)-[:w]->(e)-[:v]->(f) RETURN a",
+        "chain",
+    );
+    matched("MATCH (a)-[:x]->(a)-[:y]->(c) RETURN a", "chain");
+    matched("MATCH (a)-[:x|:y]->(b)-[:z]->(c) RETURN a", "chain");
 }
 
 // Acceptance 1: the unmatched plan shapes — every structural proof's
 // decline, each keeping the per-row walker.
 #[test]
 fn unmatched_plan_shapes() {
+    // Non-disjunctive relationship type expressions keep the walker's
+    // `type_expr` evaluation (`types_are_complete_filter` is false).
+    declined("MATCH (a)-[:!x]->(b)-[:z]->(c) RETURN a");
+    declined("MATCH (a)-[:x&y]->(b)-[:z]->(c) RETURN a");
+    declined("MATCH (a)-[:%]->(b)-[:z]->(c) RETURN a");
     // Scan segment only: the batch chain's family, not a traversal.
     declined("MATCH (c:Comment) WHERE c.k > 1 RETURN c");
-    // One hop: below the chain's 2-hop floor.
-    declined("MATCH (a)-[:x]->(b) RETURN a");
-    // Five hops: past the unroll bound.
-    declined("MATCH (a)-[:x]->(b)-[:y]->(c)-[:z]->(d)-[:w]->(e)-[:v]->(f) RETURN a");
+    // Var-length past the unroll bound MAX_UNROLL_HOPS (32) keeps the recursive walker / frontier.
+    declined("MATCH (a)-[:x*40]->(b) RETURN a");
     // Var-length and quantified hops keep the recursive walker.
     declined("MATCH (a)-[:x*2]->(b)-[:y]->(c) RETURN a");
     declined("MATCH (a)((n)-[:x]->(m)){1,2}(b) RETURN a");
     // A named path keeps the walker's path binding.
     declined("MATCH p = (a)-[:x]->(b)-[:y]->(c) RETURN p");
-    // A two-entry property map is two predicates on one variable.
-    declined("MATCH (a:Person {ID: 7, k: 1})-[:x]->(b)-[:y]->(c) RETURN a");
     // A rel property map keeps `rel_edge_ok`.
     declined("MATCH (a)-[:x {k: 1}]->(b)-[:y]->(c) RETURN a");
-    // A repeated node variable is the walker's reconciliation.
-    declined("MATCH (a)-[:x]->(a)-[:y]->(c) RETURN a");
-    // A repeated rel variable likewise.
+    // A repeated rel variable keeps the walker's reconciliation.
     declined("MATCH (a)-[r:x]->(b)-[r:y]->(c) RETURN a");
     // A dynamic label expression keeps the walker's label evaluation.
     declined("MATCH (a:Person|Place)-[:x]->(b)-[:y]->(c) RETURN a");
-    // Predicates outside the closed vocabulary: a function over the
-    // row, two predicates on one variable, a predicate on a variable
-    // the patterns do not bind.
+    // Predicates outside the bytecode vocabulary: a function over the row.
     declined("MATCH (a)-[:x]->(b)-[:y]->(c) WHERE size(b.k) > 1 RETURN a");
-    declined("MATCH (a)-[:x]->(b)-[:y]->(c) WHERE b.k > 1 AND b.j < 2 RETURN a");
     // Hub-star declines: three patterns; no shared variable; a 3-hop
     // side; a rel variable shared across the pair. (A 2-hop side with
     // a mid node IS the family — the matched-shape suite covers it.)
@@ -240,75 +229,36 @@ fn chain_hops_carry_seed_and_target_patterns() {
         .all(|target| matches!(target.prog, Prog::Bare)));
 }
 
-// The compiled hub-star orients both sides hub → terminal and applies
-// the hub variable's own conjunct once, in side 0's slot.
+// Two-pattern queries decline contracted kernels (subsumed by HashJoin).
 #[test]
-fn hub_star_sides_are_hub_oriented() {
+fn two_pattern_queries_decline_contracted_kernels() {
     let (patterns, conjuncts) = planned(
         "MATCH (c:Comment)-[:hasCreator]->(p:Person), \
          (c)-[:replyOf]->(post:Post)-[:postHasCreator]->(p) RETURN c",
     );
-    let Some(Contract::HubStar(star)) = compile(
+    let contract = compile(
         &patterns,
         MatchMode::DifferentRelationships,
         &Row::new(),
         &conjuncts,
-    ) else {
-        panic!("the q30 shape compiles");
-    };
-    assert!(star.shared_terminal);
-    // Both hub slots name the same variable, and both carry the hub's
-    // compiled program — the conjunct re-checked idempotently, like
-    // the labels. This query's hub carries no conjunct, so both slots
-    // are Bare; the conjunct-carrying shape is pinned by
-    // `hub_conjunct_attaches_to_both_slots`.
-    assert_eq!(
-        star.hub[0].pattern.variable.as_ref(),
-        star.hub[1].pattern.variable.as_ref()
     );
-    assert!(matches!(star.hub[0].prog, Prog::Bare));
-    assert!(matches!(star.hub[1].prog, Prog::Bare));
-    // Side lengths: 1 and 2 hops.
-    let lengths: Vec<usize> = star.sides.iter().map(|side| side.len()).collect();
-    assert_eq!(lengths, vec![1, 2]);
-    // Every side's first hop leaves the hub's node pattern, and both
-    // sides arrive at the same terminal variable.
-    for (side, hub) in star.sides.iter().zip(&star.hub) {
-        assert_eq!(side[0].seed.variable, hub.pattern.variable);
-    }
-    // Both sides bind a terminal, and it is the same one: an `Option`
-    // comparison, so an absent terminal on either side fails the
-    // assertion instead of matching another absence.
-    let terminals: Vec<Option<&SmallName>> = star
-        .sides
-        .iter()
-        .map(|side| side.last().unwrap().target.pattern.variable.as_ref())
-        .collect();
-    assert_eq!(terminals[0], terminals[1], "the shared terminal is shared");
+    assert!(
+        contract.is_none(),
+        "two patterns decline kernel compilation"
+    );
 }
 
-// The hub variable's own conjunct attaches to BOTH hub slots — the
-// idempotent re-check the field doc states (a `Bare` slot 1 would be
-// the "runs in slot 0 only" behavior the code does not have).
 #[test]
-fn hub_conjunct_attaches_to_both_slots() {
+fn hub_conjunct_declines_kernel_to_hash_join() {
     let (patterns, conjuncts) = planned(
         "MATCH (c:Comment)-[:hasTag]->(t:Tag), (c)-[:locatedIn]->(l:Place) \
          WHERE c.k > 1 RETURN c",
     );
-    let Some(Contract::HubStar(star)) = compile(
+    let contract = compile(
         &patterns,
         MatchMode::DifferentRelationships,
         &Row::new(),
         &conjuncts,
-    ) else {
-        panic!("the hub-star shape with a hub conjunct compiles");
-    };
-    for (slot, target) in star.hub.iter().enumerate() {
-        assert!(
-            matches!(target.prog, Prog::Cmp { .. }),
-            "slot {slot} carries the hub's conjunct: {:?}",
-            target.prog
-        );
-    }
+    );
+    assert!(contract.is_none(), "hub star declines to hash join");
 }

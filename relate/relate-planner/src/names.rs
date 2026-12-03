@@ -10,10 +10,6 @@ use relate_ir::{Clause, Expr, PathPattern, Projection, Query, SingleQuery};
 use relate_model::name_list::same_name_multiset;
 use relate_names::SmallName;
 
-pub(crate) fn query_output_names(query: &Query) -> Result<Vec<String>> {
-    query_output_names_with_seed(query, Vec::new(), &HashSet::new())
-}
-
 /// Output names of one stage chain, from a running scope seed.
 ///
 /// `excluded_imports` is the scope-clause import exclusion set: the names a
@@ -211,16 +207,8 @@ pub(crate) fn part_output_names(
                 }
                 return Ok(out);
             }
-            Clause::Conditional {
-                branches,
-                else_query,
-            } => {
-                return conditional_output_names(
-                    branches,
-                    else_query.as_deref(),
-                    names,
-                    excluded_imports,
-                )
+            Clause::Conditional { branches, .. } => {
+                return conditional_output_names(branches, names, excluded_imports)
             }
             Clause::Finish => return Ok(Vec::new()),
             other => {
@@ -249,22 +237,27 @@ pub(crate) fn part_output_names(
 }
 
 /// The names a `WHEN` clause exports: every branch body carries the same
-/// shape (validated separately), so the first one stands in for the whole clause; a
-/// clause with no body (no branch, no `ELSE`) exports nothing.
+/// shape (validated separately), so the first one stands in for the whole
+/// clause — the first `WHEN` branch's body, through the IR kit's one
+/// stand-in (the grammar pushes a first branch, so the `ELSE` body is
+/// never the stand-in). A branch list that lowered to nothing is the
+/// empty-part refusal, never an empty export: this is a pub-adjacent
+/// fallible surface, so the empty shape is answered with the error
+/// rather than the panic the arm view's invariant surfaces internally.
 ///
 /// The seeded form is for the planner's own scope fold
 /// ([`part_output_names`]); the executor's declared-columns read uses
 /// [`conditional_declared_columns`].
 pub(crate) fn conditional_output_names(
     branches: &[(Expr, Query)],
-    else_query: Option<&Query>,
     seed: Vec<String>,
     excluded_imports: &HashSet<String>,
 ) -> Result<Vec<String>> {
-    match branches.first().map(|(_, query)| query).or(else_query) {
-        Some(query) => query_output_names_with_seed(query, seed, excluded_imports),
-        None => Ok(Vec::new()),
-    }
+    // The kit's fallible stand-in: the branchless conditional is
+    // answered with the empty-part error here, never the arm view's
+    // branch-count expect.
+    let query = relate_ir::try_conditional_representative_body(branches)?;
+    query_output_names_with_seed(query, seed, excluded_imports)
 }
 
 /// The declared column list of a `WHEN` clause: the same derivation
@@ -273,13 +266,10 @@ pub(crate) fn conditional_output_names(
 ///
 /// The empty seed is the conditional's own plan-time fact, not a runtime
 /// approximation: `validate::check_conditional_clause` derives the clause's
-/// exported environment from exactly this seed (`query_output_names`), so
+/// exported environment from exactly this derivation, so
 /// the executor's result materialization and the plan agree by construction.
-pub fn conditional_declared_columns(
-    branches: &[(Expr, Query)],
-    else_query: Option<&Query>,
-) -> Result<Vec<String>> {
-    conditional_output_names(branches, else_query, Vec::new(), &HashSet::new())
+pub fn conditional_declared_columns(branches: &[(Expr, Query)]) -> Result<Vec<String>> {
+    conditional_output_names(branches, Vec::new(), &HashSet::new())
 }
 
 /// Apply a `WITH` projection to the running scope: a `*` item keeps the

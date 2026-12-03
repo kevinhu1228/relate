@@ -193,6 +193,23 @@ pub(crate) fn commit_open_write(graph: &Graph, wal: &mut Wal) -> u64 {
     ts
 }
 
+/// Commit two nodes at ids 0 and 300_000 — far enough apart that, at a
+/// rewrite target of 1, no two rows share a rewrite unit, so the store's
+/// node parts split in two.
+#[cfg(parquet_codec)]
+pub(crate) fn commit_two_nodes(graph: &Graph, wal: &mut Wal) {
+    graph.begin_write().unwrap();
+    graph.set_next_node_id(0);
+    graph
+        .create_node(vec!["A".into()], Default::default())
+        .unwrap();
+    graph.set_next_node_id(300_000);
+    graph
+        .create_node(vec!["B".into()], Default::default())
+        .unwrap();
+    commit_open_write(graph, wal);
+}
+
 pub(crate) fn person_ada() -> (Graph, Wal) {
     let mut wal = Wal::memory();
     let g = Graph::default();
@@ -237,6 +254,19 @@ pub(crate) fn on_disk_manifest(target: &StoreTarget) -> Manifest {
     snapshot::native::read_manifest_for_test(target)
         .unwrap()
         .unwrap()
+}
+
+/// Read, edit, and write back a JSON snapshot object — the one edit-in-place
+/// helper the gate and migration tests share.
+pub(crate) fn rewrite_json_object(
+    target: &StoreTarget,
+    name: &str,
+    edit: impl FnOnce(&mut serde_json::Value),
+) {
+    let mut value: serde_json::Value =
+        serde_json::from_slice(&snapshot::get_object(target, name).unwrap()).unwrap();
+    edit(&mut value);
+    snapshot::put_object(target, name, &serde_json::to_vec(&value).unwrap()).unwrap();
 }
 
 #[test]

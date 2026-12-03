@@ -23,6 +23,10 @@
 #[cfg(any(target_arch = "wasm32", test))]
 mod opfs;
 
+// The JS `options` object grammar: shipped on wasm32, unit-tested natively.
+#[cfg(any(target_arch = "wasm32", test))]
+mod open_options;
+
 #[cfg(target_arch = "wasm32")]
 mod bindings;
 

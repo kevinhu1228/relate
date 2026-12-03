@@ -183,3 +183,43 @@ fn shared_fan_out_depth_is_linear_in_distinct_payloads() {
     let shared = Value::List(vec![leaf.clone(), leaf.clone()].into());
     assert_eq!(shared.depth(), 4);
 }
+
+/// REL8-2745: inside a `SharedDepthScope` a large list met below the walk's
+/// root is measured once and remembered (the answer unchanged), the scope
+/// holds clones only while it lives, and a walk's root is never retained.
+#[test]
+fn a_shared_depth_scope_remembers_large_inner_lists_and_releases_them() {
+    let big = Arc::new(vec![Value::Int(1); 1000]);
+    {
+        let _scope = SharedDepthScope::enter();
+        let outer = Value::List(vec![Value::List(Arc::clone(&big)), Value::Int(0)].into());
+        assert_eq!(outer.depth(), 2);
+        assert_eq!(Arc::strong_count(&big), 3, "the scope holds one clone");
+        // Second walk over a fresh outer list: the remembered depth is used.
+        let again = Value::List(vec![Value::List(Arc::clone(&big)), Value::Int(1)].into());
+        assert_eq!(again.depth(), 2);
+        assert_eq!(Arc::strong_count(&big), 4, "no second clone is taken");
+        // A big list as the walk's own root is not retained.
+        let root = Value::List(Arc::new(vec![Value::Int(1); 1000]));
+        let Value::List(root_arc) = &root else {
+            unreachable!()
+        };
+        assert_eq!(root.depth(), 1);
+        assert_eq!(Arc::strong_count(root_arc), 1);
+    }
+    assert_eq!(Arc::strong_count(&big), 1, "the scope released its clones");
+}
+
+/// A remembered depth never hides a cap breach: a large list that is itself
+/// deep keeps its true depth when carried under a fresh outer list.
+#[test]
+fn a_remembered_depth_still_enforces_the_cap() {
+    let _scope = SharedDepthScope::enter();
+    let mut inner = vec![Value::Int(1); 300];
+    inner.push(nested(MAX_VALUE_DEPTH - 1));
+    let inner = Value::List(inner.into());
+    for _ in 0..2 {
+        let carried = Value::List(vec![inner.clone(), Value::Int(0)].into());
+        assert!(Value::checked_list(vec![carried]).is_err());
+    }
+}

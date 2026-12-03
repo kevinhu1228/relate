@@ -12,7 +12,7 @@
 //!   other two checks.
 
 use relate_error::{EngineError, ErrorKind};
-use relate_parser::{Clause, Expr, PageStage};
+use relate_parser::{Clause, Expr, PageStage, ReturnClause, WithClause};
 
 use crate::ast::collect::expr_child_reaches_scope;
 use crate::ast::tree::try_expr_contains;
@@ -55,13 +55,10 @@ fn expr_contains_graph_pattern(expr: &Expr) -> Result<bool, EngineError> {
 pub fn validate_limit_skip(clauses: &[Clause]) -> Result<(), EngineError> {
     for clause in clauses {
         match clause {
-            Clause::Return(rc) => {
-                check_page_expr_opt(rc.skip.as_ref(), "SKIP")?;
-                check_page_expr_opt(rc.limit.as_ref(), "LIMIT")?;
-            }
-            Clause::With(wc) => {
-                check_page_expr_opt(wc.skip.as_ref(), "SKIP")?;
-                check_page_expr_opt(wc.limit.as_ref(), "LIMIT")?;
+            Clause::Return(ReturnClause { skip, limit, .. })
+            | Clause::With(WithClause { skip, limit, .. }) => {
+                check_page_expr_opt(skip.as_ref(), "SKIP")?;
+                check_page_expr_opt(limit.as_ref(), "LIMIT")?;
             }
             // CIP-168: the standalone page statement carries SKIP/OFFSET and
             // LIMIT in their written order (e.g. `MATCH … LIMIT -1 RETURN …`,
@@ -130,7 +127,7 @@ fn check_page_value_domain(expr: &Expr, what: &str) -> Result<(), EngineError> {
 /// placeholder for one) — the standalone page statement's compile-time rule,
 /// and half of the `RETURN`/`WITH` value-domain tier. The wording is
 /// `relate-core`'s one detail; this layer decides only the class.
-fn check_page_negative(expr: &Expr) -> Result<(), EngineError> {
+pub(super) fn check_page_negative(expr: &Expr) -> Result<(), EngineError> {
     if static_int_value(expr).is_some_and(|value| value < 0) {
         return Err(EngineError::semantic(
             ErrorKind::NegativeIntegerArgument,

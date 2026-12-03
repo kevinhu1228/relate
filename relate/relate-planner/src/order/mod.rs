@@ -3,6 +3,7 @@
 //! A missing count falls back to a rank sentinel. Measured counts may be
 //! scaled by relationship degree; rank sentinels stay unscaled.
 
+use std::cmp::Reverse;
 use std::collections::HashSet;
 
 use relate_ir::{Expr, NodePattern, PathPattern, PatternElement, RelPattern};
@@ -11,27 +12,56 @@ use relate_names::NamedToken;
 use crate::stats::{NoPatternStats, PatternStats};
 
 mod estimate;
+#[cfg(test)]
+mod estimator_matrix_tests;
+mod junction;
 mod selectivity;
+mod strategy;
+#[cfg(test)]
+mod strategy_tests;
+mod wcoj;
 
 pub use estimate::{
-    best_seek, crossover_scan_rows, endpoint_estimate, range_seek_gated, where_conjuncts_of, Bound,
-    Estimate, SeekPick,
+    best_seek, crossover_scan_rows, endpoint_estimate, plan_value_buckets, range_seek_gated,
+    where_conjuncts_of, Basis, Bound, Estimate, SeekPick,
 };
 use estimate::{endpoint_bound, label_hits, RANK_BARE};
+pub use junction::{
+    can_reverse_varlen_leg, detect_junction_split, junction_legs_have_cross_inline_refs,
+    reverse_varlen_leg, split_junction_legs, JunctionSplitPoint,
+};
+pub use selectivity::SelectivityBucket;
+pub(crate) use strategy::plan_match_strategies;
+pub use strategy::{
+    evaluate_cross_clause_cost, CrossClauseCost, CrossClauseSearchEnd, MatchStrategy,
+    HASH_JOIN_MIN_SIDE_ROWS,
+};
+pub use wcoj::{plan_wcoj, WcojBackEdge, WcojEdgeRef, WcojPlan, WcojVertexPlan};
 
-/// Named paths, named variable-length relationships, and GPM paths stay
-/// in written order (TCK Match9). A GPM path's `nodes`/`rels` may be a
-/// cleared or duplicated view of the `elements` the GPM engine walks, so
-/// an orientation flip could desync the two views — it declines to
-/// reorder and only the cost ladder's bare rank prices it.
+/// Named paths, named variable-length relationships, and non-alternating
+/// GPM paths (quantified patterns, path modes/selectors, path-level WHERE)
+/// stay in written order (TCK Match9). Fixed-length patterns that only set
+/// `needs_gpm()` due to inline node/relationship `WHERE` predicates keep
+/// `nodes`/`rels` and `elements` in 1-to-1 correspondence and are eligible
+/// for reversal (`reversal_safe` guards cross-variable inline predicates,
+/// and `reverse_path` flips both views).
 fn orientation_locked(path: &PathPattern) -> bool {
     path.has_path_name()
-        || path.needs_gpm()
+        || !path.has_compact_alternating_elements()
+        // a quantified predicate over a later-declared name is decided
+        // against that name's final binding, in the written order
+        || relate_ir::path_defers_qpp_predicates(path)
         || path.nodes.len() < 2
         || path
             .rels
             .iter()
             .any(|rel| rel.var_length && rel.variable.is_some())
+}
+
+/// True when `path` may be reversed without changing query semantics or
+/// element-predicate evaluation order under `bound`.
+pub fn can_reverse_path(path: &PathPattern, bound: Bound<'_>) -> bool {
+    !orientation_locked(path) && reversal_safe(path, bound)
 }
 
 /// The reversal's evaluation-order gate — the planner-side twin of the
@@ -56,39 +86,69 @@ fn reversal_safe(path: &PathPattern, bound: Bound<'_>) -> bool {
     };
     let mut refs = HashSet::new();
     for node in &path.nodes {
+        let mut node_refs = HashSet::new();
         if let Some(e) = &node.properties {
-            relate_ir::expr_vars(e, &mut refs);
+            relate_ir::expr_vars(e, &mut node_refs);
         }
         if let Some(e) = &node.where_clause {
-            relate_ir::expr_vars(e, &mut refs);
+            relate_ir::expr_vars(e, &mut node_refs);
         }
         if let Some(le) = &node.label_expr {
-            relate_ir::label_expr_vars(le, &mut refs);
+            relate_ir::label_expr_vars(le, &mut node_refs);
         }
+        // An inline predicate on `node` naturally names `node`'s own variable,
+        // which is bound when `node` is visited in either direction; only
+        // references to *other* pattern variables depend on walk order.
+        if let Some(self_var) = &node.variable {
+            self_var.with_str(|s| {
+                node_refs.remove(s);
+            });
+        }
+        refs.extend(node_refs);
     }
     for rel in &path.rels {
+        let mut rel_refs = HashSet::new();
         if let Some(e) = &rel.properties {
-            relate_ir::expr_vars(e, &mut refs);
+            relate_ir::expr_vars(e, &mut rel_refs);
         }
         if let Some(e) = &rel.where_clause {
-            relate_ir::expr_vars(e, &mut refs);
+            relate_ir::expr_vars(e, &mut rel_refs);
         }
+        if let Some(self_var) = &rel.variable {
+            self_var.with_str(|s| {
+                rel_refs.remove(s);
+            });
+        }
+        refs.extend(rel_refs);
     }
     !refs.iter().any(|var| own(var) && !bound(var.as_str()))
 }
 
-/// `(cost, seed)`: the degree-scaled walk cost and the start endpoint's
-/// own estimate it was seeded from — the tie-break needs the seed, so it
-/// is returned rather than recomputed (stellar F-2-6).
+/// One orientation's price: the degree-scaled walk cost, the seed's own
+/// row estimate and the basis that estimate carries — the tie-breaks need
+/// the seed side, so it is returned rather than recomputed (stellar
+/// F-2-6).
+#[derive(Clone, Copy)]
+struct DirectionCost {
+    walked: u128,
+    seed: u128,
+    basis: Basis,
+}
+
+/// The price of walking `path` in one direction.
 fn direction_cost(
     path: &PathPattern,
     reversed: bool,
     bound: Bound<'_>,
     where_conjuncts: &[&Expr],
     stats: &dyn PatternStats,
-) -> (u128, u128) {
+) -> DirectionCost {
     if path.nodes.is_empty() {
-        return (RANK_BARE, RANK_BARE);
+        return DirectionCost {
+            walked: RANK_BARE,
+            seed: RANK_BARE,
+            basis: Basis::Rank,
+        };
     }
     // The walk cost and the tie-break seed both read the one shared
     // spellings — [`walk_cost`] and [`seed_rows`] — the same arithmetic
@@ -123,7 +183,11 @@ fn direction_cost(
             stats,
         )
     };
-    (walked, seed_rows(estimate))
+    DirectionCost {
+        walked,
+        seed: seed_rows(estimate),
+        basis: estimate.basis(),
+    }
 }
 
 /// Which side of `rel` a walk's seed node rides (LABS-426): the typed
@@ -365,9 +429,7 @@ pub fn walk_cost<'a>(
     match estimate {
         Estimate::Measured(rows) => degree_walk(rows, hops, stats),
         // the compound: the degree-scaled walk floored at the scan
-        Estimate::SampleScan { rows, scan }
-        | Estimate::Defaulted { rows, scan }
-        | Estimate::Statistic { rows, scan, .. } => degree_walk(rows, hops, stats).max(scan),
+        Estimate::Scanned { rows, scan, .. } => degree_walk(rows, hops, stats).max(scan),
         Estimate::Rank(rows) => rows,
     }
 }
@@ -375,7 +437,8 @@ pub fn walk_cost<'a>(
 /// `(reversed, cost)`. A strictly cheaper expanded cost wins. When both
 /// directions estimate the same output (a typed hop scaled by its degree),
 /// the smaller seed endpoint wins (ADR-0218): that is the scan, and the
-/// expanded row count hides it. Equal seeds keep the written direction.
+/// expanded row count hides it. Equal seeds go to the more trustworthy
+/// seed basis; equal bases keep the written direction.
 fn choose_orientation(
     path: &PathPattern,
     bound: Bound<'_>,
@@ -387,10 +450,10 @@ fn choose_orientation(
     // it. Beyond that, an orientation is forced exactly when only one
     // endpoint is bound — seed from the bound end.
     let forced = match (path.nodes.first(), path.nodes.last()) {
-        (Some(first), Some(last)) if !orientation_locked(path) => {
+        (Some(first), Some(last)) if can_reverse_path(path, bound) => {
             let first_bound = endpoint_bound(first, bound);
             let last_bound = endpoint_bound(last, bound);
-            if !reversal_safe(path, bound) || (first_bound && !last_bound) {
+            if first_bound && !last_bound {
                 Some(false)
             } else if last_bound && !first_bound {
                 Some(true)
@@ -403,21 +466,21 @@ fn choose_orientation(
     if let Some(reversed) = forced {
         return (
             reversed,
-            direction_cost(path, reversed, bound, where_conjuncts, stats).0,
+            direction_cost(path, reversed, bound, where_conjuncts, stats).walked,
         );
     }
-    let (written, written_seed) = direction_cost(path, false, bound, where_conjuncts, stats);
-    let (flipped, flipped_seed) = direction_cost(path, true, bound, where_conjuncts, stats);
-    if flipped < written {
-        return (true, flipped);
-    }
-    if written < flipped {
-        return (false, written);
-    }
-    if flipped_seed < written_seed {
-        (true, flipped)
+    let written = direction_cost(path, false, bound, where_conjuncts, stats);
+    let flipped = direction_cost(path, true, bound, where_conjuncts, stats);
+    // A strictly cheaper cost wins, then the smaller seed; a tie on both
+    // goes to the seed whose estimate is the more trustworthy (a
+    // statistic over a default table). Basis never overrides a strictly
+    // cheaper price, and equal bases keep the written direction.
+    let flip = (flipped.walked, flipped.seed, Reverse(flipped.basis))
+        < (written.walked, written.seed, Reverse(written.basis));
+    if flip {
+        (true, flipped.walked)
     } else {
-        (false, written)
+        (false, written.walked)
     }
 }
 
@@ -425,7 +488,9 @@ fn pattern_touches(path: &PathPattern, bound: Bound<'_>) -> bool {
     relate_ir::path_pattern_vars(path).any(|var| var.with_str(|text| bound(text)))
 }
 
-fn reverse_path(path: &mut PathPattern) {
+/// Reverse a linear path pattern in place, flipping its node/relationship
+/// sequence and relationship directions.
+pub fn reverse_path(path: &mut PathPattern) {
     path.nodes.reverse();
     path.rels.reverse();
     for rel in &mut path.rels {

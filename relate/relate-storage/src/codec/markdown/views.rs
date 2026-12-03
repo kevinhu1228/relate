@@ -7,7 +7,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use super::checkpoint::NodePlan;
+use super::{NodePlan, Placement};
 use relate_core::temporal::civil_from_days;
 use relate_markdown::{INDEX_VIEW, LOG_VIEW};
 
@@ -39,11 +39,12 @@ pub(super) fn render(
     let mut keys: BTreeSet<&str> = BTreeSet::new();
     for plan in plans.values() {
         keys.insert(plan.vault_key.as_str());
-        // Root files render no label index (the vault root has none) —
-        // the plan's own verdict, read as data.
-        if !plan.root {
+        // The label indexes, grouped by the one placement value: a
+        // root file renders no label index (the vault root has none) —
+        // the plan's own verdict, matched as data.
+        if let Placement::Label { dir } = &plan.placement {
             labels
-                .entry(plan.label_dir.clone())
+                .entry(dir.clone())
                 .or_default()
                 .push(plan.vault_key.clone());
         }

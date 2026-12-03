@@ -151,7 +151,7 @@ assert_same "drift guard: install.sh's override env var matches releases_json.rs
 # anonymous API's shared-IP 60/hour limit is the failure that broke the
 # one-liner (ADR-0358's own finding). No spelling of an API request may
 # return — not the base URL, not the per-tag, asset or latest endpoints.
-! grep -qE 'api\.github\.com|/releases/(tags|assets|latest)' "$INSTALLER"
+! grep -qE "$github_api_route_re" "$INSTALLER"
 tap_check "drift guard: install.sh consults no GitHub API endpoint (ADR-0585)" $?
 
 # The installer's direct-route download base is the base the CLI's
@@ -188,7 +188,7 @@ PS_INSTALLER="$ROOT/distribution/install.ps1"
 grep -qF "Get-RelateHttpsSeam -Name '$rust_releases_env'" "$PS_INSTALLER" &&
 	grep -qF "Get-RelateHttpsSeam -Name '$rust_download_env'" "$PS_INSTALLER"
 tap_check "drift guard: install.ps1 reads the two override seams install.sh and the CLI read, through its https gate" $?
-! grep -qE 'api\.github\.com|/releases/(tags|assets|latest)' "$PS_INSTALLER"
+! grep -qE "$github_api_route_re" "$PS_INSTALLER"
 tap_check "drift guard: install.ps1 consults no GitHub API endpoint (ADR-0585)" $?
 # Windows PowerShell 5.1 decodes a BOM-less script as ANSI (`irm | iex`
 # and `-File` alike), so a UTF-8 multi-byte character turns into other
@@ -289,17 +289,21 @@ ps_function_names() { # $1 = file
 # function names is the shared set: each is one body here, on every host, so
 # a fix to either copy cannot strand the other, and a helper added to both
 # copies joins the guard the moment it lands in both.
-shared_count=0
+choco_functions=$(ps_function_names "$CHOCO_TEMPLATE")
+shared_functions=
 for shared_function in $(ps_function_names "$PS_INSTALLER"); do
-	ps_function_names "$CHOCO_TEMPLATE" | grep -qx "$shared_function" || continue
-	shared_count=$((shared_count + 1))
+	if printf '%s\n' "$choco_functions" | grep -qx "$shared_function"; then
+		shared_functions="$shared_functions $shared_function"
+	fi
+done
+# Guard the guard: an empty intersection would make the loop below vacuous.
+[ -n "$shared_functions" ]
+tap_check "drift guard: install.ps1 and the Chocolatey template share at least one helper" $?
+for shared_function in $shared_functions; do
 	assert_same "drift guard: $shared_function is one body in install.ps1 and the Chocolatey template" \
 		"$(ps_function_body "$shared_function" "$PS_INSTALLER" | normalize_shared)" \
 		"$(ps_function_body "$shared_function" "$CHOCO_TEMPLATE" | normalize_shared)"
 done
-# Guard the guard: an empty intersection would make the loop vacuous.
-[ "$shared_count" -gt 0 ]
-tap_check "drift guard: install.ps1 and the Chocolatey template share at least one helper" $?
 
 # The Windows one-liner is spelled in three places — install.sh's pointer
 # for Git Bash/MSYS/Cygwin, the CLI's Windows upgrade refusal, and
@@ -524,8 +528,7 @@ install_run token-unset
 tap_check "token unset: installer exits 0" "$RUN_STATUS"
 ! grep -q "Authorization" "$RUN_LOG"
 tap_check "token unset: no Authorization header in any curl call" $?
-[ "$(direct_call_count)" -eq 3 ]
-tap_check "token unset: exactly three direct downloads (manifest + signature + binary)" $?
+assert_all_assets_downloaded "token unset"
 
 reset_case
 GITHUB_TOKEN=test-token
@@ -569,8 +572,7 @@ install_run binary-404
 assert_download_failure \
 	"binary 404" \
 	"GET $installer_download_base/$TEST_TAG/relate-darwin-arm64: http status: 404"
-[ "$(direct_call_count)" -eq 3 ]
-tap_check "binary 404: manifest and signature were fetched and verified first" $?
+assert_all_assets_downloaded "binary 404"
 
 # --- 2b. Download-base override (RELATE_RELEASE_DOWNLOAD_URL) --------------------
 
@@ -618,9 +620,7 @@ tap_check "happy path: bin dir holds exactly the installed binary (no temp lefto
 grep -q '^-Y$' "$RUN_KEYGEN_LOG" && grep -q '^verify$' "$RUN_KEYGEN_LOG" &&
 	grep -qxF "$INSTALLER_SIGNER" "$RUN_KEYGEN_LOG"
 tap_check "happy path: ssh-keygen -Y verify ran under the relate-release identity" $?
-sig_line=$(grep -n "releases/download/$TEST_TAG/SHA256SUMS.sig\$" "$RUN_LOG" | head -n 1 | cut -d: -f1)
-bin_line=$(grep -n "releases/download/$TEST_TAG/relate-darwin-arm64\$" "$RUN_LOG" | head -n 1 | cut -d: -f1)
-[ -n "$sig_line" ] && [ -n "$bin_line" ] && [ "$sig_line" -lt "$bin_line" ]
+call_is_before "releases/download/$TEST_TAG/SHA256SUMS.sig\$" "releases/download/$TEST_TAG/relate-darwin-arm64\$"
 tap_check "happy path: SHA256SUMS.sig is downloaded before the binary asset" $?
 
 # --- 3a. Release resolution (releases.json, ADR-0571) ---------------------------
@@ -742,42 +742,42 @@ assert_preflight_failure "ssh-keygen absent" "openssh-client"
 # --- 3c. Real ssh-keygen roundtrip ---------------------------------------------
 # The keypair, signing and patched-installer machinery lives in the harness
 # (build_real_roundtrip_fixtures); these cases only assert over its result.
-# The seven checks' descriptions are spelled once, in the list below, and
-# the one probe branch drives both arms off them: the run arm asserts under
-# $1..$7 in order, the skip arm skips the same list.
+# The seven checks' descriptions are spelled once, as the named d_ variables
+# below; the one probe branch drives both arms off them: the run arm asserts
+# under each by name, the skip arm skips the same seven, passed explicitly.
 
-set -- \
-	"real ssh-keygen: patched copy differs only in the SIGNING_KEY line" \
-	"real ssh-keygen: installer exits 0 with a real signature" \
-	"real ssh-keygen: installed content matches the fixture" \
-	"real ssh-keygen: stub ssh-keygen was not invoked" \
-	"real ssh-keygen, wrong signer key: installer dies non-zero" \
-	"real ssh-keygen, wrong signer key: error mentions signature verification" \
-	"real ssh-keygen, wrong signer key: nothing installed"
+d_patched="real ssh-keygen: patched copy differs only in the SIGNING_KEY line"
+d_exit0="real ssh-keygen: installer exits 0 with a real signature"
+d_content="real ssh-keygen: installed content matches the fixture"
+d_stub_unused="real ssh-keygen: stub ssh-keygen was not invoked"
+d_wrong_dies="real ssh-keygen, wrong signer key: installer dies non-zero"
+d_wrong_msg="real ssh-keygen, wrong signer key: error mentions signature verification"
+d_wrong_nothing="real ssh-keygen, wrong signer key: nothing installed"
 
 if build_real_roundtrip_fixtures; then
 	# Case 1: the patched copy differs from the shipped installer in
 	# exactly the SIGNING_KEY line.
 	[ "$(diff "$INSTALLER" "$patched_installer" | grep -c '^[<>]')" -eq 2 ]
-	tap_check "$1" $?
+	tap_check "$d_patched" $?
 	# Case 2: a real signature verifies and installs.
 	real_install_run real-sig-ok "$real_fixtures"
-	tap_check "$2" "$RUN_STATUS"
-	assert_installed "$3" "$fixtures/relate-darwin-arm64"
+	tap_check "$d_exit0" "$RUN_STATUS"
+	assert_installed "$d_content" "$fixtures/relate-darwin-arm64"
 	[ ! -s "$RUN_KEYGEN_LOG" ]
-	tap_check "$4" $?
+	tap_check "$d_stub_unused" $?
 	# Case 3: the second key's own fixture tree fails closed —
 	# verification against the first key must reject its
 	# differently-signed manifest.
 	real_install_run real-sig-wrong-key "$wrong_fixtures"
 	[ "$RUN_STATUS" -ne 0 ]
-	tap_check "$5" $?
+	tap_check "$d_wrong_dies" $?
 	grep -q "signature verification failed" "$RUN_ERR"
-	tap_check "$6" $?
+	tap_check "$d_wrong_msg" $?
 	[ ! -e "$RUN_HOME/.local/bin/relate" ]
-	tap_check "$7" $?
+	tap_check "$d_wrong_nothing" $?
 else
-	skip_real_case "$@"
+	skip_real_case "$d_patched" "$d_exit0" "$d_content" "$d_stub_unused" \
+		"$d_wrong_dies" "$d_wrong_msg" "$d_wrong_nothing"
 fi
 
 # --- 4. Checksum failure --------------------------------------------------------
@@ -833,13 +833,8 @@ assert_resolution_failure \
 # sentence, so the two consumers cannot advise different commands.
 
 reset_case
-pm_keg="$sandbox/pm-keg"
-pm_home="$sandbox/home-package-managed"
-mkdir -p "$pm_keg" "$pm_home/.local/bin"
-printf 'package-owned binary\n' >"$pm_keg/relate"
-printf '{"manager": "homebrew", "upgrade": "brew upgrade relate"}\n' \
-	>"$pm_keg/.relate-package-managed"
-ln -s "$pm_keg/relate" "$pm_home/.local/bin/relate"
+package_managed_fixture "" \
+	'{"manager": "homebrew", "upgrade": "brew upgrade relate"}'
 install_run package-managed
 assert_install_failure "package-managed (symlinked install path)" \
 	"relate was installed by homebrew; upgrade it with: brew upgrade relate"
@@ -849,12 +844,7 @@ tap_check "package-managed: the package's symlink is untouched" $?
 tap_check "package-managed: refused before any request" $?
 
 reset_case
-pm_keg="$sandbox/pm-keg-malformed"
-pm_home="$sandbox/home-package-managed-malformed"
-mkdir -p "$pm_keg" "$pm_home/.local/bin"
-printf 'package-owned binary\n' >"$pm_keg/relate"
-printf '{"manager": "homebrew"}\n' >"$pm_keg/.relate-package-managed"
-ln -s "$pm_keg/relate" "$pm_home/.local/bin/relate"
+package_managed_fixture "-malformed" '{"manager": "homebrew"}'
 install_run package-managed-malformed
 assert_install_failure "package-managed (malformed marker)" \
 	"relate is package-managed; marker"
@@ -876,7 +866,7 @@ assert_installed "unmanaged existing install: installed content matches the fixt
 # static guard pins its spelling and the stub's unexpected-URL arm fails any
 # API request loudly, so one assertion over every case's curl log covers the
 # whole run instead of a per-case repeat.
-! grep -q 'api\.github\.com' "$sandbox"/curl-*.log
+! grep -qE "$github_api_route_re" "$sandbox"/curl-*.log
 tap_check "no case made a GitHub API request (ADR-0585)" $?
 
 [ -z "$(ls -A "$itmp")" ]

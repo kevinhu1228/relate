@@ -7,6 +7,8 @@ loads the right one with no environment variable or library path; a
 per-platform classifier jar (`osx-aarch_64`, `linux-x86_64`, …) carries one
 platform's library for size-sensitive deployables. A platform the jar does
 not cover fails at first use with an error naming the classifier to add.
+Android apps depend on `ai.relatedb:relate-android` instead, an AAR of the same
+classes with 64-bit natives (ADR-0750).
 Every jar also carries the library skill for AI agents at
 `.agents/skills/relate/SKILL.md`. See `examples/BundledNative.java`.
 

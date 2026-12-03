@@ -226,3 +226,55 @@ def test_read_only_rejects_writes():
     writable = Database(":memory:")
     writable.execute("CREATE ()")
     assert writable.node_count() == 1
+
+
+_PREVIEW_ROWS_QUERY = (
+    "SHOW SETTINGS YIELD name WHERE name STARTS WITH 'relate.preview.' RETURN name"
+)
+
+
+def _preview_names(rows):
+    """The enabled preview features among SHOW SETTINGS rows (ADR-0719),
+    sorted — the one extraction for both read shapes (a native result's
+    ``data`` and a DB-API cursor's ``fetchall()``)."""
+    return sorted(row["name"] for row in rows)
+
+
+def _preview_rows(db):
+    """The enabled preview features a native ``Database`` reports."""
+    return _preview_names(db.execute(_PREVIEW_ROWS_QUERY).data)
+
+
+def test_preview_keyword_opts_one_open_in(monkeypatch):
+    # The typed opt-in (ADR-0719): the keyword enables the feature for
+    # this handle, and an open without it stays gated.
+    monkeypatch.delenv("RELATE_PREVIEW", raising=False)
+    db = Database(":memory:", preview="ontology")
+    assert _preview_rows(db) == ["relate.preview.ontology"]
+    db.execute("CALL db.ontology.get() YIELD ontology RETURN ontology")
+
+    plain = Database(":memory:")
+    assert _preview_rows(plain) == []
+    with pytest.raises(Exception, match="preview feature 'ontology' is not enabled"):
+        plain.execute("CALL db.ontology.get() YIELD ontology RETURN ontology")
+
+
+def test_preview_keyword_survives_reset(monkeypatch):
+    monkeypatch.delenv("RELATE_PREVIEW", raising=False)
+    db = Database(":memory:", preview="ontology")
+    db.reset()
+    assert _preview_rows(db) == ["relate.preview.ontology"]
+
+
+def test_preview_keyword_rejects_an_unknown_name(monkeypatch):
+    monkeypatch.delenv("RELATE_PREVIEW", raising=False)
+    with pytest.raises(Exception, match="unknown preview feature 'nope'"):
+        Database(":memory:", preview="nope")
+
+
+def test_connect_forwards_the_preview_keyword(monkeypatch):
+    monkeypatch.delenv("RELATE_PREVIEW", raising=False)
+    conn = relate.connect(":memory:", preview="ontology")
+    rows = conn.execute(_PREVIEW_ROWS_QUERY).fetchall()
+    assert _preview_names(rows) == ["relate.preview.ontology"]
+    conn.close()

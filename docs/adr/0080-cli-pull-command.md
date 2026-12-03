@@ -4,7 +4,8 @@ area: cli
 date: 2026-09-22
 deciders: CypherLite maintainers
 name: 0080-cli-pull-command
-status: proposed
+status: superseded
+status_note: by [ADR-0158](./0158-streaming-single-process-pull.md)
 tags:
   - commands
   - load

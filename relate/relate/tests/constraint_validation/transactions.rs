@@ -140,9 +140,11 @@ fn positive_controls() {
          CREATE (:Person {email: 'a'})",
     )
     .unwrap();
-    // Swap two values in one statement.
+    // Swap two values in one statement through a free value: each write
+    // lands on a value no other node holds (ADR-0765).
     c.query(
-        "MATCH (x:Person {email: 'a'}), (y:Person {email: 'b'}) SET x.email = 'b', y.email = 'a'",
+        "MATCH (x:Person {email: 'a'}), (y:Person {email: 'b'}) \
+         SET x.email = 'tmp' SET y.email = 'a' SET x.email = 'b'",
     )
     .unwrap();
     // MERGE on an existing value matches instead of creating.

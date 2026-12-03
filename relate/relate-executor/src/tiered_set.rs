@@ -32,7 +32,9 @@ use relate_core::tokens::WorkspaceCharge;
 use relate_core::Result;
 
 use crate::hash_seed::{id_set_with_capacity, seeded_set_with_capacity, IdSet, SeededSet};
-use crate::workspace::{charge_set_delta, word_insert_delta, word_set_bytes};
+#[cfg(test)]
+use crate::workspace::word_set_bytes;
+use crate::workspace::{charge_set_delta, word_insert_delta};
 
 /// T1's capacity: `2^4` words, 128 B — two cache lines.
 const INLINE_WORDS: usize = 16;
@@ -188,6 +190,7 @@ impl TieredWordSet {
 
     /// The accounted bytes of the live representation — the stride-8
     /// figure T1 and the promoted table share, so promotion is free.
+    #[cfg(test)]
     pub(crate) fn bytes(&self) -> u64 {
         word_set_bytes(self.len())
     }
@@ -214,6 +217,7 @@ impl TieredWordSet {
 
     /// The contents without a workspace reservation: the copy a consumer
     /// falls back to when a refused retain must not fail.
+    #[cfg(test)]
     pub(crate) fn clone_contents(&self) -> Self {
         Self {
             tier: self.tier.clone(),
@@ -225,6 +229,7 @@ impl TieredWordSet {
     /// Clone with the workspace retain propagated: an empty set reserves
     /// nothing, a filled one retains its [`TieredWordSet::bytes`], and a
     /// refusal is the caller's to decide (no silent fallback in the set).
+    #[cfg(test)]
     pub(crate) fn try_clone(&self) -> Result<Self> {
         let mut copy = self.clone_contents();
         copy.charge = WorkspaceCharge::retain_with(|| copy.bytes())?;

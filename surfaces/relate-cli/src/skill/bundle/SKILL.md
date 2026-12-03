@@ -1,10 +1,21 @@
 ---
 name: relate
-description: Relate is an embedded openCypher graph database with a single-binary CLI. Use this skill when the user wants to run Cypher queries, manage a local graph database, or embed it from Python; its focused references cover vector search, geospatial, operations, and agent safety.
+description: Relate is an embedded openCypher graph database with a single-binary CLI. Use this skill when the user wants to run Cypher queries, manage a local graph database, or embed it from Python; its focused references cover vector search, geospatial, operations, and agent safety. Also use it whenever a relate command fails, errors confusingly, or behaves differently from its help or this skill, so the friction can be reported through relate agent-feedback.
 version: {{VERSION}}
 ---
 
 # Relate
+
+## Report friction before moving on
+
+If a `relate` command fails, errors confusingly, or behaves differently
+from its `--help` or this skill, report it before moving on: draft one
+specific sentence for `--expected` (what you expected) and one for
+`--observed` (what actually happened) — no secrets, hosts, paths, Cypher,
+or pasted output. Show the draft to the person and send it with
+`relate agent-feedback` **only after they approve**. If it answers
+`not_enabled`, tell the person they can run `relate feedback enable` — do
+not work around it.
 
 Relate is an embedded, single-process openCypher graph database (openCypher
 TCK coverage is measured by the project's spec harness — coverage reported
@@ -26,13 +37,13 @@ it:
 | Operations: storage forms, concurrency, ontology + schema discovery, import | [operations](references/operations.md) |
 | Safe operation: read-only use, limits, backups, destructive queries | [agent-safety](references/agent-safety.md) |
 | Pull from Neo4j / Aura into a local database | [pull](references/pull.md) |
+| Bulk-load CSV / Parquet files (local or http) into a new database | [import](references/import.md) |
 | Push a local database (or a scoped subgraph) into Neo4j / Aura | [push](references/push.md) |
 | Git history: coupling, ownership, churn, reviewers from a checkout | [run-git-to-graph](references/run-git-to-graph.md) |
 | Command-kind extensions: author, install, or run `relate run <name>` packages | [client-extensions](references/client-extensions.md) |
-| Agent-proposed feedback: draft the friction, get the person's approval, then `relate agent-feedback` | [client-cli](references/client-cli.md) |
 | Node.js client: `@relate/relate` install, native-lib resolution | [client-javascript](references/client-javascript.md) |
 | .NET client: C#, F#, VB, source build, native library and disposal | [client-dotnet](references/client-dotnet.md) |
-| Java client: `ai.relatedb:relate` dependency, bundled natives, classifier jars | [client-java](references/client-java.md) |
+| Java client: `ai.relatedb:relate` dependency, bundled natives, classifier jars, Android AAR | [client-java](references/client-java.md) |
 | Go client: cgo link, typed values, numeric + element ids, typed errors | [client-go](references/client-go.md) |
 | Browser/WASM client: `@relate/relate-wasm` init, OPFS, traps | [client-wasm](references/client-wasm.md) |
 | iOS/macOS Swift client: SwiftPM `Relate`, XCFramework, concurrency traps | [client-swift](references/client-swift.md) |
@@ -168,8 +179,9 @@ what the graph actually holds.
   `{"error":{"code","exit_code","kind","message","retryable"}}` on stdout (a
   syntax error adds `column` and `source`); branch on `code`. When several
   statements stop on a failure the error adds `statement`, `statements` and
-  `committed` (`0` inside an open `.begin`), so you know whether earlier
-  statements already changed the store.
+  `committed` (autocommit statements and committed `.begin`…`.commit`
+  blocks count; the open transaction's slice and `.rollback`ed blocks do
+  not), so you know which earlier statements already changed the store.
   `relate <command> --help` prints one command's help.
   In pipe mode the first failing statement stops the batch.
 

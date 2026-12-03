@@ -106,6 +106,12 @@ impl Drop for EnvSeamWindow {
 /// reads this one's. No open site acquires the seam by hand: callers
 /// hold their pin window and open through here.
 pub fn open(uri: &str, opts: relate::OpenOptions) -> relate::Database {
+    try_open(uri, opts).unwrap()
+}
+
+/// [`open`]'s fallible form, for a test asserting on a refused open —
+/// the same seam, the refusal returned instead of unwrapped.
+pub fn try_open(uri: &str, opts: relate::OpenOptions) -> relate::Result<relate::Database> {
     let _seam = env_seam_scope();
-    relate::Database::open_with(uri, opts).unwrap()
+    relate::Database::open_with(uri, opts)
 }

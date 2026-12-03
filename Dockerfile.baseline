@@ -15,7 +15,6 @@
 # standalone build without them fails loudly instead of resolving whatever
 # `rust:…`/`debian:…` tag, or keying a cache on a stale toolchain, a default
 # would spell (REL8-2081, REL8-2097).
-ARG BASELINE_TOOLCHAIN
 ARG BASELINE_BUILD_IMAGE
 ARG BASELINE_RUN_IMAGE
 FROM ${BASELINE_BUILD_IMAGE} AS build
@@ -26,10 +25,8 @@ FROM ${BASELINE_BUILD_IMAGE} AS build
 RUN echo 'Acquire::Retries "5";' > /etc/apt/apt.conf.d/80retries
 RUN apt-get update \
     && apt-get install -y --no-install-recommends ca-certificates
-# Re-declared in the stage: an ARG before FROM is global and BuildKit does
-# not substitute it (or any build-arg without a stage declaration) into a
-# stage's RUN — the cache id and the guard below would carry the literal
-# `${…}` text. The re-declaration inherits the global default / build-arg.
+# Declared in the stage: BuildKit substitutes a build-arg into a stage's RUN
+# only when the stage declares it.
 ARG BASELINE_TOOLCHAIN
 ARG TARGETARCH
 ARG LANE_BINS
@@ -41,10 +38,10 @@ RUN --mount=type=cache,id=relate-cargo-registry-${TARGETARCH},target=/usr/local/
     --mount=type=cache,id=relate-cargo-git-${TARGETARCH},target=/usr/local/cargo/git,sharing=locked \
     --mount=type=cache,id=relate-${LANE_CACHE_ID}-target-${BASELINE_TOOLCHAIN}-${TARGETARCH},target=/src/target,sharing=locked \
     set -eu; \
-    if [ -z "${BASELINE_TOOLCHAIN}" ] || [ -z "${LANE_BINS}" ] || [ -z "${LANE_CACHE_ID}" ] || [ -z "${LANE_ENTRYPOINT}" ]; then \
-      echo "BASELINE_TOOLCHAIN, LANE_BINS, LANE_CACHE_ID and LANE_ENTRYPOINT are required (see the header)" >&2; \
-      exit 1; \
-    fi; \
+    : "${BASELINE_TOOLCHAIN:?is required (see the header)}" \
+      "${LANE_BINS:?is required (see the header)}" \
+      "${LANE_CACHE_ID:?is required (see the header)}" \
+      "${LANE_ENTRYPOINT:?is required (see the header)}"; \
     bins=""; \
     for bin in ${LANE_BINS}; do bins="${bins} --bin ${bin}"; done; \
     cargo build --release ${bins}; \
@@ -53,13 +50,11 @@ RUN --mount=type=cache,id=relate-cargo-registry-${TARGETARCH},target=/usr/local/
 
 FROM ${BASELINE_RUN_IMAGE}
 ARG LANE_ENTRYPOINT
-# The same three-name refusal as the build stage: a stage-only rebuild
-# bypasses it, and an empty entrypoint would exec the empty string — a
-# container exit 127 at run time instead of a build-time refusal.
-RUN [ -n "${LANE_ENTRYPOINT}" ] || { echo "LANE_BINS, LANE_CACHE_ID and LANE_ENTRYPOINT are required (see the header)" >&2; exit 1; }
 COPY --from=build /out/ /usr/local/bin/
-RUN mkdir -p /report
-# The entrypoint is a build arg, so the exec form cannot carry it; the one
-# shim execs the lane's binary with the container's own arguments.
-ENV RELATE_LANE_ENTRYPOINT=${LANE_ENTRYPOINT}
-ENTRYPOINT ["/bin/sh", "-c", "exec \"$RELATE_LANE_ENTRYPOINT\" \"$@\"", ""]
+# The entrypoint is a build arg, so the exec form cannot name it; a fixed
+# symlink to the lane's binary lets ENTRYPOINT stay a plain exec form. The
+# `:?` refuses an empty name at build time (a stage-only rebuild skips the
+# build stage's guard).
+RUN mkdir -p /report \
+    && ln -s "/usr/local/bin/${LANE_ENTRYPOINT:?is required (see the header)}" /usr/local/bin/lane-entrypoint
+ENTRYPOINT ["/usr/local/bin/lane-entrypoint"]

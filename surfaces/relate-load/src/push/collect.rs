@@ -48,6 +48,27 @@ pub(crate) struct LocalRel {
     pub properties: BTreeMap<String, Value>,
 }
 
+impl From<&relate::Node> for LocalNode {
+    fn from(node: &relate::Node) -> Self {
+        LocalNode {
+            id: node.id,
+            labels: node.labels.to_vec(),
+            properties: props_of(&node.properties),
+        }
+    }
+}
+
+impl From<&relate::Relationship> for LocalRel {
+    fn from(rel: &relate::Relationship) -> Self {
+        LocalRel {
+            rel_type: rel.rel_type.clone(),
+            start: rel.start,
+            end: rel.end,
+            properties: props_of(&rel.properties),
+        }
+    }
+}
+
 /// The scoped subgraph. Nodes are unique by id; rels may repeat only if the
 /// store itself does.
 #[derive(Debug, Clone, Default)]
@@ -107,7 +128,7 @@ fn read_query_scope(conn: &mut Connection, arg: &str) -> Result<ScopeGraph, Load
             .map_err(|e| LoadError::Engine(e.to_string()))?;
         for row in &result.rows {
             for cell in row {
-                acc.walk_value(cell);
+                acc.walk_value(cell, statement)?;
             }
         }
     }
@@ -178,12 +199,11 @@ fn read_types_scope(conn: &mut Connection, types: &[String]) -> Result<ScopeGrap
 /// sorted by id so the plan (and its report) are deterministic, and rels
 /// filtered to the ones whose endpoints are both in the node set; the
 /// dangling rest is counted, never silently dropped.
-fn finish_graph(nodes: HashMap<NodeId, LocalNode>, mut rels: Vec<LocalRel>) -> ScopeGraph {
-    let mut nodes: Vec<LocalNode> = nodes.into_values().collect();
-    nodes.sort_by_key(|a| a.id);
-    let present: HashSet<NodeId> = nodes.iter().map(|n| n.id).collect();
+fn finish_graph(ids: HashMap<NodeId, LocalNode>, mut rels: Vec<LocalRel>) -> ScopeGraph {
     let total = rels.len();
-    rels.retain(|rel| present.contains(&rel.start) && present.contains(&rel.end));
+    rels.retain(|rel| ids.contains_key(&rel.start) && ids.contains_key(&rel.end));
+    let mut nodes: Vec<LocalNode> = ids.into_values().collect();
+    nodes.sort_by_key(|a| a.id);
     ScopeGraph {
         nodes,
         dangling_rels: total - rels.len(),
@@ -211,11 +231,7 @@ fn query_nodes(conn: &mut Connection, cypher: &str) -> Result<Vec<LocalNode>, Lo
                 "`{cypher}` returned a non-node cell"
             )));
         };
-        out.push(LocalNode {
-            id: node.id,
-            labels: node.labels.to_vec(),
-            properties: props_of(&node.properties),
-        });
+        out.push(LocalNode::from(&**node));
     }
     Ok(out)
 }
@@ -238,22 +254,9 @@ fn query_rels(
             )));
         };
         out.push((
-            LocalNode {
-                id: start.id,
-                labels: start.labels.to_vec(),
-                properties: props_of(&start.properties),
-            },
-            LocalRel {
-                rel_type: rel.rel_type.clone(),
-                start: rel.start,
-                end: rel.end,
-                properties: props_of(&rel.properties),
-            },
-            LocalNode {
-                id: end.id,
-                labels: end.labels.to_vec(),
-                properties: props_of(&end.properties),
-            },
+            LocalNode::from(&**start),
+            LocalRel::from(&**rel),
+            LocalNode::from(&**end),
         ));
     }
     Ok(out)
@@ -271,11 +274,9 @@ struct ScopeAccumulator {
 
 impl ScopeAccumulator {
     fn add_node(&mut self, node: &relate::Node) {
-        self.nodes.entry(node.id).or_insert_with(|| LocalNode {
-            id: node.id,
-            labels: node.labels.to_vec(),
-            properties: props_of(&node.properties),
-        });
+        self.nodes
+            .entry(node.id)
+            .or_insert_with(|| LocalNode::from(node));
     }
 
     fn add_rel(&mut self, rel: &relate::Relationship) {
@@ -283,20 +284,18 @@ impl ScopeAccumulator {
         // own relationship id identifies it for free, so the row set
         // never double-counts.
         if self.seen_rels.insert(rel.id) {
-            self.rels.push(LocalRel {
-                rel_type: rel.rel_type.clone(),
-                start: rel.start,
-                end: rel.end,
-                properties: props_of(&rel.properties),
-            });
+            self.rels.push(LocalRel::from(rel));
         }
     }
 
     /// Walk one result cell collecting nodes and rels: elements directly,
-    /// lists and maps element-wise, paths node-by-node. Other values are
-    /// ignored — the shape check already guarantees graph returns.
-    fn walk_value(&mut self, value: &Value) {
+    /// lists and maps element-wise, paths node-by-node. `null` (an absent
+    /// `OPTIONAL MATCH` element) contributes nothing; any other value is
+    /// a typed error, the same policy as [`query_nodes`] / [`query_rels`]:
+    /// the shape check only sees expression syntax, not runtime values.
+    fn walk_value(&mut self, value: &Value, statement: &str) -> Result<(), LoadError> {
         match value {
+            Value::Null => {}
             Value::Node(node) => self.add_node(node),
             Value::Relationship(rel) => self.add_rel(rel),
             Value::Path(path) => {
@@ -309,16 +308,21 @@ impl ScopeAccumulator {
             }
             Value::List(items) => {
                 for item in items.iter() {
-                    self.walk_value(item);
+                    self.walk_value(item, statement)?;
                 }
             }
             Value::Map(entries) => {
                 for entry in entries.values() {
-                    self.walk_value(entry);
+                    self.walk_value(entry, statement)?;
                 }
             }
-            _ => {}
+            _ => {
+                return Err(LoadError::Shape(format!(
+                    "`{statement}` returned a non-graph value; a push --query must return nodes, relationships or paths"
+                )))
+            }
         }
+        Ok(())
     }
 }
 
@@ -437,5 +441,33 @@ mod tests {
         .unwrap();
         assert_eq!(graph.nodes.len(), 2);
         assert_eq!(graph.rels.len(), 1);
+    }
+
+    /// A bare variable passes the static shape check whatever it holds: a
+    /// scalar bound by `UNWIND` or `WITH` reaches `walk_value` at run time
+    /// and is a typed error there, never silently dropped (the static
+    /// check's own message differs, so this pins the runtime arm).
+    #[test]
+    fn query_scope_rejects_non_graph_runtime_values() {
+        let db = movies_db();
+        for query in ["UNWIND [1, 2] AS n RETURN n", "WITH 1 AS n RETURN n"] {
+            let err = read_scope(&db, &PushScope::Query(query.into())).unwrap_err();
+            assert!(
+                matches!(&err, LoadError::Shape(m) if m.contains("returned a non-graph value")),
+                "{query}: {err}"
+            );
+        }
+    }
+
+    /// An absent `OPTIONAL MATCH` element is `null`, which adds nothing.
+    #[test]
+    fn query_scope_skips_null_cells() {
+        let db = movies_db();
+        let graph = read_scope(
+            &db,
+            &PushScope::Query("OPTIONAL MATCH (n:Nope) RETURN n".into()),
+        )
+        .unwrap();
+        assert_eq!(graph.nodes.len(), 0);
     }
 }

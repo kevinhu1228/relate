@@ -1,6 +1,5 @@
 # Executor fns returning Vec<Row> / Result<Vec<Row>> (ADR-0555). Format: <file under relate/relate-executor/src>::<fn> # <reason>.
 # Remove a line when its fn is gone or streams; never add one without a reason.
-exec/agg_fold/one_hop.rs::finish # projection/filter stage materializes its rows; to be replaced by streaming
 exec/aggregate/group.rs::finish # emits one row per group, bounded by the group map the aggregation already holds and charges
 exec/aggregate/group.rs::aggregate_ex # the aggregate landing's group rows, bounded by the group map the aggregation already holds and charges
 exec/batch.rs::try_scan_filter_batch # batch rung result handed back to the ladder; to be replaced by streaming (ADR-0555 follow-up)
@@ -22,7 +21,10 @@ exec/procedures/ontology.rs::exec_ontology_write_call # the ontology writes' mat
 exec/compose.rs::compose_into # the CALL composition's materializing form over the feed spine: the consumer that cannot fold holds these rows, and ADR-0463 charges them
 exec/feed.rs::drain # the held stream's one handoff to a not-yet-migrated clause arm (ADR-0660 incremental migration); gone once the arms are transformers
 exec/feed.rs::held_or_stopped # the stopped-stream handoff's one reshape: collects the stream's own already-held rows (charged where they were held) for drain, materialize and into_held — a stopped stream answers an empty Vec, never the stopped rows; no new container
-exec/hub_join.rs::hub_join_answer # the join's reduced answer rows — the clause arm's materializing landing (match_paths' own); the fan-out itself streams batch by batch, only the reduced output collects
+exec/join/mod.rs::hash_join_answer # the join's reduced answer rows — the clause arm's materializing landing (match_paths' own); the fan-out itself streams batch by batch, only the reduced output collects
+exec/join/cross.rs::try_cross_clause_hash_join # cross-clause hash join answer rows matching match_clause landing (ADR-0732)
+exec/join/varlen.rs::try_junction_split_hash_join # junction-split hash join answer rows matching match_clause landing (ADR-0732)
+exec/match_clause.rs::try_join_ladder # unified join ladder dispatcher answer rows (ADR-0732, ADR-0749)
 exec/feed.rs::into_vec # moves the batch's own already-bounded rows out to the one consumer that needs the Vec (the write barrier): no new container, no copy
 exec/catalog_schema.rs::catalog_alter_database # bounded catalog/admin/procedure result, not graph-sized
 exec/catalog_schema.rs::catalog_create_constraint # bounded catalog/admin/procedure result, not graph-sized
@@ -59,8 +61,7 @@ exec/dispatch.rs::run_nested_clauses # clause driver hands its driving table to 
 exec/dispatch.rs::run_nested_clauses_scoped # clause driver hands its driving table to the next clause; to be replaced by streaming
 exec/graph_type_schema.rs::alter_current_graph_type # bounded catalog/admin/procedure result, not graph-sized
 exec/graph_type_schema.rs::catalog_create_graph_type # bounded catalog/admin/procedure result, not graph-sized
-exec/kernels/chain.rs::emit_rows # clause arm materializes its output rows; to be replaced by streaming
-exec/kernels/frontier_run.rs::try_frontier_rows # rung result handed back to the ladder, bounded by the rung's own breaker; returns FrontierRows, a ROW_VEC_CARRIERS wrapper; ADR-0555 follow-up
+exec/frontier/frontier_run.rs::try_frontier_rows # rung result handed back to the ladder, bounded by the rung's own breaker; returns FrontierRows, a ROW_VEC_CARRIERS wrapper; ADR-0555 follow-up
 exec/kernels/mod.rs::try_match_kernel # kernel rung result handed back to the ladder; to be replaced by streaming (ADR-0555 follow-up)
 exec/label_set_groups.rs::group_label_sets # emits one row per distinct group key, bounded by the label-set map and charged to the expression budget (ADR-0589)
 exec/label_set_groups.rs::label_set_groups_result # the final page of the grouped answer, bounded by the label-set map and charged to the expression budget (ADR-0589)

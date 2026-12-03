@@ -22,6 +22,9 @@ import java.util.function.UnaryOperator;
  * <ol>
  *   <li>{@code RELATE_LIB} — an explicit library path, a development
  *       escape hatch only;</li>
+ *   <li>on the Android runtime, the library name {@value #ANDROID_LIBRARY_NAME}:
+ *       the APK carries {@code jni/<abi>/librelate_ffi.so} and JNA resolves it
+ *       from the app's native directory (ADR-0750);</li>
  *   <li>the bundled resource {@code /native/<key>/<library>} for the running
  *       platform (the fat jar carries all five, a classifier jar one),
  *       extracted once into a per-version cache directory;</li>
@@ -34,6 +37,9 @@ import java.util.function.UnaryOperator;
 final class NativeLoader {
     /** The published Maven coordinate (groupId:artifactId), spelled once. */
     static final String COORDINATE = "ai.relatedb:relate";
+
+    /** The name JNA resolves from an Android APK's native directory ({@code librelate_ffi.so}). */
+    static final String ANDROID_LIBRARY_NAME = "relate_ffi";
 
     /** The system property that relocates the extraction cache root. */
     static final String CACHE_PROPERTY = "relate.native.cache";
@@ -60,9 +66,22 @@ final class NativeLoader {
      * the override nor the extracted bundled native may hand it one.
      */
     static String libraryPath() {
-        String override = nonEmpty(System.getenv(NativePlatform.OVERRIDE_ENV));
+        return libraryPath(System.getenv(NativePlatform.OVERRIDE_ENV), isAndroid());
+    }
+
+    /**
+     * {@link #libraryPath()} with its two runtime facts passed in, so the
+     * Android branch is testable on a desktop JVM. On Android the postcondition
+     * differs by design: the result is a library <em>name</em>, which is what
+     * JNA needs to find the APK's packaged library.
+     */
+    static String libraryPath(String overrideEnv, boolean android) {
+        String override = nonEmpty(overrideEnv);
         if (override != null) {
             return overridePath(override);
+        }
+        if (android) {
+            return ANDROID_LIBRARY_NAME;
         }
         NativePlatform platform = NativePlatform.current();
         String version = version();
@@ -84,6 +103,20 @@ final class NativeLoader {
             throw new RelateException("relate: cannot extract the bundled native library "
                     + platform.resourcePath() + " into " + root + ": " + e + ". " + cacheHint(), e);
         }
+    }
+
+    /**
+     * Whether this is the Android runtime, from the JVM vendor property
+     * ({@code "The Android Project"} on ART and Dalvik). Android is detected
+     * from the runtime, never added to {@link NativePlatform}, which stays
+     * desktop-only.
+     */
+    static boolean isAndroid() {
+        return isAndroidVendor(System.getProperty("java.vm.vendor"));
+    }
+
+    static boolean isAndroidVendor(String vmVendor) {
+        return "The Android Project".equals(vmVendor);
     }
 
     /**

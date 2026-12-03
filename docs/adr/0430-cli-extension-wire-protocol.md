@@ -3,7 +3,8 @@ type: adr
 area: ecosystem
 claim: d31cc31e20106ac2143e29241da25ed21a9478e6
 name: 0430-cli-extension-wire-protocol
-status: proposed
+status: superseded
+status_note: by [ADR-0447](./0447-extension-single-wire.md)
 tags:
   - extensions
 title: The extension wire protocol v1

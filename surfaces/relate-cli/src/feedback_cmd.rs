@@ -15,17 +15,14 @@ use std::process::{Command, Stdio};
 
 use chrono::{DateTime, SecondsFormat, Utc};
 use relate_feedback::authorization::{Authorization, FeedbackConsent, DEFAULT_AUTHORIZATION_DAYS};
-use relate_feedback::opt_out;
 use relate_feedback::report::Category;
 use relate_feedback::sender;
-use relate_feedback::state;
 
-use crate::agent_mode::FeedbackSurface;
 use crate::config_dir::env_var as env;
 use crate::parse_error::{flag_value, set_once, ParseError};
 
 /// The command word, also the config-dir error's command prefix.
-const WORD: &str = "feedback";
+pub(crate) const WORD: &str = "feedback";
 
 /// The two action words. They are always actions: text equal to one is sent
 /// through `--observed` (ADR-0069's lifecycle-verb grammar).
@@ -188,23 +185,11 @@ pub fn run(action: FeedbackAction) -> i32 {
     }
 }
 
-/// The absent surface's one-line hint: a mode-gated command typed in the
-/// other mode is an unknown command that names the surface this run has and
-/// that the grant is a person's act at a terminal.
-pub(crate) fn refuse_absent_surface(typed: &str, surface: FeedbackSurface) -> i32 {
-    let hint = match surface {
-        FeedbackSurface::Human => {
-            "the person's feedback surface is 'relate feedback'; the agent surface is \
-             'relate agent-feedback', and the grant is managed by a person at a terminal \
-             ('relate feedback enable')"
-        }
-        FeedbackSurface::Agent => {
-            "this run's feedback surface is 'relate agent-feedback'; the grant is managed by \
-             a person at a terminal ('relate feedback enable')"
-        }
-    };
-    crate::print_error(format!("Error: unknown command: {typed}. {hint}"));
-    2
+/// The person's enable invocation — the one spelling the refusals, the
+/// agent hint and the agent-context readout all name, built from this
+/// module's own verb and action words.
+pub(crate) fn enable_invocation() -> String {
+    format!("relate {} {}", WORD, FeedbackAction::Enable.as_str())
 }
 
 /// File a GitHub issue: derive the title and body, build and print the
@@ -385,8 +370,7 @@ fn state_with(
     {
         return code;
     }
-    let telemetry = opt_out::resolve(env, state::load_config_telemetry(dir));
-    println!("{}", state_line(telemetry, &record, Utc::now()));
+    println!("{}", state_line(&record, Utc::now()));
     println!(
         "{}",
         crate::help::command_usage(crate::help::HelpTopic::Feedback)
@@ -394,16 +378,10 @@ fn state_with(
     0
 }
 
-/// The standing state line: the telemetry opt-out layer first (it suppresses
-/// every agent send), then the grant's window and destination.
-fn state_line(
-    telemetry: opt_out::EffectiveState,
-    record: &FeedbackConsent,
-    now: DateTime<Utc>,
-) -> String {
-    if !telemetry.enabled() {
-        return format!("feedback {}", telemetry.status_line());
-    }
+/// The standing state line: the grant's window and destination. The
+/// telemetry ladder does not appear — it governs automatic usage metrics,
+/// never a granted feedback report.
+fn state_line(record: &FeedbackConsent, now: DateTime<Utc>) -> String {
     match record.authorization(now) {
         Authorization::Authorized { until, endpoint } => format!(
             "feedback enabled until {} ({endpoint})",
@@ -703,50 +681,35 @@ mod tests {
         assert_eq!(FeedbackConsent::load(dir), FeedbackConsent::default());
     }
 
-    /// The standing state line names the deciding layer, the grant window
-    /// and the destination (restored after the ask split — it is the
-    /// retained `state_line`'s only test).
+    /// The standing state line names the grant window and the destination,
+    /// and ignores the telemetry ladder (restored after the ask split).
     #[test]
-    fn state_line_reports_the_layer_the_window_and_the_destination() {
+    fn state_line_reports_the_window_and_the_destination() {
         let now = DateTime::parse_from_rfc3339("2026-11-12T12:00:00Z")
             .unwrap()
             .with_timezone(&Utc);
-        let enabled = opt_out::EffectiveState::Default;
         let authorized = |until: &str| FeedbackConsent {
             endpoint: Some("https://api.mixpanel.com/track".to_string()),
             authorized_until: Some(until.to_string()),
             ..FeedbackConsent::default()
         };
         assert_eq!(
-            state_line(enabled, &authorized("2026-12-12T12:00:00Z"), now),
+            state_line(&authorized("2026-12-12T12:00:00Z"), now),
             "feedback enabled until 2026-12-12T12:00:00Z \
              (https://api.mixpanel.com/track)"
         );
         assert_eq!(
-            state_line(enabled, &FeedbackConsent::default(), now),
+            state_line(&FeedbackConsent::default(), now),
             "feedback disabled (not enabled)"
         );
         let declined = FeedbackConsent {
             declined: true,
             ..FeedbackConsent::default()
         };
+        assert_eq!(state_line(&declined, now), "feedback disabled (declined)");
         assert_eq!(
-            state_line(enabled, &declined, now),
-            "feedback disabled (declined)"
-        );
-        assert_eq!(
-            state_line(enabled, &authorized("2026-11-01T12:00:00Z"), now),
+            state_line(&authorized("2026-11-01T12:00:00Z"), now),
             "feedback disabled (authorization expired)"
         );
-        for disabled in [
-            opt_out::EffectiveState::DoNotTrack,
-            opt_out::EffectiveState::Env(false),
-            opt_out::EffectiveState::ConfigFile(false),
-        ] {
-            assert_eq!(
-                state_line(disabled, &authorized("2026-12-12T12:00:00Z"), now),
-                format!("feedback {}", disabled.status_line())
-            );
-        }
     }
 }

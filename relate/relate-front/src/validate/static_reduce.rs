@@ -139,20 +139,10 @@ fn uniform_list_element_type(list: &Expr) -> Option<LiteralValueKind> {
 mod tests {
     use super::*;
     use crate::ast::tree::tests::return_expr_of;
-    use crate::validate::static_types::parse_and_check_static_ops;
+    use crate::validate::static_types::{parse_and_check_static_ops, static_rejection};
 
     fn assert_temporal_fault(query: &str) {
-        let err = parse_and_check_static_ops(query)
-            .expect_err(&format!("expected a compile-time type fault for `{query}`"));
-        assert!(
-            matches!(err, EngineError::Semantic { .. }),
-            "`{query}` must fail at compile time (Semantic), got {err:?}"
-        );
-        assert_eq!(
-            err.kind(),
-            ErrorKind::InvalidArgumentType,
-            "`{query}` must carry the InvalidArgumentType detail"
-        );
+        static_rejection(query, ErrorKind::InvalidArgumentType);
     }
 
     fn assert_untouched(query: &str) {

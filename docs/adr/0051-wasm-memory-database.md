@@ -4,7 +4,8 @@ area: surface
 date: 2026-09-17
 deciders: CypherLite / MemoryDB merge
 name: 0051-wasm-memory-database
-status: accepted
+status: superseded
+status_note: by [ADR-0065](./0065-withdraw-wasm-swift-surfaces.md)
 tags:
   - wasm
 title: WASM product path is Database `:memory:`

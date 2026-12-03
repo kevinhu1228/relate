@@ -4,7 +4,8 @@ area: engine
 date: 2026-09-27
 deciders: CypherLite maintainers
 name: 0116-fixed-namespaces-community-edition-semantics
-status: accepted
+status: superseded
+status_note: by [ADR-0229](./0229-remove-system-ontologies-cypher-surface.md) and [ADR-0276](./0276-store-level-databases-catalog.md) and [ADR-0307](./0307-bolt-failure-carries-neo4j-status-codes.md) and [ADR-0590](./0590-administration-command-composition-boundary.md)
 tags:
   - conformance
   - namespaces
@@ -30,6 +31,7 @@ REFERENCES:
   - "[[adr/0554-dash-bearing-element-id-segment]]"
   - "[[adr/0590-administration-command-composition-boundary]]"
   - "[[adr/0593-system-ontologies-visibility-preview-gate]]"
+  - "[[adr/0719-store-committed-config-file]]"
 SUPERSEDES:
   - "[[adr/0046-cypherlite-parser-memorydb-runtime]]"
 ---
@@ -148,6 +150,15 @@ Cypher. CypherLite has one user database, so it holds at most one ontology.
      and it will be routed automatically.",
      `Neo.ClientError.Statement.SyntaxError`; fixture case
      `use_neo4j_show_databases`).
+
+   Two further `system` composition rules (live corpus, 2026-11-29): a
+   procedure `CALL` composed with `SHOW INDEXES`/`SHOW CONSTRAINTS` in one
+   query part fails with the same `The following clauses are not allowed on
+   a system database: <command>.` text (42NA9), and `SHOW CURRENT GRAPH
+   TYPE` composed with any other command or `CALL` fails as the
+   `NotAllowedOnSystemDatabase` clause composition (42001, syntax class) —
+   it runs on `system` only alone or with its own trailing `RETURN`,
+   whether a `USE system` clause or the session routes the statement.
 
    `USE system` + administration command stays accepted — live CE rejects
    even `USE system ALTER DATABASE …` with 42N79, so that acceptance is a
@@ -306,3 +317,10 @@ namespace is visible only under the `ontology` preview opt-in
 opt-in is off, and the name resolves as unknown (42N00) at every routing
 site. The three fixed namespaces, the durable catalog row of §8/§10 and
 the behavior with the opt-in set are unchanged.
+
+[ADR-0719](./0719-store-committed-config-file.md) adds `SHOW SETTINGS` to §2's database-administration
+commands — a read-only listing of the store's resolved settings (name,
+value, source), runnable from any namespace like the rest of the
+family, with gated feature names appearing only while enabled. No
+write or administration command is added: the command reports state,
+never mutates it.

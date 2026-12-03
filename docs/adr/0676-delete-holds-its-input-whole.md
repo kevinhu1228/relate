@@ -64,3 +64,12 @@ clause's contract.
   answered under a one-batch pool. That is the same trade the
   pre-streaming engine made; the streamed form (Decision 4) is the way back.
 - The spec corpus's Set scenario passes on this engine again.
+
+## Later references
+
+[ADR-0760](./0760-delete-connected-node-check-at-write-boundary.md) moves
+the `DeleteConnectedNode` check from the node delete to the write
+boundary, so the rels-before-nodes order within one clause is no longer
+what keeps a repaired node delete from failing; the clause still deletes
+relationships first, and a later clause of the same statement may now
+delete the relationships of a node an earlier clause deleted.

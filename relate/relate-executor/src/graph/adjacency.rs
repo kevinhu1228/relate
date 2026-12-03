@@ -520,6 +520,22 @@ impl Graph {
             .sum()
     }
 
+    /// Typed adjacency length over an explicit deduplicated slice of interned
+    /// type ids (ADR-0739).
+    pub(crate) fn typed_adj_len_ids(
+        &self,
+        id: NodeId,
+        dir: relate_ir::Direction,
+        type_ids: &[u32],
+    ) -> usize {
+        if type_ids.is_empty() {
+            return 0;
+        }
+        self.sides(dir)
+            .map(|(side, _)| side.typed_len(id, type_ids.iter().copied()))
+            .sum()
+    }
+
     /// One node's out-degree on one rel type (the typed adjacency chunk
     /// length) — the id-based core `typed_adj_len`'s per-type arm and the
     /// LABS-351 histogram maintenance both consume. No string re-interning:

@@ -13,9 +13,8 @@
 
 use crate::common;
 
-use common::{
-    connection, find_node, has_notification, notifications_of_kind, params, plan, two_label_store,
-};
+use common::plan::{find_node, plan};
+use common::{connection, has_notification, notifications_of_kind, params, two_label_store};
 use relate::Database;
 use relate_model::wire::NotificationKind;
 
@@ -72,13 +71,14 @@ fn explain_cartesian_product_emits_one_notification_and_a_plain_run_none() {
         "the cartesian kind is operator-scoped"
     );
     // The operator id is the tree's own id, not a second numbering.
-    let tree = common::plan(&explained);
+    let tree = common::plan::plan(&explained);
     assert!(
-        tree.children
-            .iter()
-            .any(|child| child.warnings.iter().any(|warning| {
-                warning.name() == "CartesianProduct" && Some(child.id) == notification.operator_id()
-            })),
+        common::plan::find_node_where(tree, |node| {
+            node.warnings.iter().any(|warning| {
+                warning.name() == "CartesianProduct" && Some(node.id) == notification.operator_id()
+            })
+        })
+        .is_some(),
         "the notification names the warned operator's id: {tree:?}"
     );
 
@@ -270,8 +270,9 @@ fn explain_all_nodes_scan_projects_the_warning_text_to_a_notification() {
         notification.description(),
         "the scan matches every node; add a label to narrow it"
     );
-    let tree = common::plan(&explained);
-    let scan = tree.children.first().expect("the scan operator");
+    let tree = common::plan::plan(&explained);
+    let scan = common::plan::find_node_where(tree, |node| !node.warnings.is_empty())
+        .expect("the warned scan operator");
     assert_eq!(
         notification.description(),
         scan.warnings[0].message(),
@@ -415,7 +416,7 @@ fn explain_unbounded_variable_length_pattern_names_the_expand_operator() {
         !notification.remedy().is_empty(),
         "every notification carries a remedy"
     );
-    let tree = common::plan(&explained);
+    let tree = common::plan::plan(&explained);
     let expand = find_node(tree, "Expand").expect("the variable-length pattern is an Expand");
     assert_eq!(
         notification.operator_id(),
@@ -464,7 +465,7 @@ fn explain_missing_index_remedy_is_runnable_and_silences_after_creation() {
         "CREATE INDEX relate_Person__name FOR (n:Person) ON (n.name)",
         "the instance remedy is the exact runnable statement"
     );
-    let tree = common::plan(&explained);
+    let tree = common::plan::plan(&explained);
     let scan = find_node(tree, "NodeByLabelScan").expect("the labeled scan");
     assert_eq!(notification.operator_id(), Some(scan.id));
 

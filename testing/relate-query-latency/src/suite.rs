@@ -120,6 +120,7 @@ pub fn run_suite(opts: &SuiteOptions) -> Result<Report> {
         },
         graph,
         peak_rss_bytes: process_peak_rss_bytes(),
+        cpu_model: crate::report::detect_cpu_model(),
         queries: outcomes,
     })
 }

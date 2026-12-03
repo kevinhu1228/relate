@@ -371,15 +371,25 @@ fn case_return(cypher: &str) -> crate::ast::CaseExpr {
     }
 }
 
+/// The `i`th WHEN's condition as the comparison predicate the
+/// simple-CASE tests assert through.
+fn when_condition(c: &crate::ast::CaseExpr, i: usize) -> &crate::ast::ComparisonExpr {
+    let Expr::Comparison(cmp) = &c.whens[i].condition else {
+        panic!(
+            "expected comparison predicate, got {:?}",
+            c.whens[i].condition
+        );
+    };
+    cmp
+}
+
 /// Generalized simple-CASE `WHEN <comparison operator> <expr>`
 /// (CIP-143/CIP-190): the CASE operand is the implicit left-hand side.
 #[test]
 fn test_parse_simple_case_comparison_when_operand() {
     let c = case_return("RETURN CASE x WHEN < 1 THEN 1 ELSE 2 END");
     assert_eq!(c.whens.len(), 1);
-    let Expr::Comparison(cmp) = &c.whens[0].condition else {
-        panic!("expected comparison predicate");
-    };
+    let cmp = when_condition(&c, 0);
     assert_eq!(cmp.op, "<");
     assert!(matches!(&cmp.left, Expr::Variable(v) if v == "x"));
 }
@@ -388,10 +398,33 @@ fn test_parse_simple_case_comparison_when_operand() {
 #[test]
 fn test_parse_simple_case_regex_when_operand() {
     let c = case_return("RETURN CASE n.name WHEN =~ 'C.*t' THEN 10 ELSE 15 END");
-    let Expr::Comparison(cmp) = &c.whens[0].condition else {
-        panic!("expected comparison predicate");
-    };
+    assert_eq!(when_condition(&c, 0).op, "=~");
+}
+
+/// The CASE position's `=~` right operand is a full expression — the
+/// operand grammar the leading comparison operators and the plain
+/// values have in that position — so right operands looser than an
+/// add-or-subtract expression ride the regex comparison's right side
+/// (the ASTs the leading-comparison route produced before the class
+/// move) instead of ending the WHEN operand.
+#[test]
+fn test_parse_simple_case_regex_when_operand_takes_a_full_expression() {
+    let c = case_return("RETURN CASE n.name WHEN =~ 'C.*t' OR 'D.*t' THEN 1 ELSE 2 END");
+    let cmp = when_condition(&c, 0);
     assert_eq!(cmp.op, "=~");
+    assert!(
+        matches!(&cmp.right, Expr::Binary(b) if b.op == "OR"),
+        "the OR rides the regex rhs, got {:?}",
+        cmp.right
+    );
+
+    let c = case_return("RETURN CASE n.name WHEN =~ 'a' IN ['a', 'b'] THEN 1 ELSE 2 END");
+    let cmp = when_condition(&c, 0);
+    assert!(
+        matches!(&cmp.right, Expr::In(_)),
+        "the IN predicate rides the regex rhs, got {:?}",
+        cmp.right
+    );
 }
 
 /// Comma-separated `<when operand list>` (CIP-143/CIP-190): the elements
@@ -829,6 +862,85 @@ fn test_parse_chained_comparison() {
         },
         _ => panic!("expected return"),
     }
+}
+
+/// The single `=~` form still parses as the `Comparison` every consumer
+/// of the spelling reads — only its grammar position moves.
+#[test]
+fn test_parse_regex_match() {
+    let stmt = parse_ok("RETURN 'abc' =~ 'a'");
+    let Expr::Comparison(cmp) = return_expr(&stmt) else {
+        panic!("expected comparison");
+    };
+    assert_eq!(cmp.op, "=~");
+    assert!(matches!(&cmp.left, Expr::Literal(_)));
+    assert!(matches!(&cmp.right, Expr::Literal(_)));
+}
+
+/// `=~` is an advanced comparison operator, the class of the string
+/// predicates, not one of the six chainable simple comparisons: chaining
+/// two, or a string predicate beside one, is the ordinary syntax error —
+/// live Neo4j 2026.11 (Cypher 25) rejects `'abc' =~ 'a' =~ 'b'` and
+/// `false ENDS WITH 0 =~ 'a'` with `Invalid input '=~': expected an
+/// expression, ',' ...`, the same shape `CONTAINS CONTAINS` already
+/// reports here.
+#[test]
+fn test_parse_regex_match_does_not_chain() {
+    for query in [
+        // The two repro shapes: `=~` then `=~`, and a string predicate
+        // then `=~`.
+        "RETURN 'abc' =~ 'a' =~ 'b' AS x",
+        "RETURN false ENDS WITH 0 =~ 'a' AS x",
+        // The remaining mixed spellings over the same two classes.
+        "RETURN 'abc' CONTAINS 'b' =~ 'c' AS x",
+        "RETURN 'abc' STARTS WITH 'a' =~ 'b' AS x",
+        "RETURN 'abc' =~ 'a' CONTAINS 'b' AS x",
+        "RETURN 'abc' =~ 'a' STARTS WITH 'b' AS x",
+        "RETURN 'abc' =~ 'a' ENDS WITH 'b' AS x",
+        // The same chain inside a `WHERE` reads the same.
+        "MATCH (n) WHERE n.name =~ 'a' =~ 'b' RETURN n",
+    ] {
+        assert!(parse(query).is_err(), "expected a syntax error: {query}");
+    }
+    // Parentheses give each operator its own operand, so the grouping
+    // parses; the single forms are untouched.
+    assert!(parse("RETURN ('abc' =~ 'a') =~ 'b' AS x").is_ok());
+    assert!(parse("RETURN 'abc' =~ 'a' AS x").is_ok());
+    assert!(parse("RETURN 'abc' CONTAINS 'b' AS x").is_ok());
+}
+
+/// What the construction itself does with a `=~` beside one simple
+/// comparison — the parser's own grouping, pinned so the class move
+/// cannot silently regress (re-listing `=~` in the chain table would
+/// turn both shapes back into AND-folded chains). No parity claim
+/// beyond the shapes this grammar builds.
+#[test]
+fn test_parse_regex_match_beside_a_simple_comparison() {
+    // The suffix binds to its left operand, and the simple comparison
+    // chains over the result: `(a =~ b) = c`.
+    let stmt = parse_ok("RETURN 'abc' =~ 'a' = false AS x");
+    let Expr::Comparison(cmp) = return_expr(&stmt) else {
+        panic!("expected comparison");
+    };
+    assert_eq!(cmp.op, "=");
+    assert!(
+        matches!(&cmp.left, Expr::Comparison(inner) if inner.op == "=~"),
+        "left-grouped: (a =~ b) = c"
+    );
+    assert!(matches!(&cmp.right, Expr::Literal(_)));
+
+    // The suffix binds to the right operand the way `a = (b CONTAINS c)`
+    // always has: `a = (b =~ c)`.
+    let stmt = parse_ok("RETURN false = 'abc' =~ 'a' AS x");
+    let Expr::Comparison(cmp) = return_expr(&stmt) else {
+        panic!("expected comparison");
+    };
+    assert_eq!(cmp.op, "=");
+    assert!(matches!(&cmp.left, Expr::Literal(_)));
+    assert!(
+        matches!(&cmp.right, Expr::Comparison(inner) if inner.op == "=~"),
+        "right-grouped: a = (b =~ c)"
+    );
 }
 
 // -- PROPERTY_EXISTS (CIP-247) --

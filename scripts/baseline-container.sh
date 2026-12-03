@@ -18,9 +18,7 @@
 # flag is re-appended with that absolute path. A bind mount keeps the path off
 # the /tmp tmpfs, whose size counts against the cgroup memory limit.
 #
-# Env: BASELINE_CPUS (2), BASELINE_MEMORY (the container memory cap; no lane
-# overrides the 2g default today — re-add a cap knob with the first lane
-# that needs one),
+# Env: BASELINE_CPUS (2), BASELINE_MEMORY (the container memory cap, 2g),
 # BASELINE_CPU_PERIOD_US (10000), BASELINE_CPU_QUOTA_US (period x cpus),
 # BASELINE_BUILD_IMAGE / BASELINE_RUN_IMAGE (pin defaults:
 # scripts/baseline-env.sh, the one home, read via its --print-image mode),
@@ -37,7 +35,6 @@ entrypoint=""
 image=""
 container=""
 host_out=""
-memory="2g"
 tmpfs="1g"
 paths=()
 while [ "$#" -gt 0 ]; do
@@ -133,7 +130,7 @@ if ! command -v docker >/dev/null 2>&1; then
 fi
 
 BASELINE_CPUS="${BASELINE_CPUS:-2}"
-BASELINE_MEMORY="${BASELINE_MEMORY:-${memory}}"
+BASELINE_MEMORY="${BASELINE_MEMORY:-2g}"
 BASELINE_CPU_PERIOD_US="${BASELINE_CPU_PERIOD_US:-10000}"
 BASELINE_CPU_QUOTA_US="${BASELINE_CPU_QUOTA_US:-$((BASELINE_CPU_PERIOD_US * BASELINE_CPUS))}"
 # The images' digest pins come from their one home, baseline-env.sh
@@ -160,19 +157,26 @@ if ! docker image inspect "${BASELINE_BUILD_IMAGE}" >/dev/null 2>&1 \
   bash "${ROOT}/scripts/baseline-env.sh" pull
 fi
 
-echo "${label}  image ${image}  container ${BASELINE_MEMORY}"
+echo "${label}  image ${image}  memory ${BASELINE_MEMORY}"
 # The target-cache suffix follows the resolved build image's toolchain (the
-# one place it is derived; Dockerfile.baseline has no default), so
-# an env override pinning a different Rust moves the cache with it (a
-# non-`rust:<version>-…` image keys the cache on its whole reference).
-BASELINE_TOOLCHAIN="${BASELINE_TOOLCHAIN:-$(printf '%s' "${BASELINE_BUILD_IMAGE}" | sed -n 's/^rust:\([0-9][0-9.]*\)-.*/\1/p')}"
-[ -n "${BASELINE_TOOLCHAIN}" ] || BASELINE_TOOLCHAIN="${BASELINE_BUILD_IMAGE}"
+# one place it is derived; Dockerfile.baseline has no default), so an env
+# override pinning a different Rust moves the cache with it. A
+# non-`rust:<version>-...` image keys the cache on its whole reference.
+cache_toolchain() { # $1 = the build image reference
+  case "$1" in
+    rust:[0-9]*-*)
+      local v="${1#rust:}"
+      printf '%s\n' "${v%%-*}"
+      ;;
+    *) printf '%s\n' "$1" ;;
+  esac
+}
 # The image knobs ride the exported BASELINE_BUILD_IMAGE /
 # BASELINE_RUN_IMAGE (ADR-0070's env contract; the run image's default is
 # in the Dockerfile, the build image has none — this is its one builder);
 # the lane knobs are the three parameters Dockerfile.baseline is built for.
 DOCKER_BUILDKIT=1 docker build \
-    --build-arg BASELINE_TOOLCHAIN="$BASELINE_TOOLCHAIN" \
+    --build-arg BASELINE_TOOLCHAIN="$(cache_toolchain "${BASELINE_BUILD_IMAGE}")" \
     --build-arg BASELINE_BUILD_IMAGE="$BASELINE_BUILD_IMAGE" \
     --build-arg BASELINE_RUN_IMAGE="$BASELINE_RUN_IMAGE" \
     --build-arg LANE_BINS="$bins" \

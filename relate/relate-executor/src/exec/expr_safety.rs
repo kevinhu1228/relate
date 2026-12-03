@@ -92,7 +92,7 @@ pub(crate) fn is_bare_node_scan_of(
     };
     node.variable.as_ref() == Some(var)
         && path.rels.is_empty()
-        && path.variable.is_none()
+        && !path.has_path_name()
         && path.where_clause.is_none()
         && path.selector.is_none()
         && path.mode.is_none()

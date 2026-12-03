@@ -4,7 +4,8 @@ area: surface
 date: 2026-09-24
 deciders: CypherLite maintainers
 name: 0084-reinstate-wasm-distribution
-status: accepted
+status: superseded
+status_note: by [ADR-0145](./0145-wasm-opfs-vfs.md)
 tags:
   - wasm
 title: Reinstate the WASM distribution

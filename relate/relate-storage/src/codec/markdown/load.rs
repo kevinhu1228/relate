@@ -45,54 +45,36 @@ struct ParsedFile {
     doc: md::NodeDoc,
 }
 
-/// One file's frontmatter, split and parsed once (ADR-0406 §6): every
-/// pass — link evidence, undeclared-map-link rejection, the tolerance
-/// verdict, and the node parse — consults this; none re-parses
-/// the yaml.
+/// One file's frontmatter, split and parsed once (ADR-0406 §6, as
+/// amended by ADR-0746): every pass — link evidence,
+/// undeclared-map-link rejection, and the node parse — consults this;
+/// none re-parses the yaml.
 struct Frontmatter<'a> {
     file: &'a VaultFile,
     body: &'a str,
-    /// The frontmatter's three real states, modeled once — no pair of
-    /// independent fields can misstate them.
-    root: FrontmatterRoot,
+    /// The parsed block, or `None` when the file has no frontmatter
+    /// block (the body-only file — a shape of the grammar, not a
+    /// failure). A present block that does not parse fails the open in
+    /// [`read_frontmatter`], so no consumer ever sees a third state.
+    root: Option<Json>,
 }
 
-/// The frontmatter's three states (ADR-0406 §6).
-enum FrontmatterRoot {
-    /// No frontmatter block: the file is body-only.
-    Absent,
-    /// The block parsed: every pass consults this one value.
-    Parsed(Json),
-    /// Present but unparseable — real Obsidian vaults carry `@handle`
-    /// values, Templater placeholders, malformed mappings. The file
-    /// loads body-only and its raw text is preserved verbatim at
-    /// checkpoint: the raw text is the user's, never silently
-    /// rewritten.
-    Raw,
-}
-
-impl FrontmatterRoot {
-    /// The parsed mapping when the block parsed — the one parse every
-    /// pass (link evidence, the node parse) consults.
-    fn parsed(&self) -> Option<&Json> {
-        match self {
-            FrontmatterRoot::Parsed(root) => Some(root),
-            FrontmatterRoot::Absent | FrontmatterRoot::Raw => None,
-        }
-    }
-}
-
-fn parse_frontmatter(file: &VaultFile) -> Result<Frontmatter<'_>> {
-    let (yaml, body) = split_doc(file)?;
-    let root = match yaml {
-        None => FrontmatterRoot::Absent,
-        // The parse failure is the tolerance verdict itself, not an
-        // error to surface: ADR-0406 §6 records the file as raw.
-        Some(yaml) => match md::parse_yaml_value(yaml) {
-            Ok(root) => FrontmatterRoot::Parsed(root),
-            Err(_) => FrontmatterRoot::Raw,
-        },
-    };
+/// The walked file's frontmatter: decode the raw bytes, then cross
+/// the one split-and-parse boundary ([`md::parse_frontmatter`]) — the
+/// wrapper adds the decode and the `VaultFile` carrier, never a second
+/// parse_frontmatter one layer above the boundary it calls.
+fn read_frontmatter(file: &VaultFile) -> Result<Frontmatter<'_>> {
+    // UTF-8 first — the walk hands raw bytes — then the one
+    // split-and-parse boundary every caller crosses (ADR-0746): a
+    // present block that does not parse fails the open here, naming
+    // the file and the parser's message with its line — the same
+    // fail-closed shape as the key-mismatch refusal. A body-only load
+    // would drop every property and every outgoing edge the file
+    // declares while fulltext still finds its body: the silent
+    // degradation this boundary refuses.
+    let text = std::str::from_utf8(&file.bytes)
+        .map_err(|e| md::vault_error(format!("{} is not UTF-8: {e}", file.walked.path)))?;
+    let (root, body) = md::parse_frontmatter(text, &file.walked.path)?;
     Ok(Frontmatter { file, body, root })
 }
 
@@ -117,9 +99,10 @@ fn link_evidence(frontmatter: &[Frontmatter<'_>]) -> LinkEvidence {
     let mut bare = BTreeSet::new();
     let mut map_form_sites = Vec::new();
     for fm in frontmatter {
-        // Absent or unparseable frontmatter is no evidence; the load
-        // path records the raw case (per-file warning, ADR-0406 §6).
-        let FrontmatterRoot::Parsed(Json::Object(map)) = &fm.root else {
+        // Absent frontmatter is no evidence; a present block that did
+        // not parse never reaches here — the open refused it in
+        // `read_frontmatter`.
+        let Some(Json::Object(map)) = &fm.root else {
             continue;
         };
         for (key, value) in map {
@@ -171,12 +154,6 @@ impl LinkEvidence {
         }
         Ok(())
     }
-}
-
-fn split_doc(file: &VaultFile) -> Result<(Option<&str>, &str)> {
-    let text = std::str::from_utf8(&file.bytes)
-        .map_err(|e| md::vault_error(format!("{} is not UTF-8: {e}", file.walked.path)))?;
-    Ok(md::split_frontmatter(text))
 }
 
 /// Infer the per-label key property (ADR-0406 §2) — through the one
@@ -254,20 +231,19 @@ struct CanonicalVault {
     label_folds: BTreeMap<String, String>,
 }
 
-/// Load phase 1 (ADR-0406 §2/§6): parse every file once — the
-/// frontmatter's tri-state deciding the node parse vs the raw-file
-/// tolerance — infer the per-label key properties, and canonicalize
-/// case-folded identities (the loser of a case-only duplicate drops,
-/// its fold recorded as the load's warning). `bodies` is the resolved
-/// body-property configuration (ADR-0460): each file's label picks its
-/// ordered list. The vault-committed ontology (ADR-0649), when the
-/// vault carries one, seeds its relationship vocabulary into the
-/// classification before the parse runs and binds its key declarations
-/// against the fold-canonical walked labels after it — the whole
-/// committed feature lives inside this phase, never as branches
-/// flanking it in the orchestrator. Returns the canonical vault
-/// ([`CanonicalVault`]); `learned` accumulates the raw-file and fold
-/// records.
+/// Load phase 1 (ADR-0406 §2/§6, as amended by ADR-0746): parse every
+/// file once — a present-but-unparseable frontmatter block fails the
+/// open in [`read_frontmatter`] — infer the per-label key properties,
+/// and canonicalize case-folded identities (the loser of a case-only
+/// duplicate drops, its fold recorded as the load's warning). `bodies`
+/// is the resolved body-property configuration (ADR-0460): each file's
+/// label picks its ordered list. The vault-committed ontology
+/// (ADR-0649), when the vault carries one, seeds its relationship
+/// vocabulary into the classification before the parse runs and binds
+/// its key declarations against the fold-canonical walked labels after
+/// it — the whole committed feature lives inside this phase, never as
+/// branches flanking it in the orchestrator. Returns the canonical
+/// vault ([`CanonicalVault`]); `learned` accumulates the fold records.
 fn parse_and_canonicalize_files(
     frontmatter: &[Frontmatter<'_>],
     learned: &mut LearnedSchema,
@@ -295,34 +271,22 @@ fn parse_and_canonicalize_files(
     for fm in frontmatter {
         let file = fm.file;
         let (label, name, vault_key) = vault_identity(&file.walked)?;
-        // The frontmatter's tri-state, matched once (ADR-0406 §6):
-        // parsed or absent feeds the node parse; present-but-unparseable
-        // is the raw-file tolerance — a body-only load and the file
-        // preserved verbatim at checkpoint, never a silent rewrite.
-        // The label's body list resolves once, outside the tri-state —
-        // both arms consult the same selection.
+        // The already-parsed root (or `None` for the body-only file)
+        // feeds the node parse — the classification pass's one parse,
+        // never a second. The label's body list resolves once for both
+        // states. The walked path is the `file` argument, so the
+        // authored node-parse error names the actual file under the
+        // crate's one prefix — the same shape the frontmatter stage
+        // produces one loop earlier.
         let body_list = bodies.resolve(&label);
-        let doc = match &fm.root {
-            FrontmatterRoot::Parsed(_) | FrontmatterRoot::Absent => {
-                // The already-parsed root feeds the node parse — the
-                // classification pass's one parse, never a second.
-                md::parse_node_doc_root(
-                    &label,
-                    &vault_key,
-                    fm.root.parsed().cloned(),
-                    fm.body,
-                    &vocabulary,
-                    body_list,
-                )
-                .map_err(|e| Error::storage(format!("{path}: {e}", path = file.walked.path)))?
-            }
-            FrontmatterRoot::Raw => {
-                learned.raw_files.insert(file.walked.path.clone());
-                // The tolerance's one construction (the checkpoint's
-                // unmodified check derives its expectation from it).
-                super::raw_node_doc(&label, fm.body, body_list)?
-            }
-        };
+        let doc = md::parse_node_doc_root(
+            &label,
+            &file.walked.path,
+            fm.root.clone(),
+            fm.body,
+            &vocabulary,
+            body_list,
+        )?;
         parsed.push(ParsedFile {
             path: file.walked.path.clone(),
             key: vault_key,
@@ -577,6 +541,28 @@ struct LoadSchema {
     recorded: MarkdownBodyProperties,
 }
 
+/// Resolve the vault manifest's `value_encoding` into the decode encoding
+/// and the open-report marker — this load entry's one absent-marker
+/// policy. A store without a sidecar was never written by an older engine,
+/// so its absent marker classifies as the current encoding, not legacy 1
+/// (the bootstrap skeleton carries it); a present sidecar with no marker
+/// gets the same current-encoding default — a file without the marker
+/// predates the `uuid` tag, which always stamps 4 (ADR-0747). The policy
+/// is `current_for`, the one spelling of the expected-current fact, the
+/// same one classify consults.
+fn resolve_value_encoding(
+    manifest: &VaultManifest,
+) -> Result<(u64, crate::version::SnapshotMarker)> {
+    let has_ontology = manifest.ontology.is_some();
+    // The absent default is this entry's whole policy (see the doc
+    // above); the registry's one resolve performs the pair.
+    crate::version::value_encoding::resolve(
+        manifest.value_encoding,
+        crate::version::value_encoding::current_for(has_ontology),
+        has_ontology,
+    )
+}
+
 /// Load phase 6 (ADR-0406 §2/§5): record this load's expectation —
 /// the shared fields applied once over the sidecar this load read (or
 /// the bootstrap skeleton when the store has none), then the
@@ -647,6 +633,7 @@ fn record_expectation(
 
 pub(crate) fn load_with_checkpoint_lsn<G: relate_engine_api::SnapshotGraph>(
     target: &StoreTarget,
+    ontology_locator: Option<&str>,
 ) -> Result<LoadedSnapshot<G>> {
     journal::recover(target)?;
     let sidecar = read_manifest(target)?;
@@ -655,9 +642,12 @@ pub(crate) fn load_with_checkpoint_lsn<G: relate_engine_api::SnapshotGraph>(
     // store has none — so "does this open have a sidecar" is never
     // re-asked as a nullable downstream. Only the publication decision
     // (phase 6) still needs the presence fact, passed as one bool.
+    // The bootstrap skeleton (a store with no sidecar, never written by
+    // an older engine) leaves the marker absent on purpose: the one
+    // absent policy at the gate below answers it, so the expected-current
+    // fact has exactly one spelling (ADR-0747).
     let bootstrap = VaultManifest {
         codec: Some(SnapshotCodecKind::Markdown),
-        value_encoding: Some(crate::version::value_encoding::version_for_write(false)),
         ..VaultManifest::default()
     };
     let manifest = sidecar.as_ref().unwrap_or(&bootstrap);
@@ -670,7 +660,7 @@ pub(crate) fn load_with_checkpoint_lsn<G: relate_engine_api::SnapshotGraph>(
     // One frontmatter parse per file, shared by every pass below.
     let frontmatter: Vec<Frontmatter<'_>> = files
         .iter()
-        .map(parse_frontmatter)
+        .map(read_frontmatter)
         .collect::<Result<Vec<_>>>()?;
 
     // The vault-committed ontology (ADR-0649): a reserved non-`.md`
@@ -679,22 +669,12 @@ pub(crate) fn load_with_checkpoint_lsn<G: relate_engine_api::SnapshotGraph>(
     // through version control. Read before the learned schema forms,
     // so its declarations seed the same fact the sidecar and the bare
     // link evidence feed; absent or unexpressible documents refused
-    // above never reach the load.
-    let vault_ontology = ontology::read_vault_ontology(&*target.vfs())?;
+    // above never reach the load. The locator is the store config's
+    // `markdown.ontology` key (ADR-0719 decision 2): present, it replaces the
+    // fixed root spellings for this store.
+    let vault_ontology = ontology::read_vault_ontology(&*target.vfs(), ontology_locator)?;
 
-    let has_ontology = manifest.ontology.is_some();
-    // A store without a sidecar was never written by an older engine, so
-    // its absent marker classifies as the current encoding, not legacy 1
-    // (the bootstrap skeleton carries it); a present sidecar with no
-    // marker gets the same current-encoding default.
-    let marker_value =
-        manifest
-            .value_encoding
-            .or(Some(crate::version::value_encoding::version_for_write(
-                has_ontology,
-            )));
-    let (value_encoding, marker) =
-        crate::version::value_encoding::gate(marker_value, has_ontology)?;
+    let (value_encoding, marker) = resolve_value_encoding(manifest)?;
 
     // The learned schema regenerates with this open's evidence; the
     // phases below read and extend it. The vault-committed ontology's

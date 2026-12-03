@@ -1,9 +1,12 @@
 //! The fail-closed `RELATE_PREVIEW` gate on the ontology feature's whole
-//! dialect surface (ADR-0378, ADR-0593): with the opt-in absent, every
-//! `db.ontology.*` call — `get` included — fails with ADR-0371's authored
-//! preview error before arity/`YIELD` validation and before the namespace
-//! gates, `SHOW PROCEDURES` omits the four rows in every composed form,
-//! and the `system_ontologies` namespace is invisible: unlisted by
+//! dialect surface (ADR-0378, ADR-0593, ADR-0741): with the opt-in absent,
+//! every `db.ontology.*` call — `get` included — fails with ADR-0371's
+//! authored preview error before arity/`YIELD` validation and before the
+//! namespace gates, `SHOW PROCEDURES` omits the four rows in every
+//! composed form, the `dbms.listCapabilities` listing carries no
+//! `ontology.*` row (a content row, not a call gate — the procedure
+//! itself stays callable), and the `system_ontologies` namespace is
+//! invisible: unlisted by
 //! `SHOW DATABASES`, refused by `USE` (the element-id route included),
 //! session connect and `set_namespace` with the ordinary
 //! unknown-database rejection (42N00), and treated as an unknown target
@@ -12,8 +15,9 @@
 //! rule). Stored state is unaffected: a store holding a document opens,
 //! checkpoints and reloads with the gate off.
 //!
-//! The enabled side (the calls succeed, the four rows are listed and the
-//! namespace is visible and not queryable) lives in the four ontology
+//! The enabled side (the calls succeed, the four rows are listed, the
+//! namespace is visible and not queryable, and the capability listing
+//! carries the ontology row) lives in the four ontology
 //! test crates and the namespace suites, which opt in through
 //! `common::ontology::preview_ontology`. This crate must never opt in — it exists
 //! to pin the closed gate.
@@ -177,6 +181,47 @@ fn show_procedures_omits_the_ontology_family() {
         .query("SHOW PROCEDURES YIELD name WHERE name = 'db.labels' RETURN count(*) AS c")
         .unwrap();
     assert_eq!(result.rows, vec![vec![Value::Int(1)]]);
+}
+
+/// ADR-0741: the capability listing agrees with the gate — with the
+/// opt-in absent, `dbms.listCapabilities` stays callable and answers
+/// ADR-0561's four always-on rows with no `ontology.*` name in any
+/// composed form. The ontology row is a content row, not a call gate:
+/// nothing fails while the gate is closed, the row is simply absent.
+#[test]
+fn list_capabilities_omits_the_ontology_row() {
+    let (_db, mut conn) = open_closed();
+    for cypher in [
+        "CALL dbms.listCapabilities() YIELD name WHERE name STARTS WITH 'ontology.' RETURN name",
+        "CALL dbms.listCapabilities() YIELD name WHERE name = 'ontology.supported.version' \
+         RETURN name",
+    ] {
+        let result = conn.query(cypher).unwrap();
+        assert!(result.rows.is_empty(), "{cypher}: {:?}", result.rows);
+    }
+    // An expression subquery sees the same row set.
+    let result = conn
+        .query(
+            "RETURN EXISTS { CALL dbms.listCapabilities() YIELD name \
+             WHERE name = 'ontology.supported.version' RETURN name } AS e",
+        )
+        .unwrap();
+    assert_eq!(result.rows, vec![vec![Value::Bool(false)]]);
+    // The always-on rows are untouched: the four names ADR-0561 pins.
+    let result = conn
+        .query("CALL dbms.listCapabilities() YIELD name RETURN name")
+        .unwrap();
+    let mut names = common::first_column_strings(&result);
+    names.sort();
+    assert_eq!(
+        names,
+        [
+            "cypher.version",
+            "fulltext.index",
+            "pattern.engine",
+            "vector.index"
+        ]
+    );
 }
 
 /// ADR-0593: the namespace is invisible while the opt-in is off — the

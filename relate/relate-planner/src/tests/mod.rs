@@ -2,6 +2,7 @@
 //! The helpers they share (`plan_of`, `rejection`) live in the crate root.
 
 mod function_args;
+mod next_stage_aggregation;
 mod semantic_error_corpus;
 
 use relate_front::parse_and_lower;

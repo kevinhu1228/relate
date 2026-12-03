@@ -4,7 +4,7 @@ area: cli
 date: 2026-10-09
 deciders: CypherLite maintainers
 name: 0199-statement-progress-on-failure
-status: proposed
+status: accepted
 tags:
   - errors
   - output
@@ -38,8 +38,10 @@ where nothing is committed until `.commit` and an exit discards it ([ADR-0164](.
 2. **Stderr gets one extra line**, after the existing error line and before
    anything else:
    `statement 2 of 3 failed; 1 completed and committed; 1 not run`.
-   Inside an open `.begin` transaction the middle clause reads
-   `1 completed, not committed (open transaction)`.
+   When part of what completed is not durable, the middle clause partitions
+   it: `3 completed (1 committed, 2 in the open transaction, not committed)`
+   inside an open `.begin` transaction, and a block closed by `.rollback`
+   adds its slice as `2 rolled back`.
 3. **The error envelope gains three optional fields** (additive to [ADR-0194](./0194-cli-error-envelope-and-exit-codes.md)),
    present only for a multi-statement run:
 
@@ -47,7 +49,14 @@ where nothing is committed until `.commit` and an exit discards it ([ADR-0164](.
    | --- | --- |
    | `statement` | 1-based index of the failed statement |
    | `statements` | how many statements the input held |
-   | `committed` | how many earlier statements are durable: all that completed, or `0` while an explicit transaction is open |
+   | `committed` | how many earlier statements are durable: autocommit statements and the whole of committed `.begin`…`.commit` blocks (delimiters included); a block closed by `.rollback` counts none of its statements, and the statements of a still-open transaction — from its `.begin` on — are not durable either |
+
+   The session derives the partition at the failure: it records the batch
+   position of the `.begin` that opened the transaction still open, keeps a
+   running count of the statements dropped by completed `.rollback` blocks,
+   and everything completed outside those slices is durable. A transaction
+   opened outside the reporting run is a split the run cannot know, and
+   reports `0`.
 
    ```json
    {"error":{"code":"validation_error","exit_code":6,"kind":"syntax","message":"…","retryable":false,"statement":2,"statements":3,"committed":1}}

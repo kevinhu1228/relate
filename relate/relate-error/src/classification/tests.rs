@@ -2,7 +2,8 @@
 
 use super::*;
 use crate::nested_class::{
-    GQLSTATUS_UNSUPPORTED_ADMINISTRATION_COMMAND, GQLSTATUS_WRITE_ON_READ_ONLY,
+    ENTITY_NOT_FOUND_CODE, GQLSTATUS_UNSUPPORTED_ADMINISTRATION_COMMAND,
+    GQLSTATUS_WRITE_ON_READ_ONLY,
 };
 use relate_core::ErrorKind;
 use ErrorStage::{Compile, Internal, Runtime};

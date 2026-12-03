@@ -6,7 +6,17 @@
 //! reaching it). Split from the clause-validation walk so the family has
 //! one home beside the classification it refines.
 
+use relate_core::{Error, ErrorKind, Result};
 use relate_ir::{Clause, Query};
+
+/// The subquery-expression admission's two refusal message bodies —
+/// private to this battery: it is their only raiser (one home, one
+/// spelling), and the rendered text is pinned contract (ADR-0003's
+/// message immutability rule).
+const FINISH_IN_SUBQUERY_EXPRESSION_MESSAGE: &str =
+    "FINISH is not allowed in a subquery expression";
+const WRITES_IN_SUBQUERY_EXPRESSION_MESSAGE: &str =
+    "writes are not allowed in subquery expressions";
 
 /// Whether `clause` writes — the write-classification family's per-clause
 /// answer, as ONE fold under both policies (conservative and composition). `is_write_procedure` classifies `CALL` targets: the canonical
@@ -31,7 +41,7 @@ use relate_ir::{Clause, Query};
 /// store-mutation predicate it reads at every depth: the conservative
 /// clause table ([`crate::clause_mutates_store`], where `LOAD CSV` is a
 /// `Write` for the access fold, ADR-0332) or the composition rule's
-/// [`clause_writes_store`]. Nested `CALL { … }` / `WHEN` bodies descend
+/// [`crate::clause_kind::clause_writes_store`]. Nested bodies descend
 /// with the same predicate, so the two answers never disagree below the
 /// top level.
 fn clause_is_write_by(
@@ -39,28 +49,31 @@ fn clause_is_write_by(
     is_write_procedure: &mut impl FnMut(&str) -> bool,
     mutates: fn(&Clause) -> bool,
 ) -> bool {
-    let mut body_writes = |query: &Query| {
-        crate::query_any_clause(query, &mut |c| {
-            clause_is_write_by(c, is_write_procedure, mutates)
-        })
-    };
-    mutates(c)
-        || matches!(c, Clause::CallSubquery { query, .. } if body_writes(query))
-        || matches!(c, Clause::Conditional { branches, else_query }
-            if branches.iter().any(|(_, query)| body_writes(query))
-                || else_query.as_deref().is_some_and(&mut body_writes))
-        || matches!(c, Clause::Call { name, .. }
-            if name.with_str(|text| is_write_procedure(text)))
+    let mut writes = false;
+    // The canonical clause-tree walk owns the nested-body descent
+    // (`CALL { … }`, `WHEN`/`ELSE`, `FOREACH`): the same predicate applies
+    // at every depth, so the two policies never disagree below the top level.
+    relate_ir::walk_clauses(
+        std::slice::from_ref(c),
+        &mut |clause| {
+            writes = writes
+                || mutates(clause)
+                || matches!(clause, Clause::Call { name, .. }
+                    if crate::clause_kind::procedure_call_writes(name, is_write_procedure));
+        },
+        &mut |_| {},
+    );
+    writes
 }
 
-/// Whether `clause` mutates the store, as the 42I25 composition rule reads
-/// it: the clause table's answer minus `LOAD CSV`, which only reads a file
-/// (the table classes it `Write` for the conservative access fold,
-/// ADR-0332; REL8-1224).
-fn clause_writes_store(clause: &Clause) -> bool {
-    crate::clause_mutates_store(clause) && !matches!(clause, Clause::LoadCsv { .. })
-}
-
+/// Whether a whole expression-subquery body's query contains a write —
+/// the subquery-expression admission's write half: every part and `NEXT`
+/// stage's clauses under the conservative per-clause table
+/// ([`crate::clause_mutates_store`]), each clause's nested bodies
+/// descended by [`clause_is_write_by`], procedures classified through
+/// the caller's registry predicate. The admission battery
+/// ([`reject_subquery_expression_body`]) and the namespace gate read
+/// this one answer.
 pub(crate) fn query_contains_write(
     query: &Query,
     is_write_procedure: &mut impl FnMut(&str) -> bool,
@@ -68,6 +81,37 @@ pub(crate) fn query_contains_write(
     crate::query_any_clause(query, &mut |c| {
         clause_is_write_by(c, is_write_procedure, crate::clause_mutates_store)
     })
+}
+
+/// The subquery-expression body's one admission — the refusal battery
+/// every `EXISTS { … }` / `COUNT { … }` / `COLLECT { … }` body runs: no
+/// `FINISH` clause anywhere in the chain (its refusal reports first, the
+/// chain-composition gate's order), and no write (the
+/// [`query_contains_write`] fold, conservative table and nested-body
+/// descent, procedures through the caller's registry predicate — the
+/// `call_is_write` closure the facade injects for the planner's
+/// compile-time gate, the executor's own spelling at its
+/// defense-in-depth seam). The planner's `check_subquery_expression` and
+/// the executor's `nested_body` (for hand-built IR that bypasses
+/// validation) both call this one battery, so the two layers refuse
+/// identically by construction, never by parallel maintenance.
+pub fn reject_subquery_expression_body(
+    query: &Query,
+    is_write_procedure: &mut impl FnMut(&str) -> bool,
+) -> Result<()> {
+    if crate::query_any_clause(query, &mut |clause| matches!(clause, Clause::Finish)) {
+        return Err(Error::syntax(format!(
+            "{}: {FINISH_IN_SUBQUERY_EXPRESSION_MESSAGE}",
+            ErrorKind::InvalidClauseComposition.as_str()
+        )));
+    }
+    if query_contains_write(query, is_write_procedure) {
+        return Err(Error::syntax(format!(
+            "{}: {WRITES_IN_SUBQUERY_EXPRESSION_MESSAGE}",
+            ErrorKind::InvalidClauseComposition.as_str()
+        )));
+    }
+    Ok(())
 }
 
 /// Whether `clause` writes outside `CALL { … } IN TRANSACTIONS`'s own
@@ -81,13 +125,17 @@ pub(crate) fn query_contains_write(
 /// reading ([`crate::clause_kind::clause_is_in_transactions`], as cheap as
 /// the inline match it replaces), read before the classification so a
 /// batched clause pays no recursive body walk. A `LOAD CSV` (top level or
-/// inside a body) is not a write here ([`clause_writes_store`]).
+/// inside a body) is not a write here ([`crate::clause_kind::clause_writes_store`]).
 fn clause_is_unbatched_write(
     clause: &Clause,
     is_write_procedure: &mut impl FnMut(&str) -> bool,
 ) -> bool {
     !crate::clause_kind::clause_is_in_transactions(clause)
-        && clause_is_write_by(clause, is_write_procedure, clause_writes_store)
+        && clause_is_write_by(
+            clause,
+            is_write_procedure,
+            crate::clause_kind::clause_writes_store,
+        )
 }
 
 /// The 42I25 write history of one `NEXT` chain: whether a write outside
@@ -160,5 +208,12 @@ impl ClausePosition<'_> {
         self.clauses[self.index + 1..]
             .iter()
             .all(crate::clause_kind::clause_is_routing)
+    }
+
+    /// Whether this clause is its part's only substantive clause (routing
+    /// `USE`s do not count) — the part shape the IR `YIELD *` backstop
+    /// reads.
+    pub(crate) fn is_lone_substantive(&self) -> bool {
+        crate::clause_kind::query_clause_count(self.clauses) == 1
     }
 }

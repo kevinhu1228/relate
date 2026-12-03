@@ -5,6 +5,16 @@ fn key(v: Value) -> GroupKey {
     GroupKey::for_property_index(&v).expect("indexable value")
 }
 
+/// A table holding the first [`PRESIZE_PREFIX`] ids, id `i` posted under
+/// `value(i)`: the state a build presizes from.
+fn prefix_filled(value: impl Fn(i64) -> Value) -> PairPostings {
+    let mut p = PairPostings::default();
+    for id in 0..PRESIZE_PREFIX as i64 {
+        p.post(&key(value(id)), id);
+    }
+    p
+}
+
 #[test]
 fn a_bucket_is_one_inline_id_until_a_second_arrives() {
     let mut p = PairPostings::default();
@@ -176,10 +186,7 @@ fn a_negative_id_is_refused_into_an_existing_many_bucket() {
 
 #[test]
 fn a_nearly_unique_prefix_reserves_for_the_rest_of_the_build() {
-    let mut p = PairPostings::default();
-    for id in 0..PRESIZE_PREFIX as i64 {
-        p.post(&key(Value::Int(id)), id);
-    }
+    let mut p = prefix_filled(Value::Int);
     let before = p.ints.map.capacity();
     p.presize(PRESIZE_PREFIX, 100_000, None);
     assert!(
@@ -192,10 +199,7 @@ fn a_nearly_unique_prefix_reserves_for_the_rest_of_the_build() {
 
 #[test]
 fn a_low_cardinality_prefix_reserves_nothing() {
-    let mut p = PairPostings::default();
-    for id in 0..PRESIZE_PREFIX as i64 {
-        p.post(&key(Value::Int(id % 5)), id);
-    }
+    let mut p = prefix_filled(|id| Value::Int(id % 5));
     let before = p.ints.map.capacity();
     p.presize(PRESIZE_PREFIX, 10_000_000, None);
     assert_eq!(p.ints.map.capacity(), before);
@@ -203,10 +207,7 @@ fn a_low_cardinality_prefix_reserves_nothing() {
 
 #[test]
 fn a_string_keyed_prefix_reserves_the_general_table_only() {
-    let mut p = PairPostings::default();
-    for id in 0..PRESIZE_PREFIX as i64 {
-        p.post(&key(Value::String(format!("u{id}").into())), id);
-    }
+    let mut p = prefix_filled(|id| Value::String(format!("u{id}").into()));
     p.presize(PRESIZE_PREFIX, 50_000, None);
     assert!(p.others.map.capacity() >= 50_000);
     assert_eq!(p.ints.map.capacity(), 0);
@@ -227,10 +228,7 @@ fn removing_an_absent_id_from_a_many_bucket_changes_nothing() {
 fn published_distinct_sizes_the_table_whatever_the_prefix_looked_like() {
     // The prefix is ONE value: the sample would call the key low-cardinality
     // and reserve nothing; the statistics know the label has 100k values.
-    let mut p = PairPostings::default();
-    for id in 0..PRESIZE_PREFIX as i64 {
-        p.post(&key(Value::Int(7)), id);
-    }
+    let mut p = prefix_filled(|_| Value::Int(7));
     p.presize(PRESIZE_PREFIX, 200_000, Some(100_000));
     let (ints, others) = p.capacities();
     assert!(ints >= 105_000, "distinct plus the 5% margin: {ints}");
@@ -240,10 +238,7 @@ fn published_distinct_sizes_the_table_whatever_the_prefix_looked_like() {
 
 #[test]
 fn published_distinct_reserves_next_to_nothing_for_a_low_cardinality_key() {
-    let mut p = PairPostings::default();
-    for id in 0..PRESIZE_PREFIX as i64 {
-        p.post(&key(Value::Int(id % 5)), id);
-    }
+    let mut p = prefix_filled(|id| Value::Int(id % 5));
     let before = p.capacities();
     p.presize(PRESIZE_PREFIX, 10_000_000, Some(5));
     assert_eq!(p.capacities(), before, "five values need no more room");
@@ -251,10 +246,7 @@ fn published_distinct_reserves_next_to_nothing_for_a_low_cardinality_key() {
 
 #[test]
 fn published_distinct_is_capped_at_the_candidate_count_and_discounts_held_buckets() {
-    let mut p = PairPostings::default();
-    for id in 0..PRESIZE_PREFIX as i64 {
-        p.post(&key(Value::Int(id)), id);
-    }
+    let mut p = prefix_filled(Value::Int);
     // An estimate far above the candidates reserves the candidates, not more.
     p.presize(PRESIZE_PREFIX, 3_000, Some(u64::MAX));
     let (ints, _) = p.capacities();
@@ -263,10 +255,7 @@ fn published_distinct_is_capped_at_the_candidate_count_and_discounts_held_bucket
 
 #[test]
 fn published_distinct_reserves_in_the_table_that_took_most_keys() {
-    let mut p = PairPostings::default();
-    for id in 0..PRESIZE_PREFIX as i64 {
-        p.post(&key(Value::String(format!("s{id}").into())), id);
-    }
+    let mut p = prefix_filled(|id| Value::String(format!("s{id}").into()));
     p.presize(PRESIZE_PREFIX, 50_000, Some(40_000));
     let (ints, others) = p.capacities();
     assert!(others >= 42_000);

@@ -11,37 +11,102 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 mod identity;
+mod marker_adoption;
 mod reset;
 
 use crate::codec::markdown::EngineEntry;
 use crate::vfs::native::{native_entry_kind, NativeEntryKind};
 use crate::vfs::{NativeLease, NativeVfs};
 use identity::{
-    accept_readonly_marker, check_locked_role, direct_wal, empty_except_lock, is_same_dir,
-    markdown_root_shape, preflight_manual_wal, preflight_role, resolve_identity_path,
+    accept_readonly_marker, check_locked_role, direct_wal, is_same_dir, markdown_root_shape,
+    preflight_manual_wal, preflight_role, resolve_identity_path, root_holds_no_store_data,
     scan_nested_databases, write_locked_role, write_shared_lease_role, DirectoryRole, RoleCheck,
     RootShape, WalExemption,
 };
 pub(crate) use identity::{reject_nested, reject_reset_alias, verify_reset_identity};
-pub use identity::{ROOT_ROLE, WAL_ROLE};
+pub use identity::{LEGACY_ROOT_ROLE, LEGACY_WAL_ROLE, ROOT_ROLE, WAL_ROLE};
+pub(crate) use marker_adoption::{adopt_legacy_markers, refuse_unadopted_legacy_markers};
 use relate_core::file_identity;
 use relate_core::{Error, Result};
 pub(crate) use reset::reset_native_with;
 
 pub(crate) const RESET_INCOMPLETE: &str = ".reset-incomplete";
 
-/// Relate-unique per-database ownership marker filename (ADR-0097).
+/// Relate-unique per-database ownership marker filename (ADR-0097,
+/// ADR-0738).
 ///
 /// Deliberately not the generic `.lock`: unrelated `.lock` files created by
 /// other tools (for example pytest's `pytest-0/.lock` in a parent directory)
 /// must never be interpreted as a Relate database identity or ancestor.
-pub const LOCK_MARKER: &str = ".cypherlite.lock";
+pub const LOCK_MARKER: &str = ".relate.lock";
 
-/// Exclusive writer lease beside a shared identity marker (ADR-0136).
+/// Exclusive writer lease beside a shared identity marker (ADR-0136,
+/// ADR-0738).
 ///
-/// Not a database identity: nested scans still key on [`LOCK_MARKER`] and
-/// `.rl` bundles. Never unlinked on close.
-pub const WRITER_LEASE: &str = ".cypherlite.writer";
+/// Not a database identity: nested scans still key on the lock-marker
+/// spellings and `.rl` bundles. Never unlinked on close.
+pub const WRITER_LEASE: &str = ".relate.writer";
+
+/// The pre-rename spelling of [`LOCK_MARKER`], kept only as the name
+/// the marker adoption renames away (ADR-0738, superseding ADR-0517
+/// §4's on-disk keep of it): an un-adopted store still carries its
+/// identity under it, and every presence question about that state
+/// consults this spelling beside the adopted one.
+pub const LEGACY_LOCK_MARKER: &str = ".cypherlite.lock";
+/// The pre-rename spelling of [`WRITER_LEASE`] (ADR-0738): the name the
+/// marker adoption renames away, and the lease file a pre-rename
+/// binary still locks — the adoption's guard takes it nonblocking.
+pub const LEGACY_WRITER_LEASE: &str = ".cypherlite.writer";
+
+/// Both spellings of one marker family's names (ADR-0738) — the one
+/// family table the adoption's probes, guard, and refusals consult,
+/// beside the name constants it derives from.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) struct MarkerFamily {
+    /// The pre-rename spelling, the name the marker adoption renames
+    /// away.
+    pub(crate) legacy: &'static str,
+    /// The adopted spelling (ADR-0738).
+    pub(crate) adopted: &'static str,
+}
+
+/// The lock-marker family: [`LOCK_MARKER`] / [`LEGACY_LOCK_MARKER`].
+pub(crate) const LOCK_FAMILY: MarkerFamily = MarkerFamily {
+    legacy: LEGACY_LOCK_MARKER,
+    adopted: LOCK_MARKER,
+};
+/// The writer-lease family: [`WRITER_LEASE`] / [`LEGACY_WRITER_LEASE`].
+pub(crate) const WRITER_FAMILY: MarkerFamily = MarkerFamily {
+    legacy: LEGACY_WRITER_LEASE,
+    adopted: WRITER_LEASE,
+};
+
+/// Both spellings of the lock-marker filename — derived from the lock
+/// family's one table, the array the structural-safety sites consult:
+/// the nested-owner scan (case-insensitively), the ancestor check, and
+/// the empty-root admission. A child store not opened since the rename
+/// must stay visible to the nested-owner and reset-overlap refusals, so
+/// these sites never read the adopted spelling only.
+pub(crate) const LOCK_SPELLINGS: [&str; 2] = [LOCK_FAMILY.legacy, LOCK_FAMILY.adopted];
+
+/// ADR-0738 + ADR-0623's writable **root** leg, one entry owning the
+/// root's sequence (the open path's WAL leg — after the WAL path is
+/// resolved — and the reset and offline-adoption entries call
+/// [`adopt_legacy_markers`] directly): the markers adopt **first**, so
+/// the engine-directory
+/// adoption's writer-lease guard finds the adopted spelling and never
+/// creates both (a `.relate.writer` beside an un-adopted
+/// `.cypherlite.writer` is the both-spellings refusal, and every later
+/// open bricks with the hand repair); the engine directory renames
+/// **second**, moving the whole tree the WAL markers live in — the
+/// open's WAL leg adopts those in place after the WAL path is
+/// resolved. The open path calls this once, immediately before the
+/// lease; every check that can still refuse the open has spoken, so a
+/// refused open never renames the user's directory.
+pub(crate) fn adopt_legacy_layout(root: &Path) -> Result<()> {
+    adopt_legacy_markers(root)?;
+    adopt_legacy_engine_dir(root)
+}
 
 /// ADR-0623's read-only leg, run first for every native read-only open
 /// (the order the pins assert): read-only cannot adopt, and resolving
@@ -152,8 +217,9 @@ fn adopt_rename(from: &Path, to: &Path) -> std::io::Result<()> {
 /// shape verdict and the one refusals the caller-supplied-VFS adoption
 /// shares (`codec::markdown::adoption`). A store carrying both
 /// directories refuses closed with the hand repair; a store carrying
-/// neither is fresh and untouched. The composition in
-/// `parse_filesystem_uri` runs this LAST, immediately before the lease:
+/// neither is fresh and untouched. Sequenced by
+/// [`adopt_legacy_layout`], the one entry owning the order: this runs
+/// second, after the marker adoption, immediately before the lease —
 /// every check that can still refuse the open has already spoken, so a
 /// refused open never renames the user's directory.
 // shortcut: the rename is not parent-dir-fsynced — a crash inside the
@@ -252,7 +318,7 @@ fn preflight_open_roles(root: &Path, wal: &Path) -> Result<PreflightedOpen> {
             "cannot stat store root {}: {err}",
             resolved_root.display()
         ))
-    })? || empty_except_lock(&resolved_root)?;
+    })? || root_holds_no_store_data(&resolved_root)?;
     let same = is_same_dir(&resolved_root, &resolved_wal)?;
     let root_shape = markdown_root_shape(&resolved_root, &resolved_wal);
     preflight_role(
@@ -299,10 +365,10 @@ fn inspect_wal_trees(wal: &Path, root: &Path) -> Result<()> {
     match fs::metadata(&resolved_wal) {
         Ok(meta) if meta.is_dir() => {
             // When the WAL aliases the root, its own default
-            // wal/.cypherlite.lock belongs to this root. Other WAL scans
+            // wal/.relate.lock belongs to this root. Other WAL scans
             // exempt only their own marker; the first-root scan above handles
             // a markerless root with an ambiguous pre-existing direct
-            // wal/.cypherlite.lock.
+            // wal/.relate.lock.
             let same_root = is_same_dir(&resolved_wal, root)?;
             scan_nested_databases(
                 &resolved_wal,
@@ -411,9 +477,12 @@ fn lease_with(
     )?;
     reject_nested(&root)?;
     NativeVfs::check_identity(held.root_file(), &root.join(LOCK_MARKER))?;
-    // A recognizable legacy store can open without rewriting its lock
-    // inode. Reset is the explicit migration barrier for those markers;
-    // only newly adopted ordinary-open identities receive new roles.
+    // A recognizable store opens without replacing its lock inode: the
+    // marker adoption renames in place and retypes legacy-typed bytes
+    // once (ADR-0738), and a marker already typed at the adopted
+    // spelling is never rewritten. Reset is the explicit migration
+    // barrier for empty legacy markers; only newly adopted
+    // ordinary-open identities receive new roles.
     if root_new_role && preflighted.root_was_empty {
         write_shared_lease_role(&root, held.root_file(), DirectoryRole::Root)?;
     }
@@ -421,7 +490,7 @@ fn lease_with(
         write_shared_lease_role(&wal, held.wal_file().unwrap(), DirectoryRole::Wal)?;
     }
     held.writer = Some(take_writer_lease(&root, &wal)?);
-    Ok((root, wal, Arc::new(held.into_lease())))
+    Ok((root, wal, Arc::new(held.into_writer_lease())))
 }
 
 /// Files acquired on the way to a [`NativeLease`]. Drop unlocks anything
@@ -450,19 +519,36 @@ impl LeaseBuild {
         self.wal.as_ref()
     }
 
-    fn into_lease(mut self) -> NativeLease {
+    /// The ordinary open's lease: the writer lease was taken before
+    /// the build finished, so its absence is a broken invariant, not a
+    /// shared open.
+    fn into_writer_lease(mut self) -> NativeLease {
+        let writer = self
+            .writer
+            .take()
+            .expect("an ordinary open takes the writer lease before it is built");
         NativeLease::new(
             self.root.take().expect("root lease"),
             self.wal.take(),
-            self.writer.take(),
+            Some(writer),
         )
+    }
+
+    /// The shared (read-only) open's lease: it never takes the writer
+    /// lease, so the lease carries none by construction.
+    fn into_shared_lease(mut self) -> NativeLease {
+        assert!(
+            self.writer.is_none(),
+            "a shared open never takes the writer lease"
+        );
+        NativeLease::new(self.root.take().expect("root lease"), self.wal.take(), None)
     }
 }
 
 impl Drop for LeaseBuild {
     fn drop(&mut self) {
         use fs4::FileExt;
-        // WriterLease's Drop unlocks `.cypherlite.writer` before the
+        // WriterLease's Drop unlocks `.relate.writer` before the
         // identity markers below.
         drop(self.writer.take());
         for file in [self.wal.as_ref(), self.root.as_ref()]
@@ -509,7 +595,7 @@ pub(crate) fn lease_readonly(
         accept_readonly_marker(&wal, &wal_lock, DirectoryRole::Wal)?;
         held.wal = Some(wal_lock);
     }
-    Ok((root, wal, Arc::new(held.into_lease())))
+    Ok((root, wal, Arc::new(held.into_shared_lease())))
 }
 
 /// The exclusive writer lease, held independently of the shared identity
@@ -537,11 +623,11 @@ impl Drop for WriterLease {
     }
 }
 
-/// Take the exclusive `.cypherlite.writer` lease(s) beside an already-held
+/// Take the exclusive `.relate.writer` lease(s) beside an already-held
 /// shared identity lock. `root` and `wal` are the canonical directories a
 /// live [`crate::StoreTarget::filesystem_dir`] / [`crate::wal_dir`] report;
 /// the caller is already a live opener of that store (its shared
-/// `.cypherlite.lock` is held for the life of the process), so this does
+/// `.relate.lock` is held for the life of the process), so this does
 /// not repeat the identity scan `lease`/`lease_readonly` run at open. A
 /// lease already held by another writer (including another process) fails
 /// with [`Error::Locked`], the same error a second writable open reports.
@@ -584,6 +670,18 @@ fn adopt_default_wal_at(root: &Path) -> Result<()> {
     preflight_manual_wal(&wal, None)?;
     reject_incomplete_reset(root)?;
     scan_nested_databases(root, WalExemption::Owned(&wal))?;
+    // ADR-0738, after every read-only preflight has spoken and
+    // immediately before the first marker is created: adopt the legacy
+    // marker spelling — this offline adoption creates markers, and
+    // creating the adopted spelling beside an un-adopted legacy one
+    // would leave the store refusing every later open. The preflights
+    // above read the markerless shape a legacy store presents at the
+    // adopted spelling, which is exactly what they admit (an evidenced
+    // root, an untyped direct WAL); the under-lease checks below then
+    // see the adopted, typed markers. The root and its direct WAL are
+    // both adopted, the two directories the steps below lock.
+    adopt_legacy_markers(root)?;
+    adopt_legacy_markers(&wal)?;
 
     // Both identity inodes are stable. Creating an absent marker does not
     // assert its role: revalidate under both leases before writing bytes.

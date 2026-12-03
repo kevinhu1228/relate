@@ -12,7 +12,7 @@ use crate::overlay::ExecGraph;
 use crate::row::Row;
 
 use super::super::create::create_patterns;
-use super::super::write::{apply_resolved_removes, apply_sets, resolve_removes};
+use super::super::write::{apply_removes, apply_sets};
 use super::{BulkKind, BulkWrite, FactorSource};
 
 /// Cancellation-check cadence of the budgeted loop: the token is polled
@@ -42,7 +42,8 @@ impl BulkEntity {
 /// kind/targets pairing to get wrong.
 #[derive(Debug)]
 pub(super) enum TargetsInner {
-    /// `DELETE`: deduplicated entities in id order (nodes first).
+    /// `DELETE`: deduplicated entities in id order, relationships before
+    /// nodes — the clause's own whole-clause order (ADR-0676).
     Delete {
         detach: bool,
         entities: Vec<BulkEntity>,
@@ -80,6 +81,42 @@ fn factor_space_len(factor_ids: &[Vec<i64>]) -> u64 {
         .fold(1u64, u64::saturating_mul)
 }
 
+impl TargetsInner {
+    /// The row-space factor sets of a row-driven variant — the one owner
+    /// of the `Set | Remove | Create` subset ([`BulkTargets::total_work`]
+    /// reads it instead of restating the or-pattern, stellar F-5-3).
+    /// `None` for `Delete`, whose space is its own entity index.
+    fn factors(&self) -> Option<&[Vec<i64>]> {
+        match self {
+            TargetsInner::Delete { .. } => None,
+            TargetsInner::Set { factors, .. }
+            | TargetsInner::Remove { factors, .. }
+            | TargetsInner::Create { factors, .. } => Some(factors),
+        }
+    }
+
+    /// Apply one row-driven variant's write to `row` — the one payload
+    /// [`BulkWrite::execute_chunk`]'s row-space arm runs through
+    /// [`BulkWrite::run_row_space`] regardless of which variant it is
+    /// (stellar F-5-3). Never called on `Delete`, which has no row to
+    /// write (its own entity-indexed arm handles it directly).
+    fn apply_row(
+        &self,
+        view: &ExecGraph<'_>,
+        row: &mut Row,
+        params: &BTreeMap<String, Value>,
+    ) -> Result<()> {
+        match self {
+            TargetsInner::Delete { .. } => {
+                unreachable!("Delete has no row-space; its arm never calls apply_row")
+            }
+            TargetsInner::Set { items, .. } => apply_sets(view, row, items, params),
+            TargetsInner::Remove { items, .. } => apply_removes(view, row, items, params),
+            TargetsInner::Create { patterns, .. } => create_patterns(view, row, patterns, params),
+        }
+    }
+}
+
 impl BulkTargets {
     /// The estimated touched-entity count used against the batching
     /// threshold: entity count plus incident relationships for `DELETE`,
@@ -90,9 +127,7 @@ impl BulkTargets {
                 .iter()
                 .map(BulkEntity::work)
                 .fold(0u64, u64::saturating_add),
-            TargetsInner::Set { factors, .. }
-            | TargetsInner::Remove { factors, .. }
-            | TargetsInner::Create { factors, .. } => factor_space_len(factors),
+            inner => factor_space_len(inner.factors().expect("non-Delete variant has factors")),
         }
     }
 }
@@ -254,21 +289,14 @@ impl BulkWrite {
             // Preflight the DeleteConnectedNode error before the first
             // batch commits, keeping the statement atomic for this error
             // while no concurrent writer adds a relationship after this
-            // snapshot.
-            for &id in &node_ids {
-                // The probe's predicate is infallible; an error that
-                // ever becomes constructible must fail loudly, not
-                // read as "no neighbor" — which would delete a
-                // connected node as if it had none.
-                let hit = view
-                    .try_find_neighbor(id, Direction::Both, &[], |_| Ok::<bool, ()>(true))
-                    .expect("the neighbor probe's predicate is infallible");
-                if hit.is_some() {
-                    return Err(crate::graph::delete_connected_node_error());
-                }
-            }
+            // snapshot. The preflight is exact, not an eager form of the
+            // commit-time check (ADR-0760): an eligible non-`DETACH`
+            // delete names nodes only, so nothing later in the statement
+            // can delete a relationship that would repair the node.
+            view.require_unconnected(node_ids.iter().copied())?;
         }
         let mut entities = Vec::with_capacity(node_ids.len() + rel_ids.len());
+        entities.extend(rel_ids.into_iter().map(|id| BulkEntity::Rel { id }));
         for id in node_ids {
             let work = if detach {
                 1u64.saturating_add(view.adj_len(id, Direction::Both) as u64)
@@ -277,7 +305,6 @@ impl BulkWrite {
             };
             entities.push(BulkEntity::Node { id, work });
         }
-        entities.extend(rel_ids.into_iter().map(|id| BulkEntity::Rel { id }));
         Ok(TargetsInner::Delete { detach, entities })
     }
 
@@ -296,29 +323,25 @@ impl BulkWrite {
         match &targets.0 {
             TargetsInner::Delete { detach, entities } => {
                 let detach = *detach;
-                run_budgeted(view, cursor, entities.len() as u64, budget, |i| {
+                let done = run_budgeted(view, cursor, entities.len() as u64, budget, |i| {
                     let entity = entities[i as usize];
                     match entity {
-                        BulkEntity::Node { id, .. } => view.delete_node(id, detach)?,
+                        BulkEntity::Node { id, .. } => view.delete_node(id, detach),
                         BulkEntity::Rel { id } => view.delete_rel(id),
                     }
                     Ok(entity.work())
-                })
+                })?;
+                // Each chunk commits on its own, so it closes the
+                // commit-time check (ADR-0760) before it does: a
+                // relationship a concurrent writer added after the
+                // preflight fails here, mid-run, as ADR-0209 documents.
+                view.check_connected_deletes()?;
+                Ok(done)
             }
-            TargetsInner::Set { items, factors } => {
+            inner => {
+                let factors = inner.factors().expect("non-Delete variant has factors");
                 self.run_row_space(view, targets, factors, cursor, budget, |view, row| {
-                    apply_sets(view, row, items, params)
-                })
-            }
-            TargetsInner::Remove { items, factors } => {
-                self.run_row_space(view, targets, factors, cursor, budget, |view, row| {
-                    let resolved = resolve_removes(view, row, items, params)?;
-                    apply_resolved_removes(view, resolved)
-                })
-            }
-            TargetsInner::Create { patterns, factors } => {
-                self.run_row_space(view, targets, factors, cursor, budget, |view, row| {
-                    create_patterns(view, row, patterns, params)
+                    inner.apply_row(view, row, params)
                 })
             }
         }

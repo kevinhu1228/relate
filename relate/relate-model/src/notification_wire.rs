@@ -318,6 +318,18 @@ notification_vocabulary! {
         plan_warning: false,
         occurrence_scoped: true,
     }
+    /// A relationship type list written with the deprecated `|:`
+    /// separator (`[:R|:T]`); the plain bar (`[:R|T]`) replaces it.
+    DeprecatedRelationshipTypeSeparator {
+        code: "Neo.ClientNotification.Statement.FeatureDeprecationWarning",
+        gql_status: "01N01",
+        severity: NotificationSeverity::Warning,
+        category: NotificationCategory::Deprecation,
+        title: "Deprecated relationship type separator",
+        remedy: "Separate the relationship types with a single bar: `[:R|T]` instead of `[:R|:T]`.",
+        plan_warning: false,
+        occurrence_scoped: true,
+    }
     /// A `CALL { … }` subquery with no variable scope clause.
     CallSubqueryWithoutScope {
         code: "Neo.ClientNotification.Statement.FeatureDeprecationWarning",

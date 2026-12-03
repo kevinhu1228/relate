@@ -5,7 +5,7 @@ claim: 3fc856367fb815c53e85661fe9d67616502b82f5
 date: 2026-11-21
 deciders: Relate maintainers
 name: 0640-executor-expression-memo-tiers
-status: proposed
+status: accepted
 tags:
   - executor
   - performance

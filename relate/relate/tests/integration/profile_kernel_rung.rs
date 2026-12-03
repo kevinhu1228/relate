@@ -10,16 +10,9 @@
 
 use crate::common;
 
-use common::{connection, plan, wire_arg};
-
-/// The operator whose metrics record a rung, at any depth — the clause a
-/// kernel or the walker served.
-fn served(node: &relate::PlanNode) -> Option<&relate::PlanNode> {
-    if node.metrics.as_ref().is_some_and(|m| m.kernel.is_some()) {
-        return Some(node);
-    }
-    node.children.iter().find_map(served)
-}
+use common::plan::{plan, rung, served};
+use common::{connection, wire_arg};
+use relate_model::wire::plan_keys;
 
 /// A six-node bidirectional ring: an unbounded quantifier's trail
 /// enumeration fans out while its endpoint set stays tiny.
@@ -49,7 +42,7 @@ fn profile_names_the_chain_kernel_and_its_hops() {
         .unwrap();
     let node = served(plan(&result)).expect("a rung served the MATCH clause");
     assert_eq!(
-        node.metrics.as_ref().and_then(|m| m.kernel),
+        rung(node),
         Some(relate::KernelRung::Chain { hops: 3 }),
         "the fixed 3-hop chain runs the chain kernel"
     );
@@ -72,7 +65,7 @@ fn profile_names_the_frontier_rung_for_a_varlen_pattern() {
         .unwrap();
     let node = served(plan(&result)).expect("a rung served the MATCH clause");
     assert_eq!(
-        node.metrics.as_ref().and_then(|m| m.kernel),
+        rung(node),
         Some(relate::KernelRung::FrontierNfa),
         "the unbounded distinct-endpoint shape runs the frontier rung"
     );
@@ -92,7 +85,9 @@ fn profile_names_the_frontier_rung_for_a_varlen_pattern() {
 /// The first node (pre-order) carrying the pattern-engine arg — the
 /// MATCH operator, wherever it sits in the tree.
 fn pattern_engine(node: &relate::PlanNode) -> Option<relate::Value> {
-    wire_arg(node, "PatternEngine").or_else(|| node.children.iter().find_map(pattern_engine))
+    common::plan::find_map_node(node, |node| {
+        common::wire_arg(node, plan_keys::PATTERN_ENGINE)
+    })
 }
 
 #[test]
@@ -131,7 +126,7 @@ fn a_search_match_reports_the_walker() {
         .unwrap();
     let node = served(plan(&result)).expect("the MATCH clause records its rung");
     assert_eq!(
-        node.metrics.as_ref().and_then(|m| m.kernel),
+        rung(node),
         Some(relate::KernelRung::Walker),
         "a SEARCH MATCH walks the pattern with the per-row walker"
     );

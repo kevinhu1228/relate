@@ -51,6 +51,13 @@ pub(crate) fn list_cell(value: &Value) -> Option<Value> {
     }
 }
 
+/// Any cell as is: always `Some` — the identity reader beside
+/// [`string_cell`] and [`int_cell`] for a column whose cells are mixed or
+/// legitimately `null`, so no test spells the pass-through closure inline.
+pub(crate) fn value_cell(value: &Value) -> Option<Value> {
+    Some(value.clone())
+}
+
 /// The integer cell of a value: `Some` for [`Value::Int`], `None` for any
 /// other variant — the int-column reader beside [`string_cell`], so no
 /// test spells the extraction conditional inline. Stricter than

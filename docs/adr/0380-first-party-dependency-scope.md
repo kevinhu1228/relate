@@ -3,7 +3,8 @@ type: adr
 area: infra
 claim: 4904513b17645931b5a1fad046593631e98d6dc2
 name: 0380-first-party-dependency-scope
-status: accepted
+status: superseded
+status_note: by [ADR-0392](./0392-git-import-per-batch-commit.md)
 tags:
   - load
   - workspace

@@ -20,8 +20,8 @@ use crate::failures::{
     FAILED_HELLO_DELAY_MS, REQUEST_INVALID_CODE, UNAUTHORIZED_CODE,
 };
 use crate::fields::{
-    bolt_agent_is_string_map, db_name, extra_str, illegal_value_for_field,
-    metadata_notifications_failure, patch_names, ConsumeRequest, NotificationConfig, RunRequest,
+    bolt_agent_is_string_map, db_name, extra_str, illegal_value_for_field, patch_names,
+    ConsumeRequest, NotificationConfig, RunRequest,
 };
 use crate::keepalive::with_keep_alive;
 use crate::packstream::{chunk_message, encode, encode_error, DecodeLimit, Pack};
@@ -35,6 +35,7 @@ use crate::version::BoltVersion;
 use relate_error::{
     TRANSACTION_OUT_OF_MEMORY_CODE, TRANSACTION_TIMED_OUT_CODE, UNKNOWN_ERROR_CODE,
 };
+use session_extra::TxSettings;
 use session_pages::{write_page, Page, RecordError};
 
 /// The FAILURE message of a HELLO without a string `user_agent` (ADR-0313),
@@ -112,19 +113,15 @@ pub(crate) struct Session {
     /// configured (ADR-0484 decision 8); the default filters nothing, and
     /// a 4.4 connection never leaves it.
     notifications: NotificationConfig,
-    /// The notifications config the transaction's BEGIN selected
-    /// (ADR-0484 decision 8): the BEGIN keys' overlay over
-    /// [`Self::notifications`] at 5.4, or the connection config itself
-    /// at 4.4, where the keys are ignored. Read only inside a
-    /// transaction — `run` selects its base by `conn.in_transaction()`
-    /// — stored by [`Self::begin_tx`], restored to the connection
-    /// config by [`Self::end_tx`] together with the results.
-    tx_notifications: NotificationConfig,
-    /// The `tx_timeout` the transaction's BEGIN carried (ADR-0692): the
-    /// request value every statement of the transaction resolves its
-    /// budget from, each statement with its own clock. Cleared by
-    /// [`Self::end_tx`].
-    tx_timeout: Option<std::time::Duration>,
+    /// The transaction-scoped request state (ADR-0484 decision 8,
+    /// ADR-0692, ADR-0742): the notifications selection and the
+    /// per-statement settings pair the transaction's BEGIN carried — one
+    /// bundle, stored by [`Self::begin_tx`], reset by [`Self::end_tx`],
+    /// so a transaction-ending path cannot partially drift. Read only
+    /// inside a transaction — `run` resolves through
+    /// [`Self::effective_request_state`] by `conn.in_transaction()`.
+    /// The type and its one decode live in `session_extra`.
+    tx: TxSettings,
     /// Host counter for a finished query. Shared by every connection of
     /// the listener; `None` on a server that does not count.
     on_query: Option<Arc<dyn Fn(QueryOutcome) + Send + Sync>>,
@@ -152,8 +149,10 @@ impl Session {
             // one (ADR-0329); the version is the handshake's (ADR-0484).
             dialect: Dialect::new(BoltPatches::default(), version),
             notifications: NotificationConfig::default(),
-            tx_notifications: NotificationConfig::default(),
-            tx_timeout: None,
+            // The bundle is read only inside a transaction, so the birth
+            // value is the plain default — the same one `end_tx` resets
+            // to, the one spelling of the between-transactions state.
+            tx: TxSettings::default(),
             on_query: config.on_query.clone(),
         }
     }
@@ -464,41 +463,26 @@ impl Session {
         Ok(Flow::Continue)
     }
 
-    /// The version-gated notifications parse BEGIN and RUN share
-    /// (ADR-0484 decision 8): at 5.4 the extra map at `fields[index]`'s
-    /// notifications keys overlay `base`; at 4.4 the keys are ignored
-    /// and the base stands. A value that does not parse is the `Err` the
-    /// caller fails its message with before anything runs.
-    fn overlay_notifications(
-        &self,
-        fields: &[Pack],
-        index: usize,
-        base: &NotificationConfig,
-    ) -> Result<NotificationConfig, String> {
-        if !self.dialect.version.speaks_5x() {
-            return Ok(base.clone());
-        }
-        NotificationConfig::parse(fields, index)
-            .map(|statement| NotificationConfig::overlay(statement, base))
-    }
-
     /// BEGIN (0x11). ADR-0117 §7: BEGIN selects the transaction's namespace
     /// from its extra's `db`, applied before `begin()` because
     /// `set_namespace` fails while a transaction is open (a BEGIN inside
     /// one is a breach and never reaches here, ADR-0314). The extra's
-    /// `bookmarks` are accepted and ignored (ADR-0310). At 5.4 the extra's
-    /// notifications keys (ADR-0484 decision 8) overlay the HELLO config
-    /// for the transaction's statements — an invalid value fails the
-    /// BEGIN before anything starts; at 4.4 the keys are ignored and the
-    /// connection config stands. The transaction starts with no open
-    /// results and qids from 0 (ADR-0311).
+    /// `bookmarks` are accepted and ignored (ADR-0310). The extra's
+    /// transaction-scoped settings — the notifications keys (ADR-0484
+    /// decision 8) and the per-statement pair of `tx_timeout` (ADR-0692)
+    /// and access `mode` (ADR-0742) — become the transaction's own
+    /// [`TxSettings`] bundle: every statement of the transaction resolves
+    /// its budget, its mode and its notifications base from it, a `Read`
+    /// mode arming the engine's plan gate, which refuses a write,
+    /// read-write or schema statement before any work is done. The
+    /// transaction starts with no open results and qids from 0
+    /// (ADR-0311).
     fn begin<W: Write>(&mut self, stream: &mut W, fields: &[Pack]) -> std::io::Result<Flow> {
-        let tx_notifications = match self.overlay_notifications(fields, 0, &self.notifications) {
-            Ok(config) => config,
-            Err(parse_failure) => return self.fail_metadata_notifications(stream, &parse_failure),
-        };
-        let tx_timeout = match crate::fields::tx_timeout(fields, 0) {
-            Ok(timeout) => timeout,
+        // The one decode of the BEGIN extra into the transaction's
+        // settings bundle, every decode before any application (the
+        // failure arrives already shaped for the wire).
+        let settings = match self.begin_settings(fields) {
+            Ok(settings) => settings,
             Err(message) => return self.fail_with_code(stream, REQUEST_INVALID_CODE, &message),
         };
         if let Err(e) = apply_extra_db(self.conn(), fields, 0) {
@@ -507,36 +491,32 @@ impl Session {
         if let Err(e) = self.conn().begin() {
             return self.fail_engine(stream, &e);
         }
-        self.begin_tx(tx_notifications, tx_timeout);
+        self.begin_tx(settings);
         send_success(stream, vec![])?;
         Ok(Flow::Continue)
     }
 
     /// Open the transaction-scoped session state (ADR-0311, ADR-0484
-    /// decision 8): the notifications config the transaction's
-    /// statements read — the BEGIN keys' selection, the connection
-    /// config itself at 4.4, where the keys are ignored — and the empty
-    /// result store a transaction starts with. [`Self::end_tx`] is the
-    /// mirrored end every transaction-ending path shares.
-    fn begin_tx(
-        &mut self,
-        notifications: NotificationConfig,
-        timeout: Option<std::time::Duration>,
-    ) {
-        self.tx_notifications = notifications;
-        self.tx_timeout = timeout;
+    /// decision 8, ADR-0692, ADR-0742): the BEGIN-carried settings
+    /// bundle and the empty result store a transaction starts with.
+    /// [`Self::end_tx`] is the mirrored end every transaction-ending path
+    /// shares.
+    fn begin_tx(&mut self, settings: TxSettings) {
+        self.tx = settings;
         self.clear_results();
     }
 
     /// End the transaction-scoped session state together: every open
-    /// result (ADR-0311) and the notifications selection (ADR-0484
-    /// decision 8), restored to the connection config — the one end
-    /// COMMIT, ROLLBACK and RESET call, so a transaction-ending path
-    /// cannot drift.
+    /// result (ADR-0311) and the BEGIN-carried settings bundle
+    /// (ADR-0484 decision 8, ADR-0692, ADR-0742), restored to the
+    /// between-transactions state — the one end COMMIT, ROLLBACK and
+    /// RESET call, so a transaction-ending path cannot drift.
     fn end_tx(&mut self) {
         self.clear_results();
-        self.tx_notifications = self.notifications.clone();
-        self.tx_timeout = None;
+        // The bundle is read only inside a transaction, so the rest value
+        // is the plain default — never a fabricated copy of the
+        // connection's own config.
+        self.tx = TxSettings::default();
     }
 
     /// COMMIT (0x12): one WAL commit under the NOOP keep-alive (ADR-0312);
@@ -615,19 +595,23 @@ impl Session {
             Ok(request) => request,
             Err(message) => return self.fail_with_code(stream, REQUEST_INVALID_CODE, &message),
         };
-        // ADR-0484 decision 8: at 5.4 the RUN extra's notifications keys
-        // overlay the base — the transaction's BEGIN selection inside
-        // one, else the HELLO config — for this statement's ending
-        // summary; an invalid value fails the RUN before anything
-        // executes. At 4.4 the keys are ignored and the base stands.
-        let base = if in_transaction {
-            &self.tx_notifications
-        } else {
-            &self.notifications
+        // ADR-0692/ADR-0742: the statement's per-statement settings,
+        // decoded once from the RUN extra (a malformed `tx_timeout` or
+        // `mode` fails the RUN wherever it rides) before any application
+        // below.
+        let run_settings = match crate::fields::statement_settings(fields, 2) {
+            Ok(settings) => settings,
+            Err(message) => return self.fail_with_code(stream, REQUEST_INVALID_CODE, &message),
         };
+        // The one per-request resolution: the notifications overlay base
+        // and the effective statement settings, the BEGIN-carried pair
+        // inside a transaction, the request's own outside it.
+        let (base, statement) = self.effective_request_state(run_settings);
         let notifications = match self.overlay_notifications(fields, 2, base) {
             Ok(config) => config,
-            Err(parse_failure) => return self.fail_metadata_notifications(stream, &parse_failure),
+            // Already shaped for the wire by the one decode — the same
+            // failure arm the settings pair takes above.
+            Err(message) => return self.fail_with_code(stream, REQUEST_INVALID_CODE, &message),
         };
         // ADR-0117 §7: an auto-commit RUN selects its namespace per request
         // from the extra's `db` (no carry-over). Inside an explicit
@@ -637,24 +621,10 @@ impl Session {
         if let Err(e) = apply_extra_db(self.conn(), fields, 2) {
             return self.fail_engine(stream, &e);
         }
-        // ADR-0692: this statement's budget — the request's `tx_timeout`
-        // (the BEGIN's inside a transaction, the RUN's otherwise, each
-        // statement with its own clock) resolved against the server policy
-        // and handed to the engine, which owns the deadline.
-        // A malformed `tx_timeout` fails the RUN wherever it rides; inside a
-        // transaction a well-formed one is ignored (Bolt sends no extra
-        // there, and the BEGIN's value is the transaction's).
-        let run_timeout = match crate::fields::tx_timeout(fields, 2) {
-            Ok(timeout) => timeout,
-            Err(message) => return self.fail_with_code(stream, REQUEST_INVALID_CODE, &message),
-        };
-        let request = if in_transaction {
-            self.tx_timeout
-        } else {
-            run_timeout
-        };
-        let limit = config.limits.timeout.resolve(request);
-        self.conn().set_statement_limit(limit);
+        // ADR-0692: each statement its own clock. ADR-0742: the mode arms
+        // the engine's plan gate, which refuses a store-writing statement
+        // under `Read` before any work is done.
+        self.arm_statement(statement, &config.limits.timeout);
         // ADR-0319: a failure before execution fails the RUN. An auto-commit
         // statement outside a pipelined batch streams (ADR-0682); every
         // other one is staged whole (`session_stream.rs`).
@@ -727,22 +697,6 @@ impl Session {
         self.failed = true;
         send_failure_with_code(stream, code, message)?;
         Ok(Flow::Continue)
-    }
-
-    /// The 5.4 notifications-keys parse failure (ADR-0484 decision 8):
-    /// the failed state with `Neo.ClientError.Request.Invalid` and the
-    /// probed `metadata` wrapper — the one spelling of the exit the BEGIN
-    /// and RUN notifications-parse failures both route through.
-    fn fail_metadata_notifications<W: Write>(
-        &mut self,
-        stream: &mut W,
-        parse_failure: &str,
-    ) -> std::io::Result<Flow> {
-        self.fail_with_code(
-            stream,
-            REQUEST_INVALID_CODE,
-            &metadata_notifications_failure(parse_failure),
-        )
     }
 
     /// The ADR-0314 breach exit: the FAILURE naming the message class and
@@ -856,6 +810,14 @@ mod session_consume;
 /// module.
 #[path = "session_stream.rs"]
 mod session_stream;
+
+/// The transaction-scoped request state (ADR-0484 decision 8, ADR-0692,
+/// ADR-0742): the BEGIN-carried `TxSettings` bundle, the BEGIN/RUN extra
+/// decode and the statement arming — split from this file at the
+/// thousand-line rule so the per-extra growth of the transaction settings
+/// lands there, not in the wire sequence. A child of this module.
+#[path = "session_extra.rs"]
+mod session_extra;
 
 /// The PULL/DISCARD page-writing machinery (ADR-0309, ADR-0110): the
 /// page outcome, the typed RECORD-write failure and the page writers

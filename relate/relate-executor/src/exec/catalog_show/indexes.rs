@@ -491,21 +491,24 @@ mod tests {
     fn options_column_carries_the_empty_index_config() {
         let g = Graph::default();
         exec_autocommit(&g, "CREATE INDEX r1 FOR (n:Label) ON (n.prop)").unwrap();
-        let options = column(
-            &exec_cypher(&g, "SHOW INDEXES YIELD options"),
-            "options",
-            |value| match value {
-                relate_core::Value::Map(map) => Some(map.clone()),
-                _ => None,
-            },
-        );
-        assert!(
-            options[0]
-                .get(crate::exec::ddl_options::KEY_INDEX_CONFIG)
-                .is_some(),
-            "{:?}",
-            options[0]
-        );
+        // The unfiltered listing leads with the synthesized lookup rows, so
+        // the index under test is selected by name, never by position.
+        let result = exec_cypher(&g, "SHOW INDEXES YIELD name, options");
+        let names = column(&result, "name", string_cell);
+        let options = column(&result, "options", |value| match value {
+            relate_core::Value::Map(map) => Some(map.clone()),
+            _ => None,
+        });
+        let row = names
+            .iter()
+            .position(|name| name == "r1")
+            .expect("index r1 is listed");
+        // The whole value, not key presence: a non-empty config fails.
+        let expected = std::collections::BTreeMap::from([(
+            crate::exec::ddl_options::KEY_INDEX_CONFIG.to_string(),
+            relate_core::Value::Map(std::sync::Arc::new(std::collections::BTreeMap::new())),
+        )]);
+        assert_eq!(*options[row], expected);
     }
 
     /// A rule created inside an open transaction is not committed yet, so

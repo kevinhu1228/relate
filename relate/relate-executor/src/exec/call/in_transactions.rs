@@ -538,7 +538,7 @@ fn resolve_batch_options(
     // batch size, a non-positive value is deliberately NOT rejected here:
     // live gives a parameter `0` the default concurrency and a negative
     // value a default-derived one, while only the *literal* forms are
-    // rejected — at plan time, by `check_positive_int_arg`. The runtime
+    // rejected — at plan time, by `check_modifier_literal`. The runtime
     // contract is type-only, and type-only means no float coercion: a
     // FLOAT parameter — whole or not — is the TypeError.
     if let relate_ir::Concurrency::Value(expr) = &tx.concurrency {

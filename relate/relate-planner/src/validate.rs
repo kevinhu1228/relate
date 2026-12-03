@@ -12,6 +12,7 @@ use crate::expr_check::check_expr;
 
 pub(crate) mod chain;
 mod clause;
+mod conditional;
 mod in_transactions;
 mod subquery;
 pub(crate) mod write;
@@ -41,10 +42,13 @@ pub(crate) struct Scope {
 }
 
 impl Scope {
-    /// A plain stage: its seed bindings are its imports, and nothing is
-    /// shadowable (a same-scope rebinding is a type conflict).
-    pub(crate) fn stage(env: Env) -> Self {
-        let imports = env.keys().cloned().collect();
+    /// A plain stage: `imports` is the caller's own carried import set —
+    /// a statement chain's is empty at every stage, a `CALL { … }` body's
+    /// is its declared (or whole-row) imports, fixed at the body's seed
+    /// and threaded unchanged through its own `NEXT` stages
+    /// ([`chain::StageSeed::imports`]'s doc). Nothing is shadowable (a
+    /// same-scope rebinding is a type conflict).
+    pub(crate) fn stage(env: Env, imports: crate::agg::Imports) -> Self {
         Self {
             env,
             imports,
@@ -77,18 +81,6 @@ impl Scope {
         Self::expression_body(env)
     }
 
-    /// A `WHEN`/`ELSE` body: it shares the enclosing scope but is a fresh
-    /// branch — nothing is an aggregation import and nothing is shadowable
-    /// (a rebinding there is a type conflict like any other same-scope
-    /// rebinding).
-    pub(crate) fn branch_body(env: Env) -> Self {
-        Self {
-            env,
-            imports: crate::agg::Imports::new(),
-            shadowable: std::collections::HashSet::new(),
-        }
-    }
-
     /// A FOREACH body: it shares the enclosing scope (`outer`), so nothing is
     /// an aggregation import; the enclosing names are shadowable by the
     /// body's own CREATE/MERGE declarations, while the loop variable —
@@ -109,6 +101,40 @@ impl Scope {
     }
 }
 
+/// Refuse an empty query part — the rule every part validation opens
+/// with. Live Neo4j reports an empty/whitespace-only statement as a
+/// compile-time SyntaxError (42N45, unexpected end of input). The one
+/// spelling, read by [`validate_clauses_with_env`] for one clause slice
+/// and by the conditional arm-class pass for an arm body's whole final
+/// stage (a `WHEN true THEN` with no body lowers to an empty part; that
+/// pass runs ahead of the per-arm validation that used to be the first
+/// to refuse it, so it refuses the empty shape itself, keeping the
+/// 42N3A precedence for every non-empty arm).
+pub(crate) fn refuse_empty_part(clauses: &[Clause]) -> Result<()> {
+    if clauses.is_empty() {
+        return Err(Error::syntax(relate_ir::EMPTY_QUERY_PART));
+    }
+    Ok(())
+}
+
+/// Refuse a conditional arm body that lowered to an empty shape: any
+/// part of the body's final stage whose clause list is empty (a
+/// bodyless `THEN` lowers to exactly that, at any nesting depth — a
+/// nested conditional's arm, a nested subquery call's conditional arm
+/// the classification descends into). The arm-class pass folds the
+/// final stage ahead of the per-arm validation that owns the
+/// empty-part rule, so it refuses the empty shape itself through this
+/// one spelling, at its own entry, for every body the descent visits.
+/// The stage itself is never part-less — the front always pushes one
+/// part, the body-descent kit's stage assert states it — so only the
+/// clause lists are refused here.
+pub(crate) fn refuse_empty_arm_body(query: &Query) -> Result<()> {
+    for part in &query.final_stage().parts {
+        refuse_empty_part(&part.clauses)?;
+    }
+    Ok(())
+}
+
 /// The clause-slice core of the stage driver's part validation
 /// ([`chain::validate_part_with_env`]): a FOREACH body validates its
 /// borrowed clauses through it without cloning them into an owned
@@ -125,11 +151,7 @@ pub(crate) fn validate_clauses_with_env(
         imports,
         shadowable,
     } = scope;
-    if clauses.is_empty() {
-        // Live Neo4j reports an empty/whitespace-only statement as a
-        // compile-time SyntaxError (42N45, unexpected end of input).
-        return Err(Error::syntax("empty query part"));
-    }
+    refuse_empty_part(clauses)?;
     // A grammar-ending DDL command is standalone whichever AST carries
     // it (the family is `clause_kind::clause_is_ddl_command`'s — schema
     // DDL plus `ALTER DATABASE`): every continuation (`WITH`, `SET`,
@@ -137,10 +159,7 @@ pub(crate) fn validate_clauses_with_env(
     // 2026-11-08). `USE` is routing, not a continuation (ADR-0116: an
     // administration command runs from any namespace), so it never
     // counts against the command's standaloneness.
-    let substantive = clauses
-        .iter()
-        .filter(|c| !crate::clause_kind::clause_is_routing(c))
-        .count();
+    let substantive = crate::clause_kind::query_clause_count(clauses);
     if clauses
         .iter()
         .any(crate::clause_kind::clause_is_ddl_command)
@@ -191,7 +210,7 @@ pub(crate) fn validate_clauses_with_env(
             } => check_call_clause(
                 &mut env,
                 is_write_procedure,
-                clauses,
+                position,
                 args,
                 yield_items,
                 where_clause.as_ref(),

@@ -4,7 +4,8 @@ area: engine
 date: 2026-09-29
 deciders: CypherLite maintainers
 name: 0136-read-only-open
-status: proposed
+status: superseded
+status_note: by [ADR-0480](./0480-one-access-flag-read-only-freshness.md)
 tags:
   - storage
 title: Frozen read-only open beside a native writer

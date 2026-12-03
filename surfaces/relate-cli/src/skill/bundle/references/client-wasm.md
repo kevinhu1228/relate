@@ -70,6 +70,10 @@ runs several and returns one envelope per statement.
   replace it (new worker or page reload). Classify with `isWasmTrap` from
   `@relate/relate-wasm/trap.js`; false means the instance is still
   usable.
+- **Parse results with `parseEnvelope` for 64-bit integers** — `JSON.parse`
+  on an envelope rounds any INTEGER beyond ±(2^53 − 1). Import
+  `parseEnvelope` from `@relate/relate-wasm/envelope.js`: such integers come
+  back as `bigint`, small ones and floats stay `number`.
 - **No byte arrays** — the engine's byte array (ADR-0327) is Bolt-only and
   statement-scoped; were one in a result it would arrive as a list of
   integers 0–255 with column type `BINARY`, and it can never be stored as a

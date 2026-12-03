@@ -135,6 +135,19 @@ pub(super) struct RelCounts {
     /// discipline: an uncharged query-controlled map is a memory-limit
     /// bypass).
     pub(super) pair_counts: HashMap<(u32, u32, u32), u64>,
+    /// Exact count of live relationships of `type_id` whose start node carries
+    /// `label_id` (ADR-0739). Vocabulary-bounded (drained on zero, no charge).
+    pub(super) start_label_counts: HashMap<(u32, u32), u64>,
+    /// Exact count of live relationships of `type_id` whose end node carries
+    /// `label_id` (ADR-0739). Vocabulary-bounded (drained on zero, no charge).
+    pub(super) end_label_counts: HashMap<(u32, u32), u64>,
+    /// Exact count of live self-loop relationships (`start == end`) per type
+    /// (ADR-0739). Vocabulary-bounded (drained on zero, no charge).
+    pub(super) self_loop_counts: HashMap<u32, u64>,
+    /// Relationship types whose adjacency chunks may hold uncompacted
+    /// tombstones, repositioned duplicates, or reused-id hops since the last
+    /// wholesale rebuild (ADR-0739).
+    pub(super) dirty_adj_types: HashSet<u32>,
 }
 
 impl RelCounts {
@@ -147,6 +160,10 @@ impl RelCounts {
     fn merge(&mut self, part: RelCounts) {
         sum_counts(&mut self.rel_type_counts, part.rel_type_counts);
         sum_counts(&mut self.pair_counts, part.pair_counts);
+        sum_counts(&mut self.start_label_counts, part.start_label_counts);
+        sum_counts(&mut self.end_label_counts, part.end_label_counts);
+        sum_counts(&mut self.self_loop_counts, part.self_loop_counts);
+        self.dirty_adj_types.extend(part.dirty_adj_types);
     }
 }
 
@@ -346,7 +363,7 @@ impl Graph {
     /// label-churn delete that drains an entry must give its creation
     /// bytes back or `used_bytes` drifts upward while the recount stays
     /// true).
-    fn count_entry<K, Q>(
+    pub(super) fn count_entry<K, Q>(
         counts: &mut HashMap<K, u64>,
         key: &Q,
         delta: CountDelta,
@@ -408,8 +425,16 @@ impl Graph {
     ) {
         let start_labels = self.live_label_ids(start);
         let end_labels = self.live_label_ids(end);
+        let is_self_loop = start == end;
         self.bump_counts(|stats| {
-            Self::fold_rel_stats(&mut stats.rel, &start_labels, type_id, &end_labels, delta)
+            Self::fold_rel_stats(
+                &mut stats.rel,
+                &start_labels,
+                type_id,
+                &end_labels,
+                is_self_loop,
+                delta,
+            )
         });
     }
 
@@ -491,6 +516,7 @@ impl Graph {
         start_labels: &[u32],
         type_id: u32,
         end_labels: &[u32],
+        is_self_loop: bool,
         delta: CountDelta,
     ) -> i64 {
         let type_charge = Self::count_entry(&mut counts.rel_type_counts, &type_id, delta, 0);
@@ -501,6 +527,14 @@ impl Graph {
             end_labels,
             delta,
         );
+        Self::bump_side_label_counts(counts, type_id, true, start_labels, delta);
+        Self::bump_side_label_counts(counts, type_id, false, end_labels, delta);
+        if is_self_loop {
+            let _ = Self::count_entry(&mut counts.self_loop_counts, &type_id, delta, 0);
+        }
+        if matches!(delta, CountDelta::Remove) {
+            counts.dirty_adj_types.insert(type_id);
+        }
         type_charge + pair_charge
     }
 
@@ -619,6 +653,7 @@ impl Graph {
                 labels.get(row.start),
                 row.type_id,
                 labels.get(row.end),
+                row.start == row.end,
                 CountDelta::Add,
             );
         }
@@ -724,7 +759,7 @@ impl Graph {
     /// check — or a `read` that declines — is `None` (the scan answers).
     /// `exact` carries the lock-free obligation [`Self::windowed_stats_count`]
     /// states; `read` runs under the guard and must not lock the bundle.
-    fn windowed_read<R>(
+    pub(super) fn windowed_read<R>(
         &self,
         exact: impl FnOnce() -> bool,
         read: impl FnOnce(&CountStats) -> Option<R>,

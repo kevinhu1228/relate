@@ -4,7 +4,8 @@ area: infra
 date: 2026-09-26
 deciders: CypherLite maintainers (agreed in conversation)
 name: 0128-docker-bolt-server-image
-status: accepted
+status: superseded
+status_note: by [ADR-0249](./0249-docker-unified-serve-image.md)
 tags:
   - release
 title: Docker image for the cypherlite-bolt server

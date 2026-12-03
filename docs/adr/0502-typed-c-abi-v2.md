@@ -335,6 +335,11 @@ ABI is additive-only.
 
 ## Later references
 
+- [ADR-0745](./0745-embedded-error-message-and-kind.md): §2's error shape gains the `kind` field
+  (the binding table's machine kind, additive within ABI v2), and the shape's message adopts the
+  in-process embedder's policy — the engine's own Display text through one single-sourced
+  `embedded_message` helper — where this ADR had carried ADR-0260's genericized text to the FFI;
+  the classification fields, the channel mechanics and the panic policy are unchanged.
 - [ADR-0506](./0506-ffi-numeric-entity-ids.md): the walker gains the legacy numeric entity ids —
   `cypherlite_value_id` / `_start_id` / `_end_id`, additive scalars for
   the driver providers (§1's entity accessors and §6's element-id

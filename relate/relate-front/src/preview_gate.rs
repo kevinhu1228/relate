@@ -2,7 +2,9 @@
 //! (ADR-0371, ADR-0662): which `ParseOptions` the enabled features switch on,
 //! and the admission loop that fails closed on a detected gated construct.
 
-use relate_core::{DetectorKind, GateSite, ParseOption, PreviewFeatures, Result, PREVIEW_FEATURES};
+use relate_core::{
+    DetectorKind, GateOwner, ParseOption, PreviewFeatures, Result, PREVIEW_FEATURES,
+};
 use relate_error::EngineError;
 use relate_parser::lexer::ParseOptions;
 use relate_parser::Statement;
@@ -37,7 +39,7 @@ pub(crate) fn detector_uses(
 }
 
 /// The parse-affecting options derived from the store's preview set: each
-/// enabled feature's `ParseOption` sites set their `ParseOptions` field.
+/// enabled feature's parse-owned sites set their `ParseOptions` field.
 pub(crate) fn parse_options(preview: PreviewFeatures) -> ParseOptions {
     let mut options = ParseOptions::default();
     for feature in PREVIEW_FEATURES {
@@ -45,44 +47,41 @@ pub(crate) fn parse_options(preview: PreviewFeatures) -> ParseOptions {
             continue;
         }
         for site in feature.gate_sites() {
-            match site {
-                GateSite::ParseOption(option) => apply_parse_option(*option, &mut options),
-                // Detected after parsing ([`require_detected_gates`]) or by a
-                // consumer outside the front.
-                GateSite::AstDetector(_)
-                | GateSite::GraphTypeMembership
-                | GateSite::NameAdmission
-                | GateSite::ProcedureDispatch
-                | GateSite::Namespace
-                | GateSite::GatedElsewhere => {}
+            // The owner vocabulary, not the site vocabulary: a site the
+            // front does not own lands in one no-op arm here whatever it
+            // is, so a new site kind names its consumer in
+            // `GateSite::owner` and this match stays untouched.
+            match site.owner() {
+                GateOwner::Parse(option) => apply_parse_option(option, &mut options),
+                // Detected after parsing ([`require_detected_gates`]) or
+                // owned by a consumer outside the front.
+                GateOwner::Detect(_) | GateOwner::GraphTypeWalk | GateOwner::External => {}
             }
         }
     }
     options
 }
 
-/// The one gate loop, derived from the registry itself: each row's sites say
-/// which checks run for it, and the match over the site vocabulary is
-/// exhaustive, so a new site kind must say here whether it has an
-/// admission-side consumer. A gated construct whose row declares no detecting
-/// site is not detected here: the registry row is where a new gate is
-/// declared. The graph-type family's AST walk runs once, before the loop, and
-/// its `GraphTypeMembership` arm reports membership instead of a second walk.
+/// The one gate loop, derived from the registry itself: each row's sites
+/// are classified by [`GateSite::owner`], and only the `Detect` and
+/// `GraphTypeWalk` owners act here — a new site kind names its consumer
+/// in `owner()` and this loop stays untouched. A gated construct whose
+/// row declares no detecting site is not detected here: the registry row
+/// is where a new gate is declared. The graph-type family's AST walk
+/// runs once, before the loop, and the `GraphTypeWalk` arm reports
+/// membership instead of a second walk.
 pub(crate) fn require_detected_gates(stmt: &Statement, preview: PreviewFeatures) -> Result<()> {
     let graph_type_gates = validate::statement_graph_type_gates(stmt).map_err(walker_error)?;
     for feature in PREVIEW_FEATURES {
         for site in feature.gate_sites() {
-            let uses = match site {
-                GateSite::AstDetector(kind) => detector_uses(*kind, stmt).map_err(walker_error)?,
-                GateSite::GraphTypeMembership => graph_type_gates.contains(feature),
-                // Decided before parsing ([`parse_options`]) or by a consumer
-                // outside the front (function admission, procedure dispatch,
-                // the namespace mapping, the evaluator).
-                GateSite::ParseOption(_)
-                | GateSite::NameAdmission
-                | GateSite::ProcedureDispatch
-                | GateSite::Namespace
-                | GateSite::GatedElsewhere => false,
+            // The owner vocabulary again: only the front's detectors and
+            // graph-type walk can act here, whatever sites a row declares.
+            let uses = match site.owner() {
+                GateOwner::Detect(kind) => detector_uses(kind, stmt).map_err(walker_error)?,
+                GateOwner::GraphTypeWalk => graph_type_gates.contains(feature),
+                // Decided before parsing ([`parse_options`]) or owned by a
+                // consumer outside the front.
+                GateOwner::Parse(_) | GateOwner::External => false,
             };
             if uses {
                 preview.require(*feature)?;

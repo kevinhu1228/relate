@@ -1,17 +1,12 @@
-//! The statement text and the row-parameter contract (ADR-0401 §2):
-//! the `UNWIND $rows AS row …` statements per entity kind, and the
-//! parameter row body each statement reads — one home for the pair, so
-//! the fields a row carries and the statement that reads them cannot
-//! drift.
+//! The statement text (ADR-0401 §2): the `UNWIND $rows AS row …`
+//! statements per entity kind. The row wire each statement reads — the
+//! field names, the typed envelopes, the request dialect — lives in
+//! [`super::wire`] beside the row body builder, and this module consults
+//! its one spelling of every `row.<field>` name.
 
-use std::collections::BTreeMap;
-
-use relate::Value;
-
-use super::plan::{IdentityField, PlanRow};
+use super::plan::IdentityField;
 use super::policy::UpdatePolicy;
-use super::wire::{encode_props, quote_ident};
-use serde_json::Value as Json;
+use super::wire::{quote_ident, wire_field, ROWS_PARAM};
 
 use crate::LoadError;
 
@@ -119,7 +114,7 @@ pub(crate) fn node_merge_statement(
         .filter(|candidate| candidate.as_str() != keyed_label)
         .cloned()
         .collect();
-    let map = key_map("key", key)?;
+    let map = key_map(wire_field(IdentityField::Key), key)?;
     // One SET, assembled here — the statement module's grammar: the
     // secondary labels as a label item (`n:`A`:`B``, an empty set
     // omits the item) ahead of the policy's own item.
@@ -129,7 +124,7 @@ pub(crate) fn node_merge_statement(
     }
     items.push(policy.set_item("n"));
     Ok(format!(
-        "UNWIND $rows AS row MERGE {} {}",
+        "UNWIND ${ROWS_PARAM} AS row MERGE {} {}",
         node_pattern(&[keyed_label.to_owned()], Some(&map))?,
         set_clause(&items.join(", "))
     ))
@@ -142,7 +137,7 @@ pub(crate) fn node_create_statement(
     policy: UpdatePolicy,
 ) -> Result<String, LoadError> {
     Ok(format!(
-        "UNWIND $rows AS row CREATE {} {}",
+        "UNWIND ${ROWS_PARAM} AS row CREATE {} {}",
         label_pattern(labels)?,
         set_clause(&policy.set_item("n"))
     ))
@@ -192,53 +187,24 @@ pub(crate) fn rel_statement(
                 key_map(field, key)?
             ))
         };
-    // The write decides two independent facts — the verb and whether the
-    // property-key map is spelled — so the pattern is spelled once.
-    let verb = match write {
-        RelWrite::Create => "CREATE",
-        RelWrite::MergeOnKey(_) | RelWrite::MergeOnPair => "MERGE",
+    // The write decides both facts in one match — the verb and whether the
+    // property-key map is spelled — the two are one fact per variant.
+    let (verb, key) = match write {
+        RelWrite::Create => ("CREATE", None),
+        RelWrite::MergeOnKey(key) => ("MERGE", Some(key)),
+        RelWrite::MergeOnPair => ("MERGE", None),
     };
-    let key = match write.key() {
-        Some(key) => format!(" {{{}}}", key_map("key", key)?),
+    let key = match key {
+        Some(key) => format!(" {{{}}}", key_map(wire_field(IdentityField::Key), key)?),
         None => String::new(),
     };
     let merge = format!("{verb} (a)-[r:{}{key}]->(b)", quote_ident(rel_type)?);
     Ok(format!(
-        "UNWIND $rows AS row {} {} {merge} {}",
-        match_endpoint("a", "start", start)?,
-        match_endpoint("b", "end", end)?,
+        "UNWIND ${ROWS_PARAM} AS row {} {} {merge} {}",
+        match_endpoint("a", wire_field(IdentityField::Start), start)?,
+        match_endpoint("b", wire_field(IdentityField::End), end)?,
         set_clause(&policy.set_item("r"))
     ))
-}
-
-/// The parameter row one applying planned row becomes (ADR-0401 §2): every
-/// value a typed parameter envelope; keys, endpoints, and the payload in
-/// the maps the statement reads. `name` is the entity's display name,
-/// carried into encoding errors.
-pub(crate) fn write_row(name: &str, row: &PlanRow) -> Result<Json, LoadError> {
-    // Every container in a typed request body is itself an envelope: the
-    // row's inner maps (key, props, start, end) travel as `Map` envelopes,
-    // their values as typed envelopes (verified on Aura — a plain JSON
-    // object nested in the typed structure reads as a typed value whose
-    // `$type` is null: "Type null is not supported").
-    let enc = |props: &BTreeMap<String, Value>| {
-        encode_props(props).map_err(|e| e.with_context(&format!("entity {name}: ")))
-    };
-    let mut body = serde_json::Map::new();
-    // Each map the row's shape carries is a field the statement reads:
-    // the endpoints of a rel, then the merge key (a keyed node, or the
-    // keyed mode's resolved rel key — the only shapes reading row.key).
-    for (field, identity) in [
-        ("start", IdentityField::Start),
-        ("end", IdentityField::End),
-        ("key", IdentityField::Key),
-    ] {
-        if let Some(map) = row.identity_map(identity) {
-            body.insert(field.into(), enc(map)?);
-        }
-    }
-    body.insert("props".into(), enc(&row.props)?);
-    Ok(Json::Object(body))
 }
 
 #[cfg(test)]
@@ -390,35 +356,6 @@ mod tests {
             )
             .unwrap(),
             "UNWIND $rows AS row MATCH (a:`Person` {`name`: row.start.`name`}) MATCH (b:`Event` {`tenant`: row.end.`tenant`, `code`: row.end.`code`}) CREATE (a)-[r:`SPOKE_AT`]->(b) SET r = row.props"
-        );
-    }
-
-    /// A row body carries exactly the maps its shape has: a keyed node
-    /// `key` + `props`, a created node `props`, a pair rel `start` + `end`
-    /// + `props`, a keyed rel all four.
-    #[test]
-    fn write_row_carries_the_maps_of_the_row_shape() {
-        let map = |k: &str| BTreeMap::from([(k.to_string(), Value::Int(1))]);
-        let fields = |row: PlanRow| -> Vec<String> {
-            let Json::Object(body) = write_row("e", &row).unwrap() else {
-                panic!("a row body is an object");
-            };
-            let mut names: Vec<String> = body.keys().cloned().collect();
-            names.sort();
-            names
-        };
-        assert_eq!(
-            fields(PlanRow::keyed_node(map("k"), map("p"))),
-            ["key", "props"]
-        );
-        assert_eq!(fields(PlanRow::created_node(map("p"))), ["props"]);
-        assert_eq!(
-            fields(PlanRow::pair_rel(map("a"), map("b"), map("p"))),
-            ["end", "props", "start"]
-        );
-        assert_eq!(
-            fields(PlanRow::keyed_rel(map("a"), map("b"), map("k"), map("p"))),
-            ["end", "key", "props", "start"]
         );
     }
 }

@@ -3,13 +3,14 @@
 use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
 use std::collections::HashSet;
+use std::ops::ControlFlow;
 
 use relate_core::{CancelToken, Namespace, NodeId, RelId, Result, TransactionClock, Value};
 use relate_planner::LogicalPlan;
 
 use crate::csv::CsvReader;
 use crate::exec::kernels::construct_memo::ConstructMemos;
-use crate::graph::{Graph, Procedure, QueryStats, SchemaSnapshot};
+use crate::graph::{Graph, NodeScanRange, Procedure, QueryStats, SchemaSnapshot};
 use crate::row::Row;
 
 mod budget;
@@ -18,10 +19,11 @@ mod spelled;
 
 pub(crate) use spelled::is_internal_column;
 
+#[cfg(test)]
+pub(crate) use budget::memo_table_ceiling;
 pub use budget::NESTED_EVAL_BUDGET;
 pub(crate) use budget::{
-    memo_table_ceiling, ExpressionBudgetCounter, MemoLive, NestedEvalCounter, RetainedTotal,
-    SeatShape,
+    ExpressionBudgetCounter, MemoLive, NestedEvalCounter, RetainedTotal, SeatShape,
 };
 pub(crate) use idlists::{intersect_ids, union_ids};
 use spelled::SpelledNames;
@@ -108,8 +110,11 @@ pub struct ExecGraph<'a> {
 }
 
 /// Sampling mask for cooperative cancellation checks on hot per-row loops
-/// (ADR-0111). `ticks & CANCEL_SAMPLE_MASK == 0` checks the token roughly
-/// once per 1024 iterations, so the atomic load is not paid on every row.
+/// (ADR-0111). A tick reads the token when it lands on a window boundary —
+/// `ticks & CANCEL_SAMPLE_MASK == 0` for the single-tick form — and a
+/// batched add of `n` ticks reads it when the added span crosses one
+/// (`(ticks & CANCEL_SAMPLE_MASK) < n`, ADR-0757) — roughly once per 1024
+/// iterations either way, so the atomic load is not paid on every row.
 const CANCEL_SAMPLE_MASK: usize = 1023;
 
 /// Ticks between two token reads: the sampling interval the mask encodes.
@@ -154,6 +159,31 @@ impl<'a> ExecGraph<'a> {
             && self.pinned_ts == self.base.commit_ts()
     }
 
+    /// Consistency-windowed proof that `typed_adj_len` is exact and endpoint-label
+    /// homogeneous for `(dir, type_ids, req_labels)` (ADR-0739).
+    pub(crate) fn exact_degree_proof(
+        &self,
+        dir: relate_ir::Direction,
+        type_ids: &[u32],
+        req_labels: &[u32],
+    ) -> Option<crate::graph::HomogeneityProof> {
+        if !self.sees_exact_base_stats() {
+            return None;
+        }
+        self.base.windowed_homogeneity_proof(
+            || self.sees_exact_base_stats(),
+            dir,
+            type_ids,
+            req_labels,
+        )
+    }
+
+    /// Re-verify after an optimistic `O(V)` degree loop that no write started,
+    /// committed, or aborted since `proof.write_epoch` was captured (ADR-0739).
+    pub(crate) fn exact_degree_still_valid(&self, write_epoch: u64) -> bool {
+        self.sees_exact_base_stats() && self.base.write_epoch_snapshot() == write_epoch
+    }
+
     /// Whether this view reads its committed snapshot unchanged: no write
     /// scratch, or one with no changes yet (an explicit transaction always
     /// carries a scratch, even when it only reads). The vector matrix
@@ -169,6 +199,19 @@ impl<'a> ExecGraph<'a> {
     /// stored-state half of the graph-type trio's gates.
     pub(crate) fn preview(&self) -> relate_core::PreviewFeatures {
         self.base.preview()
+    }
+
+    /// The store's advertised serving address (ADR-0729), `None` when
+    /// embedded.
+    pub(crate) fn advertised_address(&self) -> Option<&str> {
+        self.base.advertised_address()
+    }
+
+    /// The store's resolved preview sources (ADR-0719) — the parts
+    /// behind the derived union, for the provenance `SHOW SETTINGS`
+    /// reports.
+    pub(crate) fn preview_sources(&self) -> relate_core::PreviewSources {
+        self.base.preview_sources()
     }
 
     /// Whether `name`'s index was created inside the current write
@@ -367,10 +410,22 @@ impl<'a> ExecGraph<'a> {
     /// the token is cancelled.
     #[inline]
     pub(crate) fn cancel_tick(&self) -> Result<()> {
+        self.cancel_ticks_n(1)
+    }
+
+    /// [`Self::cancel_tick`] for `n` consecutive hot-loop iterations at
+    /// once: the batched form the shortest-path reader's per-relationship
+    /// ticks take (ADR-0757), so a `HOP_BATCH`-hop batch pays one poll
+    /// instead of one per relationship. Semantically identical to `n`
+    /// consecutive [`Self::cancel_tick`] calls — the token is read when the
+    /// added ticks cross a window boundary, and any span of `n` at least
+    /// the window long crosses one.
+    #[inline]
+    pub(crate) fn cancel_ticks_n(&self, n: usize) -> Result<()> {
         relate_core::tokens::poll()?;
-        let ticks = self.cancel_ticks.get().wrapping_add(1);
+        let ticks = self.cancel_ticks.get().wrapping_add(n);
         self.cancel_ticks.set(ticks);
-        if ticks & CANCEL_SAMPLE_MASK == 0 {
+        if (ticks & CANCEL_SAMPLE_MASK) < n {
             self.check_cancelled()?;
         }
         Ok(())
@@ -653,6 +708,142 @@ impl<'a> ExecGraph<'a> {
         }
         ids
     }
+
+    /// Split the base node store's dense span into up to `num_partitions`
+    /// disjoint [`NodeScanRange`] slices; the last partition carries
+    /// `include_overflow: true` so overflow side-map and overlay-created nodes
+    /// are visited exactly once across the union.
+    #[allow(dead_code)]
+    pub(crate) fn node_scan_partitions(&self, num_partitions: usize) -> Vec<NodeScanRange> {
+        let span = self.base.node_scan_span();
+        let parts = num_partitions.max(1);
+        if span == 0 || parts == 1 {
+            return vec![NodeScanRange {
+                start: 0,
+                end: span,
+                include_overflow: true,
+            }];
+        }
+        let actual = parts.min(span);
+        let base_len = span / actual;
+        let rem = span % actual;
+        let mut out = Vec::with_capacity(actual);
+        let mut start = 0;
+        for i in 0..actual {
+            let end = start + base_len + usize::from(i < rem);
+            out.push(NodeScanRange {
+                start,
+                end,
+                include_overflow: i + 1 == actual,
+            });
+            start = end;
+        }
+        out
+    }
+
+    /// Stream live node ids in `range` in chunks of at most `chunk_size`,
+    /// optionally filtered to `label_id`. Neither the `IdVec` read lock nor
+    /// the write-scratch `RefCell` borrow is held across `f`.
+    pub(crate) fn for_each_node_chunk_in_range(
+        &self,
+        range: NodeScanRange,
+        chunk_size: usize,
+        label_id: Option<u32>,
+        mut f: impl FnMut(&[NodeId]) -> Result<ControlFlow<()>>,
+    ) -> Result<()> {
+        let Some(cell) = self.scratch else {
+            return self.base.for_each_node_chunk_in_range_at(
+                range,
+                self.pinned_ts,
+                chunk_size,
+                label_id,
+                |chunk| match f(chunk) {
+                    Ok(ControlFlow::Continue(())) => ControlFlow::Continue(()),
+                    Ok(ControlFlow::Break(())) => ControlFlow::Break(Ok(())),
+                    Err(e) => ControlFlow::Break(Err(e)),
+                },
+            );
+        };
+
+        let (ts, skip_in_dense, mut overlay_tail) = {
+            let s = cell.borrow();
+            let mut skip: HashSet<NodeId> =
+                HashSet::with_capacity(s.batch.deleted_nodes.len() + s.batch.nodes.len());
+            skip.extend(s.batch.deleted_nodes.iter().copied());
+            skip.extend(s.batch.nodes.keys().copied());
+            let mut tail = Vec::new();
+            if range.include_overflow {
+                let label_name = label_id.map(|lid| self.base.label_name(lid));
+                for (&id, node) in &s.batch.nodes {
+                    if !s.batch.deleted_nodes.contains(&id)
+                        && label_name
+                            .as_deref()
+                            .is_none_or(|name| node.labels.iter().any(|l| l == name))
+                    {
+                        tail.push(id);
+                    }
+                }
+            }
+            (s.snapshot_ts(), skip, tail)
+        };
+        overlay_tail.sort_unstable();
+        overlay_tail.dedup();
+
+        let step = chunk_size.max(1);
+        let mut buf = Vec::with_capacity(step);
+        let mut halted = false;
+        self.base
+            .for_each_node_chunk_in_range_at(range, ts, step, label_id, |chunk| {
+                if let Err(e) = self.cancel_tick() {
+                    return ControlFlow::Break(Err(e));
+                }
+                buf.clear();
+                buf.extend_from_slice(chunk);
+                if !skip_in_dense.is_empty() {
+                    buf.retain(|id| !skip_in_dense.contains(id));
+                }
+                if buf.is_empty() {
+                    return ControlFlow::Continue(());
+                }
+                match f(&buf) {
+                    Ok(ControlFlow::Continue(())) => ControlFlow::Continue(()),
+                    Ok(ControlFlow::Break(())) => {
+                        halted = true;
+                        ControlFlow::Break(Ok(()))
+                    }
+                    Err(e) => ControlFlow::Break(Err(e)),
+                }
+            })?;
+
+        if !halted && range.include_overflow {
+            for slice in overlay_tail.chunks(step) {
+                self.cancel_tick()?;
+                if let ControlFlow::Break(()) = f(slice)? {
+                    break;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Stream every live node id across the full store in chunks of at most
+    /// `chunk_size`, stopping early on `ControlFlow::Break(())`.
+    pub(crate) fn for_each_node_chunk(
+        &self,
+        chunk_size: usize,
+        f: impl FnMut(&[NodeId]) -> Result<ControlFlow<()>>,
+    ) -> Result<()> {
+        self.for_each_node_chunk_in_range(
+            NodeScanRange {
+                start: 0,
+                end: self.base.node_scan_span(),
+                include_overflow: true,
+            },
+            chunk_size,
+            None,
+            f,
+        )
+    }
 }
 
 mod adjacency;
@@ -665,6 +856,7 @@ mod redo_log;
 mod rel_seek;
 mod scratch;
 mod seek;
+mod unique;
 mod validation;
 mod virtual_nodes;
 mod writes;
@@ -672,6 +864,7 @@ mod writes;
 pub(crate) use materialize::MaterializeCache;
 pub(crate) use reads::ScanNode;
 pub(crate) use redo_log::ValidatedCatalog;
+pub(crate) use unique::{tuples_equal, UniqueKey};
 pub(crate) use virtual_nodes::{lookup_virtual_node, register_virtual_node};
 
 pub use scratch::{ScratchCheckpoint, StatementMark, WriteScratch};
@@ -693,9 +886,13 @@ mod query_semantics_tests;
 #[cfg(test)]
 mod read_projection_tests;
 #[cfg(test)]
+mod scan_chunk_tests;
+#[cfg(test)]
 mod seek_merge_tests;
 #[cfg(test)]
 mod test_support;
+#[cfg(test)]
+mod unique_tests;
 #[cfg(test)]
 mod validation_cursor_tests;
 #[cfg(test)]

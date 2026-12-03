@@ -30,8 +30,9 @@ fn main() -> Result<()> {
     assert_eq!(
         tree.children[0].details,
         // The WHERE pushed down into the pattern itself, so no tail
-        // filter is named; the subject is the pattern text alone.
-        "(p:Person)-[k:KNOWS]->(f:Person)"
+        // filter is named; the subject carries the pattern text and the
+        // planner-selected physical strategy (ADR-0737).
+        "(p:Person)-[k:KNOWS]->(f:Person), strategy: MorselPipeline"
     );
     let count = conn.query("MATCH (n) RETURN count(n) AS c")?;
     assert_eq!(count.rows[0][0], relate::Value::Int(2)); // untouched

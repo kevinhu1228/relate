@@ -214,12 +214,15 @@ fn variants_take_yield_where_and_as_graph() {
 
 #[test]
 fn the_variants_persist_nothing() {
-    // Opt in before any store opens (the shared fixture does it once).
-    drop(common::show_variants::show_variants_connection());
+    // The gated opt-in is per-open (the typed option, ADR-0756), so both
+    // opens of the directory store carry it — there is no process-level
+    // set to install first — and both go through the env seam, the one
+    // test-store open path.
+    let options = common::show_variants::show_variants_options();
     let dir = tempfile::tempdir().unwrap();
     let uri = dir.path().join("variants").to_str().unwrap().to_string();
     let (plain, names) = {
-        let db = relate::Database::open(&uri).unwrap();
+        let db = common::env_seam::open(&uri, options.clone());
         let mut c = db.connect().unwrap();
         run(
             &mut c,
@@ -233,7 +236,7 @@ fn the_variants_persist_nothing() {
         assert_eq!(raw_spec(&mut c, ""), plain);
         (plain, constraint_names(&mut c))
     };
-    let db = relate::Database::open(&uri).unwrap();
+    let db = common::env_seam::open(&uri, options);
     let mut c = db.connect().unwrap();
     assert_eq!(raw_spec(&mut c, ""), plain);
     assert_eq!(constraint_names(&mut c), names);

@@ -431,7 +431,7 @@ a server error. No server-side flag silences it.
 | Field | Type | Default | Meaning |
 | --- | --- | --- | --- |
 | `statement` | string | required | One Cypher statement |
-| `parameters` | object | none | `$name` bindings. The request's **Content-Type selects the parameter dialect** (ADR-0425): under `application/vnd.neo4j.query` (the legacy v1.0 alias) or its versioned family, including `.v1.0` and `.v1.2`, values may be plain JSON **or** the typed form `{"$type": …, "_value": …}` the official clients send (decoded per ADR-0236's encoding, recursively; an object is typed only when its keys are exactly `$type` and `_value` — a user map with a `$type` key among others stays a map); under plain `application/json` values are plain JSON — an envelope-shaped object stays a user **map**, byte-for-byte what a real server delivers. Temporal payloads decode to their ISO strings (build typed values in Cypher, e.g. `date($p)`), a Point's EWKT string to an engine point (the legacy `{coordinates, crs}` object still decodes to a user map), a Vector to its number list, a non-finite Float (`Infinity`/`-Infinity`/`NaN`) to that float value; graph entities, `Base64`, `Unsupported` and unknown `$type`s are a 400. Other non-simple request Content-Types receive a **400** naming the accepted spellings; browser-simple or missing types are rejected by the guard described above |
+| `parameters` | object | none | `$name` bindings. The request's **Content-Type selects the parameter dialect** (ADR-0425): under `application/vnd.neo4j.query` (the legacy v1.0 alias) or its versioned family, including `.v1.0` and `.v1.2`, values may be plain JSON **or** the typed form `{"$type": …, "_value": …}` the official clients send (decoded by the one typed-value decoder shared with `relate pull`, ADR-0743; an object is typed only when its keys are exactly `$type` and `_value` — a user map with a `$type` key among others stays a map); under plain `application/json` values are plain JSON — an envelope-shaped object stays a user **map**, byte-for-byte what a real server delivers. A typed value binds the engine value its tag names, so a parameter keeps its Cypher type: a temporal payload (its ISO-8601 string) binds `DATE`/`TIME`/`LOCAL TIME`/`LOCAL DATETIME`/`ZONED DATETIME`/`DURATION`, a Point's EWKT string an engine point, a UUID its canonical hyphenated string a `UUID`, and a Vector its `coordinatesType`-declared kind (integer kinds keep integers); a non-finite Float is exactly `Infinity`/`-Infinity`/`NaN`. Numeric payloads are strings, a Point is the EWKT string (not the legacy `{coordinates, crs}` object), and a Vector requires its `coordinatesType` — any other payload shape, graph entities, `Base64`, `Unsupported` and unknown `$type`s are a **400** naming the parameter and tag. Other non-simple request Content-Types receive a **400** naming the accepted spellings; browser-simple or missing types are rejected by the guard described above |
 | `includeCounters` | boolean | `false` | Force the `counters` object onto the response |
 | `maxExecutionTime` | number (seconds) | server default (30 s) | The statement's time budget (ADR-0692; the Query API v2 field of the same name). It replaces the server default — shorter or longer — and `0` asks for no bound; the operator's `--query-timeout-max-secs` ceiling, when set, bounds every value. A negative, non-finite or non-numeric value is a **400**. A statement past its budget is cancelled and answers **408** (see [Statement timeout](#statement-timeout-adr-0692)). Also accepted on the transaction routes: on a begin it is the budget of each statement of the transaction (each with its own clock), on a later statement that statement's own |
 
@@ -673,7 +673,12 @@ de-chunk the frames first, and inflate when gzip was negotiated.
   (`_element_id`, `_labels`, `_properties`, …), integers/floats as strings
   inside `_value`, and graph entities under their `_value`. Geometry (a
   Relate extension the Neo4j codecs do not know) is
-  `{"$type": "Unsupported", "_value": "…"}` when typed.
+  `{"$type": "Unsupported", "_value": "…"}` when typed. A UUID — a `uuid()`
+  result or a stored UUID property — is `{"$type": "UUID", "_value": "<the
+  canonical lowercase hyphenated text>"}` when typed and the bare text
+  under `application/json` (ADR-0747); the typed request's `UUID`
+  parameter tag binds a UUID (ADR-0743), so a parameter echoes under the
+  same tag it arrived under.
 - Byte arrays (ADR-0327) — the engine's statement-scoped byte array enters
   only through Bolt or a Rust `Value::Bytes` parameter, never through this
   surface's JSON parameters. A result value holding one is a list of
@@ -727,7 +732,9 @@ de-chunk the frames first, and inflate when gzip was negotiated.
   `arguments` carries the engine's own args map as-is — the richer internal
   form: `Id` (the pre-order operator number), `Details` (the one-line
   details string), `EstimatedRows` (an integer on children; on the root the
-  Neo4j-facing float the decoration writes, ADR-0357), the PROFILE metric
+  Neo4j-facing float the decoration writes, ADR-0357), `EstimateProvenance`
+  (`measured`, `sampled`, `statistic` or `defaulted`: the planner ladder level behind the
+  estimate, present exactly when `EstimatedRows` is, ADR-0708), the PROFILE metric
   entries (`Rows`, `TimeNs`, `DbHits`, `MemoryBytes`, `ExpressionBuiltBytes` —
   Neo4j's own
   `arguments` keeps its `Rows`/`DbHits` there too), the expression-memo
@@ -738,7 +745,10 @@ de-chunk the frames first, and inflate when gzip was negotiated.
   traversal-rung entries on a `MATCH` operator (`PatternEngine`, the
   store's `RELATE_PATTERN_ENGINE` mode; and on a PROFILE tree the served
   clause's `KernelRung` — `chain` with `KernelHops`, `hub-star`,
-  `frontier-nfa`, or `walker`), and on the root the
+  `frontier-nfa`, or `walker`), the ADR-0705 vector-scan entries on an
+  operator that ran a vector similarity scan (`VectorScanMatrix` and
+  `VectorScanValue` together: the scans the packed matrix and the
+  `Value` sweep each served), and on the root the
   Neo4j-facing args (`version`, `planner*`, `runtime*`, `Memory`,
   `GlobalMemory`, `string-representation`). The metric fields above are
   projected from the same values, so both carry the metric (Neo4j's own

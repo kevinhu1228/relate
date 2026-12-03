@@ -4,7 +4,7 @@ area: engine
 date: 2026-09-23
 deciders: CypherLite maintainers
 name: 0089-immutable-checkpoint-shard-publication
-status: proposed
+status: accepted
 tags:
   - checkpoint
   - storage

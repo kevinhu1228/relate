@@ -6,7 +6,7 @@
 use std::net::TcpListener;
 use std::sync::Arc;
 
-use super::{url_host, Admission};
+use super::{endpoint, Admission};
 
 /// Spawn one surface's serve loop on its own thread and log a failure: the
 /// one statement of the spawner logging policy (`serve: <label> failed: …`).
@@ -110,7 +110,7 @@ pub(super) fn spawn_http(
         listener,
         bolt_direct,
     } = surface;
-    crate::print_notice(format_args!("HTTP enabled on {}:{}.", url_host(host), port));
+    crate::print_notice(format_args!("HTTP enabled on {}.", endpoint(host, port)));
     let config = relate_http::HttpConfig {
         allowed_origins: relate_http::http::OriginAllowlist::from_flag_values(origins),
         bolt_direct,
@@ -165,9 +165,8 @@ pub(super) fn spawn_mcp(
 ) {
     let McpSurface { port, listener } = surface;
     crate::print_notice(format_args!(
-        "serve: MCP (streamable HTTP) listening on http://{}:{} (auth: {})",
-        url_host(host),
-        port,
+        "serve: MCP (streamable HTTP) listening on http://{} (auth: {})",
+        endpoint(host, port),
         auth.banner_label()
     ));
     let server = relate_mcp::McpServer::new_shared(Arc::clone(db), mcp_config(db, auth, admission));
@@ -207,7 +206,7 @@ pub(super) fn spawn_bolt(
         listener,
         identity,
     } = surface;
-    crate::print_notice(format_args!("Bolt enabled on {}:{}.", url_host(host), port));
+    crate::print_notice(format_args!("Bolt enabled on {}.", endpoint(host, port)));
     let transport = relate_bolt::transport::Transport::loopback_embedded(
         relate_bolt::websocket::WsConfig::resolve(
             ws_allow_origins,

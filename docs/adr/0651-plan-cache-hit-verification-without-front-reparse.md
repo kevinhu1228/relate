@@ -5,7 +5,7 @@ claim: 258b2fb58369a29c498717c7d8f6635db7ad637e
 date: 2026-11-21
 deciders: Relate maintainers
 name: 0651-plan-cache-hit-verification-without-front-reparse
-status: proposed
+status: accepted
 tags:
   - perf
   - planner

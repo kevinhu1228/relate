@@ -7,7 +7,10 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use relate_core::{is_virtual_id, temporal, ElementIdRef, Error, PropertyMap, Result, Value};
+use relate_core::{
+    camel_value_name, is_virtual_id, map_entity_mismatch_detail, temporal, ElementIdRef, Error,
+    PropertyMap, Result, Value,
+};
 
 use crate::overlay::ExecGraph;
 
@@ -258,9 +261,30 @@ pub(super) fn bi_keys(graph: &ExecGraph<'_>, _n: &str, vals: Vec<Value>) -> Resu
             key_list(entity_backing_map(graph, v, "keys()")?.keys().cloned())
         }
         Some(Value::Map(m)) => key_list(m.keys().cloned()),
-        // NULL (and any other non-entity argument) answers NULL: the
-        // historical `keys()` contract, kept as the one wildcard.
-        _ => Value::Null,
+        // NULL propagates: live's `keys(null)` is null.
+        Some(Value::Null) | None => Value::Null,
+        // Every other kind is the runtime half of the compile-time literal
+        // gate — the same sentence, naming the value's own type. The arm
+        // is exhaustive with no wildcard, so a future `Value` variant
+        // fails compilation until it joins an arm: no kind can fall back
+        // to the historical null again.
+        Some(
+            v @ (Value::Bool(_)
+            | Value::Int(_)
+            | Value::Float(_)
+            | Value::String(_)
+            | Value::List(_)
+            | Value::Path(_)
+            | Value::Temporal(_)
+            | Value::Point(_)
+            | Value::Uuid(_)
+            | Value::Vector { .. }
+            | Value::Bytes(_)),
+        ) => {
+            return Err(Error::invalid_argument_type(map_entity_mismatch_detail(
+                camel_value_name(v),
+            )))
+        }
     })
 }
 
@@ -421,6 +445,88 @@ mod tests {
                 "entropy leaked the old fixed xorshift64* step"
             );
         }
+    }
+
+    /// One value per `Value` variant outside the map/entity/null family:
+    /// `keys()` refuses each with the same sentence the compile-time
+    /// literal gate carries, naming the value's own type — the runtime
+    /// half of `keys()`'s operand rule. The enumeration is the guard:
+    /// `bi_keys`'s match has no wildcard, so a new variant fails
+    /// compilation until it joins an arm, and this table then pins the
+    /// name that variant renders.
+    #[test]
+    fn keys_refuses_every_non_map_kind_naming_its_type() {
+        use relate_core::{PointValue, VectorCoordKind};
+        use relate_model::VectorCoords;
+
+        let g = Graph::default();
+        let graph = ExecGraph::read(&g);
+        let temporal = |name: &str, text: &str| {
+            temporal::construct_named(name, &[Value::String(text.into())])
+                .expect("the fixture text parses")
+        };
+        for (value, kind) in [
+            (Value::Bool(true), "Boolean"),
+            (Value::Int(1), "Integer"),
+            (Value::Float(1.5), "Float"),
+            (Value::String("s".into()), "String"),
+            (Value::List(vec![Value::Int(1)].into()), "List"),
+            // A byte array is typed as a list of integers (ADR-0327), so
+            // the sentence names the list kind.
+            (Value::Bytes(vec![1u8].into()), "List"),
+            (
+                Value::Path(std::sync::Arc::new(relate_core::Path {
+                    nodes: vec![],
+                    rels: vec![],
+                })),
+                "Path",
+            ),
+            (temporal("date", "2024-02-29"), "Date"),
+            (temporal("localtime", "10:00:00"), "LocalTime"),
+            (temporal("time", "10:00:00"), "Time"),
+            (
+                temporal("localdatetime", "2024-02-29T10:00:00"),
+                "LocalDateTime",
+            ),
+            (temporal("datetime", "2024-02-29T10:00:00"), "DateTime"),
+            (temporal("duration", "P14DT16H12M"), "Duration"),
+            (Value::Point(PointValue::cartesian_2d(1.0, 2.0)), "Point"),
+            (Value::Uuid(1), "UUID"),
+            (
+                Value::vector(VectorCoordKind::Float64, VectorCoords::from_f64(vec![1.0])),
+                "Vector",
+            ),
+        ] {
+            let err = bi_keys(&graph, "keys", vec![value]).unwrap_err();
+            // Hand-spelled, never composed from
+            // `map_entity_mismatch_detail`: a pin must fail when the
+            // production sentence it pins moves.
+            let want = format!(
+                "InvalidArgumentType: Type mismatch: expected Map, Node or Relationship but was {kind}"
+            );
+            assert!(
+                err.to_string().contains(&want),
+                "keys() of a {kind} must carry `{want}`, got {err}"
+            );
+        }
+    }
+
+    /// The answers the refusal must not touch: NULL propagates, and a map
+    /// lists its own keys (the entity arms' backing maps are pinned
+    /// end-to-end by the query-semantics and integration suites).
+    #[test]
+    fn keys_null_and_map_keep_their_answers() {
+        let g = Graph::default();
+        let graph = ExecGraph::read(&g);
+        assert_eq!(
+            bi_keys(&graph, "keys", vec![Value::Null]).unwrap(),
+            Value::Null
+        );
+        let map = Value::Map(BTreeMap::from([("a".to_string(), Value::Int(1))]).into());
+        assert_eq!(
+            bi_keys(&graph, "keys", vec![map]).unwrap(),
+            key_list(["a".to_string()])
+        );
     }
 
     /// The row shared by the elementId tests — node 7 and relationship 9

@@ -257,8 +257,11 @@ fn far_year_zoned_reads_as_the_datetime_kind() {
     let far = zoned("-999999999-01-01T05:00+18:00");
     assert_eq!(far.kind_name(), "datetime");
     assert!(far.has_date() && far.has_time() && far.has_date_and_time());
-    // The civil accessor policy: no component vocabulary.
-    assert!(far.component("year").is_err());
+    // The accessors read as the datetime kind's (REL8-2289).
+    assert_eq!(
+        far.component("year").unwrap(),
+        crate::Value::Int(-999_999_999)
+    );
 }
 
 /// The chrono wall-clock bounds the ADR names in its named-zone

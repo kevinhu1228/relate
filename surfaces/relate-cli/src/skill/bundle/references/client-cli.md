@@ -33,9 +33,10 @@ issue form, exists only in their interactive run, and sends nothing.
 `unexpected_behavior`, and `missing_capability`. `--expected` and
 `--observed` are required. `agent-feedback` prints one JSON outcome line on
 stdout: `{"outcome": ..., "reason": ..., "request_id": ..., ...}`. Exit
-codes: **0** when the report was sent or skipped (telemetry opted out), **1**
-when it was locally rejected, the send failed, or no grant is recorded, **2**
-for a usage error. A locally rejected report records no payload in the local
+codes: **0** only when the report was sent, **1** when it was not sent
+(locally rejected, the send failed or timed out, or no grant is recorded), **2**
+for a usage error. Every outcome carries a plain `message` (also on stderr)
+saying whether it went out; `DO_NOT_TRACK` does not block a granted send. A locally rejected report records no payload in the local
 receipt.
 
 ## The grant comes first
@@ -58,7 +59,12 @@ entirely. Never try to grant it yourself: the agent-mode command does not
 exist, and a piped `enable` is refused.
 
 Agent-mode error output also points here: an agent run's diagnostics carry a
-one-line hint to this flow, exactly once per run.
+one-line hint to this flow, exactly once per run — prefilled with the failing
+command and its error code when the CLI knows them (closed-set values only),
+worded by the grant (a live grant gets the draft → ask → send instruction
+with that command; no grant gets the `relate feedback enable` pointer, never
+a draft it cannot send). `relate agent-context` carries the same synopsis in its `Feedback:`
+block, and agent-mode `relate --help` ends with one pointer line.
 
 ## Gotchas
 

@@ -32,6 +32,29 @@ pub(crate) const GQLSTATUS_UNSUPPORTED_ADMINISTRATION_COMMAND: &str = "51N27";
 /// namespace (ADR-0116 §9).
 pub(crate) const GQLSTATUS_WRITE_ON_READ_ONLY: &str = "42N18";
 
+/// The GQLSTATUS of a write in READ access mode (ADR-0742): Neo4j's
+/// access-rule-violation class, the same documented code the absent-
+/// parameter condition carries. Read only by this module's class rows;
+/// widening only when another module projects from it.
+const GQLSTATUS_ACCESS_MODE: &str = "42N02";
+
+// The two Neo4j status codes the coded-exception rows carry — kept here
+// beside the vocabulary that decides them (the class rows below), with
+// the crate's public `pub use` in `lib.rs` naming this module; the
+// remaining status codes, whose rows live in `classification`'s variant
+// table, stay there.
+
+/// The `code` of a well-formed reference to something that does not exist
+/// (`EntityNotFound:` token): what Neo4j 2026.10.1 sends for
+/// `db.nameFromElementId` over an element id naming an unknown database.
+pub const ENTITY_NOT_FOUND_CODE: &str = "Neo.ClientError.Statement.EntityNotFound";
+
+/// The `code` of a write, read-write or schema statement run under a
+/// connection armed READ access mode (ADR-0742): the code drivers branch
+/// on when a read transaction (`execute_read`, a READ session) carries a
+/// write — refused before any work is done.
+pub const ACCESS_MODE_CODE: &str = "Neo.ClientError.Statement.AccessMode";
+
 /// The GQLSTATUS of an engine-internal failure.
 pub(crate) const GQLSTATUS_INTERNAL: &str = "50N42";
 
@@ -75,6 +98,11 @@ const GQLSTATUS_INCOMPATIBLE_GRAPH_TYPE_DEPENDENCE: &str = "22NB2";
 
 /// An administration command that needs the system database.
 const GQLSTATUS_NOT_SYSTEM_DATABASE: &str = "51N28";
+
+/// A conditional whose arms disagree on returning rows vs updating the
+/// graph — live Neo4j's own condition token (42001 with cause 42N3A,
+/// probed 2026-12-01 on 2026.10.1; REL8-2518).
+const GQLSTATUS_INCOMPATIBLE_CONDITIONAL: &str = "42N3A";
 
 /// A statement execution failure (live's `Statement.ExecutionFailed`); the
 /// element-id format rejections carry it.
@@ -149,13 +177,15 @@ nested_error_classes! {
     /// A write against the read-only `system_ontologies` namespace
     /// (ADR-0116 §9).
     WriteOnReadOnlyAccessDatabase,
+    /// A write in READ access mode (ADR-0742).
+    AccessMode,
     /// An unknown database (`DatabaseNotFound:`).
     DatabaseNotFound,
     /// A transaction-state failure (`TransactionError:`).
     TransactionError,
     // The schema/DDL condition tokens. They name a failure kind whose
     // documented GQLSTATUS differs from its openCypher class; unlike the
-    // ten class tokens above they are not part of the bindings' class
+    // eleven class tokens above they are not part of the bindings' class
     // vocabulary (see [`Self::binding_class`]).
     /// A constraint with the same name already exists (`22N67`).
     ConstraintAlreadyExists,
@@ -183,41 +213,106 @@ nested_error_classes! {
     IndexStillPopulating,
     /// An administration command that needs the system database (`51N28`).
     SystemDatabaseRequired,
+    /// A conditional whose arms disagree on returning rows vs updating
+    /// the graph (`42N3A`).
+    IncompatibleConditionalQuery,
     /// An element id whose format cannot be resolved (`50N00`).
     ElementIdUnexpectedFormat,
 }
 
+/// One nested class's wire-code row — the one per-class table every
+/// projection over the vocabulary reads (ADR-0742's fold). A new variant
+/// forces its row here, so both code columns and the binding vocabulary
+/// are decided in this module alone.
+enum ClassRow {
+    /// A binding-class token: the bindings report the class's own name;
+    /// the `Semantic`/`Execution` family's default code; the given
+    /// GQLSTATUS.
+    Token(&'static str),
+    /// A coded binding-class token: like [`ClassRow::Token`], but the
+    /// class carries its own Neo4j status code instead of the family
+    /// default.
+    Coded {
+        own_code: &'static str,
+        gql_status: &'static str,
+    },
+    /// A schema/DDL **condition token**: no binding class of its own (the
+    /// bindings keep the class they had before the condition had a
+    /// token), no own code, the condition's documented GQLSTATUS.
+    Condition(&'static str),
+}
+
+impl ClassRow {
+    /// The row's GQLSTATUS — one projection, shared by every row shape.
+    fn gql_status(&self) -> &'static str {
+        match self {
+            ClassRow::Token(gql_status) | ClassRow::Condition(gql_status) => gql_status,
+            ClassRow::Coded { gql_status, .. } => gql_status,
+        }
+    }
+}
+
 impl NestedErrorClass {
+    /// The one per-class row: [`Self::binding_class`],
+    /// [`nested_own_code`] and [`stringly_gql_status`] all project from
+    /// it, never a second table over the same vocabulary.
+    fn row(self) -> ClassRow {
+        use NestedErrorClass::*;
+        match self {
+            // The binding-class tokens.
+            ConstraintVerificationFailed => ClassRow::Token(GQLSTATUS_GENERAL),
+            ArgumentError => ClassRow::Token(GQLSTATUS_GENERAL),
+            EntityNotFound => ClassRow::Coded {
+                own_code: ENTITY_NOT_FOUND_CODE,
+                gql_status: GQLSTATUS_PROCEDURE_CALL,
+            },
+            ProcedureError => ClassRow::Token(GQLSTATUS_GENERAL),
+            SyntaxError => ClassRow::Token(GQLSTATUS_SYNTAX),
+            SemanticError => ClassRow::Token(GQLSTATUS_GENERAL),
+            UnsupportedAdministrationCommand => {
+                ClassRow::Token(GQLSTATUS_UNSUPPORTED_ADMINISTRATION_COMMAND)
+            }
+            WriteOnReadOnlyAccessDatabase => ClassRow::Token(GQLSTATUS_WRITE_ON_READ_ONLY),
+            AccessMode => ClassRow::Coded {
+                own_code: ACCESS_MODE_CODE,
+                gql_status: GQLSTATUS_ACCESS_MODE,
+            },
+            DatabaseNotFound => ClassRow::Token(GQLSTATUS_DATABASE_NOT_FOUND),
+            TransactionError => ClassRow::Token(GQLSTATUS_GENERAL),
+            // The schema/DDL condition tokens, each with its documented
+            // GQLSTATUS.
+            ConstraintAlreadyExists => ClassRow::Condition(GQLSTATUS_CONSTRAINT_DUPLICATED_NAME),
+            EquivalentConstraintAlreadyExists => {
+                ClassRow::Condition(GQLSTATUS_CONSTRAINT_EQUIVALENT)
+            }
+            ConstraintConflict => ClassRow::Condition(GQLSTATUS_CONSTRAINT_CONFLICTING),
+            ConstraintNotFound | DependentConstraintManagedIndividually => {
+                ClassRow::Condition(GQLSTATUS_CONSTRAINT_DROP_FAILED)
+            }
+            DuplicatedIndexName | IndexAlreadyExists => {
+                ClassRow::Condition(GQLSTATUS_INDEX_DUPLICATED_NAME)
+            }
+            EquivalentSchemaRuleAlreadyExists => ClassRow::Condition(GQLSTATUS_INDEX_EQUIVALENT),
+            IncompatibleGraphTypeDependence => {
+                ClassRow::Condition(GQLSTATUS_INCOMPATIBLE_GRAPH_TYPE_DEPENDENCE)
+            }
+            IndexDoesNotExist => ClassRow::Condition(GQLSTATUS_INDEX_NOT_FOUND),
+            IndexStillPopulating => ClassRow::Condition(GQLSTATUS_INDEX_STILL_POPULATING),
+            SystemDatabaseRequired => ClassRow::Condition(GQLSTATUS_NOT_SYSTEM_DATABASE),
+            IncompatibleConditionalQuery => ClassRow::Condition(GQLSTATUS_INCOMPATIBLE_CONDITIONAL),
+            ElementIdUnexpectedFormat => ClassRow::Condition(GQLSTATUS_EXECUTION_FAILED),
+        }
+    }
+
     /// The openCypher class the language bindings report for this token, or
     /// `None` for a schema/DDL condition token — those are classified for
     /// their GQLSTATUS while the bindings keep the class they had before
     /// the condition had a token (a `Syntax` payload's `SyntaxError`, a
     /// `Semantic`/`Execution` payload's `SemanticError`).
     pub fn binding_class(self) -> Option<&'static str> {
-        match self {
-            NestedErrorClass::ConstraintVerificationFailed
-            | NestedErrorClass::ArgumentError
-            | NestedErrorClass::EntityNotFound
-            | NestedErrorClass::ProcedureError
-            | NestedErrorClass::SyntaxError
-            | NestedErrorClass::SemanticError
-            | NestedErrorClass::UnsupportedAdministrationCommand
-            | NestedErrorClass::WriteOnReadOnlyAccessDatabase
-            | NestedErrorClass::DatabaseNotFound
-            | NestedErrorClass::TransactionError => Some(self.as_str()),
-            NestedErrorClass::ConstraintAlreadyExists
-            | NestedErrorClass::EquivalentConstraintAlreadyExists
-            | NestedErrorClass::ConstraintConflict
-            | NestedErrorClass::ConstraintNotFound
-            | NestedErrorClass::DependentConstraintManagedIndividually
-            | NestedErrorClass::DuplicatedIndexName
-            | NestedErrorClass::IndexAlreadyExists
-            | NestedErrorClass::EquivalentSchemaRuleAlreadyExists
-            | NestedErrorClass::IncompatibleGraphTypeDependence
-            | NestedErrorClass::IndexDoesNotExist
-            | NestedErrorClass::IndexStillPopulating
-            | NestedErrorClass::SystemDatabaseRequired
-            | NestedErrorClass::ElementIdUnexpectedFormat => None,
+        match self.row() {
+            ClassRow::Token(_) | ClassRow::Coded { .. } => Some(self.as_str()),
+            ClassRow::Condition(_) => None,
         }
     }
 }
@@ -271,44 +366,18 @@ pub(crate) fn stringly_gql_status(
 ) -> &'static str {
     match nested {
         None => own,
-        Some(NestedErrorClass::DatabaseNotFound) => GQLSTATUS_DATABASE_NOT_FOUND,
-        Some(NestedErrorClass::UnsupportedAdministrationCommand) => {
-            GQLSTATUS_UNSUPPORTED_ADMINISTRATION_COMMAND
-        }
-        Some(NestedErrorClass::WriteOnReadOnlyAccessDatabase) => GQLSTATUS_WRITE_ON_READ_ONLY,
-        Some(NestedErrorClass::SyntaxError) => GQLSTATUS_SYNTAX,
-        // The schema/DDL condition tokens carry their documented code.
-        Some(NestedErrorClass::ConstraintAlreadyExists) => GQLSTATUS_CONSTRAINT_DUPLICATED_NAME,
-        Some(NestedErrorClass::EquivalentConstraintAlreadyExists) => {
-            GQLSTATUS_CONSTRAINT_EQUIVALENT
-        }
-        Some(NestedErrorClass::ConstraintConflict) => GQLSTATUS_CONSTRAINT_CONFLICTING,
-        Some(
-            NestedErrorClass::ConstraintNotFound
-            | NestedErrorClass::DependentConstraintManagedIndividually,
-        ) => GQLSTATUS_CONSTRAINT_DROP_FAILED,
-        Some(NestedErrorClass::DuplicatedIndexName | NestedErrorClass::IndexAlreadyExists) => {
-            GQLSTATUS_INDEX_DUPLICATED_NAME
-        }
-        Some(NestedErrorClass::EquivalentSchemaRuleAlreadyExists) => GQLSTATUS_INDEX_EQUIVALENT,
-        Some(NestedErrorClass::IndexDoesNotExist) => GQLSTATUS_INDEX_NOT_FOUND,
-        Some(NestedErrorClass::IndexStillPopulating) => GQLSTATUS_INDEX_STILL_POPULATING,
-        Some(NestedErrorClass::IncompatibleGraphTypeDependence) => {
-            GQLSTATUS_INCOMPATIBLE_GRAPH_TYPE_DEPENDENCE
-        }
-        Some(NestedErrorClass::SystemDatabaseRequired) => GQLSTATUS_NOT_SYSTEM_DATABASE,
-        Some(NestedErrorClass::ElementIdUnexpectedFormat) => GQLSTATUS_EXECUTION_FAILED,
-        Some(NestedErrorClass::EntityNotFound) => GQLSTATUS_PROCEDURE_CALL,
-        // The recognized nested classes without a class-specific GQLSTATUS
-        // carry the general code, never the variant's own — named, not
-        // wildcarded, so a future variant forces its own decision here.
-        Some(
-            NestedErrorClass::ConstraintVerificationFailed
-            | NestedErrorClass::ArgumentError
-            | NestedErrorClass::ProcedureError
-            | NestedErrorClass::SemanticError
-            | NestedErrorClass::TransactionError,
-        ) => GQLSTATUS_GENERAL,
+        Some(nested) => nested.row().gql_status(),
+    }
+}
+
+/// The Neo4j status code a nested class carries instead of the
+/// `Semantic`/`Execution` family's `SemanticError` default (ADR-0502 §2):
+/// the coded tokens' rows, projected from the one per-class table beside
+/// the vocabulary; `None` for every class that keeps the family default.
+pub(crate) fn nested_own_code(nested: NestedErrorClass) -> Option<&'static str> {
+    match nested.row() {
+        ClassRow::Coded { own_code, .. } => Some(own_code),
+        ClassRow::Token(_) | ClassRow::Condition(_) => None,
     }
 }
 

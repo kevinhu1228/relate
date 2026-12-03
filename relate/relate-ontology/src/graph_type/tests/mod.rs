@@ -14,7 +14,6 @@ mod relationships;
 mod tokens;
 
 use super::*;
-use crate::model::Neo4jType;
 use crate::tests::doc;
 use relate_names::SmallName;
 use relate_parser::{
@@ -24,7 +23,10 @@ use relate_parser::{
 use serde_json::json;
 
 /// A document with one node `N` carrying `properties` and `constraints`.
-fn node_doc(properties: serde_json::Value, constraints: serde_json::Value) -> OntologyDocument {
+fn node_doc(
+    properties: serde_json::Value,
+    constraints: serde_json::Value,
+) -> ontology_graph_spec::model::GraphModel {
     let node = json!({
         "label": "N",
         "properties": properties,
@@ -56,7 +58,8 @@ fn descriptive_constructs_are_reported_as_skips() {
                              "description":"A decorated property.",
                              "aliases":["decorated alias"],
                              "reference":"https://example.com/decorated",
-                             "pattern":"^[a-z]+$",
+                             "pattern":"^[a-z]+$"},
+                            "choice":{"type":"STRING",
                              "one_of":["a","b"]}}}},
              "relationships":{"R":{"type":"R",
              "from":{"node":"Decorated","count":2},
@@ -71,7 +74,7 @@ fn descriptive_constructs_are_reported_as_skips() {
             "cardinality on R.to",
             "description on Decorated",
             "description on Decorated.decorated",
-            "one_of on Decorated.decorated",
+            "one_of on Decorated.choice",
             "optional labels on Decorated",
             "pattern on Decorated.decorated",
             "reference on Decorated",

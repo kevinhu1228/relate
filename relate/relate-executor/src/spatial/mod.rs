@@ -482,7 +482,19 @@ fn pythagoras<const N: usize>(a: &[f64; N], b: &[f64; N]) -> f64 {
 pub(crate) const EARTH_RADIUS_METERS: f64 = 6_378_140.0;
 
 /// Great-circle central angle in radians over two `[longitude, latitude]`
-/// pairs in degrees, ignoring any height.
+/// pairs in degrees, ignoring any height. The operation order mirrors
+/// Neo4j's `GeographicCalculator.distance` one for one — per-coordinate
+/// `to_radians`, the coordinate differences in radians, `sin²(dlat/2) +
+/// cos(lat1)·cos(lat2)·sin²(dlon/2)`, then `2·atan2(√α, √(1−α))` — which
+/// is why the two answer bit-for-bit identically wherever the underlying
+/// trig libraries agree. That order is load-bearing, not stylistic: a
+/// near-antipodal pair turns a 1-ULP input difference into ~11 ULP of
+/// the answer (the angle's sensitivity to `alpha` is `1/√(α·(1−α))`,
+/// which blows up as `alpha` → 1), so an "equivalent" rearrangement of
+/// this arithmetic moves the last digits of the answer. The spatial tests
+/// pin both boundaries — the pair that is bit-exact against the
+/// reference and the near-antipodal band where only the trig library's
+/// ULP can differ.
 fn great_circle(a: &[f64; 2], b: &[f64; 2]) -> f64 {
     let lon1 = a[0].to_radians();
     let lat1 = a[1].to_radians();

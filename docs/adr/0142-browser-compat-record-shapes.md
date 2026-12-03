@@ -4,7 +4,8 @@ area: surface
 date: 2026-09-29
 deciders: CypherLite maintainers
 name: 0142-browser-compat-record-shapes
-status: accepted
+status: superseded
+status_note: by [ADR-0152](./0152-neo4j-kernel-version-reporting-policy.md)
 tags:
   - bolt
   - conformance
@@ -18,6 +19,9 @@ REFERENCES:
 
 # 0142. Browser/Desktop-compat record shapes for dbms.components, SHOW DATABASES, and dbms.info
 
+- **Later references**: [ADR-0729](./0729-show-databases-advertised-address.md) supersedes the `address` constant
+  `localhost:7687`: the column is the serving surface's bound address, null
+  when embedded.
 - **Later references**: [ADR-0152](./0152-neo4j-kernel-version-reporting-policy.md) supersedes row 1's `versions` value: the
   'Neo4j Kernel' row now reports a calver string with a `-cypherlite`
   product suffix (`2026.10-cypherlite`, following Aura's `5.27-aura`

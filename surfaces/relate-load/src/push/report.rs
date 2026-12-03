@@ -124,7 +124,8 @@ impl BatchSize {
     /// a dry run's planned count ([`Self::batch_count`]) and a run's
     /// sent slices cannot drift. Each item is `(batch number, row
     /// offset, slice)`: the 1-based batch number and the offset of its
-    /// first row in the list.
+    /// first row in the list — the sender wraps the three into its
+    /// batch value where it threads it.
     pub(crate) fn batches<T>(self, rows: &[T]) -> impl Iterator<Item = (usize, usize, &[T])> {
         rows.chunks(self.get())
             .enumerate()

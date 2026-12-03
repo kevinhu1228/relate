@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use relate_core::file_identity;
 use relate_core::{Error, Result};
 
-use super::super::LOCK_MARKER;
+use super::super::LOCK_SPELLINGS;
 use super::evidence::direct_wal;
 use super::preflight::{preflight_role, RoleCheck};
 use super::{markdown_root_shape, markdown_wal, RootShape};
@@ -79,9 +79,11 @@ pub(crate) fn scan_nested_databases(root: &Path, exemption: WalExemption<'_>) ->
             let entry = entry?;
             let path = entry.path();
             let name = entry.file_name();
-            let lock_name = name
-                .to_str()
-                .is_some_and(|name| name.eq_ignore_ascii_case(LOCK_MARKER));
+            let lock_name = name.to_str().is_some_and(|name| {
+                LOCK_SPELLINGS
+                    .iter()
+                    .any(|marker| name.eq_ignore_ascii_case(marker))
+            });
             let bundle_name = crate::vfs::is_bundle_path(&path);
             let kind = entry.file_type()?;
             #[cfg(windows)]
@@ -213,16 +215,32 @@ fn owned_identity_entry(actual: &Path, expected: &Path, shape: EntryShape) -> Re
         && same_physical_identity(actual, expected)?)
 }
 
+/// Whether `path` is `base`'s own lock marker — physically that
+/// directory's marker file, at either spelling (ADR-0738): a store the
+/// caller has not yet adopted carries it at the legacy one, and the
+/// scan's own matching already reads both. The one ownership probe the
+/// root and the exempt-WAL branches share.
+fn owned_lock_marker_at(path: &Path, base: &Path) -> Result<bool> {
+    for marker in LOCK_SPELLINGS {
+        if owned_identity_entry(path, &base.join(marker), EntryShape::File)? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 fn owned_identity_marker(path: &Path, root: &Path, exempt_wal: Option<&Path>) -> Result<bool> {
-    if path.parent() == Some(root)
-        && owned_identity_entry(path, &root.join(LOCK_MARKER), EntryShape::File)?
-    {
+    if path.parent() == Some(root) && owned_lock_marker_at(path, root)? {
         return Ok(true);
     }
     // The exempt WAL's own marker — the direct `wal/` child (including a
     // differently-cased alias of it) or the markdown vault's
     // `.relate/wal/` (ADR-0406 §3) — is owned exactly like the root's:
     // verified through inode identity, never by lexical path spelling.
+    // The own marker answers at either spelling (ADR-0738): a store the
+    // caller has not yet adopted carries it at the legacy one, and the
+    // scan's own matching already reads both — an un-adopted own WAL
+    // must not read as a nested child.
     let Some(wal) = exempt_wal else {
         return Ok(false);
     };
@@ -234,7 +252,7 @@ fn owned_identity_marker(path: &Path, root: &Path, exempt_wal: Option<&Path>) ->
         _ => return Ok(false),
     };
     Ok(owned_identity_entry(parent, wal, EntryShape::Directory)?
-        && owned_identity_entry(path, &wal.join(LOCK_MARKER), EntryShape::File)?)
+        && owned_lock_marker_at(path, wal)?)
 }
 
 fn direct_reset_wal(root: &Path, wal: &Path) -> Result<bool> {

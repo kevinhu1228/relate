@@ -168,6 +168,9 @@ _KIND_TO_EXCEPTION = {
     # changing the namespace with an open transaction is operational.
     "DatabaseNotFound": OperationalError,
     "WriteOnReadOnlyAccessDatabase": OperationalError,
+    # A write under READ access mode (ADR-0742): operational — the mode is
+    # the connection's configuration, not the statement's shape.
+    "AccessMode": OperationalError,
     "UnsupportedAdministrationCommand": NotSupportedError,
     "TransactionError": OperationalError,
 }

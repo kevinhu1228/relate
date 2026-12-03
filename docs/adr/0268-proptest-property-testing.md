@@ -4,7 +4,8 @@ area: infra
 date: 2026-09-28
 deciders: CypherLite maintainers
 name: 0268-proptest-property-testing
-status: proposed
+status: superseded
+status_note: by [ADR-0360](./0360-rand-09-workspace-migration.md)
 tags:
   - testing
 title: proptest dev-dependencies for property testing

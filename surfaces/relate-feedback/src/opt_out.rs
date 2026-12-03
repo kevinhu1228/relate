@@ -44,9 +44,8 @@ impl EffectiveState {
         }
     }
 
-    /// The layer's name in the status lines (`relate telemetry status`,
-    /// the bare `relate feedback`): one spelling, so the two commands that
-    /// report this fact cannot drift apart.
+    /// The layer's name in the `relate telemetry status` line: one spelling
+    /// of the deciding layer.
     pub fn label(self) -> &'static str {
         match self {
             EffectiveState::DoNotTrack => "DO_NOT_TRACK",
@@ -56,7 +55,7 @@ impl EffectiveState {
         }
     }
 
-    /// The verdict line both commands print, e.g. `enabled (default)` or
+    /// The verdict line `relate telemetry status` prints, e.g. `enabled (default)` or
     /// `disabled (DO_NOT_TRACK)` — the verdict word and the deciding layer in
     /// one home, so a second printer cannot re-spell either half.
     pub fn status_line(self) -> String {

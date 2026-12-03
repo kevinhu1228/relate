@@ -145,8 +145,8 @@ fn test_parquet_snapshot_is_wide_by_default() {
     assert!(status.success(), "snapshot create failed: {stderr}");
     let manifest = support::manifest_json(&db);
     assert_eq!(
-        manifest["format_version"], 5,
-        "the Parquet codec publishes the wide v5 manifest with no flag"
+        manifest["format_version"], 7,
+        "the Parquet codec publishes the wide v7 manifest with no flag"
     );
     // Reopened plainly: the wide manifest keeps the store wide.
     let (status, stdout, stderr) = run_cli(

@@ -4,7 +4,7 @@ area: engine
 date: 2026-09-25
 deciders: CypherLite maintainers
 name: 0106-json-snapshot-pull-identity
-status: proposed
+status: accepted
 tags:
   - checkpoint
   - load

@@ -104,9 +104,13 @@ fn armed_runs_tally_the_same_totals_the_per_edge_bumps_did() {
     let _ = take_neighbor_walks();
     let r = exec_cypher(&built.graph, TWO_HOP_COUNT);
     assert_eq!(r.rows, vec![vec![Value::Int(1)]]);
-    // The fold's walk: hop 1's anchors are the three `N` candidates —
-    // their outgoing `E` rels walked are 0->1 and 1->2 (2) — and hop 2
-    // continues from the accepted ends: 1->2 from b=1, none from b=2
-    // (1). Three relationships walked in total.
-    assert_eq!(take_neighbor_walks(), 3, "the fold walked three rels");
+    // The two-hop degree-product pass (ADR-0739) checks each middle `N`
+    // candidate's typed degree in O(1): node 0 has in-degree 0 (1),
+    // node 1 has in-degree 1 and out-degree 1 (2), node 2 has in-degree 1
+    // and out-degree 0 (2) — five degree lookups in total.
+    assert_eq!(
+        take_neighbor_walks(),
+        5,
+        "the degree-product pass performed five degree lookups"
+    );
 }

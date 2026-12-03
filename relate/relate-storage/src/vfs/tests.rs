@@ -144,15 +144,21 @@ impl FaultStage {
 
 type FaultStages = Arc<Vec<FaultStage>>;
 
-/// The harness's one event path: record the stage, then fail it when
-/// configured, with the one `injected <stage> failure` message.
-fn fire(events: &Mutex<Vec<FaultStage>>, fail: &[FaultStage], stage: FaultStage) -> Result<()> {
-    events.lock().unwrap().push(stage);
+/// The fail-only half of the harness's event path: fail the stage when
+/// configured, with the one `injected <stage> failure` message, and
+/// leave the trace untouched.
+fn inject(fail: &[FaultStage], stage: FaultStage) -> Result<()> {
     if fail.contains(&stage) {
         Err(Error::io(format!("injected {} failure", stage.name())))
     } else {
         Ok(())
     }
+}
+
+/// The harness's traced event path: record the stage, then [`inject`].
+fn fire(events: &Mutex<Vec<FaultStage>>, fail: &[FaultStage], stage: FaultStage) -> Result<()> {
+    events.lock().unwrap().push(stage);
+    inject(fail, stage)
 }
 
 struct FaultVfs<'a> {
@@ -274,12 +280,9 @@ impl Vfs for FaultVfs<'_> {
     fn rename(&self, from: &str, to: &str) -> Result<()> {
         self.event(FaultStage::Rename)?;
         self.inner.rename(from, to)?;
-        // Fired only when configured: `fire` traces the stage, and an
-        // unconfigured run must keep the rename's trace unchanged.
-        if self.fail.contains(&FaultStage::PostRenameError) {
-            self.event(FaultStage::PostRenameError)?;
-        }
-        Ok(())
+        // Fail-only: the stage is not traced, so an unconfigured run
+        // keeps the rename's trace unchanged.
+        inject(&self.fail, FaultStage::PostRenameError)
     }
     fn sync_dir(&self, path: &str) -> Result<()> {
         self.event(FaultStage::DirSync)?;

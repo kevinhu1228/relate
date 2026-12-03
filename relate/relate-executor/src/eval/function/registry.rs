@@ -15,7 +15,7 @@ use crate::overlay::ExecGraph;
 use crate::row::Row;
 
 use super::{
-    bar, convert, entity, list, math, property, scalar, spatial, string, temporal, vector,
+    bar, convert, entity, list, load_csv, math, property, scalar, spatial, string, temporal, vector,
 };
 
 /// Whether a builtin samples the clock or entropy on each call, so two
@@ -134,6 +134,17 @@ pub(super) const ARITY_EXACT_ZERO: Arity = Arity {
     requirement: "requires no arguments",
 
     verified: &["e", "pi", "rand", "randomuuid", "timestamp"],
+};
+/// No argument at all, for the `LOAD CSV` position functions
+/// (`linenumber`, `file`). Its own constant, not [`ARITY_EXACT_ZERO`]'s
+/// verified set: these two are specified by the Cypher manual's `LOAD CSV`
+/// functions page ("no arguments", `null` outside a `LOAD CSV`), not
+/// probed against a live server.
+pub(super) const ARITY_EXACT_ZERO_LOAD_CSV: Arity = Arity {
+    min: 0,
+    max: Some(0),
+    requirement: "requires no arguments",
+    verified: &["file", "linenumber"],
 };
 /// The temporal constructors and their GQL aliases: the clock read, the
 /// single-argument form, or (value, pattern) — the two-argument form
@@ -384,6 +395,20 @@ pub(super) const fn form_row(name: &'static str, form: Form, arity: Arity) -> Bu
     }
 }
 
+/// Row constructor for a form that reads the *row's* state, not its
+/// arguments (`linenumber()`, `file()`: the `LOAD CSV` position the row
+/// carries). Flagged non-deterministic so no row-stable shortcut hoists the
+/// call out of the per-row evaluation — the one classification site
+/// (`is_nondeterministic`) then declines every fast path for it.
+pub(super) const fn row_state_form_row(name: &'static str, form: Form, arity: Arity) -> BuiltinRow {
+    BuiltinRow {
+        name,
+        implementation: BuiltinImplementation::Form(form),
+        nondeterministic: true,
+        arity,
+    }
+}
+
 /// Row constructor for a `<kind>.truncate` spelling: the row carries the
 /// truncated kind.
 pub(super) const fn truncate_row(name: &'static str, kind: ClockKind) -> BuiltinRow {
@@ -521,6 +546,7 @@ pub(super) const BUILTINS: &[BuiltinRow] = &[
     row("endnode", entity::bi_endnode, false, ARITY_AT_LEAST_ONE),
     row("exists", scalar::bi_exists, false, ARITY_AT_LEAST_ONE),
     row("exp", math::bi_exp, false, ARITY_AT_LEAST_ONE),
+    row_state_form_row("file", load_csv::file_form, ARITY_EXACT_ZERO_LOAD_CSV),
     row("floor", math::bi_floor, false, ARITY_AT_LEAST_ONE),
     row("format", temporal::bi_format, false, ARITY_FORMAT),
     row("haversin", math::bi_haversin, false, ARITY_AT_LEAST_ONE),
@@ -532,7 +558,12 @@ pub(super) const BUILTINS: &[BuiltinRow] = &[
     row("labels", entity::bi_labels, false, ARITY_AT_LEAST_ONE),
     row("last", list::bi_last, false, ARITY_AT_LEAST_ONE),
     row("left", string::bi_left, false, ARITY_AT_LEAST_ONE),
-    row("length", list::bi_length, false, ARITY_AT_LEAST_ONE),
+    form_row("length", list::length_form, ARITY_AT_LEAST_ONE),
+    row_state_form_row(
+        "linenumber",
+        load_csv::linenumber_form,
+        ARITY_EXACT_ZERO_LOAD_CSV,
+    ),
     row("ln", math::bi_ln, false, ARITY_AT_LEAST_ONE),
     row(
         "local_date_time",

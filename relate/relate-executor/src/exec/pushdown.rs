@@ -154,19 +154,40 @@ pub(crate) fn residual_ok_skipping(
     conjuncts_hold(graph, row, &ready, params)
 }
 
-pub(crate) fn flatten_and_owned(expr: &Expr) -> Vec<Expr> {
+/// Flatten an `AND` tree into independent conjunct references, each
+/// evaluated and short-circuited on its own
+/// (`ready_conjuncts`/`conjuncts_hold`, `other_conjuncts_hold`). An `AND`
+/// node carrying an absorbing `false` operand (`x AND false`) stays
+/// whole instead of splitting: splitting it would evaluate the dead
+/// operand `x` as its own conjunct, outside the fold
+/// (`BinaryOp::absorbing_constant`) that `eval` applies only to a whole
+/// `Expr::Binary` node — exactly the shortcut REL8-2583 moved to
+/// evaluation time, so a dead operand that raises (`(1 / 0 = 1) AND
+/// false`) must still never run. The one spelling of this split policy:
+/// [`flatten_and_owned`] is the owned, allocate-once wrapper over it, and
+/// the batched correlated-`EXISTS` conjunct extraction
+/// (`exec::frontier::ms_bfs::exists`) calls this directly rather than
+/// keeping its own copy of the absorbing-`false` guard.
+pub(crate) fn and_conjuncts<'a>(expr: &'a Expr, out: &mut Vec<&'a Expr>) {
     match expr {
         Expr::Binary {
             op: BinaryOp::And,
             left,
             right,
-        } => {
-            let mut v = flatten_and_owned(left);
-            v.extend(flatten_and_owned(right));
-            v
+        } if BinaryOp::And.absorbing_constant(left, right).is_none() => {
+            and_conjuncts(left, out);
+            and_conjuncts(right, out);
         }
-        other => vec![other.clone()],
+        other => out.push(other),
     }
+}
+
+/// [`and_conjuncts`], cloned into an owned list — the shape every
+/// pushdown and join-residual call site reads.
+pub(crate) fn flatten_and_owned(expr: &Expr) -> Vec<Expr> {
+    let mut refs = Vec::new();
+    and_conjuncts(expr, &mut refs);
+    refs.into_iter().cloned().collect()
 }
 
 /// The variables a projection (`RETURN` / `WITH`) still needs from the
@@ -174,7 +195,7 @@ pub(crate) fn flatten_and_owned(expr: &Expr) -> Vec<Expr> {
 /// evaluated *before* projection), its sort keys, its `SKIP`/`LIMIT`, and —
 /// for `WITH` — its `WHERE`. One helper for both clause arms, so a new
 /// projection field lands in one place.
-fn projection_needs(fields: &ProjectionFields<'_>, needed: &mut HashSet<String>) {
+pub(crate) fn projection_needs(fields: &ProjectionFields<'_>, needed: &mut HashSet<String>) {
     for i in fields.items {
         expr_vars(&i.expr, needed);
     }

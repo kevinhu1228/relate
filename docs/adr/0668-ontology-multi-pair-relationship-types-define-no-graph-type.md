@@ -13,7 +13,7 @@ title: "Ontology relationship types declared across several endpoint pairs defin
 REFERENCES:
   - "[[adr/0226-ontology-mappings]]"
   - "[[adr/0649-vault-committed-ontology-file]]"
-  - "[[adr/0487-ontology-spec-1-1-0-pin]]"
+  - "[[adr/0487-ontology-graph-spec-1-1-0-bump]]"
 ---
 
 # 0668: Ontology relationship types declared across several endpoint pairs define no graph type

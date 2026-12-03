@@ -58,6 +58,9 @@ mod tests;
 
 use ledger::Ledger;
 
+/// The consult map: every published key's statistics.
+type Published = CoreMap<(u32, u32), Arc<KeyStats>>;
+
 /// The published statistics' byte budget (about 2,000 keys at the typical
 /// entry size). Outside the ADR-0042 logical charge, like the lazy pairs.
 pub(super) const BUDGET_BYTES: usize = 5 << 20;
@@ -132,7 +135,7 @@ struct LabelState {
 /// All key-statistics state, one bundle in [`super::index::Indexes`].
 #[derive(Debug, Default)]
 pub(super) struct KeyStatsState {
-    published: CoreMap<(u32, u32), Arc<KeyStats>>,
+    published: Published,
     labels: CoreMap<u32, LabelState>,
     /// Labels with any state: zero keeps the write-path hook to one load.
     active: AtomicUsize,
@@ -233,12 +236,10 @@ impl KeyStatsState {
     /// caller holds the label's state (lock order: labels, then the
     /// ledger, then published).
     fn evict_label(&self, label: u32) -> bool {
-        let mut ledger = self.ledger.lock().expect("ledger lock");
-        let released = ledger.release_label(label);
-        for key in &released {
-            self.published.remove(key);
-        }
-        !released.is_empty()
+        self.ledger
+            .lock()
+            .expect("ledger lock")
+            .evict_label(label, &self.published)
     }
 
     /// Whether any label waits for the pump: the one load the pump's fast
@@ -357,12 +358,10 @@ impl Graph {
     /// made on its behalf would scan the label to benefit a build that has
     /// already happened; the build uses statistics only when an earlier
     /// consult had them built, and never waits for or asks for a build.
-    /// `None` while the label is unbuilt, stale, or the key was declined,
-    /// and for the unsupported any-label bucket.
+    /// `None` while the label is unbuilt, stale, or the key was declined.
+    /// The unsupported any-label bucket is never in the published map (a
+    /// request for it is refused before any build), so it needs no case.
     pub(super) fn published_distinct(&self, label: u32, key: u32) -> Option<u64> {
-        if label == self.indexes.star_label_id {
-            return None;
-        }
         self.indexes.key_stats.peek(label, key).map(|s| s.distinct)
     }
 

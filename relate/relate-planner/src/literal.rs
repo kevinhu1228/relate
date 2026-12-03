@@ -2,14 +2,16 @@
 //! its value is known at plan time (a literal, a resolved plan-cache
 //! placeholder, a folded eager value), the ADR-0175 rejections the
 //! integer-argument sites raise from it, and the `CALL { … } IN
-//! TRANSACTIONS` modifier sites' positive-integer literal gate (whose
-//! texts and class mapping live in the `relate_core::integer_args` rows,
-//! REL8-2179). A crate-level module, below both
-//! the expression checker and the binding classifier that read it, so
+//! TRANSACTIONS` modifier sites' one numeric-literal gate
+//! ([`check_modifier_literal`]), run under two policy rows: the positive
+//! integer gate (batch size, concurrency hint) and the non-negative
+//! duration gate (retry duration) — whose texts and class mapping live in
+//! the `relate_core::integer_args` rows, REL8-2179. A crate-level module,
+//! below both the expression checker and the binding classifier that read it, so
 //! neither imports back up into the other.
 
 use relate_core::integer_args::{self, range_text, IntegerArgSite};
-use relate_core::{invalid_argument_text, Error, Result, Value};
+use relate_core::{invalid_argument_text, number_out_of_range_text, Error, Result, Value};
 use relate_ir::{Expr, UnaryOp};
 
 /// The literal an expression spells, bucketed by the kind each caller
@@ -198,30 +200,207 @@ pub(crate) fn reject_non_integer_literal(expr: &Expr, detail: &str) -> Result<()
     Ok(())
 }
 
-/// The `CALL { … } IN TRANSACTIONS` modifier sites' positive-integer
-/// literal gate (the batch size, the concurrency hint): a
-/// negative numeric literal rejects with the site's range sentence
-/// under the `InvalidArgument` token
-/// ([`relate_core::invalid_argument_text`]), a non-INTEGER literal with
-/// its type sentence — the plan-time half of the runtime coercion
-/// whose texts the same row owns (REL8-2179).
-pub(crate) fn check_positive_int_arg(expr: &Expr, site: &IntegerArgSite) -> Result<()> {
-    // The parser's two spellings of a negative numeric literal are one
-    // predicate, not two rejection sites (the shape `check_nonneg_int_arg`
-    // uses); zero joins the negatives — these sites are positive-only.
-    let negative = matches!(expr, Expr::Int(i) if *i <= 0)
-        || matches!(
-            expr,
-            Expr::Unary {
-                op: UnaryOp::Minus,
+/// A `CALL { … } IN TRANSACTIONS` modifier site's numeric-literal policy,
+/// carried as data: the literal kinds its type sentence accepts, the
+/// smallest numeric value in range, whether a unary-minus spelling is
+/// out of range outright, and the token its range sentence travels under.
+/// The two rows below are the only policies (REL8-2179).
+#[derive(Clone, Copy)]
+pub(crate) struct ModifierGate {
+    accepts: &'static [LiteralKind],
+    min: f64,
+    any_minus_out_of_range: bool,
+    range_text: fn(&'static str) -> String,
+}
+
+impl ModifierGate {
+    /// The batch size and concurrency hint: INTEGER only (`null` legal),
+    /// zero and negatives out of range, token `InvalidArgument`.
+    pub(crate) const POSITIVE: Self = Self {
+        accepts: &[LiteralKind::Int, LiteralKind::Null],
+        min: 1.0,
+        any_minus_out_of_range: false,
+        range_text: |detail| invalid_argument_text(detail),
+    };
+    /// The retry duration: INTEGER or FLOAT, any negative (or
+    /// unary-minus spelled) literal out of range, token `NumberOutOfRange`;
+    /// `null` and every non-numeric kind is a type error.
+    pub(crate) const NON_NEGATIVE: Self = Self {
+        accepts: &[LiteralKind::Int, LiteralKind::Float],
+        min: 0.0,
+        any_minus_out_of_range: true,
+        range_text: |detail| number_out_of_range_text(detail),
+    };
+
+    /// The one range rule: a number below `min` is out of range when its
+    /// kind is accepted, or when a FLOAT is written negative (a negative
+    /// float at an INTEGER-only site is a range fault, a positive one a
+    /// type fault). The value comes from [`static_arg_value`], the one
+    /// sign-unwrapping walk, so a resolved plan-cache placeholder reads
+    /// like the literal it replaced.
+    fn out_of_range(&self, expr: &Expr) -> bool {
+        if self.any_minus_out_of_range
+            && matches!(
                 expr,
-            } if matches!(expr.as_ref(), Expr::Int(_) | Expr::Float(_))
-        );
-    if negative {
-        return Err(Error::syntax(invalid_argument_text(range_text(site))));
+                Expr::Unary {
+                    op: UnaryOp::Minus,
+                    ..
+                }
+            )
+        {
+            return true;
+        }
+        let (number, kind) = match static_arg_value(expr) {
+            Some(Value::Int(value)) => (value as f64, LiteralKind::Int),
+            Some(Value::Float(value)) => (value, LiteralKind::Float),
+            _ => return false,
+        };
+        number < self.min && (self.accepts.contains(&kind) || number.is_sign_negative())
     }
-    // The helper owns the reject-a-non-INTEGER-literal policy; the class
-    // is this caller's — the Syntax re-class the function sites don't take.
-    reject_non_integer_literal(expr, site.type_error).map_err(Error::into_syntax)?;
+
+    fn rejects_type(&self, expr: &Expr) -> bool {
+        static_literal(expr).is_some_and(|kind| !self.accepts.contains(&kind))
+    }
+}
+
+/// The `CALL { … } IN TRANSACTIONS` modifier sites' one numeric-literal
+/// gate (batch size, concurrency hint, retry duration): an out-of-range
+/// literal rejects with the site's range sentence under the gate's token,
+/// a wrong-kind literal with its type sentence, both in the `Syntax` class
+/// — the plan-time half of the runtime coercion whose texts the site's row
+/// owns. Anything not statically known passes (the runtime owns it).
+pub(crate) fn check_modifier_literal(
+    expr: &Expr,
+    site: &IntegerArgSite,
+    gate: ModifierGate,
+) -> Result<()> {
+    if gate.out_of_range(expr) {
+        return Err(Error::syntax((gate.range_text)(range_text(site))));
+    }
+    if gate.rejects_type(expr) {
+        return Err(Error::invalid_argument_type(site.type_error).into_syntax());
+    }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use relate_core::integer_args::{TX_BATCH_SIZE, TX_RETRY_DURATION};
+
+    fn neg(expr: Expr) -> Expr {
+        Expr::Unary {
+            op: UnaryOp::Minus,
+            expr: Box::new(expr),
+        }
+    }
+
+    fn rejection(result: Result<()>) -> String {
+        result.expect_err("the literal is rejected").to_string()
+    }
+
+    #[test]
+    fn the_positive_gate_rejects_every_non_positive_spelling_through_one_walk() {
+        for expr in [
+            Expr::Int(0),
+            Expr::Int(-1),
+            neg(Expr::Int(1)),
+            neg(Expr::Float(1.5)),
+        ] {
+            let text = rejection(check_modifier_literal(
+                &expr,
+                &TX_BATCH_SIZE,
+                ModifierGate::POSITIVE,
+            ));
+            assert!(
+                text.contains("InvalidArgument: batch size must be a positive integer"),
+                "{text}"
+            );
+        }
+        check_modifier_literal(&Expr::Int(3), &TX_BATCH_SIZE, ModifierGate::POSITIVE)
+            .expect("positive passes");
+        let text = rejection(check_modifier_literal(
+            &Expr::Float(1.5),
+            &TX_BATCH_SIZE,
+            ModifierGate::POSITIVE,
+        ));
+        assert!(text.contains("batch size must be an integer"), "{text}");
+    }
+
+    #[test]
+    fn the_duration_gate_splits_range_from_type_in_one_match() {
+        for expr in [
+            neg(Expr::Int(0)),
+            neg(Expr::Int(1)),
+            neg(Expr::Float(0.5)),
+            Expr::Int(-2),
+        ] {
+            let text = rejection(check_modifier_literal(
+                &expr,
+                &TX_RETRY_DURATION,
+                ModifierGate::NON_NEGATIVE,
+            ));
+            assert!(
+                text.contains("NumberOutOfRange: retry duration must be non-negative"),
+                "{text}"
+            );
+        }
+        for expr in [
+            Expr::Null,
+            Expr::Bool(true),
+            Expr::String("x".into()),
+            Expr::List(vec![]),
+            Expr::Map(vec![]),
+        ] {
+            let text = rejection(check_modifier_literal(
+                &expr,
+                &TX_RETRY_DURATION,
+                ModifierGate::NON_NEGATIVE,
+            ));
+            assert!(text.contains("retry duration must be numeric"), "{text}");
+        }
+        for expr in [Expr::Int(0), Expr::Float(2.5)] {
+            check_modifier_literal(&expr, &TX_RETRY_DURATION, ModifierGate::NON_NEGATIVE)
+                .expect("non-negative passes");
+        }
+    }
+
+    #[test]
+    fn a_resolved_plan_cache_placeholder_reads_like_the_literal_it_replaced() {
+        use relate_core::AutoLiteralGuard;
+        use std::collections::BTreeMap;
+
+        let params = BTreeMap::from([
+            ("__AUTO_0__".to_string(), Value::Int(-4)),
+            ("__AUTO_1__".to_string(), Value::Int(7)),
+        ]);
+        let _guard = AutoLiteralGuard::install(&params);
+        let placeholder = |name: &str| Expr::Parameter(name.to_string());
+
+        let text = rejection(check_modifier_literal(
+            &placeholder("__AUTO_0__"),
+            &TX_RETRY_DURATION,
+            ModifierGate::NON_NEGATIVE,
+        ));
+        assert!(
+            text.contains("NumberOutOfRange: retry duration must be non-negative"),
+            "{text}"
+        );
+        let text = rejection(check_modifier_literal(
+            &placeholder("__AUTO_0__"),
+            &TX_BATCH_SIZE,
+            ModifierGate::POSITIVE,
+        ));
+        assert!(
+            text.contains("InvalidArgument: batch size must be a positive integer"),
+            "{text}"
+        );
+        for gate in [ModifierGate::POSITIVE, ModifierGate::NON_NEGATIVE] {
+            check_modifier_literal(&placeholder("__AUTO_1__"), &TX_BATCH_SIZE, gate)
+                .expect("a valid placeholder passes");
+        }
+        // A caller's own parameter is runtime-typed: never rejected here.
+        check_modifier_literal(&placeholder("n"), &TX_BATCH_SIZE, ModifierGate::POSITIVE)
+            .expect("a caller parameter passes");
+    }
 }

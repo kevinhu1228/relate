@@ -4,7 +4,8 @@ area: engine
 date: 2026-08-28
 deciders: MemoryDB maintainers
 name: 0015-optimistic-wal-commits
-status: accepted
+status: superseded
+status_note: by [ADR-0016](./0016-write-overlay.md) and [ADR-0017](./0017-client-conflict.md)
 tags:
   - transactions
   - wal

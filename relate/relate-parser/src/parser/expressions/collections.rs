@@ -1,7 +1,7 @@
 //! List, map, comprehension and `reduce` expressions.
 
 use super::super::comprehension_where::ComprehensionWhereContext;
-use super::super::BracketSet;
+use super::super::{BracketSet, MapKeyGrammar};
 use super::*;
 
 /// `parse_reduce_head`'s result: the `( acc = init, var IN list | expr`
@@ -158,10 +158,12 @@ impl<'a> Parser<'a> {
     }
 
     /// Lookahead from a `(` without consuming tokens: true when the tokens at
-    /// the current position form a node pattern followed by `-` or `<-`. That
+    /// the current position form a node pattern followed by `-` or `<-` and
+    /// then a token that continues a relationship (`[`, `-`, `->`). That
     /// relationship start is what tells a pattern (a pattern comprehension
     /// after `[`, a pattern predicate such as `WHERE (n)-->()`) apart from a
-    /// bracketed or parenthesized expression.
+    /// bracketed or parenthesized expression — including one followed by a
+    /// subtraction (`(x) - 3`, `(x) - (3)`).
     ///
     /// The probe runs the real reader — `parse_node_pattern` under the
     /// one [`Parser::probe`] save/restore policy, its verdict memoized
@@ -178,9 +180,10 @@ impl<'a> Parser<'a> {
     pub(in crate::parser) fn node_pattern_precedes_relationship(&mut self) -> bool {
         debug_assert_eq!(self.peek_type(), TokenType::LeftParen);
         self.probe_verdict(ProbeGate::LeftParenNodePattern, |parser| {
-            parser
-                .parse_node_pattern()
-                .is_ok_and(|_| parser.peek_type().is_relationship_start())
+            parser.parse_node_pattern().is_ok_and(|_| {
+                parser.peek_type().is_relationship_start()
+                    && parser.peek_at(1).ty.continues_relationship_head()
+            })
         })
     }
 
@@ -429,7 +432,16 @@ impl<'a> Parser<'a> {
         })
     }
 
-    pub(in crate::parser) fn parse_map_literal(&mut self) -> ParseResult<Vec<MapPair>> {
+    /// Parses a `{...}` map literal's pairs (the current token must be
+    /// `{`), the one body shared by the map-literal expression, pattern
+    /// property maps, and schema-DDL `OPTIONS` maps. `key_grammar`
+    /// selects which key forms this site accepts — the expression
+    /// grammar takes name keys only, the other two keep the wider
+    /// string-key reading (see [`MapKeyGrammar`]).
+    pub(in crate::parser) fn parse_map_literal(
+        &mut self,
+        key_grammar: MapKeyGrammar,
+    ) -> ParseResult<Vec<MapPair>> {
         self.expect(TokenType::LeftBrace)?;
         let mut pairs = Vec::new();
         if self.peek_type() == TokenType::RightBrace {
@@ -441,7 +453,9 @@ impl<'a> Parser<'a> {
             // ADR-0191 point 5: an unquoted keyword is a map key too
             // (`{match: 1}`), so this reads through `is_schema_name()` --
             // the same predicate ADR-0169 uses for label/type names.
-            if !key_tok.ty.is_schema_name() && key_tok.ty != TokenType::String {
+            // Under `MapKeyGrammar::Name` a quoted string-literal key
+            // (`{'a': 1}`) joins the same rejection.
+            if !key_grammar.accepts(key_tok.ty) {
                 // A digit-leading key (`{1B2c3e67: 1}`) lexes as an
                 // `InvalidNumberLiteral` error token, but in *map-key* position
                 // the openCypher TCK classifies every invalid key as the generic
@@ -454,10 +468,7 @@ impl<'a> Parser<'a> {
                 return Err(self
                     .error_at_token(
                         &key_tok,
-                        format!(
-                            "expected map key (identifier or string), got {:?}",
-                            key_tok.literal
-                        ),
+                        format!("{}, got {:?}", key_grammar.expected(), key_tok.literal),
                     )
                     .with_detail("UnexpectedSyntax"));
             }

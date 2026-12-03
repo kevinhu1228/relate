@@ -10,7 +10,7 @@
 //! two-clause `[MATCH, RETURN]` statement whose `MATCH` carries no label,
 //! property, predicate, hint or `SEARCH`.
 
-use relate_ir::{is_agg_expr, Clause, Expr, MatchMode, OrderItem, PathPattern, Projection};
+use relate_ir::{is_agg_expr, Clause, Expr, OrderItem, Projection};
 use relate_names::SmallName;
 
 /// Clear the `ORDER BY` of a `[MATCH (n), RETURN … ORDER BY id(n)]`
@@ -50,40 +50,13 @@ pub(crate) fn drop_id_order_over_node_scan(clauses: &mut [Clause]) {
 
 /// The variable of a plain, whole-population, single-node `MATCH`.
 fn whole_population_node_var(clause: &Clause) -> Option<&SmallName> {
-    let Clause::Match {
-        optional: false,
-        match_mode: MatchMode::DifferentRelationships,
-        patterns,
-        where_clause: None,
-        using_index,
-        using_join,
-        search: None,
-    } = clause
-    else {
+    let plain = clause.plain_match()?;
+    let [pattern] = plain.patterns else {
         return None;
     };
-    if !using_index.is_empty() || !using_join.is_empty() {
-        return None;
-    }
-    let [pattern] = &patterns[..] else {
-        return None;
-    };
-    single_plain_node(pattern)
-}
-
-fn single_plain_node(pattern: &PathPattern) -> Option<&SmallName> {
-    if pattern.needs_gpm() || pattern.variable.is_some() || !pattern.rels.is_empty() {
-        return None;
-    }
-    let [node] = &pattern.nodes[..] else {
-        return None;
-    };
-    let plain = node.labels.is_empty()
-        && node.label_expr.is_none()
-        && node.properties.is_none()
-        && node.where_clause.is_none()
-        && !node.force_scan;
-    node.variable.as_ref().filter(|_| plain)
+    let node = pattern.whole_population_node()?;
+    // The facets the executor's counts ignore and this rewrite refuses.
+    (!plain.hinted && node.path_variable.is_none() && !node.force_scan).then_some(node.variable)
 }
 
 /// Whether `expr` is exactly `id(var)`.

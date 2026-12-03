@@ -12,7 +12,7 @@ use crate::{Error, Result, Value};
 
 use super::construct::{
     date_from_parts, date_from_week, date_of, local_dt_of, map_int, map_int_alias,
-    time_from_map_with_base, time_of,
+    time_from_map_with_base, time_of, SubsecondGroups,
 };
 use super::field_rules::DAY_OF_WEEK_KEYS;
 use super::zone::{offset_from_map, sub_offset, IanaAt, ResolvedZone};
@@ -127,6 +127,56 @@ impl TruncUnit {
     fn is_date_granularity(self) -> bool {
         self.time_quantum() == day_quantum()
     }
+
+    /// The conflicting-subsecond pre-merge this unit applies to a
+    /// truncated base and the extras' groups: the merged groups — the
+    /// base's digit group at this unit's granularity spliced in as the
+    /// present coarser one, the extras' finer groups below it — together
+    /// with the map keys the merge consumed, both facts from the one
+    /// match. `None` when the extras name nothing finer than the unit,
+    /// so the merge does not run: a coarser unit has already zeroed the
+    /// whole subsecond part, and `nanosecond` keeps no group for an
+    /// extras field to refine below — a group at or above the unit
+    /// replaces the whole part through the one construction policy
+    /// instead. (A leap-second-encoded base — chrono's second-60
+    /// fraction, which the reference engine never represents — has no
+    /// in-range group at the unit, so the merge is the typed range
+    /// rejection of the one bounds table, never a silently re-derived
+    /// fraction.)
+    fn merge_subsecond(
+        self,
+        tm: NaiveTime,
+        extras: SubsecondGroups,
+    ) -> Option<(SubsecondGroups, &'static [&'static str])> {
+        // The base's digit group at the unit's granularity, derived from
+        // the unit's own nanosecond quantum (the one unit→nanos mapping,
+        // [`TruncUnit::time_quantum`]).
+        let base_group = || i64::from(tm.nanosecond()) / self.time_quantum();
+        match self {
+            Self::Millisecond if extras.microsecond.is_some() || extras.nanosecond.is_some() => {
+                Some((
+                    SubsecondGroups {
+                        millisecond: Some(base_group()),
+                        microsecond: extras.microsecond,
+                        nanosecond: extras.nanosecond,
+                    },
+                    &["microsecond", "nanosecond"],
+                ))
+            }
+            Self::Microsecond if extras.nanosecond.is_some() => Some((
+                SubsecondGroups {
+                    // The reference engine passes the base's
+                    // microsecond-of-second as the microsecond group and
+                    // null for the millisecond one.
+                    millisecond: None,
+                    microsecond: Some(base_group()),
+                    nanosecond: extras.nanosecond,
+                },
+                &["nanosecond"],
+            )),
+            _ => None,
+        }
+    }
 }
 
 /// A day's nanosecond length as [`TruncUnit::time_quantum`] spells it.
@@ -228,7 +278,7 @@ fn truncated_time(
     let tm = time_of(value).ok_or_else(|| Error::ty("truncate time"))?;
     let mut tm = truncate_time(tm, unit);
     if let Some(m) = extra {
-        tm = time_from_map_with_base(tm, m)?;
+        tm = apply_time_extras(tm, unit, m)?;
     }
     Ok(tm)
 }
@@ -243,9 +293,53 @@ fn truncate_to_local(
     let dt = local_dt_of(value)?;
     let mut out = truncate_date(dt.date(), unit)?.and_time(truncate_time(dt.time(), unit));
     if let Some(m) = extra {
-        out = apply_date_extras(out.date(), m)?.and_time(time_from_map_with_base(out.time(), m)?);
+        // The date extras read only the map's date fields, which the
+        // subsecond pre-merge never touches, so both halves read the one
+        // incoming map.
+        out = apply_date_extras(out.date(), m)?.and_time(apply_time_extras(out.time(), unit, m)?);
     }
     Ok(out)
+}
+
+/// The extras map's time fields over a truncated time: the below-unit
+/// subsecond groups pre-merge into the truncated base first
+/// ([`subsecond_merged`]), then the one field-application pass
+/// ([`time_from_map_with_base`]) runs over the merged pair.
+fn apply_time_extras(
+    tm: NaiveTime,
+    unit: TruncUnit,
+    m: &BTreeMap<String, Value>,
+) -> Result<NaiveTime> {
+    let (tm, m) = subsecond_merged(tm, unit, m)?;
+    time_from_map_with_base(tm, &m)
+}
+
+/// The truncated time with the extras' below-unit subsecond groups
+/// pre-merged into it, and the map with those groups removed — a copy of
+/// the incoming map (a truncation extras map is a handful of entries)
+/// when the pair merges nothing. This is the reference engine's
+/// conflicting-subsecond step: a truncation unit keeps the digit groups
+/// at its own granularity, and the extras' finer groups refine below
+/// them ([`TruncUnit::merge_subsecond`] states the two cases); a group
+/// at or above the unit stays in the map, where the one-step subsecond
+/// assignment replaces the whole part with it.
+fn subsecond_merged(
+    tm: NaiveTime,
+    unit: TruncUnit,
+    m: &BTreeMap<String, Value>,
+) -> Result<(NaiveTime, BTreeMap<String, Value>)> {
+    let Some((groups, merged_keys)) = unit.merge_subsecond(tm, SubsecondGroups::from_map(m)?)
+    else {
+        return Ok((tm, m.clone()));
+    };
+    let nanos = groups.sum_nanos()?;
+    let merged = NaiveTime::from_hms_nano_opt(tm.hour(), tm.minute(), tm.second(), nanos)
+        .expect("the merged subsecond groups stay inside a second");
+    let mut filtered = m.clone();
+    for key in merged_keys {
+        filtered.remove(*key);
+    }
+    Ok((merged, filtered))
 }
 
 /// The zone a truncation result keeps: an explicit `timezone` in the extras

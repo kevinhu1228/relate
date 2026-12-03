@@ -48,21 +48,34 @@ pub(crate) fn discover<'e>(
     params: &BTreeMap<String, Value>,
 ) -> Result<AccTable<'e>> {
     let mut sites: Vec<SiteColumn<'e>> = Vec::new();
-    for (exprs, is_lenient) in [
-        (items.into_iter().collect::<Vec<_>>(), false),
-        (lenient.into_iter().collect::<Vec<_>>(), true),
-    ] {
-        let found = RefCell::new(Vec::new());
-        for expr in exprs {
-            agg_eval(graph, AggScope::discovering(&found), expr, params)?;
-        }
-        for expr in found.into_inner() {
-            if sites.iter().all(|site| !std::ptr::eq(site.expr, expr)) {
-                sites.push(SiteColumn::classify(expr, is_lenient)?);
-            }
+    // The strict pass first, so a call both an item and an `ORDER BY` key
+    // or HAVING operand reads lands as strict — the earlier pass wins it.
+    discover_pass(graph, items, false, params, &mut sites)?;
+    discover_pass(graph, lenient, true, params, &mut sites)?;
+    Ok(AccTable::new(sites))
+}
+
+/// One discovery pass: walk `exprs` in the evaluator's discovery mode,
+/// then classify every call the walk found that no earlier pass took —
+/// two calls are the same expression only by pointer, so a pass never
+/// re-classifies what an earlier one landed.
+fn discover_pass<'e>(
+    graph: &ExecGraph<'_>,
+    exprs: impl IntoIterator<Item = &'e Expr>,
+    lenient: bool,
+    params: &BTreeMap<String, Value>,
+    sites: &mut Vec<SiteColumn<'e>>,
+) -> Result<()> {
+    let found = RefCell::new(Vec::new());
+    for expr in exprs {
+        agg_eval(graph, AggScope::discovering(&found), expr, params)?;
+    }
+    for expr in found.into_inner() {
+        if sites.iter().all(|site| !std::ptr::eq(site.expr, expr)) {
+            sites.push(SiteColumn::classify(expr, lenient, graph, params)?);
         }
     }
-    Ok(AccTable::new(sites))
+    Ok(())
 }
 
 /// One group's accumulators on their own: a table holding group 0, with

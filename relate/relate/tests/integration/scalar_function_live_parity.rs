@@ -1,7 +1,8 @@
 //! Scalar-function behavior parity with live Neo4j, each expectation
 //! probed against the pinned oracle (2026.10.1, bolt://localhost:7687)
 //! before it was pinned: `^`'s Java `Math.pow` corners, `toInteger`'s
-//! boolean conversion, and `valueType`'s nested list union subsumption.
+//! boolean conversion, `valueType`'s nested list union subsumption, and
+//! `split`'s empty-input single empty part.
 
 use crate::common;
 
@@ -72,6 +73,39 @@ fn to_integer_or_null_converts_booleans() {
             Value::Null,
             Value::Null,
             Value::Null,
+        ]
+    );
+}
+
+/// An empty input is one empty part, whatever the separator shape:
+/// Neo4j's split carries an explicit branch for the empty input, answered
+/// before the separators are decoded — so `split('', '')` is `['']` (not
+/// `[]`), the list shape agrees, and only a null separator stays null.
+/// The non-empty agree-cases are pinned in the same row.
+#[test]
+fn split_on_the_empty_input_is_one_empty_part() {
+    let mut c = connection();
+    let empty = || Value::List(vec![Value::String("".into())].into());
+    assert_eq!(
+        row(
+            &mut c,
+            "RETURN split('', '') AS a, split('', 'a') AS b, split('', ['']) AS c, \
+                    split('', null) AS d, split('abc', '') AS e, split('a,b', ',') AS f",
+        ),
+        vec![
+            empty(),
+            empty(),
+            empty(),
+            Value::Null,
+            Value::List(
+                vec![
+                    Value::String("a".into()),
+                    Value::String("b".into()),
+                    Value::String("c".into()),
+                ]
+                .into()
+            ),
+            Value::List(vec![Value::String("a".into()), Value::String("b".into())].into()),
         ]
     );
 }

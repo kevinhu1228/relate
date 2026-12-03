@@ -137,7 +137,8 @@ fn offline_adoption_recovers_pre_adr_snapshot_and_wal_without_lock_files() {
         serde_json::json!([{"id": 0, "labels": ["Person"],
                 "properties": {"age": 37, "name": "Ada"}}])
     );
-    assert_eq!(&frames[..8], crate::wal::MAGIC);
+    // The fixture is a pre-ADR store: its segment carries the oldest magic.
+    assert_eq!(&frames[..8], crate::version::wal::MIN_READABLE_MAGIC);
     let mut offset = 8;
     for (lsn, id, name, age) in [(1, 0, "Ada", 37), (2, 1, "Bob", 42)] {
         let crc = u32::from_le_bytes(frames[offset..offset + 4].try_into().unwrap());
@@ -160,10 +161,10 @@ fn offline_adoption_recovers_pre_adr_snapshot_and_wal_without_lock_files() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().join("legacy");
     let wal_path = root.join("wal/00000001.log");
-    std::fs::create_dir_all(root.join("wal")).unwrap();
-    std::fs::write(root.join("manifest.json"), &manifest).unwrap();
-    std::fs::write(root.join("graph.json"), &snapshot).unwrap();
-    std::fs::write(&wal_path, &frames).unwrap();
+    // The one fixture materializer (ADR-0738's test kit): the byte
+    // reads above feed this test's own verification and stability
+    // asserts, the build itself is shared.
+    super::marker_adoption::tests::materialize_pre_adr0084_store(&root);
 
     for result in [
         parse_uri(root.to_str().unwrap()).map(|_| ()),
@@ -221,10 +222,10 @@ fn offline_adoption_recovers_pre_adr_snapshot_and_wal_without_lock_files() {
     );
     drop((restored, replayed, target));
     // Migration rewrote the snapshot at the current format: graph.json
-    // carries `value_encoding` 2 and the WAL is a single fresh segment.
+    // carries `value_encoding` 4 and the WAL is a single fresh segment.
     let migrated: serde_json::Value =
         serde_json::from_slice(&std::fs::read(root.join("graph.json")).unwrap()).unwrap();
-    assert_eq!(migrated["value_encoding"], 2);
+    assert_eq!(migrated["value_encoding"], 4);
     assert_eq!(migrated["nodes"].as_array().unwrap().len(), 2);
     assert!(!wal_path.exists());
     assert_eq!(
@@ -400,12 +401,15 @@ fn reset_refuses_a_wal_aliasing_its_own_root() {
 fn wal_segment_magic_evidence_admits_both_readable_magics() {
     // ADR-0120 §4 / ADR-0090: ownership admission and the WAL scanner share
     // the registry's one readable-magic classification (ADR-0127 Decision
-    // 5), so an `MDBWAL02` segment is WAL evidence exactly like `MDBWAL01`,
+    // 5), so any readable segment magic is WAL evidence exactly like the
+    // current one,
     // and a still-future magic is not.
     for (magic, adopts) in [
         (crate::wal::MAGIC, true),
         (crate::version::wal::ONTOLOGY_MAGIC, true),
-        (b"MDBWAL03", false),
+        (crate::version::wal::MIN_READABLE_MAGIC, true),
+        (b"MDBWAL02", true),
+        (b"MDBWAL05", false),
     ] {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().join("legacy");

@@ -3,7 +3,8 @@ type: adr
 area: engine
 claim: 8d20b3491db8ecc22a763783a01aa8d9c6848a48
 name: 0473-contracted-traversal-kernels
-status: proposed
+status: superseded
+status_note: by [ADR-0732](./0732-cross-clause-and-junction-split-hash-join.md)
 tags:
   - pattern-matching
   - perf

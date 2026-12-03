@@ -5,6 +5,8 @@
 //! the clients' hydration codecs are the contract; this is the server's
 //! side of it.
 
+use serde::ser::SerializeSeq;
+use serde::{Serialize, Serializer};
 use serde_json::{json, Map, Value as Json};
 
 use relate::{Error, Namespace};
@@ -12,7 +14,7 @@ use relate_model::value::float_text;
 
 use crate::http::{APPLICATION_JSON, VND_NEO4J_QUERY};
 use relate_model::wire;
-use relate_model::CypherValue;
+use relate_model::{Coord, CypherValue};
 
 /// The response media type negotiated from the request's `Accept` header:
 /// the plain `application/json` rendering, or the Neo4j Query API v2 media
@@ -72,8 +74,10 @@ impl Form {
         }
     }
 
-    /// A temporal value: the canonical ISO-8601 string, tagged when typed.
-    fn temporal(self, value: &CypherValue, tag: &str) -> Json {
+    /// A bare-Display scalar — a temporal's canonical ISO-8601 string, a
+    /// UUID's canonical hyphenated text (ADR-0747): the text is the wire
+    /// form, tagged when typed.
+    fn display_scalar(self, value: &CypherValue, tag: &str) -> Json {
         self.encode(tag, Json::String(value.to_string()))
     }
 }
@@ -140,6 +144,10 @@ pub(crate) fn v2_value_json_at(
             }
         }
         V::Str(s) => form.encode("String", json!(s)),
+        // A UUID echoes under its own tag on the typed wire — the Neo4j
+        // Query API v2 spelling — and as its canonical hyphenated text on
+        // the plain one (ADR-0747).
+        V::Uuid(_) => form.display_scalar(value, "UUID"),
         V::List(items) => {
             let Some(next) = relate::next_depth(depth) else {
                 return Ok(Json::Null);
@@ -196,12 +204,12 @@ pub(crate) fn v2_value_json_at(
         }
         // Temporal values: canonical ISO-8601 strings (the wire codec's
         // documented Display), tagged with the Neo4j type name when typed.
-        V::Date(_) => form.temporal(value, "Date"),
-        V::LocalDateTime(_) => form.temporal(value, "LocalDateTime"),
+        V::Date(_) => form.display_scalar(value, "Date"),
+        V::LocalDateTime(_) => form.display_scalar(value, "LocalDateTime"),
         V::DateTime(_, zone) => {
             // A fixed offset is OffsetDateTime; an IANA zone name is
             // ZonedDateTime (the server's split).
-            form.temporal(
+            form.display_scalar(
                 value,
                 if zone.is_some() {
                     "ZonedDateTime"
@@ -210,7 +218,7 @@ pub(crate) fn v2_value_json_at(
                 },
             )
         }
-        V::Time(_, offset) => form.temporal(
+        V::Time(_, offset) => form.display_scalar(
             value,
             if offset.is_some() {
                 "Time"
@@ -218,12 +226,12 @@ pub(crate) fn v2_value_json_at(
                 "LocalTime"
             },
         ),
-        V::Duration(_) => form.temporal(value, "Duration"),
+        V::Duration(_) => form.display_scalar(value, "Duration"),
         // The Neo4j Query API carries a point as its EWKT string in both
         // encodings (ADR-0236); the `{coordinates, crs}` object was the
         // Relate-only shape, which a client's Point decoder does not know.
         V::Point(p) => form.encode("Point", Json::String(relate_model::point::ewkt(p))),
-        V::Vector { coord, values, .. } => {
+        V::Vector { coord, coords, .. } => {
             let Some(next) = relate::next_depth(depth) else {
                 return Ok(Json::Null);
             };
@@ -234,15 +242,27 @@ pub(crate) fn v2_value_json_at(
                         // The Neo4j coordinatesType vocabulary (INT8 …
                         // FLOAT64); coordinates are strings there.
                         "coordinatesType": vector_coord_name(coord),
-                        "coordinates": values
+                        "coordinates": coords
                             .iter()
-                            .map(|v| Json::String(vector_coord_text(v)))
+                            .map(|c| Json::String(c.text()))
                             .collect::<Vec<_>>(),
                     }),
                 )
             } else {
-                // A plain vector is exactly a list of its coordinates.
-                list_json(values, form, next)?
+                // A plain vector is exactly a list of its coordinates —
+                // the packed read widens each coordinate to the FLOAT
+                // value the `Value` walk produced (ADR-0706).
+                list_json(
+                    &coords
+                        .iter()
+                        .map(|c| match c {
+                            Coord::I(n) => V::Int(n),
+                            Coord::F(f) => V::Float(f),
+                        })
+                        .collect::<Vec<_>>(),
+                    form,
+                    next,
+                )?
             }
         }
         // Geometry is a Relate extension the Neo4j client codecs do not
@@ -346,17 +366,6 @@ pub(crate) fn v2_map_json_at(
         .collect()
 }
 
-/// A vector coordinate's text (the typed Vector spells coordinates as
-/// strings): a float takes the surface's one rendering policy, so a
-/// non-finite coordinate reads `Infinity` like every other float, never the
-/// `CypherValue` Display's `Inf`.
-fn vector_coord_text(value: &CypherValue) -> String {
-    match value {
-        CypherValue::Float(f) => float_text(*f),
-        other => other.to_string(),
-    }
-}
-
 /// Which entity kind an element id encodes (the `4`/`5` digit and the
 /// `n`/`r` prefix travel together in [`element_id`]).
 #[derive(Clone, Copy)]
@@ -396,15 +405,15 @@ pub(crate) fn carries_entity(value: &relate::Value) -> bool {
         V::Node(_) | V::Relationship(_) | V::Path(_) => true,
         V::List(items) => items.iter().any(carries_entity),
         V::Map(map) => map.values().any(carries_entity),
-        // The plain form descends into a vector's values; the typed form
-        // spells them as numbers. A vector holds numbers by construction, so
-        // this is honest against the writer either way.
-        V::Vector { values, .. } => values.iter().any(carries_entity),
+        // A packed vector (ADR-0706) holds only finite numbers by
+        // construction, so it never carries an entity — the typed form
+        // spells them as numbers and the plain form never descends.
         V::Null
         | V::Bool(_)
         | V::Int(_)
         | V::Float(_)
         | V::String(_)
+        | V::Vector { .. }
         | V::Temporal(_)
         | V::Point(_)
         | V::Uuid(_)
@@ -436,17 +445,60 @@ pub(crate) fn refuse_entities_without_element_ids(
     Ok(())
 }
 
-/// The Neo4j `coordinatesType` vocabulary for a vector's coordinate kind.
+/// The Neo4j `coordinatesType` vocabulary for a vector's coordinate kind:
+/// the one shared mapping ([`VectorCoordKind::query_api_name`]). A kind
+/// with no Query API name (`FLOAT16`, `BFLOAT16` — relate-specific
+/// extensions) falls back to its canonical engine name, the spelling the
+/// pull decoder's alias vocabulary resolves.
 fn vector_coord_name(coord: &relate_model::VectorCoordKind) -> &'static str {
-    use relate_model::VectorCoordKind as K;
-    match coord {
-        K::Int8 => "INT8",
-        K::Int16 => "INT16",
-        K::Int32 => "INT32",
-        K::Int64 => "INT64",
-        K::Float16 => "FLOAT16",
-        K::BFloat16 => "BFLOAT16",
-        K::Float32 => "FLOAT32",
-        K::Float64 => "FLOAT64",
+    coord
+        .query_api_name()
+        .unwrap_or_else(|| coord.canonical_name())
+}
+
+/// The `values` array: each row an array of its v2-encoded values.
+pub(crate) struct RowsView<'a> {
+    pub(crate) rows: &'a [Vec<relate::Value>],
+    pub(crate) form: Form,
+}
+
+impl Serialize for RowsView<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut rows = serializer.serialize_seq(Some(self.rows.len()))?;
+        for row in self.rows {
+            rows.serialize_element(&RowView {
+                row,
+                form: self.form,
+            })?;
+        }
+        rows.end()
+    }
+}
+
+/// One row as an array of its v2-encoded values — the element of the
+/// `values` array, and what the statement streamer writes per row.
+pub(crate) struct RowView<'a> {
+    row: &'a [relate::Value],
+    form: Form,
+}
+
+impl<'a> RowView<'a> {
+    pub(crate) fn new(row: &'a [relate::Value], form: Form) -> Self {
+        Self { row, form }
+    }
+}
+
+impl Serialize for RowView<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut values = serializer.serialize_seq(Some(self.row.len()))?;
+        for value in self.row {
+            // A value the wire cannot carry was refused before the writer
+            // started (`success_envelope`); reaching it here is a
+            // serialization failure, never a silent fallback.
+            let encoded = v2_value_json(&relate::value_to_cypher(value), self.form)
+                .map_err(serde::ser::Error::custom)?;
+            values.serialize_element(&encoded)?;
+        }
+        values.end()
     }
 }

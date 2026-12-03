@@ -72,6 +72,19 @@ pub(crate) struct GraphPatternStats<'a> {
     /// that did is priced from a store state the plan cache must watch
     /// (ADR-0503's stats generation, plus the key-statistics epoch).
     key_stats_consulted: AtomicBool,
+    /// Whether a range bound prices from its value or from the key's
+    /// distribution (ADR-0712 decision 5).
+    pricing: ValuePricing,
+}
+
+/// How the plan-time adapter answers a range bound's number (ADR-0712).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ValuePricing {
+    /// A bound the statement supplied prices from its value (decision 3).
+    FromValues,
+    /// Every bound prices from the key's distribution (decision 4): the
+    /// form a value-volatile template re-plans in (decision 5).
+    Distribution,
 }
 
 impl<'a> GraphPatternStats<'a> {
@@ -86,7 +99,15 @@ impl<'a> GraphPatternStats<'a> {
             graph,
             params,
             key_stats_consulted: AtomicBool::new(false),
+            pricing: ValuePricing::FromValues,
         }
+    }
+
+    /// The same construction with the pricing chosen: a value-volatile
+    /// template plans through [`ValuePricing::Distribution`].
+    pub(crate) fn with_pricing(mut self, pricing: ValuePricing) -> Self {
+        self.pricing = pricing;
+        self
     }
 
     /// Whether any consult of the per-key value statistics went through
@@ -217,6 +238,15 @@ impl PatternStats for GraphPatternStats<'_> {
         self.key_stats_consulted.store(true, Ordering::Relaxed);
         relate_executor::GraphStats::new(self.graph, self.params)
             .equality_estimate(label, property, value)
+    }
+
+    /// A parameter bound's value rides the same delegation, unless the
+    /// source prices from the distribution (ADR-0712 decision 5).
+    fn bound_value(&self, bound: &Expr) -> Option<Value> {
+        if self.pricing == ValuePricing::Distribution {
+            return None;
+        }
+        relate_executor::GraphStats::new(self.graph, self.params).bound_value(bound)
     }
 
     /// The in-degree sum rides the same delegation.

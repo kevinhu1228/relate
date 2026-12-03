@@ -41,6 +41,37 @@ fn regex_matches_the_whole_string() {
     assert_eq!(matched, vec![Value::Int(1)]);
 }
 
+// `=~` is an advanced comparison operator, the class of the string
+// predicates — one optional suffix, never a chain link. Chaining it with
+// itself or a string predicate is the ordinary parse error (live Neo4j
+// 2026.11: `Invalid input '=~': expected an expression, ',' ...`), the
+// same rejection `CONTAINS CONTAINS` already reports, instead of the
+// silently AND-chained comparison the engine used to answer.
+#[test]
+fn regex_match_does_not_chain() {
+    let mut c = connection();
+    for query in [
+        "RETURN 'abc' =~ 'a' =~ 'b' AS x",
+        "RETURN false ENDS WITH 0 =~ 'a' AS x",
+        "RETURN 'abc' CONTAINS 'b' =~ 'c' AS x",
+    ] {
+        let text = common::err_text(c.execute(query));
+        assert!(
+            text.contains("parse error") && text.contains("unexpected token \"=~\""),
+            "{query}: {text}"
+        );
+    }
+    // The single forms are untouched: the regex match and the string
+    // predicate both still answer.
+    assert_eq!(
+        row(
+            &mut c,
+            "RETURN 'abc' =~ 'a.c' AS m, 'abc' CONTAINS 'b' AS s"
+        ),
+        vec![Value::Bool(true), Value::Bool(true)]
+    );
+}
+
 // Maps compare by size, then sorted keys, then values; a null value under a
 // shared key makes the whole comparison null.
 #[test]

@@ -4,7 +4,7 @@
   <modelVersion>4.0.0</modelVersion>
   <groupId>ai.relatedb</groupId>
   <artifactId>relate</artifactId>
-  <version>1.4.1</version>
+  <version>1.5.1</version>
   <name>relate</name>
   <description>Java client for Relate, the embedded openCypher graph engine, over its typed C ABI (ADR-0502).</description>
   <url>https://github.com/relatedb/relate</url>

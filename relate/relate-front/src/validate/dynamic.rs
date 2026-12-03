@@ -400,7 +400,33 @@ fn walk_clause_operands(clauses: &[Clause], env: &mut OperandEnv<'_>) -> Result<
                     walk_statement_operands(body, &mut inner)?;
                 }
             }
-            _ => {}
+            // Clauses with no pattern, write-site or binding operand: a new
+            // clause variant must be classified here, not silently skipped.
+            Clause::Delete(_)
+            | Clause::Return(_)
+            | Clause::CreateIndex(_)
+            | Clause::DropIndex(_)
+            | Clause::CreateConstraint(_)
+            | Clause::DropConstraint(_)
+            | Clause::AlterCurrentGraphType(_)
+            | Clause::CreateGraphType(_)
+            | Clause::ShowGraphType(_)
+            | Clause::ShowCurrentGraphType(_)
+            | Clause::AlterDatabase(_)
+            | Clause::ShowFunctions(_)
+            | Clause::ShowConstraints(_)
+            | Clause::ShowIndexes(_)
+            | Clause::ShowDatabases(_)
+            | Clause::ShowRoles(_)
+            | Clause::ShowServers(_)
+            | Clause::ShowUsers(_)
+            | Clause::ShowProcedures(_)
+            | Clause::ShowSettings(_)
+            | Clause::ShowTransactions(_)
+            | Clause::TerminateTransactions(_)
+            | Clause::Use(_)
+            | Clause::Finish
+            | Clause::StandaloneOrderBy(_) => {}
         }
     }
     Ok(())

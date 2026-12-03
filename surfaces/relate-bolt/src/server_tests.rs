@@ -100,7 +100,7 @@ fn load_csv_flag_scopes_imports_and_defaults_to_denied() {
     let dir_str = dir.path().to_str().unwrap();
 
     let enabled = Args::try_parse_from(["relate-bolt", "--load-csv-dir", dir_str]).unwrap();
-    let db = Database::open_with(":memory:", enabled.open_options()).unwrap();
+    let db = Database::open_with(":memory:", enabled.open_options(None)).unwrap();
     assert_eq!(db.connect().unwrap().query(query).unwrap().rows.len(), 1);
     assert!(db
         .connect()
@@ -113,7 +113,7 @@ fn load_csv_flag_scopes_imports_and_defaults_to_denied() {
     let disabled = Args::try_parse_from(["relate-bolt"]).unwrap();
     assert!(disabled.load_csv_dir.is_none());
     std::env::remove_var("RELATE_LOAD_CSV_DIR");
-    let denied = Database::open_with(":memory:", disabled.open_options()).unwrap();
+    let denied = Database::open_with(":memory:", disabled.open_options(None)).unwrap();
     assert!(denied
         .connect()
         .unwrap()
@@ -122,13 +122,13 @@ fn load_csv_flag_scopes_imports_and_defaults_to_denied() {
         .to_string()
         .contains("LOAD CSV file unavailable"));
     std::env::set_var("RELATE_LOAD_CSV_DIR", dir_str);
-    let from_env = Database::open_with(":memory:", disabled.open_options()).unwrap();
+    let from_env = Database::open_with(":memory:", disabled.open_options(None)).unwrap();
     assert_eq!(
         from_env.connect().unwrap().query(query).unwrap().rows.len(),
         1
     );
     std::env::set_var("RELATE_LOAD_CSV_DIR", other.path());
-    let flag_wins = Database::open_with(":memory:", enabled.open_options()).unwrap();
+    let flag_wins = Database::open_with(":memory:", enabled.open_options(None)).unwrap();
     assert_eq!(
         flag_wins
             .connect()
@@ -175,7 +175,7 @@ fn bolt_load_csv_opt_in_reaches_client_records() {
         dir.path().to_str().unwrap(),
     ])
     .unwrap();
-    let db = Arc::new(Database::open_with(":memory:", args.open_options()).unwrap());
+    let db = Arc::new(Database::open_with(":memory:", args.open_options(None)).unwrap());
     let addr = spawn_handler(Arc::clone(&db), ConnConfig::default());
     let mut client = connect(addr);
     crate::testutil::handshake(&mut client);
@@ -436,7 +436,7 @@ fn read_only_flag_refuses_writes_and_keeps_the_next_flag() {
     let args = Args::try_parse_from(["relate-bolt", "--read-only", "--uri", ":memory:"]).unwrap();
     assert!(args.read_only);
     assert_eq!(args.uri, ":memory:");
-    let db = Database::open_with(&args.uri, args.open_options()).unwrap();
+    let db = Database::open_with(&args.uri, args.open_options(None)).unwrap();
     let mut conn = db.connect().unwrap();
     conn.query("RETURN 1 AS n").unwrap();
     let err = conn.query("CREATE ()").unwrap_err();
@@ -444,7 +444,7 @@ fn read_only_flag_refuses_writes_and_keeps_the_next_flag() {
 
     let writable = Args::try_parse_from(["relate-bolt", "--uri", ":memory:"]).unwrap();
     assert!(!writable.read_only);
-    let db = Database::open_with(&writable.uri, writable.open_options()).unwrap();
+    let db = Database::open_with(&writable.uri, writable.open_options(None)).unwrap();
     db.connect().unwrap().query("CREATE ()").unwrap();
 }
 

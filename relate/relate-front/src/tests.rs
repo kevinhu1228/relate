@@ -1,18 +1,24 @@
 use super::*;
+use crate::test_gates::assert_preview_gate_closed;
 
 /// Each typed gate site the registry declares does what it names. A
 /// `ParseOption` site changes `ParseOptions` when its feature is enabled, a
 /// feature with none leaves them untouched, an `AstDetector` site's detector
 /// fires on a statement using the construct, and a `GraphTypeMembership` site
 /// is reported by the graph-type walk. The detector probes are keyed by the
-/// site vocabulary (`DetectorKind`), never by feature, so the test restates no
-/// row; a new site kind is a compile error here. The negative direction: every
-/// detector kind is declared by some row, so a row dropping its last
-/// `AstDetector` site fails.
+/// site vocabulary (`DetectorKind`), never by feature, so the test restates
+/// no row; a new site kind is classified in `GateSite::owner`, and this
+/// test's match over the owner vocabulary is untouched by it. The negative
+/// direction: every payload vocabulary row — each detector kind and each
+/// parse option — is declared by some registry row, so a row dropping its
+/// last site of a kind fails here.
 #[test]
 fn declared_gate_sites_behave_as_named() {
     use crate::preview_gate::detector_uses;
-    use relate_core::{DetectorKind, GateSite, PreviewFeature, PreviewFeatures, PREVIEW_FEATURES};
+    use relate_core::{
+        DetectorKind, GateOwner, GateSite, ParseOption, PreviewFeature, PreviewFeatures,
+        PREVIEW_FEATURES,
+    };
     fn probe(kind: DetectorKind) -> &'static str {
         match kind {
             DetectorKind::HybridSearch => COMBINE_QUERY,
@@ -41,6 +47,7 @@ fn declared_gate_sites_behave_as_named() {
         }
     }
     let mut declared_kinds = std::collections::HashSet::new();
+    let mut declared_options = std::collections::HashSet::new();
     for feature in PREVIEW_FEATURES {
         let name = feature.kebab_name();
         // The canonical options with the feature enabled, so a probe that
@@ -56,17 +63,21 @@ fn declared_gate_sites_behave_as_named() {
             "{name}: parse-site mismatch"
         );
         for site in feature.gate_sites() {
-            match site {
-                GateSite::AstDetector(kind) => {
-                    declared_kinds.insert(*kind);
-                    let src = probe(*kind);
+            // The owner vocabulary: a site the front does not own lands
+            // in one no-op arm whatever it is. A new site kind names its
+            // consumer in `GateSite::owner` and lands in one of these
+            // arms.
+            match site.owner() {
+                GateOwner::Detect(kind) => {
+                    declared_kinds.insert(kind);
+                    let src = probe(kind);
                     let stmt = parse_sized_with_options(src, options).expect("probe parses");
                     assert!(
-                        detector_uses(*kind, &stmt).expect("detector runs"),
+                        detector_uses(kind, &stmt).expect("detector runs"),
                         "{name}: {kind:?} detector did not fire on {src}"
                     );
                 }
-                GateSite::GraphTypeMembership => {
+                GateOwner::GraphTypeWalk => {
                     let src = graph_type_probe(*feature);
                     let stmt = parse_sized_with_options(src, options).expect("probe parses");
                     let gates = validate::statement_graph_type_gates(&stmt).expect("gate walk");
@@ -75,27 +86,26 @@ fn declared_gate_sites_behave_as_named() {
                         "{name}: the graph-type walk did not report it on {src}"
                     );
                 }
-                // Covered above (parse sites) or by the consumer test in
-                // `relate/src/tests/preview.rs`; a new site kind must say here
-                // whether the front checks it.
-                GateSite::ParseOption(_)
-                | GateSite::NameAdmission
-                | GateSite::ProcedureDispatch
-                | GateSite::Namespace
-                | GateSite::GatedElsewhere => {}
+                // Covered by the parse-site assertion above (the option
+                // joins the declared set) or by the consumer test in
+                // `relate/src/tests/preview.rs`.
+                GateOwner::Parse(option) => {
+                    declared_options.insert(option);
+                }
+                GateOwner::External => {}
             }
         }
     }
-    for kind in [
-        DetectorKind::HybridSearch,
-        DetectorKind::LocalCallables,
-        DetectorKind::Float16,
-        DetectorKind::PathConstruction,
-        DetectorKind::Chronological,
-    ] {
+    for kind in DetectorKind::ALL {
         assert!(
-            declared_kinds.contains(&kind),
+            declared_kinds.contains(kind),
             "no registry row declares the {kind:?} detector site"
+        );
+    }
+    for option in ParseOption::ALL {
+        assert!(
+            declared_options.contains(option),
+            "no registry row declares the {option:?} parse site"
         );
     }
 }
@@ -128,31 +138,19 @@ const COMBINE_QUERY: &str = "MATCH (node) \
 
 #[test]
 fn hybrid_search_gate_fails_closed_without_the_opt_in() {
-    // ADR-0371: a COMBINE query behind a preview set that does not
-    // include `hybrid-search` fails with the authored error, before
-    // anything of it lowers.
-    let error = match parse_and_lower_statement_with_preview(
-        COMBINE_QUERY,
-        relate_core::PreviewFeatures::none(),
-    ) {
-        Ok(_) => panic!("a gated query unexpectedly lowered without the opt-in"),
-        Err(error) => error.to_string(),
-    };
-    assert!(
-        error.contains(
-            "preview feature 'hybrid-search' is not enabled: \
-             set RELATE_PREVIEW=hybrid-search"
-        ),
-        "{error}"
-    );
-    // An ungated query lowers unchanged through the same entry.
-    parse_and_lower_statement_with_preview("RETURN 1", relate_core::PreviewFeatures::none())
-        .unwrap();
+    // ADR-0756: the closed form is the row's own authored sentence —
+    // never the opt-in error, which would teach a scope no source can
+    // name — before anything of it lowers.
+    assert_preview_gate_closed(COMBINE_QUERY, relate_core::PreviewFeature::HybridSearch);
 }
 
 #[test]
 fn hybrid_search_gate_admits_the_opt_in() {
-    let enabled = relate_core::PreviewFeatures::parse("hybrid-search").unwrap();
+    // ADR-0756: the scope name resolves through no source, so the
+    // enabled set is the registry's own fixture constructor — the
+    // enabled path stays tested for the reopening.
+    let enabled = relate_core::PreviewFeatures::none()
+        .with_feature(relate_core::PreviewFeature::HybridSearch);
     let lowered = parse_and_lower_statement_with_preview(COMBINE_QUERY, enabled)
         .expect("the gated entry lowers a COMBINE under the opt-in");
     assert_eq!(lowered.preamble, relate_parser::PreambleMode::Execute);
@@ -172,21 +170,12 @@ const LOCAL_CALLABLES_QUERY: &str = "DEFINE FUNCTION isEven(num) = \
 #[test]
 fn local_callables_gate_fails_closed_without_the_opt_in() {
     // ADR-0371: a DEFINE query behind a preview set that does not
-    // include `local-callables` fails with the authored error, before
+    // include `local-callables` fails with the authored opt-in error —
+    // a listed row's closed form teaches the opt-in by design — before
     // anything of it rewrites or lowers.
-    let error = match parse_and_lower_statement_with_preview(
+    assert_preview_gate_closed(
         LOCAL_CALLABLES_QUERY,
-        relate_core::PreviewFeatures::none(),
-    ) {
-        Ok(_) => panic!("a gated query unexpectedly lowered without the opt-in"),
-        Err(error) => error.to_string(),
-    };
-    assert!(
-        error.contains(
-            "preview feature 'local-callables' is not enabled: \
-             set RELATE_PREVIEW=local-callables"
-        ),
-        "{error}"
+        relate_core::PreviewFeature::LocalCallables,
     );
 }
 
@@ -289,34 +278,32 @@ fn gql_for_lowers_onto_unwind_without_a_gate() {
     ));
 }
 
+/// The gated entry lowers plain statements with no opt-in — the
+/// entry-level property the per-gate closed tests do not restate.
+#[test]
+fn an_ungated_statement_lowers_through_the_gated_entry() {
+    parse_and_lower_statement_with_preview("RETURN 1", relate_core::PreviewFeatures::none())
+        .expect("the gated entry lowers plain statements with no opt-in");
+}
+
 /// The four Cypher 25 chronological operators, in one showcase query.
 const CHRONOLOGICAL_QUERY: &str = "RETURN date('2020-01-01') IS BEFORE date('2020-01-02') \
     AS result";
 
 #[test]
 fn chronological_comparisons_gate_fails_closed_without_the_opt_in() {
-    // ADR-0371: a chronological operator behind a preview set that does
-    // not include `chronological-comparisons` fails with the authored
-    // error before anything lowers.
-    let error = match parse_and_lower_statement_with_preview(
+    assert_preview_gate_closed(
         CHRONOLOGICAL_QUERY,
-        relate_core::PreviewFeatures::none(),
-    ) {
-        Ok(_) => panic!("a gated query unexpectedly lowered without the opt-in"),
-        Err(error) => error.to_string(),
-    };
-    assert!(
-        error.contains(
-            "preview feature 'chronological-comparisons' is not enabled: \
-             set RELATE_PREVIEW=chronological-comparisons"
-        ),
-        "{error}"
+        relate_core::PreviewFeature::ChronologicalComparisons,
     );
 }
 
 #[test]
 fn chronological_comparisons_gate_admits_the_opt_in() {
-    let enabled = relate_core::PreviewFeatures::parse("chronological-comparisons").unwrap();
+    // ADR-0756: the scope name resolves through no source, so the enabled
+    // set is the registry's own fixture constructor.
+    let enabled = relate_core::PreviewFeatures::none()
+        .with_feature(relate_core::PreviewFeature::ChronologicalComparisons);
     let lowered = parse_and_lower_statement_with_preview(CHRONOLOGICAL_QUERY, enabled)
         .expect("the gated entry lowers a chronological comparison under the opt-in");
     let Clause::Return { items, .. } = &lowered.query.parts[0].clauses[0] else {
@@ -333,25 +320,18 @@ const PATH_CONSTRUCT_QUERY: &str = "MATCH (a)-[r]->(b) RETURN PATH [a, r, b] AS 
 
 #[test]
 fn path_construction_gate_fails_closed_without_the_opt_in() {
-    let error = match parse_and_lower_statement_with_preview(
+    assert_preview_gate_closed(
         PATH_CONSTRUCT_QUERY,
-        relate_core::PreviewFeatures::none(),
-    ) {
-        Ok(_) => panic!("a gated query unexpectedly lowered without the opt-in"),
-        Err(error) => error.to_string(),
-    };
-    assert!(
-        error.contains(
-            "preview feature 'path-construction' is not enabled: \
-             set RELATE_PREVIEW=path-construction"
-        ),
-        "{error}"
+        relate_core::PreviewFeature::PathConstruction,
     );
 }
 
 #[test]
 fn path_construction_gate_admits_the_opt_in() {
-    let enabled = relate_core::PreviewFeatures::parse("path-construction").unwrap();
+    // ADR-0756: the scope name resolves through no source, so the enabled
+    // set is the registry's own fixture constructor.
+    let enabled = relate_core::PreviewFeatures::none()
+        .with_feature(relate_core::PreviewFeature::PathConstruction);
     let lowered = parse_and_lower_statement_with_preview(PATH_CONSTRUCT_QUERY, enabled)
         .expect("the gated entry lowers a path constructor under the opt-in");
     let Clause::Return { items, .. } = &lowered.query.parts[0].clauses[1] else {

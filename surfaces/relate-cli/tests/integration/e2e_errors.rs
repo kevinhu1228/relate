@@ -160,10 +160,11 @@ fn test_locked_store_exits_5_with_a_conflict_envelope() {
 
     // Wait until the holder has finished creating the store layout (lock file,
     // writer marker and WAL directory), then let it settle: a second opener
-    // that races the creation sees a half-built layout, not the lock.
+    // that races the creation sees a half-built layout, not the lock. The
+    // marker names come from the one table that owns them.
     let deadline = Instant::now() + Duration::from_secs(10);
-    while !(db.join(".cypherlite.lock").exists()
-        && db.join(".cypherlite.writer").exists()
+    while !(db.join(relate_storage::LOCK_MARKER).exists()
+        && db.join(relate_storage::WRITER_LEASE).exists()
         && db.join("wal").is_dir())
     {
         assert!(Instant::now() < deadline, "holder never opened the store");

@@ -282,6 +282,122 @@ impl ExecGraph<'_> {
         )
     }
 
+    /// Batched property read for candidate nodes `ids` and plan-resolved `(name, token)`.
+    ///
+    /// If an uncommitted write overlay exists, reads fall back directly through
+    /// scratch and MVCC row records to ensure uncommitted updates are never bypassed.
+    /// Otherwise dispatches to the resolved attached store when available and carried.
+    pub(crate) fn node_prop_batch(
+        &self,
+        ids: &[NodeId],
+        (name, token): &relate_names::NamedToken,
+        out: &mut [Option<Value>],
+    ) {
+        assert_eq!(
+            ids.len(),
+            out.len(),
+            "ids and out lengths must match for node_prop_batch"
+        );
+        name.with_str(|text| {
+            if self.has_write_overlay() {
+                for (i, &id) in ids.iter().enumerate() {
+                    out[i] = self.node_prop(id, text);
+                }
+                return;
+            }
+            if let Some(kid) = self.prop_key_id_resolved(text, *token) {
+                self.base.point_batch_through(
+                    self.resolved_store().map(|store| store.as_ref()),
+                    self.snapshot_ts(),
+                    ids,
+                    kid,
+                    out,
+                );
+            } else {
+                out.fill(None);
+            }
+        });
+    }
+
+    /// Vectorized range/comparison filter over `ids` and active bits in `mask`.
+    ///
+    /// When an uncommitted write overlay is present or the store declines, returns `None`
+    /// so callers fall back cleanly to `node_prop_batch` and exact Cypher 3VL evaluation.
+    pub(crate) fn node_filter_range(
+        &self,
+        ids: &[NodeId],
+        (name, token): &relate_names::NamedToken,
+        op: relate_ir::BinaryOp,
+        lit: &Value,
+        mask: &mut [u64],
+    ) -> Option<()> {
+        if self.has_write_overlay() {
+            return None;
+        }
+        name.with_str(|text| {
+            let kid = self.prop_key_id_resolved(text, *token)?;
+            self.base.filter_range_through(
+                self.resolved_store().map(|store| store.as_ref()),
+                self.snapshot_ts(),
+                ids,
+                kid,
+                op,
+                lit,
+                mask,
+            )
+        })
+    }
+
+    /// Folds (min/max/count) over `ids` matching active bits in `mask`.
+    /// Declines (`None`) when an uncommitted write overlay is present or the store declines.
+    #[allow(dead_code)]
+    pub(crate) fn node_folds_masked(
+        &self,
+        ids: &[NodeId],
+        mask: &[u64],
+        (name, token): &relate_names::NamedToken,
+        wants: &[crate::graph::PropFold],
+    ) -> Option<Vec<Value>> {
+        if self.has_write_overlay() {
+            return None;
+        }
+        name.with_str(|text| {
+            let kid = self.prop_key_id_resolved(text, *token)?;
+            self.base.folds_masked_through(
+                self.resolved_store().map(|store| store.as_ref()),
+                self.snapshot_ts(),
+                ids,
+                mask,
+                kid,
+                wants,
+            )
+        })
+    }
+
+    /// Grouped frequency counts over `ids` matching active bits in `mask`.
+    /// Declines (`None`) when an uncommitted write overlay is present or the store declines.
+    #[allow(dead_code)]
+    pub(crate) fn node_grouped_counts_masked(
+        &self,
+        ids: &[NodeId],
+        mask: &[u64],
+        (name, token): &relate_names::NamedToken,
+    ) -> Option<Vec<(Value, u64)>> {
+        if self.has_write_overlay() {
+            return None;
+        }
+        name.with_str(|text| {
+            let kid = self.prop_key_id_resolved(text, *token)?;
+            self.base.grouped_counts_masked_through(
+                self.resolved_store().map(|store| store.as_ref()),
+                self.snapshot_ts(),
+                ids,
+                mask,
+                kid,
+            )
+        })
+    }
+
     /// [`Self::node_prop_resolved`] for a relationship.
     pub(crate) fn rel_prop_resolved(
         &self,

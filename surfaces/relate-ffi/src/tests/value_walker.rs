@@ -45,7 +45,7 @@ unsafe fn get(v: *const relate_value, key: &str) -> *const relate_value {
 }
 
 /// Every kind enumerator, in ABI order.
-const ALL_KINDS: [relate_value_kind; 18] = [
+const ALL_KINDS: [relate_value_kind; 19] = [
     RELATE_V_NULL,
     RELATE_V_BOOL,
     RELATE_V_INT,
@@ -64,6 +64,7 @@ const ALL_KINDS: [relate_value_kind; 18] = [
     RELATE_V_LOCAL_DATETIME,
     RELATE_V_DURATION,
     RELATE_V_VECTOR,
+    RELATE_V_UUID,
 ];
 
 /// The header's `enum relate_value_kind` and the Rust enum agree name
@@ -376,6 +377,45 @@ fn walker_reads_scalars_points_and_vectors() {
         ));
         // A vector is not a list.
         assert_eq!(relate_value_list_len(vf), -1);
+
+        relate_destroy_result(result);
+    }
+}
+
+/// A UUID crosses as its own kind with the string accessor serving the
+/// canonical hyphenated text (ADR-0747) — constructed, or echoed from a
+/// stored UUID property.
+#[test]
+fn walker_reads_the_uuid_kind_and_its_canonical_text() {
+    // SAFETY: test drives the FFI with handles it owns.
+    unsafe {
+        let session = Session::open();
+        let (_, conn) = session.handles();
+        let result = run(
+            conn,
+            "CREATE (n:X {u: uuid()}) RETURN uuid() AS u, n.u AS stored",
+        );
+
+        for col in [0i64, 1i64] {
+            let v = cell(result, 0, col);
+            assert_eq!(kind(v), RELATE_V_UUID as i32);
+            let mut len = 0usize;
+            let p = relate_value_string(v, &mut len);
+            assert!(!p.is_null());
+            let bytes = std::slice::from_raw_parts(p.cast::<u8>(), len);
+            let text = String::from_utf8_lossy(bytes);
+            assert!(
+                relate::uuid_parse(&text).is_some(),
+                "not the canonical hyphenated text: {text}"
+            );
+            // Out-of-kind accessors refuse the kind.
+            assert_eq!(relate_value_list_len(v), -1);
+            let mut n = 0i64;
+            assert!(matches!(
+                relate_value_int(v, &mut n),
+                relate_status::RELATE_ERROR
+            ));
+        }
 
         relate_destroy_result(result);
     }

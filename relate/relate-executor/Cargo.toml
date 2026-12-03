@@ -65,6 +65,11 @@ xxhash-rust = { workspace = true }
 rstar = { workspace = true }
 
 [dev-dependencies]
+# The IR's shared body-descent AST fixtures (ADR-0740) this crate's
+# verdict suite builds its subjects from — the same constructors the IR
+# skeleton's own suite reads, so the two corpora cannot drift apart.
+# Test-only: the feature rides this dev-dep, never the normal edge.
+relate-ir = { workspace = true, features = ["test-hooks"] }
 relate-test-support = { workspace = true, features = ["fold_shapes", "nested_eval"] }
 tempfile = { workspace = true }
 # Property-testing harness for the commit-uniqueness admission semantics

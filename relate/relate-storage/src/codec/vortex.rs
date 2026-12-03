@@ -20,7 +20,7 @@ use super::model::{NodeRow, RelRow, SnapshotContents, SnapshotRows};
 use super::SnapshotCodecKind;
 use std::collections::HashSet;
 
-use super::{assemble_loaded, content_encoding, read_codec_manifest};
+use super::{assemble_loaded, check_payload_encoding, read_codec_manifest};
 use crate::snapshot::{get_object, get_object_opt, object_exists, put_object, LoadedSnapshot};
 use crate::StoreTarget;
 
@@ -53,8 +53,7 @@ struct VortexMeta {
 pub fn dump(
     target: &StoreTarget,
     cut: &crate::codec::cut::CheckpointCut<'_>,
-    _rewrite: crate::codec::cut::Rewrite,
-) -> Result<()> {
+) -> Result<crate::version::PublishedMarker> {
     let ontology = cut.ontology_document();
     let theater = cut.checkpoint_theater_for_write()?;
     let contents = SnapshotContents::from_graph(cut, cut.snapshot_ts())?;
@@ -95,9 +94,10 @@ pub fn dump(
         &live_names,
     )?;
 
+    let payload_value_encoding = contents.write_version(ontology.is_some());
     let meta = VortexMeta {
         checkpoint_lsn: cut.lsn(),
-        value_encoding: crate::version::value_encoding::version_for_write(ontology.is_some()),
+        value_encoding: payload_value_encoding,
         next_node_id: contents.next_node_id,
         next_rel_id: contents.next_rel_id,
         ontology: ontology.map(str::to_owned),
@@ -107,8 +107,12 @@ pub fn dump(
     let meta_bytes = serde_json::to_vec(&meta).map_err(|e| Error::storage(e.to_string()))?;
     // The one staged-payload publication both fixed-name payload codecs
     // share: staging write, envelope capture, rename swap, envelope
-    // publish, the rollback pair.
-    super::publish_staged_payload(
+    // publish, the rollback pair. The store-level marker this codec's
+    // loader classifies is the shared manifest's `format_version`
+    // (`read_codec_manifest`), so the dump reports the manifest marker it
+    // just stamped — never the payload's own `value_encoding`
+    // (ADR-0747).
+    let published = super::publish_staged_payload(
         target,
         &super::StagedNames {
             what: "vortex payload manifest",
@@ -117,7 +121,6 @@ pub fn dump(
             backup: super::GRAPH_VORTEX_META_BACKUP,
         },
         &meta_bytes,
-        SnapshotCodecKind::Vortex,
         cut,
         wire,
     )?;
@@ -135,7 +138,7 @@ pub fn dump(
     // The shared checkpoint tail (ADR-0481 §4/§5): the mirror publishes
     // after the envelope it reflects, then the dirty tracking clears.
     crate::schema_files::finish_checkpoint(target, cut, ontology)?;
-    Ok(())
+    Ok(published)
 }
 
 /// The one shard-object naming scheme — the codec's own policy, published
@@ -256,15 +259,7 @@ fn retire_orphaned_shards(
     let mut stale = Vec::new();
     for name in existing {
         let is_shard = parse_shard_name(&name);
-        // The manifest's own staging and backup strays ride the same
-        // retirement: after the envelope published, neither name can be
-        // one a live load reads.
-        let is_meta_stray =
-            name == super::GRAPH_VORTEX_META_STAGING || name == super::GRAPH_VORTEX_META_BACKUP;
-        if (is_shard || is_meta_stray)
-            && !node_shards.contains(&name)
-            && !rel_shards.contains(&name)
-        {
+        if is_shard && !node_shards.contains(&name) && !rel_shards.contains(&name) {
             stale.push(name);
         }
     }
@@ -301,7 +296,12 @@ pub(crate) fn load_with_checkpoint_lsn<G: relate_engine_api::SnapshotGraph>(
             meta.checkpoint_lsn,
         ));
     }
-    let encoding = content_encoding(meta.value_encoding, manifest.has_ontology)?;
+    // The payload's own marker is classified against the payload's own
+    // content fact (the rkyv sibling's rule) — the payload manifest
+    // carries its ontology flag beside its marker. Binding first also
+    // closes the read-twice seam.
+    let encoding = meta.value_encoding;
+    check_payload_encoding(encoding, meta.ontology.is_some())?;
 
     let nodes = read_shards(target, &meta.node_shards, encoding, NodeRow::decode)?;
     let relationships = read_shards(target, &meta.rel_shards, encoding, RelRow::decode)?;

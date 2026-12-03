@@ -3,7 +3,8 @@ type: adr
 area: engine
 claim: 0872cff15343509eed66966617919b69db51e2e8
 name: 0364-ontology-spec-main-gate
-status: accepted
+status: superseded
+status_note: by [ADR-0487](./0487-ontology-graph-spec-1-1-0-bump.md)
 tags:
   - ontology
 title: Bump the ontology document gate to the main graph-spec schema

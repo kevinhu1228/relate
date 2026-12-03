@@ -22,7 +22,7 @@
 //! | `LocalDateTime` | `LocalDateTime` | `Timestamp(Nanosecond, None)` |
 //! | `Duration` | `Duration` | `Interval(MonthDayNano)` |
 //! | 2D `Point` / `Geometry` | `Spatial` | `Binary` (WKB) + GeoArrow field metadata |
-//! | `Vector` | `Vector{coord,dim}` | `FixedSizeList<primitive>` (Int8/16/32/64, Float32/64; FLOAT16/BFLOAT16 widen to Float32) |
+//! | `Vector` | `Vector{coord,dim}` | `FixedSizeList<primitive>` (Int8/16/32/64, Float32/64; FLOAT16/BFLOAT16 widen to Float32; the field marker `vector-v1:<KIND>` records the kind) |
 //! | `Node` | `Node` | `Struct{id:Int64, labels:List<Utf8>, properties:Utf8(json)}` |
 //! | `Relationship` | `Relationship` | `Struct{id, type, start_node, end_node, properties}` |
 //! | 3D `Point`, inexact `Int`+`Float`, `List`/`Map`/`Path`, incompatible mix, or out-of-range temporal/duration | `TypedJson` | `Utf8` recursive typed JSON (`relate.encoding=typed-json-v1`) |
@@ -51,7 +51,7 @@ use arrow_array::{
 use arrow_schema::{DataType, Field, Fields, Schema};
 use chrono::{FixedOffset, NaiveDate, Timelike};
 use indexmap::IndexMap;
-use relate_model::{wire, CypherValue, GeometryValue, VectorCoordKind};
+use relate_model::{wire, Coord, CypherValue, GeometryValue, VectorCoordKind};
 
 use crate::geo_encoding::{geometries_to_wkb_array, MAX_GEOMETRY_DEPTH};
 use crate::schema::{self, ColType};
@@ -69,10 +69,26 @@ pub const ENCODING_TYPED_JSON_V1: &str = "typed-json-v1";
 pub const RELATE_VALUE_TYPE_KEY: &str = "relate.value_type";
 pub const VALUE_TYPE_NODE_V1: &str = "node-v1";
 pub const VALUE_TYPE_RELATIONSHIP_V1: &str = "relationship-v1";
+/// Legacy unkinded vector marker: decodes with the coordinate kind inferred
+/// from the child dtype (so FLOAT16/BFLOAT16 read back as FLOAT32). Never
+/// emitted; new batches carry [`vector_value_type`].
 pub const VALUE_TYPE_VECTOR_V1: &str = "vector-v1";
+/// Prefix of the kinded vector marker `vector-v1:<COORDINATE_TYPE>`.
+pub const VALUE_TYPE_VECTOR_V1_KIND_PREFIX: &str = "vector-v1:";
 /// Legacy metadata values retained for decoder migration; never emitted.
 pub const ENCODING_JSON: &str = "json";
 pub const ENCODING_TAGGED: &str = "tagged";
+
+/// The kinded vector marker for `coord`: `vector-v1:` plus the canonical
+/// coordinate-type name (`vector-v1:FLOAT16`), which records the declared
+/// kind the physical Arrow dtype alone cannot (FLOAT16/BFLOAT16/FLOAT32 all
+/// use `Float32`).
+pub fn vector_value_type(coord: VectorCoordKind) -> String {
+    format!(
+        "{VALUE_TYPE_VECTOR_V1_KIND_PREFIX}{}",
+        coord.canonical_name()
+    )
+}
 
 const NANOS_PER_SEC: i64 = 1_000_000_000;
 const MAX_VECTOR_CHILD_ELEMENTS: usize = 16_777_216;
@@ -598,7 +614,7 @@ fn build_column(
             let dt = arr.data_type().clone();
             (
                 arr,
-                marked_field(name, dt, RELATE_VALUE_TYPE_KEY, VALUE_TYPE_VECTOR_V1),
+                marked_field(name, dt, RELATE_VALUE_TYPE_KEY, &vector_value_type(coord)),
             )
         }
         ColType::Node => {
@@ -680,9 +696,9 @@ fn build_vector_array(
             let mut b = $builder;
             for (row, v) in vals.iter().enumerate() {
                 match v {
-                    CypherValue::Vector { coord: c, dim: d, values } if *c == coord && *d == dim && values.len() == dim => {
+                    CypherValue::Vector { coord: c, coords } if *c == coord && coords.len() == dim => {
                         valid.push(true);
-                        for (idx, e) in values.iter().enumerate() {
+                        for (idx, e) in coords.iter().enumerate() {
                             let converted = ($convert)(e).ok_or_else(|| ArrowError::InvalidArgumentError(
                                  format!("column '{name}' row {} vector coordinate {idx} has wrong type, is out of range for, or loses precision in {coord:?}", row_offset + row)))?;
                             b.append_value(converted);
@@ -704,71 +720,36 @@ fn build_vector_array(
     }
 
     let (child, child_dt): (ArrayRef, DataType) = match coord {
-        VectorCoordKind::Int8 => build_child!(
-            Int8Builder::new(),
-            DataType::Int8,
-            |e: &CypherValue| match e {
-                CypherValue::Int(i) => i8::try_from(*i).ok(),
-                _ => None,
-            },
-            0i8
-        ),
-        VectorCoordKind::Int16 => build_child!(
-            Int16Builder::new(),
-            DataType::Int16,
-            |e: &CypherValue| match e {
-                CypherValue::Int(i) => i16::try_from(*i).ok(),
-                _ => None,
-            },
-            0i16
-        ),
-        VectorCoordKind::Int32 => build_child!(
-            Int32Builder::new(),
-            DataType::Int32,
-            |e: &CypherValue| match e {
-                CypherValue::Int(i) => i32::try_from(*i).ok(),
-                _ => None,
-            },
-            0i32
-        ),
-        VectorCoordKind::Int64 => build_child!(
-            Int64Builder::new(),
-            DataType::Int64,
-            |e: &CypherValue| match e {
-                CypherValue::Int(i) => Some(*i),
-                _ => None,
-            },
-            0i64
-        ),
-        VectorCoordKind::Float32 => build_child!(
-            Float32Builder::new(),
-            DataType::Float32,
-            |e: &CypherValue| match e {
-                CypherValue::Float(f) if coord.is_exact(*f) => Some(*f as f32),
-                _ => None,
-            },
-            0f32
-        ),
-        // Every FLOAT16/BFLOAT16 coordinate widens exactly into a binary32,
-        // and Arrow has no narrower floating type.
-        VectorCoordKind::Float16 | VectorCoordKind::BFloat16 => build_child!(
-            Float32Builder::new(),
-            DataType::Float32,
-            |e: &CypherValue| match e {
-                CypherValue::Float(f) if coord.is_exact(*f) => Some(*f as f32),
-                _ => None,
-            },
-            0f32
-        ),
-        VectorCoordKind::Float64 => build_child!(
-            Float64Builder::new(),
-            DataType::Float64,
-            |e: &CypherValue| match e {
-                CypherValue::Float(f) if coord.is_exact(*f) => Some(*f),
-                _ => None,
-            },
-            0f64
-        ),
+        VectorCoordKind::Int8 => {
+            build_child!(Int8Builder::new(), DataType::Int8, narrow::<i8>, 0i8)
+        }
+        VectorCoordKind::Int16 => {
+            build_child!(Int16Builder::new(), DataType::Int16, narrow::<i16>, 0i16)
+        }
+        VectorCoordKind::Int32 => {
+            build_child!(Int32Builder::new(), DataType::Int32, narrow::<i32>, 0i32)
+        }
+        VectorCoordKind::Int64 => {
+            build_child!(Int64Builder::new(), DataType::Int64, narrow::<i64>, 0i64)
+        }
+        // Every FLOAT16/BFLOAT16/FLOAT32 coordinate lives in the f32
+        // family and widens exactly into Arrow's binary32 — one row, no
+        // narrower floating type exists.
+        // The three f32-family kinds share Arrow's binary32 child (no
+        // narrower float exists); the arms must be spelled for the
+        // match's exhaustiveness, the membership predicate lives on the
+        // kind.
+        VectorCoordKind::Float16 | VectorCoordKind::BFloat16 | VectorCoordKind::Float32 => {
+            build_child!(
+                Float32Builder::new(),
+                DataType::Float32,
+                |c| as_f32_exact(coord, c),
+                0f32
+            )
+        }
+        VectorCoordKind::Float64 => {
+            build_child!(Float64Builder::new(), DataType::Float64, as_f64, 0f64)
+        }
     }?;
 
     let field = Arc::new(Field::new("item", child_dt, false));
@@ -779,6 +760,46 @@ fn build_vector_array(
         child,
         Some(nulls),
     )?))
+}
+
+/// once for the four integer rows of the builder table (ADR-0706).
+fn narrow<T: TryFrom<i64>>(coord: Coord) -> Option<T> {
+    match coord {
+        Coord::I(i) => T::try_from(i).ok(),
+        Coord::F(_) => None,
+    }
+}
+
+/// The float families' one accessor each — the twins of [`narrow`], so
+/// every builder-table row names one conversion (ADR-0706).
+/// The float families' one widening (ADR-0706): the `Int` family under a
+/// float kind is legal and reads as its number. Both arms succeed, so the
+/// read is total.
+fn as_f64(coord: Coord) -> Option<f64> {
+    Some(match coord {
+        Coord::F(f) => f,
+        Coord::I(n) => n as f64,
+    })
+}
+
+/// The f32 family's write: the coordinate must be exactly the value `kind`
+/// holds (the one `is_exact` rule), so an Int-family number a float kind
+/// may carry but its precision cannot (100000 under FLOAT16) is refused
+/// here instead of being written and then refused by the decoder.
+fn as_f32_exact(kind: VectorCoordKind, coord: Coord) -> Option<f32> {
+    let f = match coord {
+        Coord::F(f) => f,
+        // The integer must survive the widening itself (an i64 past 2^53
+        // rounds in f64) before the kind's exactness rule means anything.
+        Coord::I(n) => {
+            let wide = n as f64;
+            if wide as i128 != i128::from(n) {
+                return None;
+            }
+            wide
+        }
+    };
+    kind.is_exact(f).then_some(f as f32)
 }
 
 /// Build a `Struct{id, labels, properties}` array for a node column.

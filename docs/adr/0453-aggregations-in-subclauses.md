@@ -3,7 +3,8 @@ type: adr
 area: cypher
 claim: df471f4458d124e77b9f8e49aa6493b7b90b9fa5
 name: 0453-aggregations-in-subclauses
-status: proposed
+status: superseded
+status_note: by [ADR-0472](./0472-repin-order-by-scenarios.md)
 tags:
   - semantics
 title: Aggregations in subclauses — ORDER BY/WHERE re-aggregation and DISTINCT grouping

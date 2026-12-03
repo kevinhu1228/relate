@@ -27,6 +27,22 @@ public class ErrorTests
 
         Assert.Equal(ErrorStage.Runtime, ex.Stage);
         Assert.Equal("Neo.ClientError.Statement.ArithmeticError", ex.Code);
+        Assert.Equal("TypeError", ex.Kind);
+    }
+
+    [Fact]
+    public void StorageFailure_CarriesItsOwnMessageAndKind()
+    {
+        // ADR-0745: the internal stage's storage messages name the store
+        // the caller supplied, beside the machine kind — where this
+        // boundary used to answer the fixed "internal error" (the
+        // undiagnosable build failure of gh #1083).
+        var ex = Assert.Throws<RelateException>(() => RelateDatabase.Open("s3://bucket/db"));
+
+        Assert.Equal(ErrorStage.Internal, ex.Stage);
+        Assert.False(ex.IsRetryable);
+        Assert.Equal("StorageError", ex.Kind);
+        Assert.Contains("s3://", ex.Message);
     }
 
     [Fact]
@@ -76,6 +92,9 @@ public class ErrorTests
         Assert.Equal("42000", full.GqlStatus);
         Assert.Equal(ErrorStage.Runtime, full.Stage);
         Assert.True(full.IsRetryable);
+        Assert.Equal(string.Empty, full.Kind);
         Assert.Equal(string.Empty, new RelateException().Code);
+        var withKind = new RelateException("m", "Neo.X", "42000", ErrorStage.Runtime, isRetryable: false, kind: "StorageError", innerException: null);
+        Assert.Equal("StorageError", withKind.Kind);
     }
 }

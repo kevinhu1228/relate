@@ -17,6 +17,7 @@ mod persist;
 mod persisted_sentinel;
 mod plan_cache;
 mod plan_cache_stats_epoch;
+mod plan_cache_value_buckets;
 mod point;
 mod preview;
 mod processing_limits;

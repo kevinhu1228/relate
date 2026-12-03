@@ -1,25 +1,37 @@
-//! The validated local-file capability behind `LOAD CSV` (ADR-0081,
-//! ADR-0108): source-spelling classification and normalization, root
-//! confinement, and the re-verified read. A local target is opened and then
-//! verified against the physical identity recorded at validation, so a
-//! concurrent filesystem mutation between inspection and open cannot
-//! substitute the file that is read.
+//! The validated source capability behind `LOAD CSV`: the local-file half
+//! (ADR-0081, ADR-0108) — source-spelling classification and normalization,
+//! root confinement and the re-verified read, where a local target is opened
+//! and then verified against the physical identity recorded at validation,
+//! so a concurrent filesystem mutation cannot substitute the file that is
+//! read — and the http(s) half (ADR-0723): the validation and bounded read
+//! of a URL behind the host's fetcher ([`super::remote`]). The two are
+//! independent capabilities under one byte limit.
 
 use std::fs::OpenOptions;
 use std::io::Read;
 use std::path::{Component, Path, PathBuf};
+use std::sync::Arc;
 
 use relate_core::file_identity::{self, FileIdentity};
 use relate_core::{Error, Result};
 
+use super::errors::{
+    byte_limit_exceeded, credentials_refused, malformed_url, not_enabled, not_utf8,
+};
+use super::remote::{CsvRemote, RemoteFailure, RemoteUrl};
+
 pub(crate) const DEFAULT_MAX_BYTES: u64 = 8_388_608;
 const MAX_BYTES_CEILING: u64 = 67_108_864;
 
-/// Validated, immutable local-file capability for `LOAD CSV` (ADR-0081).
+/// Validated, immutable source capability for `LOAD CSV`: the local-file root
+/// (ADR-0081) and, independently, the host's remote fetcher (ADR-0723).
 #[derive(Debug, Clone)]
 pub struct CsvPolicy {
     root: Option<PathBuf>,
     max_bytes: u64,
+    /// The host's fetcher for http(s) sources (ADR-0723); `None` denies
+    /// them. Independent of `root`: neither capability enables the other.
+    remote: Option<Arc<dyn CsvRemote>>,
 }
 
 impl Default for CsvPolicy {
@@ -44,6 +56,14 @@ fn invalid_config() -> Error {
 pub(super) struct VerifiedTarget {
     pub(super) path: PathBuf,
     identity: FileIdentity,
+}
+
+/// An http(s) source that passed [`CsvPolicy::remote_target`]: the host's
+/// fetcher and the canonical URL to hand it (fragment dropped, scheme and host
+/// lowercased).
+pub(super) struct RemoteTarget<'a> {
+    remote: &'a dyn CsvRemote,
+    url: &'a str,
 }
 
 /// Canonicalize `candidate`, returning it only when it resolves to a regular
@@ -104,7 +124,21 @@ impl CsvPolicy {
                 Ok(canonical)
             })
             .transpose()?;
-        Ok(Self { root, max_bytes })
+        Ok(Self {
+            root,
+            max_bytes,
+            remote: None,
+        })
+    }
+
+    /// Allow http(s) `LOAD CSV` sources, read through the host's `remote`
+    /// fetcher under the same byte limit as a local file (ADR-0723). Without
+    /// it every http(s) source is denied. This does not enable local files,
+    /// and a root does not enable remote sources.
+    #[must_use]
+    pub fn with_remote(mut self, remote: Arc<dyn CsvRemote>) -> Self {
+        self.remote = Some(remote);
+        self
     }
 
     /// The configured per-file byte limit.
@@ -191,6 +225,50 @@ impl CsvPolicy {
         }
     }
 
+    /// The one cap rule for a source's bytes, local or remote: at most
+    /// `max_bytes`, never truncated.
+    fn within_limit(&self, len: usize) -> Result<()> {
+        if len as u64 > self.max_bytes {
+            return Err(byte_limit_exceeded());
+        }
+        Ok(())
+    }
+
+    /// Validate an http(s) source for a fetch: the remote capability must be
+    /// enabled, the URL free of control characters and spaces, and carry no
+    /// credentials. The checks run in this fixed order and never touch the
+    /// network, so a denial cannot depend on the source — the remote
+    /// counterpart of [`CsvPolicy::target`].
+    pub(super) fn remote_target<'a>(
+        &'a self,
+        url: &RemoteUrl<'_>,
+        canonical: &'a str,
+    ) -> Result<RemoteTarget<'a>> {
+        let remote = self.remote.as_deref().ok_or_else(not_enabled)?;
+        if !url.is_well_formed() {
+            return Err(malformed_url());
+        }
+        if url.carries_credentials() {
+            return Err(credentials_refused());
+        }
+        Ok(RemoteTarget {
+            remote,
+            url: canonical,
+        })
+    }
+
+    /// The body of a validated http(s) source through the host's fetcher. The
+    /// engine re-checks the length and the encoding itself: the host's answer
+    /// is not trusted to honour the cap.
+    pub(super) fn read_remote(&self, target: &RemoteTarget<'_>) -> Result<String> {
+        let bytes = target
+            .remote
+            .fetch(target.url, self.max_bytes)
+            .map_err(RemoteFailure::into_error)?;
+        self.within_limit(bytes.len())?;
+        String::from_utf8(bytes).map_err(|_| not_utf8())
+    }
+
     pub(super) fn read(&self, target: &VerifiedTarget) -> Result<String> {
         let mut opts = OpenOptions::new();
         opts.read(true);
@@ -208,9 +286,7 @@ impl CsvPolicy {
         file.take(self.max_bytes.saturating_add(1))
             .read_to_end(&mut bytes)
             .map_err(|_| unavailable())?;
-        if bytes.len() as u64 > self.max_bytes {
-            return Err(Error::execution("LOAD CSV file exceeds byte limit"));
-        }
+        self.within_limit(bytes.len())?;
         String::from_utf8(bytes).map_err(|_| unavailable())
     }
 }

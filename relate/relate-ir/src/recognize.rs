@@ -66,7 +66,7 @@ pub fn key_of<'e>(expr: &'e Expr, var: &SmallName) -> Option<&'e SmallName> {
 /// is not operand-symmetric (`a IN b` != `b IN a`), so it mirrors to
 /// nothing — a recognized operand on the right of an `IN` declines the
 /// recognition, like every other unservable shape.
-pub(crate) fn flip_cmp(op: BinaryOp) -> Option<BinaryOp> {
+pub fn flip_cmp(op: BinaryOp) -> Option<BinaryOp> {
     Some(match op {
         BinaryOp::Lt => BinaryOp::Gt,
         BinaryOp::Gt => BinaryOp::Lt,

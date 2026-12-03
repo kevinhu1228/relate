@@ -91,11 +91,13 @@ mod tiered_set_tests;
 // validation and the stored read share — split from the similarity
 // kernels in `vector_similarity` so the two concerns stop sharing a file.
 mod vector_config;
+#[cfg_attr(not(test), allow(dead_code))] // consumed by the companion scan (ADR-0424)
+mod vector_popcount;
 mod vector_similarity;
 
 pub use catalog_meta::{DeprecatedBy, DeprecationForm};
 pub use consumer::{BatchFlow, RowConsumer, StreamSink, BATCH_ROWS};
-pub use csv::CsvPolicy;
+pub use csv::{CsvPolicy, CsvRemote, RemoteFailure};
 pub use ctx::BatchCommit;
 pub use effect::StatementEffect;
 pub use exec::bulk::{
@@ -134,8 +136,9 @@ pub use graph::attach_vortex_store;
 #[doc(hidden)]
 pub use graph::VortexStore;
 pub use metrics::{
-    BatchFacts, ClauseMetricsRecord, FrontierCounters, InTxBatches, KernelRung, MemoCounters,
-    PhaseTimes, PlanMetricsSink, StartReason, StatementMemoRecord, StoreReads, WalkStart,
+    BatchFacts, ClauseMetricsRecord, ExpandIntoCounters, FrontierCounters, HashJoinCounters,
+    InTxBatches, KernelRung, MemoCounters, PhaseTimes, PlanMetricsSink, StartReason,
+    StatementMemoRecord, StoreReads, VectorScanCounters, WalkStart,
 };
 // One public path (the graph module stays private): the whole-graph
 // index-rebuild count the facade's reopen tests read to pin the
@@ -206,9 +209,14 @@ pub use metrics::REARRIVAL_WORK_BUDGET;
 pub use memory::EXPRESSION_BUDGET_BYTES;
 // The ADR-0657 default shared memo budget (whole MiB): read by the engine's
 // open-time resolver, deliberately not advertised API.
+/// The statement's one write-attempt fact (ADR-0402 Decision 2): the plan
+/// walk over [`call_writes_store`]'s effect question and the planner's
+/// clause table — the READ access-mode gate's (ADR-0742) key, exported
+/// from the exec module that owns it.
+pub use exec::plan_mutates_store;
 #[doc(hidden)]
 pub use memory::DEFAULT_MEMO_BUDGET_MIB;
-pub use procedure_gate::procedure_preview_feature;
+pub use procedure_gate::{procedure_preview_feature, GatedCapability, GATED_CAPABILITIES};
 pub use procedure_registry::{
     builtin_procedure_deprecation, builtin_procedure_signature, call_is_write,
     is_ontology_procedure, is_ontology_store_op, is_ontology_write_procedure, is_void_procedure,
@@ -221,8 +229,10 @@ pub use redo::{
 #[doc(hidden)]
 pub use workspace::{result_rows_bytes, ResultRowsMeter};
 
-/// Whether an `IN TRANSACTIONS` body takes the batch pass (ADR-0669):
-/// one clause-engine pass per batch instead of one nested invocation
-/// per row. Plan-time over the body's IR, so the plan node renders the
+/// Whether an `IN TRANSACTIONS` body takes the batch pass (ADR-0669,
+/// narrowed by ADR-0748: a body mixing graph reads with graph writes,
+/// or carrying a procedure call, runs per row for Neo4j parity): one
+/// clause-engine pass per batch instead of one nested invocation per
+/// row. Plan-time over the body's IR, so the plan node renders the
 /// execution strategy in its details.
 pub use exec::call::in_tx_strategy::batch_pass_admission;

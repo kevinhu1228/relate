@@ -389,7 +389,8 @@ pub fn call_is_write(graph: &crate::graph::Graph, name: &str) -> bool {
 /// Whether `CALL name` writes the store — the ADR-0402 effect question. Only
 /// a writes-flagged built-in does; a store-registered procedure
 /// ([`crate::graph::Procedure`]) is a static row table and cannot mutate the
-/// store, so calling it is no write attempt.
+/// store, so calling it is no write attempt. [`mutates_store`] applies it
+/// clause by clause, so [`plan_mutates_store`] is the one exported form.
 pub(crate) fn call_writes_store(name: &str) -> bool {
     builtin_procedure_signature(name).is_some_and(|signature| signature.writes)
 }

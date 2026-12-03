@@ -534,6 +534,7 @@ pub(crate) fn is_graph_value(val: &CypherValue) -> bool {
         | CypherValue::Int(_)
         | CypherValue::Float(_)
         | CypherValue::Str(_)
+        | CypherValue::Uuid(_)
         | CypherValue::List(_)
         | CypherValue::Map(_)
         | CypherValue::Date(_)

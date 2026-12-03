@@ -11,7 +11,7 @@ tags:
 title: "The markdown sidecar rides its own metadata bound: 256 MiB on native targets, the ADR-0086 ceiling on wasm"
 REFERENCES:
   - "[[adr/0406-markdown-vault-snapshot-codec]]"
-  - "[[adr/0086-persisted-id-validation]]"
+  - "[[adr/0086-bounded-persistence-input]]"
 ---
 
 # 0648: The markdown sidecar rides its own metadata bound

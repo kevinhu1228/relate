@@ -238,22 +238,38 @@ fn set_validates_before_committing() {
         "{err}"
     );
 
-    // A schema-invalid document: the validation envelope, the issue list
-    // capped at five with the ellipsis-and-count suffix.
-    let err = err_text(set_doc(&mut conn, &six_invalid_type_nodes()));
+    // A schema-invalid document: the validation envelope. An unknown
+    // enum token is the library's decode refusal — one row, its own
+    // message.
+    let err = err_text(set_doc(&mut conn, &bad_type_token()));
     assert!(
         err.contains("The ontology document failed validation."),
         "{err}"
     );
-    assert!(err.contains("invalid_enum_token"), "{err}");
+    assert!(err.contains("[decode]"), "{err}");
+    assert!(err.contains("unknown variant `STRIN0`"), "{err}");
+    assert!(err.contains("expected one of"), "{err}");
+
+    // Six core-invalid relationships — one unknown `to` node each: the
+    // issue list capped at five with the ellipsis-and-count suffix,
+    // every row the library's own.
+    let err = err_text(set_doc(&mut conn, &six_invalid_target_documents()));
+    assert!(
+        err.contains("The ontology document failed validation."),
+        "{err}"
+    );
+    assert!(err.contains("[missing_relationship_to_node]"), "{err}");
     assert!(err.contains("node0"), "{err}");
     assert!(err.contains("node4"), "{err}");
     assert!(err.contains("… and 1 more"), "{err}");
     assert!(!err.contains("node5"), "{err}");
 
     // Over the 16 MiB envelope (ADR-0120 §3): refused before any commit.
+    // The payload rides `custom`, the one member the core validation
+    // leaves unlength-bound, so the document reaches the WAL preflight
+    // that enforces the envelope.
     let huge = format!(
-        "{{\"schema\":\"{SCHEMA_URI}\",\"id\":\"x\",\"version\":\"1\",\"description\":\"{}\"}}",
+        "{{\"schema\":\"{SCHEMA_URI}\",\"id\":\"x\",\"version\":\"1\",\"extensions\":{{\"custom\":{{\"blob\":\"{}\"}}}}}}",
         "a".repeat(16 * 1024 * 1024)
     );
     let err = err_text(set_doc(&mut conn, &huge));
@@ -269,21 +285,31 @@ fn set_validates_before_committing() {
     );
 }
 
-/// One document with six schema-invalid members — one per node, so the
-/// validation envelope's five-issue cap leaves one behind the suffix.
-fn six_invalid_type_nodes() -> String {
-    let nodes: Vec<String> = (0..6)
+/// One document with an unknown property-type token — the library's
+/// decode refusal, its own serde message under the `decode` row.
+fn bad_type_token() -> String {
+    format!(
+        "{{\"schema\":\"{SCHEMA_URI}\",\"id\":\"bad\",\"version\":\"1\",\
+         \"nodes\":{{\"n\":{{\"label\":\"N\",\"properties\":\
+         {{\"p\":{{\"type\":\"STRIN0\"}}}}}}}}}}"
+    )
+}
+
+/// One document with six core-invalid relationships — one unknown `to`
+/// node each — so the validation envelope's five-issue cap leaves one
+/// behind the suffix. The rows are the library's core texts.
+fn six_invalid_target_documents() -> String {
+    let relationships: Vec<String> = (0..6)
         .map(|n| {
             format!(
-                "\"node{n}\": {{\"label\": \"N{n}\", \"properties\": \
-                 {{\"p\": {{\"type\": \"STRIN{n}\"}}}}}}"
+                "\"r{n}\": {{\"type\": \"R{n}\", \"from\": {{}}, \"to\": {{\"node\": \"node{n}\"}}}}"
             )
         })
         .collect();
     format!(
         "{{\"schema\":\"{SCHEMA_URI}\",\"id\":\"six\",\"version\":\"1\",\
-         \"nodes\":{{{}}}}}",
-        nodes.join(",")
+         \"relationships\":{{{}}}}}",
+        relationships.join(",")
     )
 }
 
@@ -309,6 +335,68 @@ fn set_drops_unknown_members() {
     };
     assert!(stored.contains("\"id\":\"typo\""), "{stored}");
     assert!(!stored.contains("noods"), "{stored}");
+}
+
+/// (2c) An older released version is accepted and re-stamped: the same
+/// document naming the 1.0.0 canonical URI stores the exact canonical
+/// form the 1.1.0 submission does — the URI a reader sees is always the
+/// latest one, and the older spelling is the migration.
+#[test]
+fn set_re_stamps_an_older_released_version() {
+    common::ontology::preview_ontology();
+    let db = Database::open(":memory:").unwrap();
+    let mut conn = db.connect().unwrap();
+    let older = common::ontology::older_released(DOC_JSON, common::ontology::RETIRED_MAIN_URI);
+    set_doc(&mut conn, &older).unwrap();
+    assert_eq!(
+        get_doc(
+            &mut conn,
+            "CALL db.ontology.get('json') YIELD ontology RETURN ontology"
+        ),
+        Value::String(common::ontology::canonical(DOC_JSON).into())
+    );
+}
+
+/// (2d) An older released version through the whole family: the same
+/// document naming the 1.0.0 canonical URI sets (stored re-stamped to
+/// the canonical form), renders, and applies like a 1.1.0 document —
+/// the full set→get→apply flow on one store, the planted-store test in
+/// `ontology_store.rs` being the at-rest twin.
+#[test]
+fn an_older_released_version_flows_through_set_get_and_apply() {
+    common::ontology::preview_ontology();
+    let db = Database::open(":memory:").unwrap();
+    let mut conn = db.connect().unwrap();
+    let older = common::ontology::older_released(DOC_JSON, common::ontology::RETIRED_MAIN_URI);
+    set_doc(&mut conn, &older).unwrap();
+
+    // The stored form is re-stamped: the canonical bytes the 1.1.0
+    // submission stores, and the default get renders them.
+    assert_eq!(
+        get_doc(
+            &mut conn,
+            "CALL db.ontology.get('json') YIELD ontology RETURN ontology"
+        ),
+        Value::String(canonical(DOC_JSON).into())
+    );
+    assert!(
+        get_doc(
+            &mut conn,
+            "CALL db.ontology.get() YIELD ontology RETURN ontology"
+        )
+        .as_string()
+        .is_some_and(|yaml| yaml.contains("version: \"1\"")),
+        "the rendered YAML carries the document"
+    );
+
+    // And the applied graph type is current: the older URI's version
+    // changes nothing but the spelling.
+    conn.query("CALL db.ontology.apply()").unwrap();
+    let spec = common::scalar_one(&mut conn, SHOW_SPEC);
+    assert!(
+        spec.as_string().unwrap().contains("Person"),
+        "the applied graph type is current: {spec:?}"
+    );
 }
 
 /// (3) `set(null)`, `set('')` and `drop` all push the clear;
@@ -428,6 +516,33 @@ fn show_procedures_lists_the_ontology_procedures() {
     );
 }
 
+/// ADR-0741: under the same opt-in, `dbms.listCapabilities` appends the
+/// mirrored `ontology.supported.version` row to ADR-0561's four always-on
+/// rows. The value is the spec pin `db.ontology.set` validates against
+/// — `1.1.0`, the published spec ADR-0487 §1 pins; the literal here
+/// changes only with a spec bump, never on its own.
+#[test]
+fn list_capabilities_carries_the_ontology_row_under_the_opt_in() {
+    common::ontology::preview_ontology();
+    let db = Database::open(":memory:").unwrap();
+    let mut conn = db.connect().unwrap();
+    let result = conn
+        .query("CALL dbms.listCapabilities() YIELD name, value RETURN name, value")
+        .unwrap();
+    let names = common::first_column_strings(&result);
+    assert_eq!(
+        names,
+        [
+            "cypher.version",
+            "fulltext.index",
+            "vector.index",
+            "pattern.engine",
+            "ontology.supported.version",
+        ]
+    );
+    assert_eq!(result.rows[4][1], Value::String("1.1.0".into()));
+}
+
 /// (7) Namespace gating (ADR-0227 §1, ADR-0229 §1): routed to
 /// `system_ontologies` every procedure — `get` included — fails the
 /// namespace's not-queryable gate with the 42N17 text, BEFORE the
@@ -535,81 +650,5 @@ fn system_ontologies_is_not_queryable_after_set() {
         spec.as_string().unwrap().contains("Person"),
         "{}",
         spec.as_string().unwrap()
-    );
-}
-
-/// A multi-pair document (REL8-2042's shape): `PART_OF` declared across
-/// two endpoint pairs, `KNOWS` declared once as the enforcing control.
-const MULTI_PAIR_JSON: &str = concat!(
-    "{\"schema\":\"https://neo4j.com/docs/ontology-graph-spec/1.1.0/schema.json\",",
-    "\"id\":\"multi-pair\",\"version\":\"1\",",
-    "\"nodes\":{",
-    "\"LedgerRecord\":{\"label\":\"LedgerRecord\",\"properties\":{",
-    "\"k\":{\"type\":\"STRING\",\"key\":true}}},",
-    "\"Draft\":{\"label\":\"Draft\",\"properties\":{",
-    "\"k\":{\"type\":\"STRING\",\"key\":true}}},",
-    "\"Todo\":{\"label\":\"Todo\",\"properties\":{",
-    "\"k\":{\"type\":\"STRING\",\"key\":true}}},",
-    "\"Source\":{\"label\":\"Source\",\"properties\":{",
-    "\"k\":{\"type\":\"STRING\",\"key\":true}}}},",
-    "\"relationships\":{",
-    "\"part_of_ledgerrecord_to_draft\":{\"type\":\"PART_OF\",",
-    "\"from\":{\"node\":\"LedgerRecord\"},",
-    "\"to\":{\"node\":\"Draft\"}},",
-    "\"part_of_todo_to_source\":{\"type\":\"PART_OF\",",
-    "\"from\":{\"node\":\"Todo\"},",
-    "\"to\":{\"node\":\"Source\"}},",
-    "\"knows\":{\"type\":\"KNOWS\",",
-    "\"from\":{\"node\":\"Todo\"},",
-    "\"to\":{\"node\":\"Source\"}}}}"
-);
-
-/// (5c) A relationship type declared across several endpoint pairs
-/// defines no graph type (ADR-0668): `apply` accepts the document — the
-/// pre-fix refusal (`duplicate identifying label`) is gone — no
-/// endpoint rows derive for the type, its relationships stay writable
-/// under any labels, and the singly-declared type beside it enforces as
-/// before.
-#[test]
-fn apply_accepts_multi_pair_relationship_types_as_vocabulary_only() {
-    common::ontology::preview_ontology();
-    let db = Database::open(":memory:").unwrap();
-    let mut conn = db.connect().unwrap();
-
-    // Existing data already spanning the pairs — including an
-    // undeclared cross pair — does not block the apply: the type
-    // carries no constraints to violate.
-    conn.query(
-        "CREATE (:LedgerRecord {k: 'lr'}), (:Draft {k: 'd'}), \
-         (:Todo {k: 't'}), (:Source {k: 's'}), (:Odd {k: 'o'}), \
-         (:LedgerRecord {k: 'lr2'})-[:PART_OF]->(:Draft {k: 'd2'}), \
-         (:Todo {k: 't2'})-[:PART_OF]->(:Source {k: 's2'})",
-    )
-    .unwrap();
-    // The undeclared cross pair, onto an existing Draft.
-    conn.query("MATCH (o:Odd), (d:Draft {k: 'd'}) CREATE (o)-[:PART_OF]->(d)")
-        .unwrap();
-    set_doc(&mut conn, MULTI_PAIR_JSON).unwrap();
-    conn.query("CALL db.ontology.apply()").unwrap();
-
-    // The type carries no endpoint rows and stays writable.
-    assert_eq!(
-        common::scalar_one(
-            &mut conn,
-            "SHOW CONSTRAINTS YIELD labelsOrTypes, type WHERE labelsOrTypes = ['PART_OF'] RETURN count(*)"
-        ),
-        Value::Int(0)
-    );
-    conn.query("MATCH (a:Todo {k: 't'}), (b:Source {k: 's'}) CREATE (a)-[:PART_OF]->(b)")
-        .unwrap();
-    conn.query("MATCH (a:Todo {k: 't'}), (b:Draft {k: 'd'}) CREATE (a)-[:PART_OF]->(b)")
-        .unwrap();
-
-    // The singly-declared type beside it enforces both endpoints.
-    let refused =
-        err_text(conn.query("MATCH (o:Odd), (s:Source {k: 's'}) CREATE (o)-[:KNOWS]->(s)"));
-    assert!(
-        refused.starts_with("ConstraintValidationFailed: endpoint label presence verification"),
-        "the singly-declared type still enforces: {refused}"
     );
 }

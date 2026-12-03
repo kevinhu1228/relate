@@ -71,7 +71,10 @@ asset route with `GITHUB_TOKEN` (ADR-0358),
 `relate telemetry on|off|status` controls
 anonymous usage metrics, and `relate pull [--from FILE] --query Q
 --database PATH` copies a Neo4j/Aura subgraph into a local store (ADR-0080,
-ADR-0200). `relate run <name> [flags]` dispatches an installed
+ADR-0200). `relate import --database PATH --nodes TAG=FILE
+--relationships TYPE=FILE` builds a new store from neo4j-admin-style CSV or
+Parquet files, local or over http(s), in one streaming pass (ADR-0724).
+`relate run <name> [flags]` dispatches an installed
 command-kind extension (ADR-0429): the host parses the action's argv from
 its manifest flag table, drives the child's wire batches into a store the
 host alone owns, and fails an uninstalled name closed with the first-party

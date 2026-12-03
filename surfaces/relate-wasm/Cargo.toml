@@ -17,6 +17,7 @@ relate = { workspace = true }
 # The recording renderer (`renderResult`, ADR-0131).
 relate-formatter = { workspace = true }
 serde_json = { workspace = true }
+serde = { workspace = true }
 # The OPFS virtual directory's plain-Rust core: the `Vfs` impl and the
 # slot catalog. Ungated so the crate's own unit tests run natively —
 # the wasm32 wrapper (bindings.rs) is the only gated consumer besides

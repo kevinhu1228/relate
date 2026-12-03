@@ -489,21 +489,29 @@ mod tests {
         );
     }
 
-    /// A first-row `Value::Uuid` stamps `STRING`, not the reserved `UUID`
-    /// name (ADR-0224: the wire taxonomy cannot distinguish a UUID from a
-    /// string — `value_to_cypher` crosses it as `Str`). Pinned end to end
-    /// through a uuid-producing query: the engine stamp and the wire
-    /// envelope agree.
+    /// A first-row `Value::Uuid` stamps the `UUID` name and the wire
+    /// envelope agrees (ADR-0747: the reserved name went live — the
+    /// crossing carries the kind). Pinned end to end through a
+    /// uuid-producing query.
     #[test]
-    fn uuid_first_row_stamps_string_and_matches_the_wire_envelope() {
+    fn uuid_first_row_stamps_uuid_and_matches_the_wire_envelope() {
         let db = Database::open(":memory:").unwrap();
         let mut conn = db.connect().unwrap();
         let result = conn.query("RETURN uuid() AS id").unwrap();
         assert_eq!(result.header.columns, ["id"]);
-        assert_eq!(result.header.column_types, ["STRING"]);
+        assert_eq!(result.header.column_types, ["UUID"]);
 
         let envelope = crate::query_result_to_wire(&result).unwrap();
-        assert_eq!(envelope["columnTypes"], serde_json::json!(["STRING"]));
+        assert_eq!(envelope["columnTypes"], serde_json::json!(["UUID"]));
+        // The wire VALUE is the canonical hyphenated string (ADR-0747's
+        // recording-stability rule) — shape-pinned, the value is random.
+        let row = &envelope["rows"][0];
+        assert!(
+            row["id"]
+                .as_str()
+                .is_some_and(|s| crate::uuid_parse(s).is_some()),
+            "{row:?}"
+        );
     }
 
     /// Each phase accessor re-sources its header phase through the one

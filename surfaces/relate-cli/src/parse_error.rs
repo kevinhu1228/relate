@@ -129,13 +129,14 @@ pub(crate) fn flag_value<'a>(
 /// `serve` composes the same policy through its own `value_flag` arm
 /// (flag_value + set_once) rather than this helper, so it is not a
 /// consumer here. Gated with the grammars that call it: a bundle that
-/// compiles none of `pull`, `push`, `info` or `extensions` never parses
+/// compiles none of `pull`, `push`, `info`, `import` or `extensions` never parses
 /// a store flag.
 #[cfg(any(
     feature = "pull",
     feature = "push",
     feature = "info",
-    feature = "extensions"
+    feature = "extensions",
+    feature = "import"
 ))]
 pub(crate) fn database_flag<'a>(
     args: &mut impl Iterator<Item = &'a String>,
@@ -149,6 +150,10 @@ pub(crate) fn database_flag<'a>(
 /// naming. Ungated: the shared conflict half reads it in serve-off builds
 /// too.
 pub(crate) const ACCESS_FLAG: &str = "--read-only";
+
+/// The `--preview` value's description (ADR-0719) — the one spelling the
+/// query session's and `serve`'s missing-value messages both name.
+pub(crate) const PREVIEW_HINT: &str = "a comma-separated list of preview feature names";
 
 /// The freshness value of the one access flag (ADR-0480): `--read-only`
 /// opens a frozen snapshot (ADR-0136, the default), `--read-only=live`
@@ -288,9 +293,18 @@ pub(crate) fn resolve_access(slot: Option<relate::OpenMode>) -> relate::OpenMode
 /// [`flag_once`] cannot drift apart.
 fn once(command: &str, flag: &str, taken: bool) -> Result<(), ParseError> {
     if taken {
-        return Err(format!("{command} {flag} may be given only once").into());
+        return Err(repeat_error(command, flag));
     }
     Ok(())
+}
+
+/// The once-only policy's one prose (LABS-465): the usage error for a
+/// flag that was already taken — [`once`], [`set_once`] and [`flag_once`]
+/// all word it through here, and a grammar that parks a **typed** value
+/// (the install grammar's source flags) consults it directly, so the
+/// policy's spelling has one home.
+pub(crate) fn repeat_error(command: &str, flag: &str) -> ParseError {
+    format!("{command} {flag} may be given only once").into()
 }
 
 /// The once-only policy for a repeated **value** flag: park `value` in
@@ -322,9 +336,14 @@ pub(crate) fn set_once<T>(
 /// The once-only policy for a repeated **valueless** flag (a boolean
 /// rider): refuse through [`once`] when `seen` is already set, else set
 /// it. Gated with the grammars that call it — `push`, `info`,
-/// `extensions`; a bundle that carries none of them never parses a
+/// `import`, `extensions`; a bundle that carries none of them never parses a
 /// valueless flag.
-#[cfg(any(feature = "push", feature = "info", feature = "extensions"))]
+#[cfg(any(
+    feature = "push",
+    feature = "info",
+    feature = "extensions",
+    feature = "import"
+))]
 pub(crate) fn flag_once(command: &str, flag: &str, seen: &mut bool) -> Result<(), ParseError> {
     once(command, flag, *seen)?;
     *seen = true;

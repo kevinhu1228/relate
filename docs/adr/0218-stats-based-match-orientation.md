@@ -4,7 +4,7 @@ area: engine
 date: 2026-10-13
 deciders: CypherLite maintainers
 name: 0218-stats-based-match-orientation
-status: proposed
+status: accepted
 tags:
   - planner
 title: Statistics-based orientation of unbound comma-MATCH parts

@@ -4,7 +4,8 @@ area: engine
 date: 2026-09-01
 deciders: MemoryDB maintainers
 name: 0035-ordered-expand-ts
-status: accepted
+status: superseded
+status_note: by [ADR-0203](./0203-newest-first-expansion-order.md)
 tags:
   - storage
 title: Typed adj is ordered by integer `ts` for `ORDER BY t.ts DESC LIMIT`

@@ -4,7 +4,8 @@ area: engine
 date: 2026-09-28
 deciders: CypherLite maintainers (agreed in conversation with the project owner on 2026-09-28)
 name: 0146-unknown-namespace-selection-is-graph-not-found
-status: accepted
+status: superseded
+status_note: by [ADR-0307](./0307-bolt-failure-carries-neo4j-status-codes.md)
 tags:
   - errors
   - namespaces

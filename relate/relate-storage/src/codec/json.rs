@@ -40,8 +40,10 @@ struct GraphData {
     graph_type: Option<String>,
     #[serde(default)]
     read_only: bool,
-    /// The inline ontology document (ADR-0120 §6). Written only at
-    /// `value_encoding` 3; absent means the store holds no ontology.
+    /// The inline ontology document (ADR-0120 §6). Written at
+    /// [`crate::version::value_encoding::ONTOLOGY_VERSION`] (or
+    /// `UUID_VERSION`, when the content also crossed a UUID, ADR-0747);
+    /// absent means the store holds no ontology.
     /// Opaque to storage: kept verbatim, validated elsewhere.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     ontology: Option<String>,
@@ -57,11 +59,11 @@ where
 pub fn dump(
     target: &StoreTarget,
     cut: &crate::codec::cut::CheckpointCut<'_>,
-    _rewrite: crate::codec::cut::Rewrite,
-) -> Result<()> {
+) -> Result<crate::version::PublishedMarker> {
     let ontology = cut.ontology_document();
     let theater = cut.checkpoint_theater_for_write()?;
-    let body = dump_to_vec(cut, cut.snapshot_ts(), theater, ontology)?;
+    let (data, marker) = graph_to_data(cut, cut.snapshot_ts(), theater, ontology)?;
+    let body = serde_json::to_vec(&data).map_err(|e| Error::storage(e.to_string()))?;
     put_object(target, GRAPH_JSON, &body)?;
     let envelope = Envelope {
         codec: SnapshotCodecKind::Json,
@@ -76,17 +78,7 @@ pub fn dump(
     // The shared checkpoint tail (ADR-0481 §4/§5): the mirror publishes
     // after the envelope it reflects.
     crate::schema_files::finish_checkpoint(target, cut, ontology)?;
-    Ok(())
-}
-
-fn dump_to_vec(
-    graph: &dyn relate_engine_api::GraphExport,
-    snapshot_ts: u64,
-    theater: CheckpointTheater,
-    ontology: Option<&str>,
-) -> Result<Vec<u8>> {
-    let data = graph_to_data(graph, snapshot_ts, theater, ontology)?;
-    serde_json::to_vec(&data).map_err(|e| Error::storage(e.to_string()))
+    Ok(marker)
 }
 
 fn graph_to_data(
@@ -94,7 +86,7 @@ fn graph_to_data(
     snapshot_ts: u64,
     theater: CheckpointTheater,
     ontology: Option<&str>,
-) -> Result<GraphData> {
+) -> Result<(GraphData, crate::version::PublishedMarker)> {
     let contents = super::model::SnapshotContents::from_graph(graph, snapshot_ts)?;
     // The graph type rides the one wire carrier (the catalog) rather
     // than being re-specified from `contents` beside it.
@@ -113,12 +105,14 @@ fn graph_to_data(
         .iter()
         .map(RelRow::encode)
         .collect::<Result<Vec<_>>>()?;
-    Ok(GraphData {
-        // The format follows the content (ADR-0120 §8): encoding 3 when the
-        // inline ontology is present, 2 otherwise.
-        value_encoding: Some(crate::version::value_encoding::version_for_write(
-            ontology.is_some(),
-        )),
+    // The format follows the content (ADR-0120 §8, ADR-0747) — the one
+    // write-marker derivation, on the row model. The derived fact
+    // travels once, as the typed marker the dump reports; the wire
+    // struct's `Option` field stays for the read side's absent-marker
+    // policy and the write path never reads the value back out.
+    let marker = contents.write_version(ontology.is_some());
+    let data = GraphData {
+        value_encoding: Some(marker),
         nodes,
         relationships,
         indexes,
@@ -129,7 +123,8 @@ fn graph_to_data(
         graph_type,
         read_only: false,
         ontology: ontology.map(str::to_owned),
-    })
+    };
+    Ok((data, crate::version::PublishedMarker::ValueEncoding(marker)))
 }
 
 #[cfg(test)]
@@ -162,7 +157,10 @@ pub(crate) fn load_with_checkpoint_lsn<G: relate_engine_api::SnapshotGraph>(
         match probe_value_encoding(&text) {
             Some(version) => crate::version::annotate_legacy_failure(
                 error,
-                SnapshotMarker::Legacy(Subsystem::ValueEncoding, version),
+                SnapshotMarker::Legacy(crate::version::LegacyMarker {
+                    subsystem: Subsystem::ValueEncoding,
+                    from: version,
+                }),
             ),
             None => error,
         }
@@ -174,7 +172,11 @@ pub(crate) fn load_with_checkpoint_lsn<G: relate_engine_api::SnapshotGraph>(
     // against the content the body carries (ADR-0120 §8), and the legacy
     // subsystem is named at the gate.
     let has_ontology = data.ontology.is_some();
-    let (encoding, marker) = value_encoding::gate(data.value_encoding, has_ontology)?;
+    // This load entry's absent policy (ADR-0127 Decision 2): an absent
+    // marker means encoding 1, the legacy property codec — the default
+    // the registry's one resolve applies.
+    let (encoding, marker) =
+        value_encoding::resolve(data.value_encoding, value_encoding::ABSENT, has_ontology)?;
     // A legacy-store failure names the version where the loader knows it
     // (ADR-0127 Decision 4); a current store keeps its error verbatim.
     let (graph, ontology) = graph_from_data::<G>(data, encoding, envelope_commit_ts)
@@ -202,7 +204,12 @@ fn probe_value_encoding(text: &str) -> Option<u64> {
     // The probe classifies without the content flag: an unreadable marker
     // is unreadable either way, and a content-mismatched readable marker is
     // still worth naming on this error path.
-    match crate::version::value_encoding::classify(probe.value_encoding, false) {
+    match crate::version::value_encoding::classify(
+        probe
+            .value_encoding
+            .unwrap_or(crate::version::value_encoding::ABSENT),
+        false,
+    ) {
         crate::version::Classification::Legacy(version) => Some(version),
         _ => None,
     }

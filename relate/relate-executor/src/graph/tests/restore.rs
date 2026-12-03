@@ -638,3 +638,59 @@ fn restore_seals_multi_hop_chunks_and_leaves_short_ones_delta() {
     assert_eq!(lens(0, "SHORT", true), (short as usize, 0));
     assert_eq!(lens(2, "SHORT", false), (short as usize, 0));
 }
+
+/// ADR-0751: the trusted install writes the type, its derived key
+/// constraint rows and their backing indexes, so the checkpoint's identity
+/// checks accept the graph, and it needs no preview opt-in for an optional
+/// property.
+#[test]
+fn install_graph_type_installs_the_type_and_its_derived_rows() {
+    let graph = Graph::default();
+    graph
+        .install_graph_type(
+            "{ (:U => {id :: INTEGER NOT NULL IS KEY, name :: STRING, nick :: ANY}), \
+               (:P => {uuid :: STRING NOT NULL IS KEY}), \
+               (:U)-[:ASKED => {w :: INTEGER}]->(:P) }",
+        )
+        .unwrap();
+
+    let spec = graph.graph_type_spec().unwrap().expect("a current type");
+    for part in ["`id` :: INTEGER NOT NULL", "`name` :: STRING", "`ASKED`"] {
+        assert!(spec.contains(part), "{part} missing from {spec}");
+    }
+    let mut keys: Vec<_> = graph
+        .named_constraints()
+        .into_iter()
+        .filter(|c| c.kind == "key")
+        .map(|c| (c.label, c.properties))
+        .collect();
+    keys.sort();
+    assert_eq!(
+        keys,
+        [
+            ("P".to_string(), vec!["uuid".to_string()]),
+            ("U".to_string(), vec!["id".to_string()]),
+        ],
+        "one key constraint row per identified type"
+    );
+    let indexes = graph.named_indexes();
+    assert_eq!(indexes.len(), 2, "one backing index per key: {indexes:?}");
+    graph
+        .checkpoint_theater_for_write()
+        .expect("the identity checks accept the installed type");
+}
+
+#[test]
+fn install_graph_type_refuses_an_empty_or_unparseable_spec() {
+    let graph = Graph::default();
+    assert!(matches!(
+        graph.install_graph_type("  "),
+        Err(relate_core::Error::Storage(_))
+    ));
+    assert!(matches!(
+        graph.install_graph_type("{ (:U => {id ::"),
+        Err(relate_core::Error::Storage(_))
+    ));
+    assert_eq!(graph.graph_type_spec().unwrap(), None);
+    assert!(graph.named_constraints().is_empty());
+}

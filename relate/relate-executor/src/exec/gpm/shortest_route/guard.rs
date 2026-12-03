@@ -5,11 +5,13 @@ use std::collections::{BTreeMap, HashSet};
 
 use relate_core::Value;
 use relate_ir::{
-    MatchMode, NodePattern, PathMode, PathPattern, PathSelector, PatternElement, RelPattern,
+    label_expr_vars, pattern_prop_key, Expr, MatchMode, NodePattern, PathMode, PathPattern,
+    PathSelector, PatternElement, QuantifiedPathPattern, RelPattern,
 };
+use relate_names::NamedToken;
 
-use crate::eval::expr_vars;
-use crate::row::Row;
+use crate::eval::{bound_is_row_invariant, bytecode::NodeBytecode, expr_vars};
+use crate::row::{row_bound, Row};
 use crate::shortest::followable;
 
 use super::super::selector::resolve_gpm_count;
@@ -106,6 +108,61 @@ impl Selection {
     }
 }
 
+/// How one inner boundary node of a 1-hop QPP evaluates its predicates.
+#[derive(Clone, Debug)]
+pub(super) enum InnerPlan {
+    /// Bare node or static labels only — no property map or inline `WHERE`.
+    LabelsOnly,
+    /// Property entries and/or inline `WHERE` compiled to flat bytecode (ADR-0720).
+    Bytecode(NodeBytecode),
+    /// Predicates outside the bytecode vocabulary (e.g. outer row variable
+    /// references) or dynamic label expression; evaluated via general tree eval.
+    Fallback,
+}
+
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum InnerPlanKind {
+    LabelsOnly,
+    Bytecode,
+    Fallback,
+}
+
+#[cfg(test)]
+impl InnerPlan {
+    pub(crate) fn kind(&self) -> InnerPlanKind {
+        match self {
+            Self::LabelsOnly => InnerPlanKind::LabelsOnly,
+            Self::Bytecode(_) => InnerPlanKind::Bytecode,
+            Self::Fallback => InnerPlanKind::Fallback,
+        }
+    }
+}
+
+/// An inner boundary node pattern paired with its compiled evaluation plan.
+#[derive(Clone)]
+pub(super) struct InnerNode<'p> {
+    pub(super) pattern: &'p NodePattern,
+    pub(super) plan: InnerPlan,
+}
+
+impl<'p> InnerNode<'p> {
+    fn new(pattern: &'p NodePattern) -> Self {
+        Self {
+            plan: compile_inner_node_plan(pattern),
+            pattern,
+        }
+    }
+}
+
+/// Inner boundary node patterns and compiled plans of a 1-hop quantified path
+/// pattern `((head)-[rel]-(tail)){m,n}`.
+#[derive(Clone)]
+pub(super) struct QppInner<'p> {
+    pub(super) head: InnerNode<'p>,
+    pub(super) tail: InnerNode<'p>,
+}
+
 /// The three elements of a routed pattern and its selector kind.
 pub(super) struct Shape<'p> {
     pub start: &'p NodePattern,
@@ -115,6 +172,10 @@ pub(super) struct Shape<'p> {
     /// decoded the shape, never re-derived or re-sniffed.
     pub filter: &'p RelFilter,
     pub end: &'p NodePattern,
+    /// Inner node patterns when the routed hop is a general 1-hop QPP with
+    /// inner labels, predicates, or group variables (`None` for plain
+    /// var-length hops).
+    pub qpp_inner: Option<QppInner<'p>>,
     /// The var-length bounds: the rel's own `*m..n` (legacy element shape)
     /// or the quantifier's `{m,n}` (the quantified element every var-length
     /// spelling lowers to, LABS-661) — the inner rel is a plain one-hop.
@@ -152,6 +213,11 @@ pub(super) fn route_shape<'p>(
     // vocabulary decoded once, here. An explicit `WALK` (whose longer
     // answers may reuse a relationship) stays on GPM: the length-class
     // walk enumerates trails, so a count selector declines it (ADR-0607).
+    // A group predicate over a later-declared name is decided per
+    // iteration against its final binding: only the GPM walk holds that.
+    if relate_ir::path_defers_qpp_predicates(path) {
+        return None;
+    }
     let explicit_walk = match path.mode {
         Some(PathMode::Walk) => true,
         None | Some(PathMode::Trail) => false,
@@ -186,7 +252,7 @@ pub(super) fn route_shape<'p>(
     if explicit_walk && selection.counted().is_some() {
         return None;
     }
-    let hop = routed_hop(path, filters, selection, spelling, match_mode)?;
+    let hop = routed_hop(path, filters, selection, spelling, match_mode, row)?;
     if hop.min > 1
         || hop.rel.where_clause.is_some()
         || !followable(hop.start, hop.rel, hop.end)
@@ -194,7 +260,7 @@ pub(super) fn route_shape<'p>(
             .rel
             .variable
             .as_ref()
-            .is_some_and(|v| v.with_str(|text| row.contains_key(text)))
+            .is_some_and(|v| v.with_str(row_bound(row)))
     {
         return None;
     }
@@ -261,6 +327,7 @@ fn routed_hop<'p>(
     selection: Selection,
     spelling: Spelling,
     match_mode: MatchMode,
+    row: &Row,
 ) -> Option<Shape<'p>> {
     let [PatternElement::Node(start), rel_element, PatternElement::Node(end)] =
         path.elements.as_slice()
@@ -269,18 +336,22 @@ fn routed_hop<'p>(
     };
     // The rel element's resolved filter sits at its own index in the
     // pattern-level table (LABS-801) — the shape decode and the filter
-    // lookup read one position, so they cannot disagree. The two arms
-    // differ only in where the rel, its filter and the bounds come from.
-    let (rel, filter, min, max) = match (rel_element, &filters.filters[1]) {
-        (PatternElement::Quantified(qpp), ElementFilter::Group(inner)) => {
-            let rel = qpp.implicit_var_length_rel()?;
-            let ElementFilter::Rel(filter) = &inner[1] else {
+    // lookup read one position, so they cannot disagree. The arms differ
+    // only in where the rel, its filter, inner QPP nodes and bounds come from.
+    let (rel, filter, qpp_inner, min, max) = match (rel_element, &filters.filters[1]) {
+        (PatternElement::Quantified(qpp), ElementFilter::Group(group)) => {
+            let ElementFilter::Rel(filter) = &group.elements[1] else {
                 return None;
             };
-            (rel, filter, qpp.min, qpp.max)
+            if let Some(rel) = qpp.implicit_var_length_rel() {
+                (rel, filter, None, qpp.min, qpp.max)
+            } else {
+                let (rel, inner) = qpp_hop(path, start, end, qpp, filter, selection, row)?;
+                (rel, filter, Some(inner), qpp.min, qpp.max)
+            }
         }
         (PatternElement::Relationship(rel), ElementFilter::Rel(filter)) if rel.var_length => {
-            (rel, filter, rel.min_hops, rel.max_hops)
+            (rel, filter, None, rel.min_hops, rel.max_hops)
         }
         _ => return None,
     };
@@ -289,12 +360,131 @@ fn routed_hop<'p>(
         rel,
         filter,
         end,
+        qpp_inner,
         min,
         max: max.or(spelling.unbounded_ceiling()),
         selection,
         spelling,
         match_mode,
     })
+}
+
+/// Match and validate a general 1-hop QPP element `((head)-[rel]-(tail)){m,n}`
+/// eligible for shortest-route search with interior pruning.
+fn qpp_hop<'p>(
+    path: &'p PathPattern,
+    start: &'p NodePattern,
+    end: &'p NodePattern,
+    qpp: &'p QuantifiedPathPattern,
+    _filter: &'p RelFilter,
+    selection: Selection,
+    row: &Row,
+) -> Option<(&'p RelPattern, QppInner<'p>)> {
+    if !matches!(selection, Selection::Single | Selection::AllShortest)
+        || qpp.subpath_variable.is_some()
+        || qpp.where_clause.is_some()
+    {
+        return None;
+    }
+    let [PatternElement::Node(head), PatternElement::Relationship(rel), PatternElement::Node(tail)] =
+        qpp.elements.as_slice()
+    else {
+        return None;
+    };
+    if rel.var_length
+        || rel.where_clause.is_some()
+        || rel.properties.is_some()
+        || !qpp_inner_compatible(path, start, rel, end, head, tail, row)
+    {
+        return None;
+    }
+    let head = InnerNode::new(head);
+    let tail = InnerNode::new(tail);
+    Some((rel, QppInner { head, tail }))
+}
+
+/// Compile a 1-hop QPP inner node pattern into its [`InnerPlan`].
+fn compile_inner_node_plan(np: &NodePattern) -> InnerPlan {
+    if !np.labels_serve_by_name() {
+        return InnerPlan::Fallback;
+    }
+    // One match over the property map: the entries the bytecode reads,
+    // with the labels-only case derived from what it found (no inline
+    // WHERE, no map entries).
+    let map_entries: Vec<(NamedToken, &Expr)> = match &np.properties {
+        None => Vec::new(),
+        Some(Expr::Map(entries)) => {
+            let mut out = Vec::with_capacity(entries.len());
+            for (key, value) in entries {
+                if !bound_is_row_invariant(value) {
+                    return InnerPlan::Fallback;
+                }
+                out.push((pattern_prop_key(&np.prop_keys, key), value));
+            }
+            out
+        }
+        Some(_) => return InnerPlan::Fallback,
+    };
+    if np.where_clause.is_none() && map_entries.is_empty() {
+        return InnerPlan::LabelsOnly;
+    }
+    match NodeBytecode::compile_entries_and_exprs(
+        np.variable.as_ref(),
+        map_entries,
+        np.where_clause.as_ref(),
+    ) {
+        Some(code) => InnerPlan::Bytecode(code),
+        None => InnerPlan::Fallback,
+    }
+}
+
+/// Whether an inner node pattern's expressions (properties, inline WHERE,
+/// and label expression) read only its own variable or variables already bound in `row`.
+fn reads_only_own_or_bound(np: &NodePattern, row: &Row) -> bool {
+    let mut vars = HashSet::new();
+    if let Some(props) = &np.properties {
+        expr_vars(props, &mut vars);
+    }
+    if let Some(w) = &np.where_clause {
+        expr_vars(w, &mut vars);
+    }
+    if let Some(le) = &np.label_expr {
+        label_expr_vars(le, &mut vars);
+    }
+    let bound = row_bound(row);
+    vars.iter().all(|name| {
+        np.variable.as_ref().is_some_and(|v| v == name.as_str()) || bound(name.as_str())
+    })
+}
+
+/// Whether `head` and `tail` of a 1-hop QPP are self-contained single-node
+/// patterns whose group variables do not collide with each other, the outer
+/// pattern, or the incoming row.
+fn qpp_inner_compatible(
+    path: &PathPattern,
+    start: &NodePattern,
+    rel: &RelPattern,
+    end: &NodePattern,
+    head: &NodePattern,
+    tail: &NodePattern,
+    row: &Row,
+) -> bool {
+    if head.variable.is_some() && head.variable == tail.variable {
+        return false;
+    }
+    let collides = |v: &relate_names::SmallName| {
+        start.variable.as_ref() == Some(v)
+            || rel.variable.as_ref() == Some(v)
+            || end.variable.as_ref() == Some(v)
+            || path.path_names().any(|p| p == v)
+            || v.with_str(row_bound(row))
+    };
+    for np in [head, tail] {
+        if np.variable.as_ref().is_some_and(collides) || !reads_only_own_or_bound(np, row) {
+            return false;
+        }
+    }
+    true
 }
 
 /// The route's reading of a resolved selector count and `GROUPS` flag. One

@@ -132,7 +132,7 @@ fn the_chain_kernel_observes_a_cancel_inside_an_existence_scan() {
 const HUB_CYPHER: &str = "MATCH (a:A)-[:X]->(h:Hub), (h)-[:Y]->(b:B) RETURN h";
 
 #[test]
-fn the_hub_star_kernel_observes_a_cancel_inside_its_pairing_loop() {
+fn the_hash_join_observes_a_cancel_inside_its_pairing_loop() {
     let b = Builder::new();
     let hub = b.node("h", &["Hub"]);
     for _ in 0..40 {
@@ -144,12 +144,27 @@ fn the_hub_star_kernel_observes_a_cancel_inside_its_pairing_loop() {
         b.rel(hub, bb, "Y", &[]);
     }
     let graph = b.done();
+    let token = CancelToken::new();
+    token.cancel();
+    let view = ExecGraph::read(&graph).with_cancel(Some(&token));
+    let params = BTreeMap::new();
+    let ctx = ExecCtx::new(&view, &params);
     let clauses = clauses_of(HUB_CYPHER);
-    let output = cancelled_kernel_run(
-        &clauses,
-        &graph,
-        KernelMode::Rows { want: None },
-        KernelRung::HubStar,
-    );
-    assert_kernel_cancelled(output, "hub-star");
+    let Clause::Match { patterns, .. } = &clauses[0] else {
+        panic!("MATCH");
+    };
+    let res = crate::exec::hash_join::with_min_side_rows(0, || {
+        crate::exec::match_clause::match_clause(
+            ctx,
+            vec![Row::new()],
+            false,
+            MatchMode::DifferentRelationships,
+            patterns,
+            None,
+            None,
+            None,
+            None,
+        )
+    });
+    assert!(matches!(res, Err(relate_core::Error::Cancelled)));
 }

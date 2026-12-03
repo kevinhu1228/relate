@@ -30,18 +30,47 @@ pub(crate) enum Event {
     Done(Box<Finished>),
 }
 
+/// What the session's wait learns: the next batch, or the statement's end.
+/// Columns-free: the handle keeps the announced columns itself
+/// ([`StreamHandle::take_columns`]).
+pub(crate) enum Wait {
+    /// One bounded batch of rows (never empty).
+    Batch(Vec<Vec<Value>>),
+    /// The statement ended; the worker is reaped.
+    Done(Box<Finished>),
+}
+
 /// How a streamed statement ended.
 pub(crate) struct Finished {
     /// The engine connection, returned to the session.
     pub(crate) conn: Connection,
-    /// How the statement ended (ADR-0319): `Err` failed before executing,
-    /// `Executed::Failed` while executing, `Executed::Rows` is the summary
-    /// with its rows empty.
-    pub(crate) result: relate::Result<Executed>,
-    /// The worker stopped the statement because no demand arrived within
-    /// the idle timeout; `result` is then the cancellation.
-    pub(crate) stalled: bool,
+    /// How the statement ended.
+    pub(crate) ending: Ending,
 }
+
+/// The typed ending of a streamed statement.
+pub(crate) enum Ending {
+    /// The statement ran to its end (ADR-0319): `Err` failed before
+    /// executing, `Executed::Failed` while executing, `Executed::Rows` is
+    /// the summary with its rows empty.
+    Completed(Box<relate::Result<Executed>>),
+    /// The worker stopped the statement because no demand arrived within
+    /// the idle timeout.
+    Stalled,
+}
+
+/// A stream worker thread panicked: its panic payload is dropped (a join in
+/// `Drop` must not panic again) and reported as this typed error.
+#[derive(Debug)]
+pub(crate) struct WorkerPanicked;
+
+impl std::fmt::Display for WorkerPanicked {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("stream worker panicked")
+    }
+}
+
+impl std::error::Error for WorkerPanicked {}
 
 /// What the session thread tells a worker waiting after a batch.
 enum Demand {
@@ -58,6 +87,8 @@ pub(crate) struct StreamHandle {
     demand: Option<Sender<Demand>>,
     token: CancelToken,
     worker: Option<JoinHandle<()>>,
+    /// The columns the worker announced ahead of its first batch.
+    columns: Vec<String>,
 }
 
 /// How often a statement parked on its consumer checks its deadline.
@@ -109,7 +140,11 @@ impl StreamHandle {
                     conn.query_streaming_staged(&cypher, params, worker_token, move |event| {
                         let rows = match event {
                             StreamEvent::Columns(columns) => {
-                                return Ok(flow(batches.send(Event::Columns(columns)).is_ok()));
+                                return Ok(if batches.send(Event::Columns(columns)).is_ok() {
+                                    BatchFlow::Continue
+                                } else {
+                                    BatchFlow::Stop
+                                });
                             }
                             StreamEvent::Batch(rows) => rows,
                         };
@@ -157,11 +192,12 @@ impl StreamHandle {
                     });
                 // A dropped receiver means the session is gone; the
                 // connection goes with the message.
-                let _ = events_tx.send(Event::Done(Box::new(Finished {
-                    conn,
-                    result,
-                    stalled: stalled.load(Ordering::Relaxed),
-                })));
+                let ending = if stalled.load(Ordering::Relaxed) {
+                    Ending::Stalled
+                } else {
+                    Ending::Completed(Box::new(result))
+                };
+                let _ = events_tx.send(Event::Done(Box::new(Finished { conn, ending })));
             });
         let worker = match worker {
             Ok(worker) => worker,
@@ -178,6 +214,7 @@ impl StreamHandle {
             demand: Some(demand),
             token,
             worker: Some(worker),
+            columns: Vec::new(),
         })
     }
 
@@ -199,7 +236,12 @@ impl StreamHandle {
         }
     }
 
-    /// The next worker event, ticking a NOOP onto `out` each
+    /// The columns announced so far (taken: a second call is empty).
+    pub(crate) fn take_columns(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.columns)
+    }
+
+    /// The next batch or the end, ticking a NOOP onto `out` each
     /// `keep_alive` the worker is still busy (ADR-0312). The statement's
     /// deadline is the engine's (ADR-0692): it answers its typed timeout as
     /// the `Done` result. The wait that returns `Done` also joins the
@@ -208,16 +250,16 @@ impl StreamHandle {
         &mut self,
         out: &mut W,
         keep_alive: Duration,
-    ) -> std::io::Result<Event> {
+    ) -> std::io::Result<Wait> {
         require_interval(keep_alive)?;
         let mut last_noop = Instant::now();
         loop {
             match self.events.recv_timeout(keep_alive) {
-                Ok(event) => {
-                    if matches!(event, Event::Done(_)) {
-                        self.join();
-                    }
-                    return Ok(event);
+                Ok(Event::Columns(columns)) => self.columns = columns,
+                Ok(Event::Batch(rows)) => return Ok(Wait::Batch(rows)),
+                Ok(Event::Done(done)) => {
+                    self.join().map_err(std::io::Error::other)?;
+                    return Ok(Wait::Done(done));
                 }
                 Err(RecvTimeoutError::Timeout) => {
                     if last_noop.elapsed() >= keep_alive {
@@ -244,25 +286,27 @@ impl StreamHandle {
         loop {
             match self.events.recv() {
                 Ok(Event::Done(finished)) => {
-                    self.join();
+                    // The connection came back with `Done`; a panic after
+                    // it cannot cost it.
+                    let _ = self.join();
                     return Some(finished.conn);
                 }
                 Ok(Event::Columns(_) | Event::Batch(_)) => {}
                 Err(_) => {
-                    self.join();
+                    let _ = self.join();
                     return None;
                 }
             }
         }
     }
 
-    /// Reap the worker. A worker that panicked is already reported by the
-    /// closed event channel (`wait` answers an io error, `abandon` no
-    /// connection), so the panic payload is dropped here: `join` runs in
-    /// `Drop`, where a second panic would abort the process.
-    fn join(&mut self) {
-        if let Some(worker) = self.worker.take() {
-            let _ = worker.join();
+    /// Reap the worker. A worker that panicked is reported as the typed
+    /// [`WorkerPanicked`], never re-raised: `join` also runs in `Drop`,
+    /// where a second panic would abort the process.
+    fn join(&mut self) -> Result<(), WorkerPanicked> {
+        match self.worker.take() {
+            Some(worker) => worker.join().map_err(|_| WorkerPanicked),
+            None => Ok(()),
         }
     }
 }
@@ -273,7 +317,9 @@ impl Drop for StreamHandle {
         // and reap the worker; its connection drops with the final event.
         self.token.cancel();
         self.demand = None;
-        self.join();
+        // A panicked worker already surfaced through its closed channel;
+        // `Drop` has nowhere to report it.
+        let _ = self.join();
     }
 }
 
@@ -287,14 +333,6 @@ pub(crate) fn require_interval(keep_alive: Duration) -> std::io::Result<()> {
         ));
     }
     Ok(())
-}
-
-fn flow(delivered: bool) -> BatchFlow {
-    if delivered {
-        BatchFlow::Continue
-    } else {
-        BatchFlow::Stop
-    }
 }
 
 /// One streamed result's open state (ADR-0682): the batch the session is

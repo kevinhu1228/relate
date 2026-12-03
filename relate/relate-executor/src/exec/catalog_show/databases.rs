@@ -8,7 +8,7 @@ use relate_parser::{DatabaseFilter, SchemaName};
 use crate::overlay::ExecGraph;
 use crate::row::Row;
 
-use super::super::catalog::catalog_row;
+use super::super::catalog::{catalog_row, optional_string_cell};
 
 /// Which fixed namespaces `SHOW DATABASES` may emit: every one, exactly
 /// one, or none (a null name parameter, or a name no fixed namespace
@@ -59,7 +59,13 @@ pub(crate) fn show_databases_rows(
                 None => return Err(Error::parameters_missing([p.as_str()])),
                 Some(Value::String(name)) => NamespaceFilter::named(name),
                 Some(Value::Null) => NamespaceFilter::NoMatch,
-                _ => return Err(Error::invalid_argument_type("database name must be STRING")),
+                // Neo4j's `ArgumentError` class, not a runtime type error.
+                Some(other) => {
+                    return Err(Error::argument_error(format!(
+                        "Expected parameter ${p} to have type String but was {}",
+                        other.pretty_print()
+                    )))
+                }
             },
         };
         // ADR-0116 §1/§6: the fixed namespaces, an unknown name returning
@@ -71,6 +77,7 @@ pub(crate) fn show_databases_rows(
         // filter finds nothing, exactly as for an unknown name. The
         // durable catalog entry is untouched: the opt-in is per-open, so
         // the row returns when the feature is enabled.
+        let address = optional_string_cell(graph.advertised_address());
         relate_core::Namespace::ALL
             .iter()
             .filter(|ns| wanted.admits(**ns))
@@ -86,10 +93,10 @@ pub(crate) fn show_databases_rows(
                 // always online/primary. `default`/`home` are true only for
                 // `neo4j` (ADR-0116). Column order matches relate-front's
                 // DEFAULT_DATABASE_COLUMNS so `YIELD *` exposes the Neo4j
-                // ordering. ADR-0142: `address` is the constant
-                // `localhost:7687` — Neo4j Desktop builds the instance id
-                // `name@address` and rejects an empty address; the value is
-                // a display placeholder correct for the default Bolt bind.
+                // ordering. ADR-0729 (superseding ADR-0142's constant):
+                // `address` is the bound address of the serving surface, or
+                // null for the embedded engine — Desktop and Browser reach
+                // a store only over Bolt/HTTP, where the address is set.
                 let is_neo4j = matches!(ns, relate_core::Namespace::Neo4j);
                 catalog_row([
                     ("name", Value::String(name.into())),
@@ -116,7 +123,7 @@ pub(crate) fn show_databases_rows(
                             .into(),
                         ),
                     ),
-                    ("address", Value::String("localhost:7687".into())),
+                    ("address", address.clone()),
                     ("role", Value::String("primary".into())),
                     ("writer", Value::Bool(true)),
                     ("requestedStatus", Value::String("online".into())),
@@ -125,6 +132,11 @@ pub(crate) fn show_databases_rows(
                     ("default", Value::Bool(is_neo4j)),
                     ("home", Value::Bool(is_neo4j)),
                     ("constituents", Value::List(Vec::new().into())),
+                    ("databaseID", Value::String(name.into())),
+                    (
+                        "serverID",
+                        Value::String(crate::exec::procedure_rows::DBMS_INFO_ID.into()),
+                    ),
                     (
                         "creationTime",
                         Value::Temporal(relate_core::Temporal::DateTime {
@@ -143,6 +155,20 @@ pub(crate) fn show_databases_rows(
                     ),
                     ("lastStopTime", Value::Null),
                     ("store", Value::String("relate-native-1.0".into())),
+                    // The verbose id and polled columns (ADR-0142's
+                    // constant-column policy): the engine has no instance
+                    // identity or replication, so `databaseID` is the
+                    // `db.info().id` value (the namespace name), `serverID`
+                    // the `dbms.info().id` value, and the polled columns
+                    // the single-primary standalone truth — no lag, no
+                    // tracked transaction id, one primary, no secondaries,
+                    // no requested topology.
+                    ("lastCommittedTxn", Value::Null),
+                    ("replicationLag", Value::Int(0)),
+                    ("currentPrimariesCount", Value::Int(1)),
+                    ("currentSecondariesCount", Value::Int(0)),
+                    ("requestedPrimariesCount", Value::Null),
+                    ("requestedSecondariesCount", Value::Null),
                     (
                         "defaultLanguage",
                         Value::String(format!("CYPHER {language}").into()),

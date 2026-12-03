@@ -128,8 +128,13 @@ on `Graph`'s `Indexes` beside the lazy postings
 - Relationship vector indexes, multi-label indexes, and readers with
   uncommitted writes keep today's scan unchanged.
 - A `test-hooks` seam (`take_vector_matrix_serves`) lets the facade's
-  differential test prove the matrix side ran; production builds carry no
-  counter.
+  differential test prove the matrix side ran.
+- PROFILE reports the serving path: each clause carries the count of its
+  vector scans the matrix served and the count the `Value` scan served
+  (`VectorScanMatrix` and `VectorScanValue`, emitted together on an
+  operator that ran a scan). The two paths return identical answers, so
+  the plan is the one product-visible place a decline shows — a harness
+  that switches the matrix off can assert it really declined.
 
 ## Verification
 
@@ -150,3 +155,11 @@ on `Graph`'s `Indexes` beside the lazy postings
   new carrier — the first-build staleness regression. Removing the row
   refresh, or the first-build decline, fails the tests.
 - The existing vector, `SEARCH` and CIP-eval suites pass unchanged.
+
+## Later references
+
+[ADR-0424](./0424-vector-binary-companion.md) reframes the vector scan as two
+stages (a cheap prune, then an exact rerank) and sets the rule for this
+matrix: after the slice-kernel step it is measured against the scan without
+it, and deleted if its advantage falls to about 1.1x or less; it is not
+extended in the meantime.

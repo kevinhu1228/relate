@@ -4,7 +4,7 @@ area: engine
 date: 2026-09-25
 deciders: CypherLite maintainers
 name: 0105-optional-parquet-codec
-status: proposed
+status: accepted
 tags:
   - checkpoint
   - parquet

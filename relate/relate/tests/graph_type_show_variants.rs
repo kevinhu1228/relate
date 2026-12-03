@@ -1,8 +1,9 @@
-//! CIP-275 behind the `graph-type-show-variants` preview gate (ADR-0371):
-//! `SHOW CURRENT GRAPH TYPE AS CONSOLIDATED | AS FLATTENED`, enabled side.
-//! The closed side is pinned in `tests/graph_type.rs`, its own ungated
-//! process (the gate is process-level: `Database::open` resolves
-//! `RELATE_PREVIEW` once).
+//! The graph-type display variants behind the `graph-type-show-variants`
+//! preview gate (ADR-0371): `SHOW CURRENT GRAPH TYPE AS CONSOLIDATED |
+//! AS FLATTENED`, enabled side. The closed side is pinned in
+//! `tests/graph_type.rs`, its own ungated process; the shared fixture
+//! opts in through the typed open option (the graph-type trio's scopes
+//! are hidden, ADR-0756 — no preview source can name them).
 //!
 //! Every example below is the CIP's own example graph type, and each
 //! expectation was checked against the CIP's table, then recomputed by

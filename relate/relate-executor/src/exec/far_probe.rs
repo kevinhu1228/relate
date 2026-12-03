@@ -3,6 +3,7 @@
 
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, HashMap};
+use std::rc::Rc;
 
 use relate_core::{NodeId, Value};
 use relate_ir::{NodePattern, PathPattern};
@@ -13,6 +14,7 @@ use crate::pattern_walk::PatternMapRole;
 use crate::row::Row;
 
 use super::pushdown::Residual;
+use super::semi_mask::SemiMask;
 use crate::pattern_walk::{leaf_seek, pattern_props, Seek, ServedIds};
 
 /// One far node's probe, from the cardinality decision through the built set.
@@ -44,11 +46,15 @@ pub(crate) struct FarProbe {
     /// until then: borrowing it on every neighbor regressed Q22 by about 18%
     /// when no set was installed. Written only from [`Self::materialize`].
     filtering: Cell<bool>,
+    /// Optional SemiMask SIP prefilter on a shared join variable.
+    semi_mask: Option<(SmallName, Rc<SemiMask>)>,
 }
 
 #[cfg(test)]
 thread_local! {
     static FAR_RANGE_MATERIALIZATIONS: Cell<u64> = const { Cell::new(0) };
+    /// Equality (`=` / `IN`) seeks the probe built a served set for.
+    static FAR_EQUALITY_MATERIALIZATIONS: Cell<u64> = const { Cell::new(0) };
     /// The far-node index's rejections: one per candidate the prefilter
     /// refused, bumped by the admission path ([`super::expand`]).
     static FAR_NODE_INDEX_REJECTS: Cell<u64> = const { Cell::new(0) };
@@ -62,6 +68,11 @@ pub(super) fn count_far_node_reject() {
 #[cfg(test)]
 pub(super) fn take_far_range_materializations() -> u64 {
     FAR_RANGE_MATERIALIZATIONS.with(|count| count.replace(0))
+}
+
+#[cfg(test)]
+pub(super) fn take_far_equality_materializations() -> u64 {
+    FAR_EQUALITY_MATERIALIZATIONS.with(|count| count.replace(0))
 }
 
 #[cfg(test)]
@@ -106,7 +117,13 @@ impl FarProbe {
         Self {
             nodes,
             filtering: Cell::new(false),
+            semi_mask: None,
         }
+    }
+
+    /// Install a SemiMask SIP filter on a shared join variable.
+    pub(crate) fn install_semi_mask(&mut self, var: SmallName, mask: Rc<SemiMask>) {
+        self.semi_mask = Some((var, mask));
     }
 
     /// A mandatory far node is index-proven empty, so the path matches nothing.
@@ -157,6 +174,11 @@ impl FarProbe {
     }
 
     pub(crate) fn rejects(&self, var: &str, id: NodeId) -> bool {
+        if let Some((mask_var, mask)) = &self.semi_mask {
+            if mask_var.with_str(|text| text == var) && !mask.contains(id) {
+                return true;
+            }
+        }
         if !self.filtering.get() {
             return false;
         }
@@ -187,8 +209,14 @@ impl FarProbe {
                 continue;
             };
             #[cfg(test)]
-            if matches!(seek, Seek::Range(_, crate::graph::RangeSeek::Cmp { .. })) {
-                FAR_RANGE_MATERIALIZATIONS.with(|count| count.set(count.get() + 1));
+            match seek {
+                Seek::Range(_, crate::graph::RangeSeek::Cmp { .. }) => {
+                    FAR_RANGE_MATERIALIZATIONS.with(|count| count.set(count.get() + 1));
+                }
+                Seek::Range(_, crate::graph::RangeSeek::Eq(_) | crate::graph::RangeSeek::In(_)) => {
+                    FAR_EQUALITY_MATERIALIZATIONS.with(|count| count.set(count.get() + 1));
+                }
+                _ => {}
             }
             served = Some(match served.take() {
                 None => answer,
@@ -216,7 +244,17 @@ fn initial_probe(
         match seek.cardinality(graph, labels) {
             Some(0) => return Probe::Empty,
             Some(n) => largest = largest.max(n),
-            None => {}
+            // An equality seek served from the lazy postings has no count
+            // without building its pair (ADR-0614 §6). Its bucket is a
+            // subset of the label's ids, so the label count prices it: the
+            // probe then waits for the frontier like any counted seek
+            // instead of building whole buckets for a handful of neighbors
+            // on every input row.
+            None => {
+                if let Some(bound) = equality_upper_bound(graph, labels, seek) {
+                    largest = largest.max(bound);
+                }
+            }
         }
     }
     // A counted seek is at least one id: zero returned `Empty` above.
@@ -230,6 +268,29 @@ fn initial_probe(
     }
 }
 
+/// An upper bound on the ids an equality (`=` / `IN`) seek can return on a
+/// labelled node: the smallest live count among its labels (each bucket is
+/// a subset of every one of its labels' ids). `None` for any other seek, an
+/// unlabelled node, or a count of zero — the count is a plan-time estimate
+/// (ADR-0218), never proof of emptiness, so it only ever prices the probe.
+fn equality_upper_bound(graph: &ExecGraph<'_>, labels: &[String], seek: &Seek) -> Option<usize> {
+    if !matches!(
+        seek,
+        Seek::Range(
+            _,
+            crate::graph::RangeSeek::Eq(_) | crate::graph::RangeSeek::In(_)
+        )
+    ) {
+        return None;
+    }
+    labels
+        .iter()
+        .map(|label| graph.label_count(label))
+        .min()
+        .filter(|count| *count > 0)
+        .map(|count| usize::try_from(count).unwrap_or(usize::MAX))
+}
+
 fn far_node_seeks(
     graph: &ExecGraph<'_>,
     node: &NodePattern,
@@ -239,7 +300,7 @@ fn far_node_seeks(
     params: &BTreeMap<String, Value>,
     residual: &Residual<'_>,
 ) -> Vec<Seek> {
-    let label_seekable = node.has_static_labels();
+    let label_seekable = node.labels_serve_by_name();
     let mut seeks = Vec::new();
     if label_seekable {
         // The probe is lenient by design: a malformed property map just

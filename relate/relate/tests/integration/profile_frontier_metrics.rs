@@ -8,7 +8,8 @@
 
 use crate::common;
 
-use common::{connection, plan, wire_arg};
+use common::plan::plan;
+use common::{connection, wire_arg};
 use relate_model::wire::plan_keys;
 
 /// The first operator node of the tree whose metrics satisfy `pred` —

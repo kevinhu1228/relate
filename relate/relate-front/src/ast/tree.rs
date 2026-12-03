@@ -798,6 +798,15 @@ pub(crate) fn is_boolean_operator(op: &str) -> bool {
     matches!(op, "NOT" | "AND" | "OR" | "XOR")
 }
 
+/// Whether a boolean operator keeps its operands in the WHERE clause's
+/// top-level predicate structure: every [`is_boolean_operator`] spelling but
+/// the exclusive `XOR`, whose operand is never asserted on its own (an index
+/// hint cannot be served by a predicate under it). Read by the index-hint
+/// fulfillability rule's descent.
+pub(crate) fn keeps_operand_predicates(op: &str) -> bool {
+    is_boolean_operator(op) && op != "XOR"
+}
+
 /// Generic expression walker: one pre-order traversal of an expression tree,
 /// replacing the family of near-identical hand-rolled recursions that each
 /// re-encoded the same child-descent boilerplate. `visit` runs on every node

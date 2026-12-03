@@ -6,23 +6,30 @@
 // index.js — so the parsing contract is testable on its own (a malformed
 // shape never needs a library to reproduce).
 
-/// The error shape's field table (ADR-0502 §2): the ABI key, the
-/// exception's property (a null jsKey — the message — rides the
+/// The error shape's field table (ADR-0502 §2, ADR-0745): the ABI key,
+/// the exception's property (a null jsKey — the message — rides the
 /// constructor's first argument, Error's own channel, never assigned from
-/// facts), and the required type. One vocabulary drives both halves:
-/// errorFromJson validates through it, the constructor assigns through
-/// it, so the two cannot drift.
+/// facts), the required type, and the value the client-side refusal
+/// carries for the field (the no-classification shape: null for every
+/// classified field but the boolean `retryable`, which is a real
+/// `false`). One vocabulary drives every half: errorFromJson validates
+/// through it, the constructor assigns through it, and
+/// clientRefusalError builds its facts from it — so a new wire field is
+/// exactly one edit, never a second hand-maintained spelling of the key
+/// set.
 const ERROR_FIELDS = [
-  ["message", null, "string"],
-  ["code", "code", "string"],
-  ["gql_status", "gqlStatus", "string"],
-  ["stage", "stage", "string"],
-  ["retryable", "retryable", "boolean"],
+  ["message", null, "string", null],
+  ["code", "code", "string", null],
+  ["gql_status", "gqlStatus", "string", null],
+  ["stage", "stage", "string", null],
+  ["retryable", "retryable", "boolean", false],
+  ["kind", "kind", "string", null],
 ];
 
 /// The typed form of the ABI's error shape: the classification (code,
-/// gql_status, stage, retryable) comes straight from the engine's single
-/// table — never re-derived from message text. `retryable` is the drivers'
+/// gql_status, stage, retryable) and the binding kind come straight from
+/// the engine's single tables (ADR-0745) — never re-derived from message
+/// text. `retryable` is the drivers'
 /// transient test: re-run the work only when it is true. `stage ===
 /// "internal"` means a boundary failure (a poisoned handle, a caught
 /// panic, an argument that failed to decode): close the handle and open a
@@ -65,19 +72,53 @@ function decodeClosed(vocabulary, what, raw) {
   return raw;
 }
 
-/// The one non-ABI construction: the sync-call refusal while an async
-/// query is in flight (index.js) — a client-side refusal that carries no
-/// engine classification. The only site the no-classification shape
-/// (null / null / null / false) is written; every other RelateError
-/// comes from a validated ABI shape.
-function clientRefusalError(message) {
-  return new RelateError(message, {
-    code: null,
-    gql_status: null,
-    stage: null,
-    retryable: false,
-  });
+/// The no-classification facts of a client-side RelateError: every
+/// classified field at its refusal value, from the one field table (its
+/// fourth column). One derivation of the refusal shape, so the
+/// constructions below cannot drift from the shape they mirror or from
+/// each other. They are the only RelateErrors built without the ABI's
+/// error shape; every other one comes from errorFromJson's validated
+/// shape.
+function refusalFacts() {
+  const facts = {};
+  for (const [abiKey, jsKey, , refusal] of ERROR_FIELDS) {
+    if (jsKey !== null) facts[abiKey] = refusal;
+  }
+  return facts;
 }
+
+/// The base of the client-side refusals: a RelateError whose facts are
+/// the refusal shape (no engine classification, never retriable) and
+/// whose type is the discrimination — the name comes from the subclass
+/// itself (`new.target`), so a subclass is its declaration and nothing
+/// else, matching its empty declaration in index.d.ts.
+class RefusalError extends RelateError {
+  constructor(message) {
+    super(message, refusalFacts());
+    this.name = new.target.name;
+  }
+}
+
+/// The untyped client-side refusal (index.js: setStatementTimeout's
+/// argument check) — a plain RelateError carrying the refusal facts, no
+/// engine classification. The handle-state refusals have their own
+/// types below.
+function clientRefusalError(message) {
+  return new RelateError(message, refusalFacts());
+}
+
+/// The closed-handle refusal (index.js close): a call on a Database or
+/// Connection whose close() already ran. Caught with
+/// `instanceof ClosedError` (the Go client's ErrClosed sentinel, the
+/// Java client's "database is closed" RelateException) — never message
+/// text.
+class ClosedError extends RefusalError {}
+
+/// The sync-call refusal while an async query is in flight (index.js):
+/// a synchronous call on a connection whose worker-thread call owns it
+/// right now. The typed sibling of ClosedError — caught with
+/// `instanceof SyncRefusalError`.
+class SyncRefusalError extends RefusalError {}
 
 /// The stage vocabulary of the ABI's error shape (ADR-0502 §2). The prose
 /// definition of the three stages lives on the `ErrorStage` d.ts union;
@@ -119,6 +160,8 @@ function errorFromJson(json) {
 
 module.exports = {
   RelateError,
+  ClosedError,
+  SyncRefusalError,
   abiViolation,
   clientRefusalError,
   decodeClosed,

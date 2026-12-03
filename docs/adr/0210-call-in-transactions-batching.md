@@ -4,7 +4,8 @@ area: cypher
 date: 2026-10-11
 deciders: CypherLite maintainers
 name: 0210-call-in-transactions-batching
-status: proposed
+status: superseded
+status_note: by [ADR-0570](./0570-call-in-transactions-implicit-transaction.md)
 tags:
   - transactions
 title: |-

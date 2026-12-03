@@ -11,12 +11,13 @@ use std::collections::BTreeMap;
 use relate_core::{Result, Value};
 use relate_ir::{Clause, Expr, MatchMode, PathPattern};
 
+use crate::metrics::KernelRung;
 use crate::overlay::ExecGraph;
 use crate::row::Row;
 
-use super::agg_fold::{try_fold_one_hop_aggs, try_fold_path_aggs, FoldedReturn};
+use super::agg_fold::FoldedReturn;
 use super::exists_probe::try_fold_boolean_count;
-use super::kernels::frontier_count::try_fold_walk_count;
+use super::frontier::frontier_count::try_fold_walk_count;
 
 /// One fold rung over the shared context — the signature every rung
 /// carries, so the ladder's tables name the rungs themselves, never an
@@ -24,22 +25,27 @@ use super::kernels::frontier_count::try_fold_walk_count;
 type Rung = fn(&FoldCtx<'_>) -> Result<Option<FoldedReturn>>;
 
 /// The rungs that answer every match mode, in order: the boolean-count
-/// probe, then the walk-count kernel (a bounded REPEATABLE ELEMENTS
-/// quantified pattern under a plain `count`).
-const ANY_MODE_RUNGS: [Rung; 2] = [try_fold_boolean_count, try_fold_walk_count];
+/// probe, the walk-count kernel (a bounded REPEATABLE ELEMENTS quantified
+/// pattern under a plain `count`), and the zero-row MS-BFS popcount /
+/// streaming `DISTINCT` fold.
+const ANY_MODE_RUNGS: [(Rung, Option<KernelRung>); 3] = [
+    (try_fold_boolean_count, None),
+    (try_fold_walk_count, None),
+    (
+        super::frontier::ms_bfs::try_fold_ms_bfs_distinct,
+        Some(KernelRung::FrontierNfa),
+    ),
+];
 
 /// The default-mode rungs, in order — the two-hop tally fold first (a
 /// structural gate on exactly two same-direction hops declines every other
-/// shape before any compile, ADR-0693), then the path fold (it compiles the
-/// full hop plan once and serves the widest coverage), the chain count and
-/// one-hop folds after, each serving exactly the queries the path fold
-/// declined. No coverage gate between the later rungs, so no query compiles
-/// the plan twice.
-const DEFAULT_SINGLE_HOP_RUNGS: [Rung; 4] = [
+/// shape before any compile, ADR-0693), then the composable morsel aggregate
+/// fold (evaluating grouped and ungrouped aggregates via morsel execution),
+/// and the chain count fold after.
+const DEFAULT_SINGLE_HOP_RUNGS: [Rung; 3] = [
     super::kernels::try_fold_two_hop_tally,
-    try_fold_path_aggs,
-    super::kernels::try_fold_chain_count,
-    try_fold_one_hop_aggs,
+    super::morsel_agg::try_fold_morsel_agg,
+    super::morsel_pipeline::try_fold_morsel_count,
 ];
 
 /// Everything every rung reads, split once: the clause at the head with
@@ -80,7 +86,7 @@ pub(crate) fn try_match_folds(
     rows: &[Row],
     clauses: &[Clause],
     params: &BTreeMap<String, Value>,
-) -> Result<Option<FoldedReturn>> {
+) -> Result<Option<(FoldedReturn, Option<KernelRung>)>> {
     let Some((
         Clause::Match {
             optional: false,
@@ -104,9 +110,9 @@ pub(crate) fn try_match_folds(
         where_clause: where_clause.as_ref(),
         tail,
     };
-    for rung in ANY_MODE_RUNGS {
+    for (rung, kernel) in ANY_MODE_RUNGS {
         if let Some(folded) = rung(&ctx)? {
-            return Ok(Some(folded));
+            return Ok(Some((folded, kernel)));
         }
     }
     // `skip_rel` keeps one relationship out of the next hop, which is the
@@ -119,7 +125,7 @@ pub(crate) fn try_match_folds(
     }
     for rung in DEFAULT_SINGLE_HOP_RUNGS {
         if let Some(folded) = rung(&ctx)? {
-            return Ok(Some(folded));
+            return Ok(Some((folded, None)));
         }
     }
     Ok(None)

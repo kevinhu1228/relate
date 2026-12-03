@@ -25,7 +25,9 @@
 
 use relate_ir::{Clause, Query};
 
-use crate::clause_kind::{clause_class, ClauseClass};
+use relate_ir::conditional_arm_queries;
+
+use crate::clause_kind::{clause_class, procedure_call_writes, ClauseClass};
 use crate::LogicalPlan;
 
 /// The read/write/schema flags the statement fold accumulates.
@@ -109,9 +111,7 @@ fn query_access(query: &Query, is_write_procedure: &mut impl FnMut(&str) -> bool
 fn clause_access(clause: &Clause, is_write_procedure: &mut impl FnMut(&str) -> bool) -> Access {
     match clause {
         Clause::Call { name, .. } => {
-            // The procedure-name classifier stays &str; the IR name is
-            // read through the text bridge.
-            let write = name.with_str(|text| is_write_procedure(text));
+            let write = procedure_call_writes(name, is_write_procedure);
             Access {
                 read: !write,
                 write,
@@ -135,10 +135,7 @@ fn clause_access(clause: &Clause, is_write_procedure: &mut impl FnMut(&str) -> b
             else_query,
         } => {
             let mut acc = Access::default();
-            for (_, query) in branches {
-                acc.absorb(query_access(query, is_write_procedure));
-            }
-            if let Some(query) = else_query {
+            for query in conditional_arm_queries(branches, else_query.as_deref()) {
                 acc.absorb(query_access(query, is_write_procedure));
             }
             acc

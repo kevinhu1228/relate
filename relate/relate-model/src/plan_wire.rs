@@ -11,8 +11,9 @@ use super::plan_args::{
 };
 use super::plan_keys;
 use super::plan_metrics_wire::{
-    KernelRungWire, PlanFrontierWire, PlanInTxWire, PlanMetricsWire, PlanPhasesWire,
-    PlanProfiledFacts, PlanReadsWire, PlanStartWire,
+    KernelRungWire, PlanExpandIntoWire, PlanFrontierWire, PlanHashJoinWire, PlanInTxWire,
+    PlanMetricsWire, PlanPhasesWire, PlanProfiledFacts, PlanReadsWire, PlanStartWire,
+    PlanVectorScanWire,
 };
 use super::plan_warning::PlanWarning;
 use crate::CypherValue;
@@ -43,6 +44,9 @@ pub struct PlanNodeWire<'a> {
     pub id: i64,
     pub details: &'a str,
     pub estimated_rows: Option<i64>,
+    /// The ladder level behind `estimated_rows` (ADR-0708); present
+    /// exactly when the estimate is.
+    pub estimate_provenance: Option<crate::wire::EstimateProvenance>,
     /// PROFILE metrics (ADR-0344 phase 2 + metric fields): rows
     /// produced, elapsed time, store accesses, and row-materialization
     /// bytes — present only on PROFILE trees: the producer always emits
@@ -109,6 +113,29 @@ pub const NEO4J_PLANNER_IMPL: &str = "relate";
 /// product version.
 pub const CYPHER_VERSION: &str = "5";
 
+/// One all-or-none counter group of a PROFILE node, decoded: absent →
+/// the default (no such work ran), present on a PROFILE node → `build` over
+/// the values in the group's wire order, present anywhere else (or
+/// partial, which [`metric_group_ints`] rejects) → the wire-contract
+/// break, kept loud. One decoder for every group; a new group is a table
+/// row, not another copy of this match.
+fn decode_metric_group<const N: usize, T: Default>(
+    args: &crate::IndexMap<String, CypherValue>,
+    has_metrics: bool,
+    keys: [&'static str; N],
+    build: impl FnOnce([i64; N]) -> T,
+) -> T {
+    match (has_metrics, metric_group_ints(args, keys)) {
+        (_, None) => T::default(),
+        (true, Some(ints)) => build(ints),
+        (has_metrics, ints) => panic!(
+            "plan wire {}..{} are non-negative integers emitted together, only on a PROFILE node, got metrics={has_metrics} ints={ints:?}",
+            keys[0],
+            keys[N - 1]
+        ),
+    }
+}
+
 /// Read one plan wire node (ADR-0344/0345). Panics on a malformed node —
 /// the wire form is engine-produced and invariant-bound, so a deviation
 /// is an engine contract break, kept loud like every other boundary here.
@@ -145,6 +172,27 @@ pub fn plan_node_wire(value: &CypherValue) -> PlanNodeWire<'_> {
         ),
     };
     let estimated_rows = optional_int(args, plan_keys::ESTIMATED_ROWS);
+    let estimate_provenance = match (estimated_rows, args.get(plan_keys::ESTIMATE_PROVENANCE)) {
+        (None, None) => None,
+        (Some(rows), None) => panic!(
+            "plan wire node carries {} only with {} (ADR-0708), got {rows} alone",
+            plan_keys::ESTIMATED_ROWS,
+            plan_keys::ESTIMATE_PROVENANCE
+        ),
+        (Some(_), Some(CypherValue::Str(name))) => Some(
+            crate::wire::EstimateProvenance::from_name(name.as_str()).unwrap_or_else(|| {
+                panic!(
+                    "plan wire node carries a known {} (ADR-0708), got {name:?}",
+                    plan_keys::ESTIMATE_PROVENANCE
+                )
+            }),
+        ),
+        (estimate, other) => panic!(
+            "plan wire node carries {} only with {} as a string (ADR-0708), got {other:?} beside {estimate:?}",
+            plan_keys::ESTIMATE_PROVENANCE,
+            plan_keys::ESTIMATED_ROWS
+        ),
+    };
     // Virtual plan operators: the fused fact gates the metric groups — a
     // fused child carries only the step's own measured pair, so the
     // ride-along groups (the phase times, the read kinds) stay the fused
@@ -294,7 +342,6 @@ pub fn plan_node_wire(value: &CypherValue) -> PlanNodeWire<'_> {
                         KernelRungWire::CHAIN
                     ),
                 },
-                KernelRungWire::HUB_STAR => payload_free(KernelRungWire::HubStar),
                 KernelRungWire::FRONTIER_NFA => payload_free(KernelRungWire::FrontierNfa),
                 KernelRungWire::WALKER => payload_free(KernelRungWire::Walker),
                 other => panic!(
@@ -333,6 +380,34 @@ pub fn plan_node_wire(value: &CypherValue) -> PlanNodeWire<'_> {
             plan_keys::ZONE_SKIPS
         ),
     };
+    let expand_into = decode_metric_group(
+        args,
+        has_metrics,
+        plan_keys::EXPAND_INTO_GROUP_KEYS,
+        |[probes, reversed]| PlanExpandIntoWire {
+            probes: metric_u64(probes),
+            reversed: metric_u64(reversed),
+        },
+    );
+    let hash_join = decode_metric_group(
+        args,
+        has_metrics,
+        plan_keys::HASH_JOIN_GROUP_KEYS,
+        |[build_rows, probe_rows, semi_mask_rejected]| PlanHashJoinWire {
+            build_rows: metric_u64(build_rows),
+            probe_rows: metric_u64(probe_rows),
+            semi_mask_rejected: metric_u64(semi_mask_rejected),
+        },
+    );
+    let vector_scan = decode_metric_group(
+        args,
+        has_metrics,
+        plan_keys::VECTOR_SCAN_GROUP_KEYS,
+        |[matrix, value_scan]| PlanVectorScanWire {
+            matrix: metric_u64(matrix),
+            value_scan: metric_u64(value_scan),
+        },
+    );
     // The frontier family's run counters (ADR-0478) with the NFA rung's
     // own facts: the producer emits the ten integers and the budget
     // fraction together, only when the family ran the clause, and only
@@ -405,16 +480,12 @@ pub fn plan_node_wire(value: &CypherValue) -> PlanNodeWire<'_> {
     // the seven integers together, only when the arm ran batches and only
     // on a PROFILE node — the all-or-none group read, kept loud like the
     // frontier family's.
-    let intx = {
-        let ints = metric_group_ints(args, plan_keys::IN_TX_GROUP_KEYS);
-        match (has_metrics, ints) {
-            (_, None) => PlanInTxWire::default(),
-            (
-                true,
-                Some(
-                    [batches, committed, rolled_back, peak_input_rows_bytes, peak_output_rows_bytes, peak_scratch_bytes, peak_wal_bytes],
-                ),
-            ) => PlanInTxWire {
+    let intx = decode_metric_group(
+        args,
+        has_metrics,
+        plan_keys::IN_TX_GROUP_KEYS,
+        |[batches, committed, rolled_back, peak_input_rows_bytes, peak_output_rows_bytes, peak_scratch_bytes, peak_wal_bytes]| {
+            PlanInTxWire {
                 batches,
                 committed,
                 rolled_back,
@@ -422,16 +493,9 @@ pub fn plan_node_wire(value: &CypherValue) -> PlanNodeWire<'_> {
                 peak_output_rows_bytes,
                 peak_scratch_bytes,
                 peak_wal_bytes,
-            },
-            (has_metrics, ints) => panic!(
-                "plan wire {}..{} are non-negative integers emitted \
-                 together, only on a PROFILE node (REL8-2047), got \
-                 metrics={has_metrics} ints={ints:?}",
-                plan_keys::IN_TX_BATCHES,
-                plan_keys::IN_TX_PEAK_WAL_BYTES
-            ),
-        }
-    };
+            }
+        },
+    );
     // The scalar group already enforced all-or-none and non-negative; the
     // wire form has one shape here, derived from the group read above.
     let metrics = scalars.map(
@@ -451,6 +515,9 @@ pub fn plan_node_wire(value: &CypherValue) -> PlanNodeWire<'_> {
             frontier_decline,
             memo,
             intx,
+            expand_into,
+            hash_join,
+            vector_scan,
         },
     );
     let children = match node.get(plan_keys::CHILDREN) {
@@ -533,6 +600,7 @@ pub fn plan_node_wire(value: &CypherValue) -> PlanNodeWire<'_> {
         id,
         details,
         estimated_rows,
+        estimate_provenance,
         metrics,
         args,
         identifiers,
@@ -672,6 +740,46 @@ mod tests {
         args_mut(&mut node).insert(
             plan_keys::KERNEL_RUNG.to_string(),
             CypherValue::Str("chain".into()),
+        );
+        let _ = plan_node_wire(&node);
+    }
+
+    /// ADR-0705: the vector-scan group decodes to the typed pair on a
+    /// PROFILE node, the group's two keys in the vocabulary's wire order.
+    #[test]
+    fn the_vector_scan_group_decodes_to_the_typed_pair() {
+        let mut node = plan_wire_node("Match", 0, Some(1), vec![]);
+        for (key, count) in plan_keys::VECTOR_SCAN_GROUP_KEYS.into_iter().zip([2, 0]) {
+            args_mut(&mut node).insert(key.to_string(), CypherValue::Int(count));
+        }
+        let wire = plan_node_wire(&node);
+        let scans = wire.metrics.expect("a PROFILE node").vector_scan;
+        assert_eq!((scans.matrix, scans.value_scan), (2, 0));
+    }
+
+    /// A node with no vector scan decodes to the default pair, and the
+    /// group's two keys are distinct names (a copied key would alias them).
+    #[test]
+    fn a_node_without_the_vector_scan_group_decodes_to_zeros() {
+        let node = plan_wire_node("Match", 0, Some(1), vec![]);
+        let scans = plan_node_wire(&node)
+            .metrics
+            .expect("a PROFILE node")
+            .vector_scan;
+        assert_eq!((scans.matrix, scans.value_scan), (0, 0));
+        let [matrix, value] = plan_keys::VECTOR_SCAN_GROUP_KEYS;
+        assert_ne!(matrix, value);
+    }
+
+    /// Half the group is the wire-contract break every other group keeps
+    /// loud: the producer emits the pair together.
+    #[test]
+    #[should_panic(expected = "are an all-or-none group")]
+    fn half_a_vector_scan_group_fails_the_parse() {
+        let mut node = plan_wire_node("Match", 0, Some(1), vec![]);
+        args_mut(&mut node).insert(
+            plan_keys::VECTOR_SCAN_MATRIX.to_string(),
+            CypherValue::Int(1),
         );
         let _ = plan_node_wire(&node);
     }

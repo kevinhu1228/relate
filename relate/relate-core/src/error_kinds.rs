@@ -147,6 +147,11 @@ error_kinds! {
     InvalidLabelExpression => SyntaxError,
     InvalidNodePatternPredicate => SyntaxError,
     InvalidClauseComposition => SyntaxError,
+    // REL8-2518: a conditional whose arms disagree on their compatibility
+    // class — one returns rows, another updates the graph or explicitly
+    // finishes, a third only reads (Neo4j 42001 / 42N3A, live-verified
+    // 2026.10.1: every arm must "either return rows or update the graph").
+    IncompatibleConditionalQuery => SyntaxError,
     InvalidAggregation => SyntaxError,
     AmbiguousAggregationExpression => SyntaxError,
     NestedAggregation => SyntaxError,
@@ -302,6 +307,10 @@ error_kinds! {
     // the swap is a statement-level semantic rejection (the write-
     // policy twin of read-only's 42N18), never a storage failure.
     CommittedOntologyImmutable => SemanticError,
+    // ADR-0742: a write, read-write or schema statement run under a
+    // connection armed READ access mode (Neo4j's
+    // `Neo.ClientError.Statement.AccessMode`, GQLSTATUS 42N02).
+    AccessMode => SemanticError,
 }
 
 impl ErrorKind {

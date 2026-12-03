@@ -35,13 +35,15 @@ if [[ "$_ffi_sourced" -eq 0 ]]; then
   set -euo pipefail
 fi
 
-# The scratch roster and its single cleanup: every name this file sets,
-# and the two functions it owns. Defined above the first refusal, so a
-# refusal can restore the caller's environment however early it fires.
-_ffi_scratch="_ffi_sourced _ffi_os _ffi_primary _ffi_names _ffi_loader _ffi_link _ffi_lib _ffi_root _ffi_prev"
-_ffi_cleanup() { # the scratch roster's single cleanup, both exits call it
+# The scratch cleanup, and the two functions it owns. The roster is
+# derived, not listed: every shell variable whose name starts `_ffi_` is
+# this file's scratch (the prefix is the file's own namespace), so a new
+# scratch name needs no second entry. Defined above the first refusal, so
+# a refusal can restore the caller's environment however early it fires.
+_ffi_cleanup() { # the scratch cleanup, both exits call it
   unset -f _ffi_cleanup _ffi_die
-  unset $_ffi_scratch _ffi_scratch
+  # shellcheck disable=SC2046 # identifiers only: splitting is the intent
+  unset $(compgen -v _ffi_)
 }
 
 # The one refusal path: the message on stderr, the cleanup, then the

@@ -1,10 +1,28 @@
 use super::*;
 use crate::{Database, OpenOptions, SnapshotCodecKind, Value};
+use relate_storage::Vfs;
 use std::time::Instant;
 
 mod pause;
 
 use pause::*;
+
+/// The count of nodes matching `pattern` (a node pattern such as `(n)` or
+/// `(n:Kept)`, bound to `n`) that a fresh open of the store on `vfs` sees:
+/// what the snapshot and the surviving WAL together recovered. The one
+/// reopen-and-count helper the checkpoint suites share.
+fn reopened_count(vfs: Arc<dyn Vfs>, opts: OpenOptions, pattern: &str) -> i64 {
+    let reopened = Database::open_vfs(vfs, opts).unwrap();
+    let r = reopened
+        .connect()
+        .unwrap()
+        .query(&format!("MATCH {pattern} RETURN count(n) AS n"))
+        .unwrap();
+    match r.rows[0][0] {
+        Value::Int(n) => n,
+        ref other => panic!("count(n) is an integer, got {other:?}"),
+    }
+}
 
 #[test]
 fn constraints_survive_wal_reopen() {

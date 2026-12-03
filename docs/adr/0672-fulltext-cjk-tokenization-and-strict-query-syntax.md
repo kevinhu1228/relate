@@ -9,7 +9,7 @@ status: proposed
 tags:
   - dialect
   - search
-title: Fulltext: UAX #29 CJK tokenization, real cjk bigrams, and a strict query syntax
+title: "Fulltext: UAX #29 CJK tokenization, real cjk bigrams, and a strict query syntax"
 REFERENCES:
   - "[[adr/0578-fulltext-fuzzy-and-boost]]"
   - "[[adr/0583-fulltext-accent-folding-and-wildcards]]"

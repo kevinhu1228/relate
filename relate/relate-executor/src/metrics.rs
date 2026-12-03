@@ -198,6 +198,56 @@ delta_counters! {
 
 delta_counters! {
     merge
+    /// The ExpandInto walk counters of one clause (probes and reversed probes).
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+    pub struct ExpandIntoCounters: u64 {
+        /// Bound-both-ends ExpandInto probe attempts.
+        probes,
+        /// ExpandInto probes that scanned the reversed direction (to_deg < from_deg).
+        reversed,
+    }
+}
+
+delta_counters! {
+    merge
+    /// The vector-similarity scans one clause ran, by the path that served
+    /// each (ADR-0705): the packed matrix, or the `Value` sweep it declined
+    /// to. A clause that searched once reports one nonzero count; a clause
+    /// that searched per input row can report both.
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+    pub struct VectorScanCounters: u64 {
+        /// Scans the packed matrix answered.
+        matrix,
+        /// Scans the `Value` sweep answered (the matrix declined or is off).
+        value_scan,
+    }
+}
+
+impl VectorScanCounters {
+    /// Whether any vector scan ran — the group's one presence rule: the
+    /// wire emits its keys only when it holds, and the thread-local merge
+    /// skips an empty delta by it.
+    pub fn ran(&self) -> bool {
+        self.matrix + self.value_scan > 0
+    }
+}
+
+delta_counters! {
+    merge
+    /// The HashJoin walk counters of one clause.
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+    pub struct HashJoinCounters: u64 {
+        /// Hash-join build table rows.
+        build_rows,
+        /// Hash-join probe stream rows examined.
+        probe_rows,
+        /// Candidates rejected by the semi-masker SIP bitset/set.
+        semi_mask_rejected,
+    }
+}
+
+delta_counters! {
+    merge
     /// The expression-memo counters of one operator or statement (ADR-0654,
     /// ADR-0640): the per-memo facts summed over the memos the unit ran,
     /// read once when each memo finishes — a memo's increments are the
@@ -368,8 +418,6 @@ impl StartReason {
 pub enum KernelRung {
     /// The unrolled fixed-k chain kernel, `hops` hops (ADR-0473).
     Chain { hops: usize },
-    /// The hub-star candidate-intersection kernel (ADR-0473).
-    HubStar,
     /// The frontier-NFA rung over the BFS (ADR-0478).
     FrontierNfa,
     /// The per-row walker — every gate's decline.
@@ -385,7 +433,6 @@ impl KernelRung {
     pub fn as_str(self) -> &'static str {
         match self {
             KernelRung::Chain { .. } => relate_model::wire::KernelRungWire::CHAIN,
-            KernelRung::HubStar => relate_model::wire::KernelRungWire::HUB_STAR,
             KernelRung::FrontierNfa => relate_model::wire::KernelRungWire::FRONTIER_NFA,
             KernelRung::Walker => relate_model::wire::KernelRungWire::WALKER,
         }
@@ -678,6 +725,12 @@ pub struct ClauseMetricsRecord {
     /// constructor; the arm's shared cell stamps its accumulated facts
     /// onto the record at the one site that reports for the arm.
     pub intx: InTxBatches,
+    /// Bound-both-ends ExpandInto probes and reversed probes.
+    pub expand_into: ExpandIntoCounters,
+    /// Composable HashJoin and SemiMasker SIP facts.
+    pub hash_join: HashJoinCounters,
+    /// Vector scans by serving path (ADR-0705).
+    pub vector_scan: VectorScanCounters,
 }
 
 /// Per-clause PROFILE metrics sink (ADR-0344 phase 2): the dispatch loop

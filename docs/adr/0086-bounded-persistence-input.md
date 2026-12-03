@@ -4,7 +4,7 @@ area: engine
 date: 2026-09-23
 deciders: CypherLite maintainers
 name: 0086-bounded-persistence-input
-status: proposed
+status: accepted
 tags:
   - security
   - storage

@@ -1,8 +1,9 @@
-//! Temporal arithmetic tests: date-plus-duration, scaling and the civil-day
-//! pair, beside the functions they cover (the cross-module temporal behavior
-//! stays in `tests.rs`, the `duration.between` family in `tests_between.rs`,
-//! and the out-of-range sweep in `tests_ranges.rs`). Split from the inline
-//! `mod tests` in `arith.rs`.
+//! Temporal arithmetic tests: date and zoned-datetime plus/minus duration,
+//! scaling and the civil-day pair, beside the functions they cover (the
+//! cross-module temporal behavior stays in `tests.rs`, the
+//! `duration.between` family in `tests_between.rs`, and the out-of-range
+//! sweep in `tests_ranges.rs`). Split from the inline `mod tests` in
+//! `arith.rs`.
 
 use std::collections::BTreeMap;
 
@@ -209,4 +210,162 @@ fn negating_a_bound_edge_duration_is_the_interval_field_overflow() {
         nanos: 1_000_000_000,
     };
     assert!(negate_duration(&small).is_ok());
+}
+
+/// A time has no date, so a duration's calendar components are dropped on
+/// the clock-only kinds — the mirror of [`add_to_date`]'s sub-day
+/// truncation: only the sub-day tail shifts the time of day, wrapping
+/// within the day (the reference engine's `time`/`localtime` arithmetic
+/// answers the same).
+#[test]
+fn clock_only_duration_addition_drops_the_calendar_components() {
+    let dur = construct_duration(Some(&dur_map(&[
+        ("years", 12),
+        ("months", 5),
+        ("days", 14),
+        ("hours", 16),
+        ("minutes", 12),
+        ("seconds", 70),
+        ("nanoseconds", 2),
+    ])))
+    .unwrap();
+    let lt = parse_iso("localtime", "12:31:14.000000001").unwrap();
+    assert_eq!(
+        add_duration(&lt, &dur).unwrap().iso_string(),
+        "04:44:24.000000003"
+    );
+    let t = parse_iso("time", "12:31:14.000000001+01:00").unwrap();
+    assert_eq!(
+        add_duration(&t, &dur).unwrap().iso_string(),
+        "04:44:24.000000003+01:00"
+    );
+}
+
+/// The `datetime + duration` answer these zoned tests pin, spelled once,
+/// at the full-precision rendering every string surface carries.
+fn zoned_sum(dt: &str, dur: &str) -> crate::Result<String> {
+    let dt = parse_iso("datetime", dt)?;
+    let dur = parse_iso("duration", dur)?;
+    add_duration(&dt, &dur).map(|t| t.full_seconds_string())
+}
+
+/// The `datetime - duration` answer — [`zoned_sum`]'s subtract twin.
+fn zoned_diff(dt: &str, dur: &str) -> crate::Result<String> {
+    let dt = parse_iso("datetime", dt)?;
+    let dur = parse_iso("duration", dur)?;
+    sub_duration(&dt, &dur).map(|t| t.full_seconds_string())
+}
+
+/// A duration's calendar components move a zoned datetime's wall clock
+/// civilly, and the offset re-resolves in the value's zone: one day across
+/// the 2024-03-31 Stockholm spring-forward keeps the 12:00 wall time and
+/// takes the +02:00 offset the zone has on the new day — not the +01:00
+/// the value carried in with.
+#[test]
+fn zoned_datetime_plus_a_day_across_dst_re_resolves_the_offset() {
+    assert_eq!(
+        zoned_sum("2024-03-30T12:00[Europe/Stockholm]", "P1D").unwrap(),
+        "2024-03-31T12:00:00+02:00[Europe/Stockholm]"
+    );
+    // A day nowhere near a transition moves nothing: same wall time, same
+    // offset — the engines agree there.
+    assert_eq!(
+        zoned_sum("2024-03-10T12:00[Europe/Stockholm]", "P1D").unwrap(),
+        "2024-03-11T12:00:00+01:00[Europe/Stockholm]"
+    );
+}
+
+/// A duration's sub-day component moves the UTC instant, so the wall time
+/// follows the offset change: `PT24H` across the spring-forward keeps the
+/// instant (13:00 at the new offset) and across the fall-back keeps it
+/// (11:00 at the new offset) — never the same wall time at the old offset.
+#[test]
+fn zoned_datetime_plus_sub_day_duration_moves_the_instant() {
+    assert_eq!(
+        zoned_sum("2024-03-30T12:00[Europe/Stockholm]", "PT24H").unwrap(),
+        "2024-03-31T13:00:00+02:00[Europe/Stockholm]"
+    );
+    assert_eq!(
+        zoned_sum("2024-10-26T12:00[Europe/Stockholm]", "PT24H").unwrap(),
+        "2024-10-27T11:00:00+01:00[Europe/Stockholm]"
+    );
+}
+
+/// A sub-day shift that lands the instant just past a spring-forward
+/// transition resolves at the offset the zone has there: 01:30+01:00 plus
+/// thirty minutes is the 01:00Z instant, which Stockholm reads as
+/// 03:00+02:00 — the wall clock never passes through the nonexistent
+/// 02:00.
+#[test]
+fn zoned_datetime_plus_sub_day_duration_into_a_gap_resolves_at_the_instant() {
+    assert_eq!(
+        zoned_sum("2024-03-31T01:30[Europe/Stockholm]", "PT30M").unwrap(),
+        "2024-03-31T03:00:00+02:00[Europe/Stockholm]"
+    );
+}
+
+/// Subtraction takes the same path with negated components: a day back
+/// across the spring-forward keeps the wall time and re-resolves to the
+/// offset the zone has on the earlier day.
+#[test]
+fn zoned_datetime_minus_a_day_across_dst_re_resolves_the_offset() {
+    assert_eq!(
+        zoned_diff("2024-03-31T12:00[Europe/Stockholm]", "P1D").unwrap(),
+        "2024-03-30T12:00:00+01:00[Europe/Stockholm]"
+    );
+}
+
+/// An offset-only spelling carries no zone calendar, so every duration
+/// component moves the wall clock at the constant offset — the engines
+/// agree on a fixed-offset value crossing a DST change.
+#[test]
+fn offset_only_datetime_plus_duration_keeps_the_offset() {
+    assert_eq!(
+        zoned_sum("2024-03-30T12:00+01:00", "P1D").unwrap(),
+        "2024-03-31T12:00:00+01:00"
+    );
+}
+
+/// A sub-day shift inside a DST fall-back overlap moves the instant, so
+/// each occurrence of the ambiguous wall clock advances to its own next
+/// wall clock — the two spellings of 02:30 on 2024-10-27 land one hour
+/// apart, exactly as their instants are.
+#[test]
+fn zoned_datetime_plus_sub_day_duration_in_an_overlap_keeps_the_instant() {
+    assert_eq!(
+        zoned_sum("2024-10-27T02:30+02:00[Europe/Stockholm]", "PT1H").unwrap(),
+        "2024-10-27T02:30:00+01:00[Europe/Stockholm]"
+    );
+    assert_eq!(
+        zoned_sum("2024-10-27T02:30+01:00[Europe/Stockholm]", "PT1H").unwrap(),
+        "2024-10-27T03:30:00+01:00[Europe/Stockholm]"
+    );
+}
+
+/// The calendar components apply as two steps — months, then days — and
+/// each step re-resolves the offset at the zone's reading of its own wall
+/// clock, the order the reference engine applies them in: a two-month
+/// shift that lands in the 2024-03-31 gap shifts the clock forward to
+/// 03:30 before the day shift runs, so `P2M1D` from 2024-01-31T02:30
+/// reaches 04-01T03:30 — not the 02:30 a combined month-and-day shift
+/// would land on.
+#[test]
+fn zoned_datetime_months_and_days_are_separate_civil_steps() {
+    assert_eq!(
+        zoned_sum("2024-01-31T02:30[Europe/Stockholm]", "P2M1D").unwrap(),
+        "2024-04-01T03:30:00+02:00[Europe/Stockholm]"
+    );
+}
+
+/// A calendar step that lands in a DST fall-back overlap keeps the value's
+/// own offset while it stays valid — the reference engine's preferred
+/// offset — so a month back from the +01:00 winter side into the
+/// 2024-10-27 overlap stays at +01:00 (the overlap's later occurrence),
+/// not the earliest +02:00 one.
+#[test]
+fn zoned_datetime_calendar_step_into_an_overlap_prefers_the_current_offset() {
+    assert_eq!(
+        zoned_diff("2024-11-27T02:30+01:00[Europe/Stockholm]", "P1M").unwrap(),
+        "2024-10-27T02:30:00+01:00[Europe/Stockholm]"
+    );
 }

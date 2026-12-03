@@ -3,7 +3,8 @@ type: adr
 area: engine
 claim: 7cd7773e69e2402637a056bd4284754328dc6b98
 name: 0558-encode-commit-redo-once-at-admission
-status: accepted
+status: superseded
+status_note: by [ADR-0564](./0564-charge-the-workspace-as-the-commit-redo-is-encoded.md)
 tags:
   - wal
   - write-path

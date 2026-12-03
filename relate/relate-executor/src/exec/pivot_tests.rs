@@ -3,7 +3,7 @@
 //! rescanning its first label, and the named path still assembles under
 //! the pattern's original indices.
 
-use super::hub_join::{take_hub_join_engagements, with_hub_join_disabled};
+use super::hash_join::{take_hub_join_engagements, with_hub_join_disabled};
 use super::pivot::{take_pivot_backward_hops, with_pivot_disabled};
 use super::test_support::exec_cypher;
 use super::*;
@@ -453,6 +453,7 @@ mod gate {
             max_hops: Some(1),
             where_clause: None,
             quantified: false,
+            legacy_type_separator: false,
         }
     }
 
@@ -461,6 +462,7 @@ mod gate {
         PathPattern {
             variable: None,
             subpath_variable: None,
+            length_variable: None,
             elements: Vec::new(),
             nodes,
             rels,
@@ -497,4 +499,105 @@ mod gate {
         let p = path(vec![node(Some("a"), None), node(Some("m"), None)]);
         assert!(pattern_self_contained(&p, &Row::new()));
     }
+}
+
+/// Multi-hop `choose_start` prices row-derived index seeks (from `UNWIND`
+/// scalars or outer `MATCH` properties), pivoting to `Selection::Cheapest(1)`
+/// on the indexed tail instead of scanning `:Big`, and handles `null`
+/// bounds cleanly with zero rows.
+#[test]
+fn row_derived_index_seek_pivots_to_indexed_tail() {
+    use super::graph_stats::GraphStats;
+    use super::test_support::{exec_autocommit, run_planned};
+
+    let g = Graph::default();
+    exec_autocommit(&g, "CREATE INDEX leaf_id FOR (n:Leaf) ON (n.id)").unwrap();
+    exec_autocommit(
+        &g,
+        "UNWIND range(0, 199) AS i \
+         CREATE (b:Big {id: i})-[:R]->(n:Leaf {id: i})",
+    )
+    .unwrap();
+    exec_autocommit(&g, "CREATE (:Anchor {ref_id: 42})").unwrap();
+
+    // Plan with live GraphStats (matching Database::query): at plan time
+    // `k` and `a.ref_id` are unresolvable, so both `:Big` and `:Leaf` price
+    // at 200 label rows and `:Big` stays element 0; at runtime `choose_start`
+    // resolves the entering-row bound and pivots to `Selection::Cheapest(1)`.
+    let run_with_stats = |cypher: &str| {
+        let params = BTreeMap::new();
+        let stats = GraphStats::new(&g, &params);
+        let planned = relate_planner::plan_with_tokens(
+            relate_front::parse_and_lower(cypher).unwrap(),
+            &mut |_| false,
+            &stats,
+            &g,
+        )
+        .unwrap();
+        run_planned(&g, &planned, cypher, &params, None).unwrap()
+    };
+
+    // 1. UNWIND scalar into node property map.
+    let q_unwind = "UNWIND [1, 2, 3] AS k \
+                    MATCH (x:Big)-[:R]->(n:Leaf {id: k}) \
+                    RETURN n.id AS id ORDER BY id";
+    let _ = take_pivot_backward_hops();
+    let _ = take_walk_start();
+    let _ = crate::ctx::take_node_reads();
+    let pivoted = run_with_stats(q_unwind);
+    let hops = take_pivot_backward_hops();
+    let start = take_walk_start().expect("walk recorded its start");
+    let reads = crate::ctx::take_node_reads();
+    let plain = with_pivot_disabled(|| run_with_stats(q_unwind));
+    assert_eq!(pivoted.rows, plain.rows);
+    assert_eq!(pivoted.rows.len(), 3);
+    assert_eq!(
+        (start.element, start.reason),
+        (1, crate::metrics::StartReason::Cheapest),
+        "UNWIND row-derived seek must select Cheapest(1)"
+    );
+    assert!(
+        hops > 0,
+        "UNWIND row-derived seek must pivot backward from indexed tail"
+    );
+    assert!(
+        reads < 50,
+        "pivoted UNWIND seek must avoid scanning :Big (reads={reads})"
+    );
+
+    // 2. Outer MATCH property into WHERE equality on indexed tail.
+    let q_outer = "MATCH (a:Anchor) \
+                   MATCH (x:Big)-[:R]->(b:Leaf) WHERE b.id = a.ref_id \
+                   RETURN b.id AS id";
+    let _ = take_pivot_backward_hops();
+    let _ = crate::ctx::take_node_reads();
+    let pivoted = run_with_stats(q_outer);
+    let hops = take_pivot_backward_hops();
+    let reads = crate::ctx::take_node_reads();
+    let plain = with_pivot_disabled(|| run_with_stats(q_outer));
+    assert_eq!(pivoted.rows, plain.rows);
+    assert_eq!(pivoted.rows, vec![vec![Value::Int(42)]]);
+    assert!(
+        hops > 0,
+        "outer-MATCH row-derived seek must pivot backward from indexed tail"
+    );
+    assert!(
+        reads < 50,
+        "pivoted outer-MATCH seek must avoid scanning :Big (reads={reads})"
+    );
+
+    // 3. Null safety: mixed null + non-null and all-null return exact matches.
+    let q_mixed_null = "UNWIND [1, null, 3] AS k \
+                        MATCH (x:Big)-[:R]->(n:Leaf {id: k}) \
+                        RETURN n.id AS id ORDER BY id";
+    let mixed = run_with_stats(q_mixed_null);
+    let mixed_plain = with_pivot_disabled(|| run_with_stats(q_mixed_null));
+    assert_eq!(mixed.rows, mixed_plain.rows);
+    assert_eq!(mixed.rows, vec![vec![Value::Int(1)], vec![Value::Int(3)]]);
+
+    let q_only_null = "UNWIND [null] AS k \
+                       MATCH (x:Big)-[:R]->(n:Leaf {id: k}) \
+                       RETURN n.id AS id";
+    let only_null = run_with_stats(q_only_null);
+    assert!(only_null.rows.is_empty());
 }

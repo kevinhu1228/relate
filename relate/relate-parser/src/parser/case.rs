@@ -3,6 +3,7 @@
 //! `case`-as-variable lookahead. Split out of `expressions` so that
 //! file stops growing with the CASE grammar (AGENTS.md file-size rule).
 
+use super::operators::{OR, PLUS};
 use super::BracketSet;
 use super::*;
 use crate::token::is_clause_boundary;
@@ -132,27 +133,23 @@ impl<'a> Parser<'a> {
         Ok(acc)
     }
 
-    /// One element of a simple-CASE `WHEN` operand list: a leading
-    /// comparison operator (`WHEN < 1`, `WHEN =~ 'C.*t'`) or an
-    /// IS/`:`/IN/CONTAINS/… predicate becomes a predicate over the CASE
-    /// operand; anything else is a plain value, lowered here to the equality
-    /// comparison the executor would otherwise build at evaluation time.
+    /// One element of a simple-CASE `WHEN` operand list: a leading simple
+    /// comparison operator (`WHEN < 1`) or an IS/`:`/`::` predicate, or
+    /// one of the advanced comparison operators the shared suffix
+    /// production owns (`IN`, the string predicates, `=~`), becomes a
+    /// predicate over the CASE operand; anything else is a plain value,
+    /// lowered here to the equality comparison the executor would
+    /// otherwise build at evaluation time.
     fn parse_when_operand_element(&mut self, operand: &Expr) -> ParseResult<Expr> {
         // Decide the operator first — the leading comparison form consumes
         // its token, the plain-value form defaults to equality — then build
         // the comparison node once for both.
-        let op = match comparison_op(self.peek_type()) {
-            Some(op) => {
-                self.next_token();
-                op
-            }
+        let op = match self.take_comparison_spelling() {
+            Some(op) => op,
             None => match self.parse_when_operand_predicate(operand)? {
                 Some(predicate) => return Ok(predicate),
-                // A plain value lowers to the equality comparison — the
-                // one comparison spelling with a build site that has no
-                // token to read `comparison_op`'s table from, hence the
-                // `EQUALS` constant.
-                None => EQUALS,
+                // A plain value lowers to the equality comparison.
+                None => TokenType::EQUALS,
             },
         };
         Ok(Expr::Comparison(Box::new(ComparisonExpr {
@@ -170,63 +167,26 @@ impl<'a> Parser<'a> {
         &mut self,
         operand: &Expr,
     ) -> ParseResult<Option<Expr>> {
-        let predicate = match self.peek_type() {
-            TokenType::IS => {
-                // Simple-CASE `WHEN IS ...` (CIP-249 label predicate, plus
-                // the `<when operand>` completion covering
-                // the other IS-introduced `<advanced comparison predicate
-                // part 2>` forms): evaluated directly against the CASE
-                // operand, not compared for equality with it.
-                self.next_token(); // consume IS
-                let negated = if self.peek_type() == TokenType::NOT {
-                    self.next_token();
-                    true
-                } else {
-                    false
-                };
-                let operand = operand.clone();
-                match self.parse_is_predicate_common(operand, negated)? {
-                    Suffix::Parsed(predicate) => predicate,
-                    // WHEN IS [NOT] [LABELED] <label-expr>
-                    Suffix::Unmatched(operand) => {
-                        self.parse_is_label_tail(operand, negated, IsLabelPolicy::WhenOperand)?
-                    }
-                }
+        // `=~` takes this position's full-expression right operand —
+        // the operand grammar the leading comparison operators and the
+        // plain values below have always had here — not the string
+        // predicates' predicate-level rhs: an operator's right-operand
+        // grammar is a property of the position, and the suffix
+        // production still owns how `=~` parses.
+        let suffix = match self.peek_type() {
+            TokenType::RegexMatch => {
+                self.parse_in_or_string_match_suffix(operand.clone(), Self::parse_expression)?
             }
-            TokenType::Colon => {
-                // Generalized-CASE `WHEN :<label-expr>` (CIP-221): the colon
-                // form of the same operand label predicate as `WHEN IS
-                // <label-expr>` above.
-                let label_expr = self.parse_label_spec(true)?.expr;
-                Expr::HasLabel(Box::new(HasLabelExpr {
-                    expr: operand.clone(),
-                    label_expr,
-                    negated: false,
-                    strict: false,
-                }))
-            }
-            TokenType::DoubleColon => {
-                // Generalized-CASE `WHEN :: <value type>` (CIP-87): the bare
-                // type predicate, same as `WHEN IS :: <value type>` above.
-                self.next_token();
-                let type_expr = self.parse_value_type()?;
-                Expr::IsType(Box::new(IsTypeExpr {
-                    expr: operand.clone(),
-                    type_expr,
-                    negated: false,
-                }))
-            }
-            // `<when operand>` completion: `WHEN IN <list>` is `<operand> IN
-            // <list>`, and `WHEN CONTAINS|STARTS WITH|ENDS WITH <expr>` the
-            // string match, with the CASE operand as the implicit LHS.
-            TokenType::IN | TokenType::CONTAINS | TokenType::STARTS | TokenType::ENDS => match self
-                .parse_in_or_string_match_suffix(operand.clone(), Self::parse_string_match_rhs)?
-            {
-                Suffix::Parsed(predicate) => predicate,
-                Suffix::Unmatched(_) => return Ok(None),
-            },
-            _ => return Ok(None),
+            // The `<when operand>` completion: every other token is
+            // offered to the shared comparison-suffix production — it
+            // owns the advanced operators' and IS-tails' vocabulary —
+            // and an `Unmatched` is the plain-value WHEN operand.
+            _ => self.parse_advanced_comparison_suffix(
+                operand.clone(),
+                Self::parse_string_match_rhs,
+                IsLabelPolicy::WhenOperand,
+            )?,
         };
-        Ok(Some(predicate))
+        Ok(suffix.into_option())
     }
 }

@@ -79,10 +79,9 @@ pub fn plan_value_to_cypher(v: &Value) -> crate::Result<CypherValue> {
 /// classifying into the same single-sourced [`ColumnTypeKind`] set.
 ///
 /// `Value` has no `Geometry` variant (that is a `CypherValue`-only kind,
-/// `Point` on this side). `Value::Uuid` has no `CypherValue` counterpart —
-/// `value_to_cypher` crosses it as `Str` — so it classifies `String`: the
-/// wire taxonomy cannot distinguish it, and the `Uuid` kind stays reserved
-/// per ADR-0224. `Value::Bytes` stamps ADR-0224's `BINARY`: the column type
+/// `Point` on this side). `Value::Uuid` crosses as `CypherValue::Uuid`
+/// (ADR-0747) and classifies the reserved-then-live `Uuid` kind.
+/// `Value::Bytes` stamps ADR-0224's `BINARY`: the column type
 /// names the engine value, which the Bolt surface sends as PackStream Bytes
 /// (ADR-0327).
 pub fn column_type_kind(value: &Value) -> ColumnTypeKind {
@@ -91,7 +90,8 @@ pub fn column_type_kind(value: &Value) -> ColumnTypeKind {
         Value::Bool(_) => ColumnTypeKind::Boolean,
         Value::Int(_) => ColumnTypeKind::Integer,
         Value::Float(_) => ColumnTypeKind::Float,
-        Value::String(_) | Value::Uuid(_) => ColumnTypeKind::String,
+        Value::String(_) => ColumnTypeKind::String,
+        Value::Uuid(_) => ColumnTypeKind::Uuid,
         Value::Bytes(_) => ColumnTypeKind::Binary,
         Value::List(_) => ColumnTypeKind::List,
         Value::Map(_) => ColumnTypeKind::Map,
@@ -126,6 +126,7 @@ pub fn cypher_to_value(v: &CypherValue) -> Value {
         CypherValue::Int(i) => Value::Int(*i),
         CypherValue::Float(f) => Value::Float(*f),
         CypherValue::Str(s) => Value::String(s.as_str().into()),
+        CypherValue::Uuid(u) => Value::Uuid(*u),
         CypherValue::List(xs) => {
             Value::List(xs.iter().map(cypher_to_value).collect::<Vec<_>>().into())
         }
@@ -196,19 +197,14 @@ pub fn cypher_to_value(v: &CypherValue) -> Value {
             nanos: d.seconds as i128 * 1_000_000_000 + d.nanoseconds as i128,
         }),
         CypherValue::Point(p) => Value::Point(p.clone()),
-        CypherValue::Vector { coord, values, .. } => Value::Vector {
-            coord: *coord,
-            values: values
-                .iter()
-                .map(cypher_to_value)
-                .collect::<Vec<_>>()
-                .into(),
-        },
-        // Documented deviation (mirrors the Uuid arm in `value_to_cypher`):
-        // the core `Value` has no Geometry variant, so a Geometry crossing
-        // the model -> core bridge degrades to Null. Persisted properties
-        // never take this path: the storage codec rejects Geometry before
-        // conversion (`reject_geometry` in relate-storage).
+        // The packed form crosses as one Arc clone (ADR-0706) — the
+        // per-coordinate `cypher_to_value` walk is gone.
+        CypherValue::Vector { coord, coords, .. } => Value::vector(*coord, coords.clone()),
+        // Documented deviation: the core `Value` has no Geometry variant,
+        // so a Geometry crossing the model -> core bridge degrades to
+        // Null. Persisted properties never take this path: the storage
+        // codec rejects Geometry before conversion (`reject_geometry` in
+        // relate-storage).
         CypherValue::Geometry(_) => Value::Null,
     }
 }
@@ -422,6 +418,27 @@ mod tests {
         assert_eq!(
             relationships,
             vec![value_to_cypher(&Value::from_relationship(rel(3, 1, 2)))]
+        );
+    }
+
+    // ADR-0747: the UUID crossing is lossless in both directions, and the
+    // engine-side classifier stamps the live `UUID` kind (both directions
+    // of the bridge agree with the model-side table).
+    #[test]
+    fn a_uuid_crosses_losslessly_and_classifies_uuid() {
+        let u: u128 = 0x550e8400_e29b_41d4_a716_446655440000;
+        assert_eq!(value_to_cypher(&Value::Uuid(u)), CypherValue::Uuid(u));
+        assert_eq!(cypher_to_value(&CypherValue::Uuid(u)), Value::Uuid(u));
+        assert_eq!(column_type_kind(&Value::Uuid(u)), ColumnTypeKind::Uuid);
+        assert_eq!(column_type_name(&Value::Uuid(u)), "UUID");
+        // The kind is distinct from a string's, on both classifiers.
+        assert_eq!(
+            column_type_kind(&Value::String("x".into())),
+            ColumnTypeKind::String
+        );
+        assert_eq!(
+            relate_model::wire::column_type_kind(&CypherValue::Uuid(u)),
+            ColumnTypeKind::Uuid
         );
     }
 

@@ -35,11 +35,11 @@ import java.util.Map;
  */
 final class ValueWalker {
 
-    /** {@code enum relate_value_kind} (the v2 header) — 0 to 17, in order. */
+    /** {@code enum relate_value_kind} (the v2 header) — 0 to 18, in order. */
     private static final int K_NULL = 0, K_BOOL = 1, K_INT = 2, K_FLOAT = 3, K_STRING = 4,
             K_NODE = 5, K_RELATIONSHIP = 6, K_PATH = 7, K_LIST = 8, K_MAP = 9, K_POINT = 10,
             K_DATE = 11, K_TIME = 12, K_LOCAL_TIME = 13, K_DATETIME = 14,
-            K_LOCAL_DATETIME = 15, K_DURATION = 16, K_VECTOR = 17;
+            K_LOCAL_DATETIME = 15, K_DURATION = 16, K_VECTOR = 17, K_UUID = 18;
 
     private ValueWalker() {
     }
@@ -99,6 +99,8 @@ final class ValueWalker {
                 return readDuration(v);
             case K_VECTOR:
                 return readVector(v);
+            case K_UUID:
+                return readUuid(v);
             default:
                 // A later, additive ABI: defined and reportable, never a silent null.
                 throw new RelateException("unsupported value kind " + kind);
@@ -134,6 +136,22 @@ final class ValueWalker {
             throw refused("value_string");
         }
         return utf8(p, len.getValue());
+    }
+
+    /**
+     * ADR-0747: the string accessor serves the canonical hyphenated text and
+     * {@code java.util.UUID} is the natural value. A non-canonical text is an
+     * ABI contract violation — the typed channel every other violation in
+     * this class uses, never {@code UUID.fromString}'s raw
+     * {@code IllegalArgumentException}.
+     */
+    private static java.util.UUID readUuid(Pointer v) {
+        try {
+            return java.util.UUID.fromString(readString(v));
+        } catch (IllegalArgumentException e) {
+            throw new RelateException(
+                    "ABI contract violated: the walker served a non-canonical UUID text");
+        }
     }
 
     private static String readElementId(Pointer v) {

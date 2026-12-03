@@ -3,13 +3,15 @@
 //! batching, list-comprehension SET/REMOVE targets, map-projection CALL
 //! exports, name-matched UNION branches, DISTINCT/aggregation ORDER BY
 //! projection scope, list-to-boolean conversion, `db.schema.visualization`'s
-//! boolean argument, `db.index.fulltext.queryRelationships`, and MERGE's
-//! self-referencing property map.
+//! boolean argument, `db.index.fulltext.queryRelationships`, MERGE's
+//! self-referencing property map, and the `OR`/`AND` absorbing-constant
+//! fold (REL8-2583): both operands' variables are always resolved, but
+//! the dead operand's value is never computed.
 
 use crate::common;
 
-use common::{connection, first_column_strings, params, run, scalar_one};
-use relate::Value;
+use common::{connection, first_column_strings, params, refused_literal, run, scalar_one};
+use relate::{ArithmeticFailure, Error, Value};
 
 #[test]
 fn list_predicate_stays_a_quantifier_inside_a_function_argument() {
@@ -336,28 +338,128 @@ fn parameter_null_keeps_a_boolean_operator_working() {
     assert_eq!(result.rows, vec![vec![Value::Bool(false)]]);
 }
 
-/// `x OR true` / `x AND false` fold to the constant before variable
-/// resolution (Neo4j's rewriter), so the dead operand's variables are never
-/// resolved — MiscAcceptance "IN predicate with undefined variable is
-/// accepted when it can be rewritten away".
+/// An undefined variable next to an absorbing boolean constant
+/// (`x OR true`, `x AND false`) still raises `UndefinedVariable`: live
+/// Neo4j resolves both operands' variables before any value-level fold
+/// (`true OR zz`, `zz OR true` and `false AND zz` all raise `Variable 'zz'
+/// not defined`), so Relate's own absorbing-constant fold
+/// (`BinaryOp::absorbing_constant`) is a runtime-value shortcut, not a
+/// scope-checking exemption.
 #[test]
-fn absorbing_boolean_constants_skip_the_dead_operand() {
+fn absorbing_boolean_constants_still_resolve_the_other_operand() {
     let mut connection = connection();
-    let result = connection
-        .query("WITH 1 AS x WHERE undefinedVar IN [anotherUndefinedVar] OR true RETURN x")
-        .unwrap();
-    assert_eq!(result.rows, vec![vec![Value::Int(1)]]);
-    let result = connection
-        .query("WITH 1 AS x WHERE true OR undefinedVar RETURN x")
-        .unwrap();
-    assert_eq!(result.rows, vec![vec![Value::Int(1)]]);
-    let result = connection
-        .query("WITH 1 AS x WHERE undefinedVar IN [1] AND false RETURN x")
-        .unwrap();
-    assert!(result.rows.is_empty());
-    // A non-absorbing boolean use still resolves the variable.
+    // The front end's scope check reports this one (the reference
+    // layer's sorted-first pick, ADR-0505 §4 — both names unbound, the
+    // lexicographically smallest is the diagnostic), where the
+    // planner's binder alone reported the left operand first.
     let error = connection
-        .query("WITH 1 AS x WHERE undefinedVar IN [1] RETURN x")
+        .query("WITH 1 AS x WHERE undefinedVar IN [anotherUndefinedVar] OR true RETURN x")
         .unwrap_err();
-    assert!(error.to_string().contains("UndefinedVariable"), "{error}");
+    assert_eq!(
+        error,
+        Error::undefined_variable("anotherUndefinedVar"),
+        "{error}"
+    );
+    for query in [
+        "WITH 1 AS x WHERE true OR undefinedVar RETURN x",
+        "WITH 1 AS x WHERE undefinedVar IN [1] AND false RETURN x",
+        "WITH 1 AS x WHERE undefinedVar IN [1] RETURN x",
+    ] {
+        let error = connection.query(query).unwrap_err();
+        assert_eq!(error, Error::undefined_variable("undefinedVar"), "{query}");
+    }
+}
+
+/// Asserts the two absorbing-fold-over-`count` queries both the dead-value
+/// and the keyless-aggregation pins below exercise — shared so neither
+/// test re-derives the `(query, expected)` table or its assertion loop
+/// (`assert_comparison_cases` precedent, relate/relate/tests/common/mod.rs:730).
+fn assert_absorbing_count_fold_queries(conn: &mut relate::Connection) {
+    for (query, expected) in [
+        ("MATCH (n:Person) RETURN (count(*) OR true) AS v", true),
+        ("MATCH (n:Person) RETURN (count(n) AND false) AS v", false),
+    ] {
+        assert_eq!(scalar_one(conn, query), Value::Bool(expected), "{query}");
+    }
+}
+
+/// REL8-2583's fix moves the absorbing-constant fold from lowering (before
+/// variable resolution) to evaluation (after it): a dead operand's
+/// *variables* are always resolved now (above), but its *value* must still
+/// never be computed — `count(*) OR true` returns `true` without ever
+/// running the count, matching the pre-fix fold's runtime behavior, both
+/// through the scalar evaluator and the aggregate-projection evaluator
+/// (which binds and evaluates every enclosing child ahead of its own
+/// rebuild, so the fold has to run there too, or an aggregate call the
+/// fold discards would still be computed). The control is a left operand
+/// that does not decide: `NOT n.flag OR (1/n.divisor = 1)` keeps evaluating
+/// the right side, so its division error still surfaces, while
+/// `n.flag OR (1/n.divisor = 1)` is decided by the left at runtime and
+/// answers `true` (ADR-0761).
+#[test]
+fn absorbing_boolean_constants_still_skip_the_dead_operands_value() {
+    let mut conn = connection();
+    run(&mut conn, "CREATE (:Person {flag: true, divisor: 0})");
+
+    assert_absorbing_count_fold_queries(&mut conn);
+
+    let error = refused_literal(
+        &mut conn,
+        "MATCH (n:Person) RETURN (NOT n.flag OR (1 / n.divisor = 1)) AS v",
+    );
+    assert_eq!(error, Error::arithmetic(ArithmeticFailure::DivisionByZero));
+    assert_eq!(
+        scalar_one(
+            &mut conn,
+            "MATCH (n:Person) RETURN (n.flag OR (1 / n.divisor = 1)) AS v"
+        ),
+        Value::Bool(true)
+    );
+}
+
+/// `count(*) OR true` still contains an aggregate call at the projection's
+/// outermost level, so the projection is a keyless aggregation — one row
+/// for the whole match, not one per row the fold's runtime shortcut never
+/// visits — exactly like any other projection item that embeds an
+/// aggregate call inside a larger expression (`count(*) + 1`,
+/// `1 = count(*)`). Moving the fold to evaluation time (REL8-2583) changes
+/// nothing here: discovery (`ProjectionFields::items_aggregate`) finds the
+/// aggregate call by walking the expression tree before any fold ever
+/// runs, on both the pre-fix and the fixed lowering. `scalar_one`'s
+/// exactly-one-row assertion is the cardinality claim itself: it would
+/// fail against three rows if the projection were per-match instead of
+/// keyless.
+#[test]
+fn absorbing_boolean_constants_inside_a_projection_stay_a_keyless_aggregation() {
+    let mut conn = connection();
+    run(&mut conn, "CREATE (:Person), (:Person), (:Person)");
+
+    assert_absorbing_count_fold_queries(&mut conn);
+}
+
+/// A MATCH `WHERE` clause's own `AND false` must still skip its dead
+/// operand's value, not just a `RETURN` projection's: the executor's
+/// residual-pushdown path (`flatten_and_owned`) splits a `WHERE`'s
+/// top-level `AND` into independently short-circuited conjuncts for
+/// per-candidate evaluation, and before REL8-2583 moved the absorbing
+/// fold to evaluation time, lowering had already folded `x AND false` to
+/// the literal `false`, so the splitter never saw a live `AND` node to
+/// split. Moving the fold to evaluation time without teaching the
+/// splitter about it would hand the dead `1 / n.divisor = 1` operand to
+/// `flatten_and_owned` as its own, independently evaluated conjunct,
+/// raising a division error a query that should answer zero rows must
+/// never see — `flatten_and_owned` keeps an absorbing-`false` `AND` node
+/// whole instead of splitting it, so the whole-node fold (same as the
+/// projection pins above) still applies.
+#[test]
+fn match_where_and_false_still_skips_the_dead_conjuncts_value() {
+    let mut conn = connection();
+    run(&mut conn, "CREATE (:Person {divisor: 0})");
+
+    let rows = run(
+        &mut conn,
+        "MATCH (n:Person) WHERE (1 / n.divisor = 1) AND false RETURN n",
+    )
+    .rows;
+    assert!(rows.is_empty(), "{rows:?}");
 }

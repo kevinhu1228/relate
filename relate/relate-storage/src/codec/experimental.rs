@@ -8,7 +8,7 @@ use relate_engine_api::GraphExport;
 
 use super::catalog;
 use super::model::SnapshotRows;
-use super::{Envelope, SnapshotCodecKind};
+use super::Envelope;
 use crate::snapshot::LoadedSnapshot;
 use crate::StoreTarget;
 
@@ -43,10 +43,10 @@ pub(crate) struct CodecManifest {
 /// marker (`version::manifest::version_for_write`) and the theater.
 pub(crate) fn write_codec_manifest(
     target: &StoreTarget,
-    codec: SnapshotCodecKind,
     cut: &crate::codec::cut::CheckpointCut<'_>,
     wire: catalog::CatalogWire,
-) -> Result<()> {
+) -> Result<crate::version::PublishedMarker> {
+    let codec = target.codec;
     // The LSN, the commit timestamp, the theater and the ontology document
     // all come off the cut: the pairing the cut exists for is made once, in
     // the type, not unpacked again at this call site.
@@ -57,7 +57,10 @@ pub(crate) fn write_codec_manifest(
     let manifest = CodecManifest {
         // An experimental codec never writes wide parts: ADR-0534's
         // encoding belongs to the Parquet codec's parts.
-        format_version: crate::version::manifest::version_for_write(ontology.is_some(), false),
+        format_version: crate::version::manifest::version_for_write(
+            ontology.is_some(),
+            codec.writes_wide_parts(),
+        ),
         envelope: Envelope {
             codec,
             checkpoint_lsn,
@@ -70,7 +73,12 @@ pub(crate) fn write_codec_manifest(
         has_ontology: ontology.is_some(),
     };
     let bytes = serde_json::to_vec_pretty(&manifest).map_err(|e| Error::storage(e.to_string()))?;
-    crate::snapshot::put_object(target, crate::snapshot::MANIFEST_JSON, &bytes)
+    crate::snapshot::put_object(target, crate::snapshot::MANIFEST_JSON, &bytes)?;
+    // The typed marker of the manifest this publication just stamped, so
+    // every dump reports the published fact without re-deriving which
+    // subsystem its loader classifies (ADR-0747).
+    let published = crate::version::PublishedMarker::ManifestVersion(manifest.format_version);
+    Ok(published)
 }
 
 /// Read it back, running the one format gate (ADR-0114 Decision 2 /
@@ -124,15 +132,14 @@ pub(crate) fn checkpoint_identity_mismatch(
     ))
 }
 
-/// The payload content gate every experimental loader enforces: the
-/// payload's own value-encoding marker is gated and the gated version is
-/// the decode encoding (the JSON codec's rule). The payload's marker
-/// itself is deliberately discarded — the store-level marker the load
+/// The payload content gate every experimental loader enforces (the JSON
+/// codec's rule): the payload's own value-encoding marker must classify,
+/// and the loader decodes with the marker it already holds. The gate's
+/// verdict is deliberately discarded — the store-level marker the load
 /// carries stays the manifest's (the format gate), exactly as before.
-pub(crate) fn content_encoding(payload_encoding: u64, has_ontology: bool) -> Result<u64> {
-    let (encoding, _payload_marker) =
-        crate::version::value_encoding::gate(Some(payload_encoding), has_ontology)?;
-    Ok(encoding)
+pub(crate) fn check_payload_encoding(payload_encoding: u64, has_ontology: bool) -> Result<()> {
+    crate::version::value_encoding::gate(payload_encoding, has_ontology)?;
+    Ok(())
 }
 
 /// Put a store object back the way a failed publication found it: a
@@ -225,19 +232,28 @@ pub(crate) fn publish_staged_payload(
     target: &StoreTarget,
     names: &StagedNames<'_>,
     staged: &[u8],
-    codec: SnapshotCodecKind,
     cut: &crate::codec::cut::CheckpointCut<'_>,
     wire: catalog::CatalogWire,
-) -> Result<()> {
+) -> Result<crate::version::PublishedMarker> {
     crate::snapshot::put_object(target, names.staging, staged)?;
     let previous = crate::snapshot::get_object_opt(target, crate::snapshot::MANIFEST_JSON)?;
     swap_object_in(target, names.what, names.live, names.staging, names.backup)?;
-    if let Err(error) = write_codec_manifest(target, codec, cut, wire) {
-        let rollback = restore_swapped_object(target, names.live, names.backup)
-            .and_then(|()| restore_object(target, crate::snapshot::MANIFEST_JSON, previous));
-        return Err(publication_failure(error, rollback));
-    }
-    Ok(())
+    let published = match write_codec_manifest(target, cut, wire) {
+        Ok(published) => published,
+        Err(error) => {
+            let rollback = restore_swapped_object(target, names.live, names.backup)
+                .and_then(|()| restore_object(target, crate::snapshot::MANIFEST_JSON, previous));
+            return Err(publication_failure(error, rollback));
+        }
+    };
+    // The protocol's own residue, retired by the protocol: the backup
+    // the swap created and any staging stray a failed earlier publication
+    // left are dropped best-effort once the envelope has published — a
+    // cleanup failure leaves harmless strays, never a wrongly reported
+    // checkpoint — so no caller remembers its own retirement idiom.
+    let _ = target.vfs.remove_file(names.backup);
+    let _ = target.vfs.remove_file(names.staging);
+    Ok(published)
 }
 
 /// [`swap_object_in`]'s rollback: whatever the failed publication left at

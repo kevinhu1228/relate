@@ -1,6 +1,6 @@
 """DB-API 2.0 Connection for Relate."""
 
-from typing import Any, Callable, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, NamedTuple, Optional, Tuple
 
 from relate._native import RelateNativeError, Database
 from relate.cursor import Cursor
@@ -88,6 +88,14 @@ def _capture_native_error(op: Callable[[], Any]) -> Optional[Exception]:
     return None
 
 
+class MemoryUsage(NamedTuple):
+    """``Connection.memory_usage()`` -- the logical memory charge in bytes
+    (ADR-0042) and the configured cap (``None`` = unlimited)."""
+
+    used: int
+    limit: Optional[int]
+
+
 class Connection:
     """A connection to a Relate database (PEP 249).
 
@@ -110,7 +118,11 @@ class Connection:
     """
 
     def __init__(
-        self, database: str = ":memory:", namespace: str = "neo4j", read_only: bool = False
+        self,
+        database: str = ":memory:",
+        namespace: str = "neo4j",
+        read_only: bool = False,
+        preview: Optional[str] = None,
     ):
         self._database = database
         self._closed = False
@@ -118,8 +130,14 @@ class Connection:
         # Engine errors carry .kind/.tck_class (e.g. an unknown namespace
         # is DatabaseNotFound -> OperationalError). Whether a transaction is
         # open is the engine's own fact (``transaction_active()``) — the
-        # binding keeps no mirror of it.
-        self._db = _native(lambda: Database(database, namespace, read_only=read_only))
+        # binding keeps no mirror of it. ``preview`` is the typed opt-in
+        # (ADR-0719), riding the open's union with ``RELATE_PREVIEW`` and
+        # the store's ``relate.yaml``.
+        self._db = _native(
+            lambda: Database(
+                database, namespace, read_only=read_only, preview=preview
+            )
+        )
 
     # --- DB-API required attributes / methods ----------------------------
 
@@ -286,6 +304,27 @@ class Connection:
         cursor = self.cursor()
         cursor.executemany(query, params_list)
         return cursor
+
+    # --- Memory charge (ADR-0042) -----------------------------------------
+
+    def memory_usage(self) -> "MemoryUsage":
+        """The store's logical memory charge and its cap, as a
+        :class:`MemoryUsage` ``(used, limit)`` named tuple.
+
+        ``used`` is the engine's documented logical size of the live graph
+        and its indexes across every namespace (ADR-0042) -- per string or
+        vector payload, a 16-byte header plus its bytes -- *not* process
+        RSS: it excludes allocator slack, transient load peaks and the
+        scan accelerators. ``limit`` is the configured
+        ``logical_graph_size_limit``, or ``None`` when unlimited.
+
+        Raises:
+            ProgrammingError: If the connection is closed.
+            OperationalError: If the store is poisoned or fenced.
+        """
+        self._check_closed()
+        used, limit = _native(self._db.memory_usage)
+        return MemoryUsage(used, limit)
 
     # --- Lifecycle -------------------------------------------------------
 

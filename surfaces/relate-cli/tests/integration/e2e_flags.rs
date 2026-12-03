@@ -255,13 +255,33 @@ fn test_output_spelling_suggests_format() {
 fn test_skill_bundle_advertises_only_real_jsonl_spellings() {
     // SKILL.md once advertised a `-jsonl` shortcut the CLI never implemented
     // (only `--mode jsonl` existed). The CLI now ships `-jsonl`/`--jsonl`
-    // (LABS-107), so both spellings are real; guard against the bundle
-    // documenting a jsonl spelling the CLI does not accept.
+    // (LABS-107), so three spellings are real; every jsonl flag spelling the
+    // bundle mentions must be one of them, and it must mention at least one.
+    const ACCEPTED: [&str; 3] = ["-jsonl", "--jsonl", "--mode jsonl"];
     let skill = include_str!("../../src/skill/bundle/SKILL.md");
+    let spellings: Vec<&str> = skill
+        .match_indices("jsonl")
+        .filter_map(|(at, _)| {
+            let before = &skill[..at];
+            // Longest flag prefix first: `--mode jsonl`, then `--jsonl`,
+            // then `-jsonl`. A bare word (`JSONL` prose, `.jsonl` file
+            // names) carries no flag prefix and is not a spelling.
+            ["--mode ", "--", "-"]
+                .iter()
+                .find(|prefix| before.ends_with(**prefix))
+                .map(|prefix| &skill[at - prefix.len()..at + "jsonl".len()])
+        })
+        .collect();
     assert!(
-        skill.contains("-jsonl") || skill.contains("--mode jsonl"),
-        "SKILL.md should document a real jsonl spelling:\n{skill}"
+        !spellings.is_empty(),
+        "SKILL.md should document a jsonl spelling:\n{skill}"
     );
+    for spelling in &spellings {
+        assert!(
+            ACCEPTED.contains(spelling),
+            "SKILL.md documents `{spelling}`, which the CLI does not accept (accepted: {ACCEPTED:?})"
+        );
+    }
 }
 
 #[test]

@@ -120,6 +120,37 @@ fn non_detach_delete_error_is_preflighted_atomically() {
     );
 }
 
+/// ADR-0760 under forced batching: a statement that deletes nodes and, in a
+/// later clause, their relationships is not batch-eligible (it mixes node and
+/// relationship targets), so it runs as one statement whose end-of-statement
+/// `DeleteConnectedNode` check sees every node repaired; the plain
+/// node-only delete beside it still refuses atomically through the batched
+/// preflight.
+#[test]
+fn node_then_relationship_delete_repairs_under_forced_batching() {
+    let _env = BatchEnv::forced();
+    let db = common::env_seam::open(":memory:", relate::OpenOptions::default());
+    let mut conn = db.connect().unwrap();
+    run(
+        &mut conn,
+        "UNWIND range(1, 120) AS i CREATE (:N {id: i})-[:R]->(:M {id: i})",
+    );
+    let refused = "MATCH (n:N) DELETE n";
+    let error = common::refused_literal(&mut conn, refused);
+    common::assert_error_class(&error, "ConstraintVerificationFailed", refused);
+    let result = run(&mut conn, "MATCH (n:N)-[r:R]->() DELETE n DELETE r");
+    assert_eq!(result.stats.nodes_deleted, 120);
+    assert_eq!(result.stats.relationships_deleted, 120);
+    assert_eq!(
+        scalar_one(&mut conn, "MATCH (n) RETURN count(n)"),
+        relate::Value::Int(120)
+    );
+    assert_eq!(
+        scalar_one(&mut conn, "MATCH ()-[r]->() RETURN count(r)"),
+        relate::Value::Int(0)
+    );
+}
+
 #[test]
 fn constrained_catalog_keeps_the_atomic_unbatched_path() {
     let _env = BatchEnv::forced();

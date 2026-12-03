@@ -115,9 +115,9 @@ try {
 `conn.queryAsync(cypher, params?)` (and the tag form) runs the call on
 koffi's worker thread; the error rides the result handle back, so the
 rejected promise is fully classified. Overlapping calls on one
-connection are serialized; any sync call (`query`, `begin`, `commit`,
-`rollback`, `setNamespace`) while an async query is in flight on the
-same connection refuses.
+connection are serialized; any sync call while an async query is in
+flight on the same connection refuses with `SyncRefusalError` (caught
+with `instanceof`, like `ClosedError`).
 
 ## Graph extraction
 
@@ -140,6 +140,15 @@ those shapes (`kind`, element ids, labels, type, endpoints, properties).
 - A result map key containing an interior NUL is refused with an error (the C ABI looks keys up NUL-terminated); string values keep their NULs.
 - `":memory:"` vanishes when the process exits — use a path for durable work.
 - One writer per database; open `{ readOnly: true }` for concurrent readers.
+- Release handles with `close()`: `conn.close()` (rolls back an open
+  transaction) and `db.close()` — the one way a file store becomes
+  reopenable in this process; connections hold the engine, so the store
+  releases when the last one closes. Both idempotent; every method but
+  `close()` itself on a closed handle throws `ClosedError`
+  (`instanceof`, like Go's `ErrClosed`); a garbage-collected handle is
+  closed by a finalizer — a safety net, not the prompt path. A sync
+  call while an async query is in flight throws its own type,
+  `SyncRefusalError` (same catch style).
 - Node and relationship values arrive as plain objects keyed by
   `elementId` (the engine's `elementId()` spelling, so
   `WHERE elementId(n) = $id` round-trips), `labels`/`properties` and

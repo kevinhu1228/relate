@@ -145,17 +145,17 @@ fn anonymous_chain_shapes_match_the_row_path() {
     );
     assert_eq!(anonymous.rows.len(), 5);
     assert_eq!(anonymous.rows[0], vec![Value::Int(1)]);
-    // The same shape with no labels: unmeasurable start, the cost gate's
-    // rank sentinel declines it — the walker's rows identical.
+    // The same shape with no labels and a bounded LIMIT: streaming IdVec
+    // AllNodesScan engages the morsel pipeline with bounded output rows.
     differential(
         &g,
         "MATCH ()-[:R]->()-[:S]->() RETURN 1 AS one LIMIT 99",
-        ExpectedEngagement::Declined,
+        ExpectedEngagement::Engaged,
     );
     // Partially anonymous: an anonymous mid, anonymous far ends — the
-    // named remainder is the projection. The far-ends shape keeps the
-    // walker: the planner leaves its unmeasurable anonymous end at the
-    // scan end, so the cost gate declines it — rows identical either way.
+    // named remainder is the projection. When an unlabeled start precedes a
+    // selective interior `:Beta`, the cost gate stays authoritative so the
+    // walker can start from `:Beta`.
     differential(
         &g,
         "MATCH (a:Alpha)-[:R]->()-[:S]->() RETURN a.k AS ak LIMIT 99",

@@ -317,10 +317,11 @@ fn distance_envelopes(
         return Vec::new();
     };
     if !is_geographic(origin.srid) {
-        let (dx, dy) = (max.abs() * EPS, max.abs() * EPS);
+        // One padded radius bounds both axes of the flat box.
+        let d = max.abs() * EPS;
         return vec![AABB::from_corners(
-            [origin.x - dx, origin.y - dy],
-            [origin.x + dx, origin.y + dy],
+            [origin.x - d, origin.y - d],
+            [origin.x + d, origin.y + d],
         )];
     }
     // One malformed-input policy for the arm, stated on the raw
@@ -642,7 +643,8 @@ mod tests {
         point_insert(&mut st, 3, 4326, 0.0, 10.0, None);
         st.seal();
         let seek = seek_bbox(4326, -200.0, -10.0, -250.0, 10.0);
-        assert_superset(&st, &seek);
+        // The exact id set is the contract: every posted point matches,
+        // so the declined envelope answers all of them.
         assert_eq!(spatial_ids(&st, &seek), HashSet::from([1, 2, 3]));
     }
 

@@ -5,13 +5,9 @@
 //! membership question ([`pre_bound_search_rows`]).
 
 use relate_core::{Result, Value};
-use relate_ir::{Expr, MatchMode, PathPattern, SearchClause};
-use relate_model::EntityKind;
 
-use super::growth::{top_k_complete, widen_extra};
-use super::{
-    attach_score, check_binding_kind, search_spec_candidates, spec_window, Growth, SearchEnv,
-};
+use super::growth::{grow_candidates, Round};
+use super::{attach_score, spec_window, RowSourceCtx, SearchEnv};
 use crate::exec::match_clause::match_clause;
 use crate::row::Row;
 
@@ -20,12 +16,10 @@ use crate::row::Row;
 fn match_candidate(
     env: &SearchEnv<'_>,
     input: &Row,
-    search: &SearchClause,
+    source: &RowSourceCtx<'_>,
     (candidate, score): (Value, f64),
-    match_mode: MatchMode,
-    patterns: &[PathPattern],
-    where_clause: Option<&Expr>,
 ) -> Result<Vec<Row>> {
+    let search = source.search;
     let mut seeded = input.clone();
     seeded.insert(search.binding_var.to_string(), candidate);
     attach_score(&mut seeded, search.score_var.as_ref(), Value::Float(score));
@@ -33,9 +27,9 @@ fn match_candidate(
         env.ctx,
         vec![seeded],
         false,
-        match_mode,
-        patterns,
-        where_clause,
+        source.clause.match_mode,
+        source.clause.patterns,
+        source.clause.where_clause,
         None,
         None,
         None,
@@ -62,68 +56,49 @@ fn match_candidate(
 pub(super) fn direct_search_rows(
     env: &SearchEnv<'_>,
     input: &Row,
-    binding_kind: Option<EntityKind>,
-    match_mode: MatchMode,
-    patterns: &[PathPattern],
-    where_clause: Option<&Expr>,
-    search: &SearchClause,
+    source: &RowSourceCtx<'_>,
 ) -> Result<Vec<Row>> {
+    let search = source.search;
     // The clause's window, stated once for this input row (the window
     // expressions never read a pattern binding — the front rejects that
     // — so one statement serves every growth round; see `spec_window`).
     let window = spec_window(env, input, &search.spec)?;
-    // The binding is seeded per candidate, so a wider window always
-    // reaches candidates the current one cannot: the direct scan always
-    // grows, so its completion test needs no grows guard.
-    let mut out = Vec::new();
-    let mut extra = 0usize;
-    // Candidates already matched in an earlier (narrower, hence identical
-    // prefix of the same ranking) round.
-    let mut processed = 0usize;
     // The SKIP window's consumed survivors, and the kept ones — both
     // cumulative across growth rounds.
+    let mut out = Vec::new();
     let mut skipped = 0usize;
     let mut survivors = 0usize;
-    while let Some(fetched) =
-        search_spec_candidates(env, input, &search.spec, window, Growth::Widen(extra))?
-    {
-        check_binding_kind(binding_kind, fetched.kind)?;
-        // A satisfied window completes before any candidate is processed
-        // (LIMIT 0 is the loudest case: the limit is 0 on the first test).
-        if survivors >= window.limit {
-            break;
-        }
-        for candidate in fetched.candidates.into_iter().skip(processed) {
-            processed += 1;
-            let matched = match_candidate(
-                env,
-                input,
-                search,
-                candidate,
-                match_mode,
-                patterns,
-                where_clause,
-            )?;
-            if matched.is_empty() {
-                continue;
+    grow_candidates(
+        env,
+        input,
+        search,
+        source.binding_kind,
+        window,
+        |candidates| {
+            for candidate in candidates {
+                let matched = match_candidate(env, input, source, candidate)?;
+                if matched.is_empty() {
+                    continue;
+                }
+                // The candidate survives the whole MATCH: the SKIP window
+                // consumes its leading survivors, the LIMIT keeps the rest.
+                if skipped < window.skip {
+                    skipped += 1;
+                    continue;
+                }
+                out.extend(matched);
+                survivors += 1;
+                if window.satisfied(survivors) {
+                    break;
+                }
             }
-            // The candidate survives the whole MATCH: the SKIP window
-            // consumes its leading survivors, the LIMIT keeps the rest.
-            if skipped < window.skip {
-                skipped += 1;
-                continue;
-            }
-            out.extend(matched);
-            survivors += 1;
-            if survivors >= window.limit {
-                break;
-            }
-        }
-        if top_k_complete(fetched.may_widen, survivors, window.limit) {
-            break;
-        }
-        extra = widen_extra(extra, window.limit);
-    }
+            Ok(if window.satisfied(survivors) {
+                Round::Done
+            } else {
+                Round::NeedMore
+            })
+        },
+    )?;
     Ok(out)
 }
 
@@ -143,12 +118,9 @@ pub(super) fn direct_search_rows(
 pub(super) fn pre_bound_search_rows(
     env: &SearchEnv<'_>,
     input: &Row,
-    binding_kind: Option<EntityKind>,
-    match_mode: MatchMode,
-    patterns: &[PathPattern],
-    where_clause: Option<&Expr>,
-    search: &SearchClause,
+    source: &RowSourceCtx<'_>,
 ) -> Result<Vec<Row>> {
+    let search = source.search;
     let bound = input
         .get_name(&search.binding_var)
         .expect("the pre-bound source is picked only for a row that binds the SEARCH variable");
@@ -156,43 +128,30 @@ pub(super) fn pre_bound_search_rows(
         return Ok(Vec::new());
     }
     let window = spec_window(env, input, &search.spec)?;
-    if window.skip > 0 || window.limit == 0 {
+    if window.empty_for_one_entity() {
         return Ok(Vec::new());
     }
-    let mut extra = 0usize;
-    // Candidates already compared in an earlier (narrower, hence identical
-    // prefix of the same ranking) round.
-    let mut processed = 0usize;
-    while let Some(fetched) =
-        search_spec_candidates(env, input, &search.spec, window, Growth::Widen(extra))?
-    {
-        check_binding_kind(binding_kind, fetched.kind)?;
-        // An entity appears once in its own ranking (a wider window only
-        // appends lower-ranked entities), so its candidate is the row's
-        // one verdict: kept rows or none, never another round.
-        let found = fetched
-            .candidates
-            .into_iter()
-            .skip(processed)
-            .find(|(candidate, _)| {
-                processed += 1;
-                bound.eq_non_null(candidate)
-            });
-        if let Some(candidate) = found {
-            return match_candidate(
-                env,
-                input,
-                search,
-                candidate,
-                match_mode,
-                patterns,
-                where_clause,
-            );
-        }
-        if !fetched.may_widen {
-            break;
-        }
-        extra = widen_extra(extra, window.limit);
-    }
-    Ok(Vec::new())
+    // The window of one: the pre-bound entity's single verdict completes it.
+    let mut verdict = Vec::new();
+    grow_candidates(
+        env,
+        input,
+        search,
+        source.binding_kind,
+        window,
+        |candidates| {
+            // An entity appears once in its own ranking (a wider window only
+            // appends lower-ranked entities), so its candidate is the row's
+            // one verdict: kept rows or none, never another round.
+            let Some(candidate) = candidates
+                .into_iter()
+                .find(|(candidate, _)| bound.eq_non_null(candidate))
+            else {
+                return Ok(Round::NeedMore);
+            };
+            verdict = match_candidate(env, input, source, candidate)?;
+            Ok(Round::Done)
+        },
+    )?;
+    Ok(verdict)
 }

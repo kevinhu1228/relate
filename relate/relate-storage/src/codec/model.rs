@@ -26,13 +26,11 @@ pub(crate) fn ensure_dump_ids(next_node_id: i64, next_rel_id: i64) -> Result<()>
 }
 
 /// Refuse a dump whose shape cannot round-trip: an exhausted snapshot
-/// timestamp or a negative next-id counter — the one spelling every writer
-/// consults ([`SnapshotContents::from_graph`], the sharded Parquet writer
-/// and the markdown writer); [`SnapshotRows::into_graph`] re-consults the
-/// id half on the read side. Each refusal keeps its own authored text —
-/// the dedup is of the code path, never of the message a caller sees. The
-/// markdown writer keeps its own authored refusal for the timestamp half,
-/// so the re-export's only caller is the sharded Parquet writer.
+/// timestamp or a negative next-id counter — the one spelling every
+/// writer consults through [`SnapshotContents::from_graph`] (the
+/// sharded Parquet writer re-consults it ahead of creating any shard);
+/// [`SnapshotRows::into_graph`] re-consults the id half on the read
+/// side.
 pub(crate) fn ensure_dump_shape(
     snapshot_ts: u64,
     next_node_id: i64,
@@ -77,6 +75,33 @@ impl SnapshotContents {
         })
     }
 
+    /// The `value_encoding` marker a checkpoint of these rows stamps —
+    /// the ONE derivation of the write-marker policy (ADR-0747), beside
+    /// the rows it reads: format follows content, a crossed UUID
+    /// outranking the ontology dimension. The boundary names exactly the
+    /// facts the derivation reads (the ontology dimension as one bool,
+    /// `current_for`'s own shape; the uuid dimension asked here). Every
+    /// codec dump consults this and reports the result up its dump entry,
+    /// so a caller that must name the published marker records the fact,
+    /// never a re-spelled pair or a second walk.
+    pub(crate) fn write_version(&self, has_ontology: bool) -> u64 {
+        // The uuid half of the content facts, asked here so the pair has
+        // exactly one reader (ADR-0747): `relate_core::crosses_uuid` —
+        // the kind-presence fold over the depth walk's own container
+        // enumeration — over every row's properties.
+        let crosses = |props: &relate_core::PropertyMap| {
+            props.iter().any(|(_, v)| relate_core::crosses_uuid(v))
+        };
+        let has_uuid = self.nodes.iter().any(|n| crosses(&n.properties))
+            || self.relationships.iter().any(|r| crosses(&r.properties));
+        crate::version::value_encoding::version_for_write(
+            crate::version::value_encoding::WriteContent {
+                has_ontology,
+                has_uuid,
+            },
+        )
+    }
+
     /// Nodes for `ids`, ids the graph enumerated at `snapshot_ts`: an id
     /// with no node at that timestamp breaks the enumeration's contract and
     /// is refused, never skipped.
@@ -85,17 +110,13 @@ impl SnapshotContents {
         snapshot_ts: u64,
         ids: &[i64],
     ) -> Result<Vec<Node>> {
-        let mut nodes = Vec::new();
-        for id in ids {
-            let Some(n) = graph.node_at(*id, snapshot_ts) else {
-                return Err(Error::storage(format!(
-                    "node {id} enumerated at snapshot {snapshot_ts} is not readable"
-                )));
-            };
-            relate_core::validate_persisted_id(n.id, "node ID")?;
-            nodes.push(n);
-        }
-        Ok(nodes)
+        rows_in(
+            ids,
+            "node",
+            snapshot_ts,
+            |id| graph.node_at(id, snapshot_ts),
+            |n| relate_core::validate_persisted_id(n.id, "node ID"),
+        )
     }
 
     /// Relationships for `ids`, under [`nodes_in`](Self::nodes_in)'s contract.
@@ -104,20 +125,41 @@ impl SnapshotContents {
         snapshot_ts: u64,
         ids: &[i64],
     ) -> Result<Vec<Relationship>> {
-        let mut rels = Vec::new();
-        for id in ids {
-            let Some(r) = graph.rel_at(*id, snapshot_ts) else {
-                return Err(Error::storage(format!(
-                    "relationship {id} enumerated at snapshot {snapshot_ts} is not readable"
-                )));
-            };
-            relate_core::validate_persisted_id(r.id, "relationship ID")?;
-            relate_core::validate_persisted_id(r.start, "relationship start ID")?;
-            relate_core::validate_persisted_id(r.end, "relationship end ID")?;
-            rels.push(r);
-        }
-        Ok(rels)
+        rows_in(
+            ids,
+            "relationship",
+            snapshot_ts,
+            |id| graph.rel_at(id, snapshot_ts),
+            |r| {
+                relate_core::validate_persisted_id(r.id, "relationship ID")?;
+                relate_core::validate_persisted_id(r.start, "relationship start ID")?;
+                relate_core::validate_persisted_id(r.end, "relationship end ID")
+            },
+        )
     }
+}
+
+/// The rows `read` returns for `ids`, each validated: the one
+/// enumerate/refuse/validate loop behind `nodes_in` and `rels_in`. An id
+/// `read` cannot return is refused, naming the `what` it was.
+fn rows_in<T>(
+    ids: &[i64],
+    what: &str,
+    snapshot_ts: u64,
+    read: impl Fn(i64) -> Option<T>,
+    validate: impl Fn(&T) -> Result<()>,
+) -> Result<Vec<T>> {
+    let mut rows = Vec::new();
+    for id in ids {
+        let Some(row) = read(*id) else {
+            return Err(Error::storage(format!(
+                "{what} {id} enumerated at snapshot {snapshot_ts} is not readable"
+            )));
+        };
+        validate(&row)?;
+        rows.push(row);
+    }
+    Ok(rows)
 }
 
 /// The decoded rows of a snapshot — the read side of the contents split.

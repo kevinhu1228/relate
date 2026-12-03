@@ -1194,7 +1194,12 @@ jobs:
           git -c http.extraheader="$AUTH" fetch origin +refs/heads/ADR-NUMBER-MINT-DO-NOT-DELETE:refs/remotes/origin/ADR-NUMBER-MINT-DO-NOT-DELETE
 
       - name: Check added ADR numbers against the base
-        run: python3 scripts/check_adr_numbers.py --base "origin/${GITHUB_BASE_REF}"
+        env:
+          # The accepted-before-merge gate reads the PR title's ADR-NNNN
+          # citations (scripts/check_adr_numbers.py); the context is
+          # empty outside pull_request runs, which skips that leg.
+          PR_TITLE: ${{ github.event.pull_request.title }}
+        run: python3 scripts/check_adr_numbers.py --base "origin/${GITHUB_BASE_REF}" --pr-title "$PR_TITLE"
 
   doc-examples:
     name: Documented function examples

@@ -69,6 +69,17 @@ impl Statements {
         )
     }
 
+    /// Rewrite a node's vector: `kind` is the coordinate type, `dim` the
+    /// declared length (a wrong `dim` is the both-paths-skip case).
+    fn set_vector(dim: usize, kind: &str) -> String {
+        format!("MATCH (n {{id: $id}}) SET n.emb = vector($v, {dim}, {kind})")
+    }
+
+    /// A FLOAT32 rewrite beside a second property write, one statement.
+    fn set_vector_and_hit(dim: usize) -> String {
+        format!("MATCH (n {{id: $id}}) SET n.emb = vector($v, {dim}, FLOAT32), n.hits = 1")
+    }
+
     fn unfiltered(&self) -> String {
         format!(
             "MATCH (n:{}) SEARCH n IN (VECTOR INDEX doc_e FOR $q LIMIT $k) SCORE AS s \
@@ -163,7 +174,7 @@ fn matrix_answers_match_the_value_scan_through_a_seeded_write_walk() {
             0 | 1 => create(&mut c, &mut rng, &mut next_id),
             2 | 3 => {
                 c.query_with_params(
-                    &format!("MATCH (n {{id: $id}}) SET n.emb = vector($v, {DIM}, FLOAT32)"),
+                    &Statements::set_vector(DIM, "FLOAT32"),
                     common::params(&[("id", id), ("v", vector(&mut rng, DIM))]),
                 )
                 .unwrap();
@@ -187,12 +198,12 @@ fn matrix_answers_match_the_value_scan_through_a_seeded_write_walk() {
             8 => {
                 // A wrong length (both paths skip it) or a removed property.
                 let statement = if rng.below(2) == 0 {
-                    "MATCH (n {id: $id}) SET n.emb = vector($v, 8, FLOAT32)"
+                    Statements::set_vector(8, "FLOAT32")
                 } else {
-                    "MATCH (n {id: $id}) REMOVE n.emb"
+                    "MATCH (n {id: $id}) REMOVE n.emb".to_owned()
                 };
                 c.query_with_params(
-                    statement,
+                    &statement,
                     common::params(&[("id", id), ("v", vector(&mut rng, 8))]),
                 )
                 .unwrap();
@@ -206,13 +217,13 @@ fn matrix_answers_match_the_value_scan_through_a_seeded_write_walk() {
                 // declines while the vector exists. Rewritten right after
                 // the check so the walk keeps exercising the matrix.
                 c.query_with_params(
-                    &format!("MATCH (n {{id: $id}}) SET n.emb = vector($v, {DIM}, FLOAT64)"),
+                    &Statements::set_vector(DIM, "FLOAT64"),
                     common::params(&[("id", id.clone()), ("v", vector(&mut rng, DIM))]),
                 )
                 .unwrap();
                 assert_paths_agree(&s, &mut c, &mut rng, step);
                 c.query_with_params(
-                    &format!("MATCH (n {{id: $id}}) SET n.emb = vector($v, {DIM}, FLOAT32)"),
+                    &Statements::set_vector(DIM, "FLOAT32"),
                     common::params(&[("id", id), ("v", vector(&mut rng, DIM))]),
                 )
                 .unwrap();
@@ -221,9 +232,7 @@ fn matrix_answers_match_the_value_scan_through_a_seeded_write_walk() {
                 // A committed explicit transaction with several writes.
                 c.begin().unwrap();
                 c.query_with_params(
-                    &format!(
-                        "MATCH (n {{id: $id}}) SET n.emb = vector($v, {DIM}, FLOAT32), n.hits = 1"
-                    ),
+                    &Statements::set_vector_and_hit(DIM),
                     common::params(&[("id", id), ("v", vector(&mut rng, DIM))]),
                 )
                 .unwrap();
@@ -279,7 +288,7 @@ fn a_pinned_reader_keeps_its_snapshot_after_a_newer_reader_refreshes_the_matrix(
     for id in 0..30 {
         writer
             .query_with_params(
-                &format!("MATCH (n {{id: $id}}) SET n.emb = vector($v, {DIM}, FLOAT32)"),
+                &Statements::set_vector(DIM, "FLOAT32"),
                 common::params(&[("id", Value::Int(id)), ("v", vector(&mut rng, DIM))]),
             )
             .unwrap();

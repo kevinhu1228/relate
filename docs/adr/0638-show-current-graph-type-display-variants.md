@@ -13,6 +13,7 @@ title: SHOW CURRENT GRAPH TYPE display variants (consolidated, flattened) as pre
 REFERENCES:
   - "[[adr/0371-preview-feature-gating]]"
   - "[[adr/0388-graph-type-trio-optional-properties-default-values-implied-labels]]"
+  - "[[adr/0756-hidden-preview-rows]]"
 ---
 
 # 0638: SHOW CURRENT GRAPH TYPE display variants (consolidated, flattened) as pre-render transforms behind a preview gate
@@ -86,3 +87,10 @@ accepted but not yet part of the pinned dialect floor, so
 - Flattened output can show conflicting rules from different ancestors on
   one label; it is a view, not a type to set.
 - The gate lifts when the proposal joins the pinned dialect floor.
+
+## Later references
+
+- [ADR-0756](./0756-hidden-preview-rows.md) hides this row: its scope name resolves
+  through no preview source, and either variant fails closed with the
+  row's own authored sentence instead of the opt-in error. The gate and
+  the admission walk stay for a later reopening.

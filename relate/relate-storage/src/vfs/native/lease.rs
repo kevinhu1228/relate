@@ -24,11 +24,17 @@ use relate_core::{Error, Result};
 use super::NativeVfs;
 use super::{native_entry_kind, regular_handle, NativeEntryKind};
 
+/// The marker read window: every marker read — this module's locked
+/// admission reader and the marker adoption's lock-free torn probe —
+/// reads at most this many bytes, so a corrupt marker can never make an
+/// open read it whole; a role plus a tail is foreign, not a match.
+pub(crate) const MARKER_READ_WINDOW: u64 = 128;
+
 /// Keep both identities alive for every cloned Native VFS and WAL handle.
 ///
-/// Writable opens also hold the exclusive `.cypherlite.writer` lease
-/// (ADR-0136), the same [`crate::WriterLease`] a later `promote` takes.
-/// Read-only opens leave `writer` empty. `Database::open` moves it onto
+/// Writable opens also hold the exclusive `.relate.writer` lease
+/// (ADR-0136, ADR-0738), the same [`crate::WriterLease`] a later `promote`
+/// takes. Read-only opens leave `writer` empty. `Database::open` moves it onto
 /// the engine handle so `demote` can drop it without closing the store.
 pub(crate) struct NativeLease {
     writer: Mutex<Option<crate::WriterLease>>,
@@ -227,6 +233,23 @@ impl NativeVfs {
         )
     }
 
+    /// Exclusive lock on an existing lease file, never creating it
+    /// (ADR-0738): the marker adoption's guard locks the legacy writer
+    /// lease exactly when a pre-rename writer still holds it — a missing
+    /// file needs no guard, and creating the legacy spelling is what
+    /// the adoption exists to remove. Contention is
+    /// [`Error::Locked`](relate_core::Error::Locked), the same typed
+    /// refusal a second writable open reports. The held lock is the
+    /// module's own unlock-on-drop guard — the same temporary-lease
+    /// shape `lock_existing_regular_file` returns.
+    pub(crate) fn lock_existing_writer_lease(dir: &Path, lease: &str) -> Result<PreflightLease> {
+        Ok(PreflightLease(Self::lock_file(
+            &dir.join(lease),
+            OpenAdmit::Existing,
+            LockMode::Exclusive,
+        )?))
+    }
+
     fn lock_file(path: &Path, admit: OpenAdmit, mode: LockMode) -> Result<File> {
         take_lock(Self::open_regular_file(path, admit)?, mode, path)
     }
@@ -240,22 +263,51 @@ impl NativeVfs {
     /// back: an early return would hand the lease owner's handle back still
     /// holding the exclusive upgrade.
     pub(crate) fn write_under_shared_lock(file: &File, path: &Path, bytes: &[u8]) -> Result<()> {
-        // `path` names the lease only for the Windows lock transitions.
+        // `path` names the lease only for the Windows lock transition.
         #[cfg(not(windows))]
-        let _ = path;
-        #[cfg(windows)]
-        swap_lock(file, LockMode::Shared, LockMode::Exclusive, path)?;
-        let wrote = (&*file).write_all(bytes).and_then(|_| file.sync_all());
+        {
+            let _ = path;
+            (&*file).write_all(bytes).and_then(|_| file.sync_all())?;
+            Ok(())
+        }
         #[cfg(windows)]
         {
-            swap_lock(file, LockMode::Exclusive, LockMode::Shared, path)?;
-            // The exclusive upgrade unlocked the marker. A reset can rename
-            // the directory in that window; refuse the lease if the handle
-            // no longer names `path`.
-            Self::check_identity(file, path)?;
+            with_exclusive_upgrade(file, path, |file| {
+                // `(&*file)` — a fresh `&File` temporary, mutable for the
+                // std `impl Write for &File` — the same spelling the Unix
+                // arm's write uses; the borrowed `file` itself is not.
+                (&*file).write_all(bytes).and_then(|_| file.sync_all())
+            })
         }
-        wrote?;
-        Ok(())
+    }
+
+    /// Replace a non-empty marker's bytes while `file` holds `LOCK_SH`
+    /// (ADR-0738): the retype writes a shorter byte string over a longer
+    /// one, so the file is truncated to the new length *inside* the same
+    /// Windows lock transition [`Self::write_under_shared_lock`] uses —
+    /// a shared-locked handle rejects `SetEndOfFile` on Windows just as
+    /// it rejects `WriteFile`, so the truncate cannot run beside the
+    /// helper, before it. The open path's role writes only ever target
+    /// empty markers, so no existing primitive rewrites a non-empty one.
+    pub(crate) fn retype_under_shared_lock(file: &File, path: &Path, bytes: &[u8]) -> Result<()> {
+        #[cfg(not(windows))]
+        {
+            let _ = path;
+            file.set_len(0)?;
+            Self::write_under_shared_lock(file, path, bytes)
+        }
+        #[cfg(windows)]
+        {
+            swap_lock(file, LockMode::Shared, LockMode::Exclusive, path)?;
+            let retype = file
+                .set_len(0)
+                .and_then(|_| (&*file).write_all(bytes))
+                .and_then(|_| file.sync_all());
+            swap_lock(file, LockMode::Exclusive, LockMode::Shared, path)?;
+            Self::check_identity(file, path)?;
+            retype?;
+            Ok(())
+        }
     }
 
     pub(crate) fn read_locked_marker(file: &File, path: &Path) -> Result<Vec<u8>> {
@@ -263,7 +315,7 @@ impl NativeVfs {
         let mut handle = file;
         handle.seek(SeekFrom::Start(0))?;
         let mut bytes = Vec::new();
-        handle.take(128).read_to_end(&mut bytes)?;
+        handle.take(MARKER_READ_WINDOW).read_to_end(&mut bytes)?;
         Ok(bytes)
     }
 
@@ -402,6 +454,30 @@ pub(crate) fn take_lock(file: File, mode: LockMode, path: &Path) -> Result<File>
 pub(crate) fn probe_lock(file: &File, mode: LockMode, path: &Path) -> Result<()> {
     lock_in_place(file, mode, path)?;
     FileExt::unlock(file)?;
+    Ok(())
+}
+
+/// The Windows exclusive upgrade (ADR-0136): swap the shared lock to
+/// exclusive, run the IO step, restore the shared lock, re-verify the
+/// handle still names `path`, then surface the step's result — the one
+/// choreography every shared-lock write form (the plain write and the
+/// truncate-and-write retype) runs. The result surfaces only after the
+/// shared lock is back: an early return would hand the lease owner's
+/// handle back still holding the exclusive upgrade.
+#[cfg(windows)]
+fn with_exclusive_upgrade(
+    file: &File,
+    path: &Path,
+    step: impl FnOnce(&File) -> std::io::Result<()>,
+) -> Result<()> {
+    swap_lock(file, LockMode::Shared, LockMode::Exclusive, path)?;
+    let result = step(file);
+    swap_lock(file, LockMode::Exclusive, LockMode::Shared, path)?;
+    // The exclusive upgrade unlocked the marker. A reset can rename the
+    // directory in that window; refuse the lease if the handle no longer
+    // names `path`.
+    NativeVfs::check_identity(file, path)?;
+    result?;
     Ok(())
 }
 

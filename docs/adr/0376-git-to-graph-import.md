@@ -3,7 +3,8 @@ type: adr
 area: cli
 claim: 5d4c39232aa32a00de4adc354258b68e247b58bc
 name: 0376-git-to-graph-import
-status: accepted
+status: superseded
+status_note: by [ADR-0383](./0383-lab-database-flag.md) and [ADR-0392](./0392-git-import-per-batch-commit.md) and [ADR-0597](./0597-git-to-graph-closed-import-window.md)
 tags:
   - load
 title: The git-to-graph import contract

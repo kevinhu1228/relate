@@ -329,3 +329,15 @@ engine cannot represent, and an unknown tag must be handled too.
 - No CLI flag changes: `--help` is untouched by this decision.
   `docs/api/cli/spec.md` records the type mapping — the `pull` section's
   tag table and the failure form above.
+
+## Later references
+
+[ADR-0743](./0743-one-typed-value-decoder.md) moves this decision's decoder
+(`decode_value` and `DecodeError`) into the `relate` facade as
+`typed_response_value`/`TypedValueError`, shared with the serve
+request fold so both sides of the wire read one table. The tag table,
+payload shapes, error variants, and Display texts are unchanged — the
+pull path behaves identically for every captured payload — except the
+one tightening item 4's text already recorded: the non-finite spellings
+are the three the encoder emits (`NaN`, `Infinity`, `-Infinity`)
+recognized first, with `str::parse`'s liberal aliases now malformed.

@@ -371,6 +371,14 @@ pub fn plan_wire_json(result: &QueryResult) -> crate::Result<Option<serde_json::
     )))
 }
 
+/// The machine kind of an engine-internal failure (ADR-0745) — the one
+/// spelling, published for the boundaries that fail without an engine
+/// error to classify: the C ABI's boundary failures (a null or poisoned
+/// handle, a refused argument, a caught panic) carry it in the error
+/// shape's `kind` field, the same string the table below gives an
+/// `Error::Internal`.
+pub const INTERNAL_ERROR_KIND: &str = "InternalError";
+
 /// Stable error metadata for Python's DB-API exception adapter.
 ///
 /// The typed variants classify in the match below — the class travels as
@@ -390,7 +398,8 @@ pub fn plan_wire_json(result: &QueryResult) -> crate::Result<Option<serde_json::
 /// non-retryable `ResourceLimit` carry the same Neo4j code, GQLSTATUS,
 /// stage and retryable verdict, yet the bindings name them differently
 /// (`MemoryLimitExceeded` vs `ResourceLimitExceeded`). The classification
-/// facts themselves are `relate_error::error_info`'s alone.
+/// facts themselves are `relate_error::error_info`'s alone. The C ABI's
+/// error shape carries this table's kind as its `kind` field (ADR-0745).
 pub fn binding_error_metadata(error: &Error) -> (&'static str, &'static str) {
     match error {
         Error::UniquenessViolation { .. } => (
@@ -429,7 +438,7 @@ pub fn binding_error_metadata(error: &Error) -> (&'static str, &'static str) {
         Error::Capacity { .. } => ("MemoryLimitExceeded", "ArgumentError"),
         Error::ResourceLimit { .. } => ("ResourceLimitExceeded", "ClientError"),
         Error::Storage(_) | Error::Io(_) | Error::Locked(_) => ("StorageError", "SemanticError"),
-        Error::Internal(_) => ("InternalError", "InternalError"),
+        Error::Internal(_) => (INTERNAL_ERROR_KIND, INTERNAL_ERROR_KIND),
         // The typed procedure-not-found (ADR-0138) carries the fine kind and
         // the `ProcedureError` TCK class live Neo4j reports for an
         // unregistered procedure (ADR-0565); its Bolt code is unchanged.
@@ -562,7 +571,8 @@ mod tests {
         // 2026-11-20 on 2026.10.1).
         assert_eq!(
             binding_error_metadata(&Error::procedure_call(
-                "Invalid call signature: duration.between needs temporal values"
+                "Invalid call signature for Between: Provided input was \
+                 [String(\"abc\"), String(\"def\")]"
             )),
             ("ProcedureCallFailed", "ProcedureError")
         );

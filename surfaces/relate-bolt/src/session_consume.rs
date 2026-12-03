@@ -15,7 +15,39 @@ pub(super) enum Consume {
     Discard,
 }
 
+/// PULL writes the rows it takes; DISCARD writes nothing. A row past the
+/// packstream depth limit is client-reachable (ADR-0110), so the write's
+/// outcome decides the page. The one write policy of the buffered and the
+/// streamed arm.
+pub(super) fn write_rows<W: Write>(
+    stream: &mut W,
+    mode: Consume,
+    rows: &[Vec<Value>],
+    codec: ValueCodec,
+) -> Result<(), RecordError> {
+    match mode {
+        Consume::Pull => write_page(stream, rows, codec),
+        Consume::Discard => Ok(()),
+    }
+}
+
 impl Session {
+    /// The FAILURE of a result over `--max-result-bytes` (ADR-0110).
+    pub(super) fn fail_over_cap<W: Write>(
+        &mut self,
+        stream: &mut W,
+        config: &ConnConfig,
+    ) -> std::io::Result<Flow> {
+        self.fail_with_code(
+            stream,
+            TRANSACTION_OUT_OF_MEMORY_CODE,
+            &format!(
+                "query result exceeds max-result-bytes limit of {} bytes",
+                config.limits.max_result_bytes
+            ),
+        )
+    }
+
     /// PULL {n, qid} (0x3F): at most `n` buffered RECORDs of the addressed
     /// result, `n = -1` drains (ADR-0110, ADR-0311).
     pub(super) fn pull<W: Write>(
@@ -75,15 +107,8 @@ impl Session {
                 // namespace the result's own header stamped — the same
                 // fact its ending `db` entry reports.
                 let codec = ValueCodec::new(self.dialect, result.header.namespace);
-                // PULL writes the rows it takes; DISCARD writes nothing. A
-                // row past the packstream depth limit is client-reachable
-                // (ADR-0110), so the write's outcome decides the page.
-                let written = match mode {
-                    Consume::Pull => {
-                        write_page(stream, &result.rows[*cursor..*cursor + take], codec)
-                    }
-                    Consume::Discard => Ok(()),
-                };
+                let written =
+                    write_rows(stream, mode, &result.rows[*cursor..*cursor + take], codec);
                 // ADR-0309: t_last is the whole milliseconds spent
                 // streaming or discarding, summed over the result's PULL
                 // and DISCARD messages. This message's share is measured
@@ -146,18 +171,11 @@ impl Session {
             // at the PULL that reached it, after the rows that preceded it;
             // the result closes with it.
             Page::Failed(error) => return self.fail_engine(stream, &error),
+            // A streamed batch exceeded the result cap; the result closes
+            // with the FAILURE.
+            Page::OverCap => return self.fail_over_cap(stream, config),
             // The statement's worker waited out the PULL idle timeout and
             // was stopped; the result closes with the FAILURE.
-            Page::OverCap => {
-                return self.fail_with_code(
-                    stream,
-                    TRANSACTION_OUT_OF_MEMORY_CODE,
-                    &format!(
-                        "query result exceeds max-result-bytes limit of {} bytes",
-                        config.limits.max_result_bytes
-                    ),
-                )
-            }
             Page::Stalled => {
                 return self.fail_with_code(
                     stream,

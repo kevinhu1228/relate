@@ -159,12 +159,12 @@ func TestWalkerVector(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	iv, ok := res.Rows[0][0].(relate.Vector)
-	if !ok || iv.DType != "INTEGER" || !reflect.DeepEqual(iv.Ints, []int64{1, 2, 3}) || iv.Floats != nil {
+	iv, ok := res.Rows[0][0].(relate.IntVector)
+	if !ok || iv.DType != "INTEGER" || !reflect.DeepEqual(iv.Ints, []int64{1, 2, 3}) {
 		t.Fatalf("integer vector: got %#v", res.Rows[0][0])
 	}
-	fv, ok := res.Rows[0][1].(relate.Vector)
-	if !ok || fv.DType != "FLOAT32" || !reflect.DeepEqual(fv.Floats, []float64{0.5, 1.5}) || fv.Ints != nil {
+	fv, ok := res.Rows[0][1].(relate.FloatVector)
+	if !ok || fv.DType != "FLOAT32" || !reflect.DeepEqual(fv.Floats, []float64{0.5, 1.5}) {
 		t.Fatalf("float vector: got %#v", res.Rows[0][1])
 	}
 }
@@ -212,20 +212,21 @@ func TestCallErrorIsTyped(t *testing.T) {
 	}
 }
 
-// The error shape (ADR-0502 §2) is total: every field is required, so a
-// payload missing one — "retryable" above all, whose zero value would make
-// a retry loop decline to retry — is an ABI contract violation naming the
-// field, never a zero-value *Error. A mistyped field and an unknown stage
-// are violations too.
+// The error shape (ADR-0502 §2, ADR-0745) is total: every field is
+// required, so a payload missing one — "retryable" above all, whose zero
+// value would make a retry loop decline to retry — is an ABI contract
+// violation naming the field, never a zero-value *Error. A mistyped field
+// and an unknown stage are violations too.
 func TestErrorShapeIsTotal(t *testing.T) {
 	full := `{"code":"Neo.TransientError.Transaction.Outdated","gql_status":"40N00",` +
-		`"stage":"runtime","retryable":true,"message":"write-write conflict"}`
+		`"stage":"runtime","retryable":true,"kind":"WriteConflict","message":"write-write conflict"}`
 	e, err := relate.DecodeErrorForTest(full)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if e.Code != "Neo.TransientError.Transaction.Outdated" || e.GQLStatus != "40N00" ||
-		e.Stage != relate.StageRuntime || !e.Retryable || e.Message != "write-write conflict" {
+		e.Stage != relate.StageRuntime || !e.Retryable || e.Kind != "WriteConflict" ||
+		e.Message != "write-write conflict" {
 		t.Fatalf("full shape: got %#v", e)
 	}
 	// "retryable": false present decodes as false; only absence is a violation.
@@ -243,6 +244,8 @@ func TestErrorShapeIsTotal(t *testing.T) {
 		strings.Replace(full, `"stage":"runtime",`, "", 1))
 	requireMissingKey(t, relate.DecodeErrorForTest, "retryable",
 		strings.Replace(full, `"retryable":true,`, "", 1))
+	requireMissingKey(t, relate.DecodeErrorForTest, "kind",
+		strings.Replace(full, `"kind":"WriteConflict",`, "", 1))
 	requireMissingKey(t, relate.DecodeErrorForTest, "message",
 		strings.Replace(full, `,"message":"write-write conflict"`, "", 1))
 

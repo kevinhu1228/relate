@@ -1,4 +1,4 @@
-"""Parameter conversion (ADR-0219): uuid, bytes, tuple, maps, explicit points."""
+"""Parameter conversion (ADR-0219, ADR-0747): uuid, bytes, tuple, maps, explicit points."""
 
 import uuid
 
@@ -8,11 +8,15 @@ import relate
 def main():
     conn = relate.connect(":memory:")
 
-    # uuid.UUID crosses as its canonical lowercase hyphenated string.
+    # uuid.UUID crosses as the UUID kind both ways: a parameter binds a
+    # UUID (so it compares equal to a stored UUID property) and a result
+    # comes back as uuid.UUID.
     doc_id = uuid.uuid4()
     conn.execute("CREATE (d:Doc {id: $id})", {"id": doc_id})
     row = conn.execute("MATCH (d:Doc) RETURN d.id AS id").fetchone()
-    assert row["id"] == str(doc_id)
+    assert row["id"] == doc_id
+    row = conn.execute("MATCH (d:Doc) WHERE d.id = $id RETURN d.id AS id", {"id": doc_id}).fetchone()
+    assert row["id"] == doc_id
 
     # bytes/bytearray cross as a list of byte values 0-255 (the engine has
     # no binary scalar); the PEP 249 Binary constructor is bytes.

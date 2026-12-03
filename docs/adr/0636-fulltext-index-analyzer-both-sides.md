@@ -8,7 +8,7 @@ name: 0636-fulltext-index-analyzer-both-sides
 status: proposed
 tags:
   - search
-title: Fulltext: the index's analyzer analyzes stored tokens and the default query
+title: "Fulltext: the index's analyzer analyzes stored tokens and the default query"
 REFERENCES:
   - "[[adr/0578-fulltext-fuzzy-and-boost]]"
   - "[[adr/0583-fulltext-accent-folding-and-wildcards]]"

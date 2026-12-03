@@ -35,6 +35,7 @@
 
 mod rewrite;
 mod validate;
+mod visit;
 
 /// The parsed body's emitted yield-column names, as the resolver's YIELD
 /// mapping reads them — the one derivation, re-exported for the
@@ -50,9 +51,10 @@ use relate_core::{Error, Result};
 use relate_error::EngineError;
 
 use crate::ast::tree::walk_statement_tree;
+use crate::validate::CallSite;
 use relate_parser::{
-    Clause, Expr, FunctionCallExpr, GraphTypeBody, LocalCallableKind, LocalDefinition,
-    LocalDefinitionBody, LocalParam, PageStage, ReturnItem, Statement,
+    FunctionCallExpr, LocalCallableKind, LocalDefinition, LocalDefinitionBody, LocalParam,
+    Statement,
 };
 
 /// Rewrites every local callable definition and call site in `stmt` away.
@@ -63,7 +65,7 @@ use relate_parser::{
 /// output-signature mismatches) are raised here, before lowering.
 pub(crate) fn resolve(stmt: &mut Statement) -> Result<()> {
     let mut resolver = Resolver::default();
-    resolver.resolve_statement(stmt)?;
+    resolver.resolve_statement(stmt, CallSite::of_statement(stmt))?;
     if resolver.has_definitions && resolver.has_in_transactions {
         return Err(Error::syntax(
             "'CALL { ... } IN TRANSACTIONS' is not supported in combination with 'DEFINE'.",
@@ -130,34 +132,57 @@ pub(super) struct Resolver {
 }
 
 impl Resolver {
-    /// Resolves one statement block: registers its definitions (rewriting
-    /// each body first, in order), rewrites its clauses, then recurses
-    /// into its UNION arms and NEXT stages (each a fresh frame).
-    pub(super) fn resolve_statement(&mut self, stmt: &mut Statement) -> Result<()> {
+    /// Resolves one statement block at call site `site`: registers its
+    /// definitions (rewriting each body first, in order), rewrites its
+    /// clauses, then recurses into its UNION arms and NEXT stages, each a
+    /// fresh frame. This block's clauses and UNION arms sit at
+    /// `site.of_stage(stmt)`; the NEXT-stage recursion takes `site`
+    /// because the callee derives its own stage site, so a stage feeding a
+    /// NEXT can never inherit a body site's leniency. The stage rule
+    /// matters here, on the written statement, so a local call gets the
+    /// registered verdict at every position: once the rewrite replaces the
+    /// call with a subquery ending in a `RETURN`, the downstream
+    /// call-site validator can no longer see the shape to reject it.
+    pub(super) fn resolve_statement(&mut self, stmt: &mut Statement, site: CallSite) -> Result<()> {
         self.frames.push(Vec::new());
         let definitions = std::mem::take(&mut stmt.definitions);
         for definition in definitions {
             self.register_definition(definition)?;
         }
-        self.visit_clauses(&mut stmt.clauses)?;
-        // A brace-wrapped statement's definitions do not escape its
-        // braces: the UNION arms and NEXT stages chained *after* a
-        // `{ DEFINE ... }` body are sibling blocks, not nested ones, so
-        // the frame carrying them is popped before the chain is walked
-        // (an unbraced block's definitions, per the grammar, head its
-        // whole `<statement block>` -- so they DO reach its stages).
-        let escaped = stmt.brace_wrapped;
-        if escaped {
+        let head_site = site.of_stage(stmt);
+        self.visit_clauses(&mut stmt.clauses, head_site)?;
+        // The frame's extent is the parser-provenance flag, one branch:
+        // a brace-wrapped statement's definitions do not escape its
+        // braces — the UNION arms and NEXT stages chained *after* a
+        // `{ DEFINE … }` body are sibling blocks, not nested ones, so
+        // the frame dies with the braces — while an unbraced block's
+        // definitions, per the grammar, head its whole `<statement
+        // block>`, so they DO reach its stages and the frame dies after
+        // the chain.
+        if stmt.brace_wrapped {
             self.frames.pop();
+            self.resolve_chain(stmt, site, head_site)
+        } else {
+            let result = self.resolve_chain(stmt, site, head_site);
+            self.frames.pop();
+            result
         }
+    }
+
+    /// The block's chain, below its head clauses: each UNION arm at the
+    /// head's stage site, each NEXT stage as its own block at the
+    /// block's site (the callee derives its own stage site).
+    fn resolve_chain(
+        &mut self,
+        stmt: &mut Statement,
+        site: CallSite,
+        head_site: CallSite,
+    ) -> Result<()> {
         if let Some(union) = &mut stmt.union {
-            self.resolve_statement(&mut union.statement)?;
+            self.resolve_statement(&mut union.statement, head_site)?;
         }
         if let Some(next) = &mut stmt.next {
-            self.resolve_statement(next)?;
-        }
-        if !escaped {
-            self.frames.pop();
+            self.resolve_statement(next, site)?;
         }
         Ok(())
     }
@@ -180,7 +205,7 @@ impl Resolver {
         self.bodies.push((definition.kind, definition.name.clone()));
         let result = match &mut body {
             LocalDefinitionBody::Expression(expr) => self.visit_expr(expr),
-            LocalDefinitionBody::Query(query) => self.resolve_statement(query),
+            LocalDefinitionBody::Query(query) => self.resolve_statement(query, CallSite::Body),
         };
         self.bodies.pop();
         result?;
@@ -194,6 +219,17 @@ impl Resolver {
                 body,
             });
         Ok(())
+    }
+
+    /// The visible local callable of `kind` named `name`, innermost frame
+    /// first: the one frame search the call-site validation's predicate and
+    /// [`Resolver::lookup`] both read.
+    fn frame_callable(&self, kind: LocalCallableKind, name: &SmallName) -> Option<&Callable> {
+        self.frames.iter().rev().find_map(|frame| {
+            frame
+                .iter()
+                .find(|callable| callable.kind == kind && callable.name == *name)
+        })
     }
 
     /// The visible callable of `kind` named `name`, innermost frame first,
@@ -211,20 +247,13 @@ impl Resolver {
                  calls and calls of parent definitions are not supported"
             )));
         }
-        for frame in self.frames.iter().rev() {
-            if let Some(callable) = frame
-                .iter()
-                .find(|callable| callable.kind == kind && callable.name == *name)
-            {
-                // The budget is charged at the clone's birth (the only
-                // place every lookup consumer -- the rewrites, the
-                // implicit-args fall-through, any future call-site kind
-                // -- pays by construction, not by remembered
-                // convention).
-                let callable = callable.clone();
-                self.charge_expansion(&callable.body)?;
-                return Ok(Some(callable));
-            }
+        if let Some(callable) = self.frame_callable(kind, name).cloned() {
+            // The budget is charged at the clone's birth (the only
+            // place every lookup consumer -- the rewrites, any future
+            // call-site kind -- pays by construction, not by remembered
+            // convention).
+            self.charge_expansion(&callable.body)?;
+            return Ok(Some(callable));
         }
         Ok(None)
     }
@@ -243,313 +272,6 @@ impl Resolver {
                 args,
                 call.distinct,
             )?;
-        }
-        Ok(())
-    }
-
-    /// The mutable clause visitor: rewrites local procedure calls in
-    /// place, recurses into nested statement bodies (fresh frames), and
-    /// visits every expression slot of every other clause. Exhaustive over
-    /// [`Clause`] on purpose -- a later clause variant that can carry an
-    /// invocation fails compilation here instead of silently skipping it.
-    pub(super) fn visit_clauses(&mut self, clauses: &mut [Clause]) -> Result<()> {
-        for clause in clauses {
-            self.visit_clause(clause)?;
-        }
-        Ok(())
-    }
-
-    fn visit_clause(&mut self, clause: &mut Clause) -> Result<()> {
-        match clause {
-            Clause::Match(match_clause) => {
-                for path in &mut match_clause.pattern {
-                    self.visit_pattern(path)?;
-                }
-                if let Some(where_expr) = &mut match_clause.where_expr {
-                    self.visit_expr(where_expr)?;
-                }
-                if let Some(search) = &mut match_clause.search {
-                    self.visit_search_spec(&mut search.spec)?;
-                }
-                Ok(())
-            }
-            Clause::Create(create) => {
-                for path in &mut create.pattern {
-                    self.visit_pattern(path)?;
-                }
-                Ok(())
-            }
-            Clause::Merge(merge) => {
-                self.visit_pattern(&mut merge.pattern)?;
-                self.visit_set_items(&mut merge.on_create)?;
-                self.visit_set_items(&mut merge.on_match)
-            }
-            Clause::Delete(delete) => {
-                for expr in &mut delete.expressions {
-                    self.visit_expr(expr)?;
-                }
-                Ok(())
-            }
-            Clause::Set(set) => self.visit_set_items(&mut set.items),
-            Clause::Remove(remove) => {
-                for item in &mut remove.items {
-                    if let Some(property) = &mut item.property {
-                        self.visit_expr(&mut property.expr)?;
-                        if let Some(key) = &mut property.key_expr {
-                            self.visit_expr(key)?;
-                        }
-                    }
-                    // Dynamic-label atoms (CIP-162): a local-call
-                    // invocation in a REMOVE label expression is a call
-                    // site like any other slot.
-                    for label in &mut item.labels {
-                        self.visit_label_expr(label)?;
-                    }
-                }
-                Ok(())
-            }
-            Clause::Return(ret) => self.visit_projection(
-                &mut ret.items,
-                &mut ret.order_by,
-                &mut ret.skip,
-                &mut ret.limit,
-                ret.group_by.as_mut(),
-            ),
-            Clause::With(with) => {
-                self.visit_projection(
-                    &mut with.items,
-                    &mut with.order_by,
-                    &mut with.skip,
-                    &mut with.limit,
-                    with.group_by.as_mut(),
-                )?;
-                // The WITH's own WHERE slot, visited at its own arm (the
-                // RETURN arm has none -- no mode parameter to fake).
-                if let Some(where_expr) = &mut with.where_expr {
-                    self.visit_expr(where_expr)?;
-                }
-                Ok(())
-            }
-            Clause::Unwind(unwind) => self.visit_expr(&mut unwind.expr),
-            Clause::CreateIndex(create_index) => {
-                self.visit_option_values(&mut create_index.options)
-            }
-            Clause::DropIndex(_) | Clause::DropConstraint(_) | Clause::AlterDatabase(_) => Ok(()),
-            Clause::CreateConstraint(constraint) => {
-                self.visit_option_values(&mut constraint.options)
-            }
-            Clause::Foreach(foreach) => {
-                self.visit_expr(&mut foreach.list_expr)?;
-                // A FOREACH body shares the enclosing scope: it is a bare
-                // clause list (it cannot carry a definition block), so the
-                // same frame -- just the clauses.
-                self.visit_clauses(&mut foreach.clauses)
-            }
-            Clause::LoadCSV(load) => self.visit_expr(&mut load.source),
-            Clause::CallSubquery(call) => {
-                if call.in_transactions.is_some() {
-                    self.has_in_transactions = true;
-                }
-                self.resolve_statement(&mut call.statement)
-            }
-            Clause::CallProcedure(call) => {
-                for arg in &mut call.args {
-                    self.visit_expr(arg)?;
-                }
-                // CALL ... WHERE (CIP-225): the post-call filter is an
-                // expression slot the rewrite must reach too.
-                if let Some(where_expr) = &mut call.where_expr {
-                    self.visit_expr(where_expr)?;
-                }
-                if let Some(callable) =
-                    self.lookup(LocalCallableKind::Procedure, &call.procedure)?
-                {
-                    if let Some(rewritten) = self.rewrite_procedure_call(
-                        &callable.name,
-                        &callable.params,
-                        &callable.body,
-                        call,
-                    )? {
-                        *clause = Clause::CallSubquery(rewritten);
-                    }
-                }
-                Ok(())
-            }
-            Clause::ShowFunctions(show) => {
-                self.visit_show_tail(&mut show.where_expr, &mut show.stages)
-            }
-            Clause::ShowConstraints(show) => {
-                self.visit_show_tail(&mut show.where_expr, &mut show.stages)
-            }
-            Clause::ShowIndexes(show) => {
-                self.visit_show_tail(&mut show.where_expr, &mut show.stages)
-            }
-            Clause::ShowDatabases(show) => {
-                self.visit_show_tail(&mut show.where_expr, &mut show.stages)
-            }
-            Clause::ShowRoles(show) => self.visit_show_tail(&mut show.where_expr, &mut show.stages),
-            Clause::ShowServers(show) => {
-                self.visit_show_tail(&mut show.where_expr, &mut show.stages)
-            }
-            Clause::ShowUsers(show) => self.visit_show_tail(&mut show.where_expr, &mut show.stages),
-            Clause::ShowProcedures(show) => {
-                self.visit_show_tail(&mut show.where_expr, &mut show.stages)
-            }
-            Clause::ShowSettings(show) => {
-                if let Some(names) = &mut show.names {
-                    self.visit_expr(names)?;
-                }
-                self.visit_show_tail(&mut show.where_expr, &mut show.stages)
-            }
-            Clause::ShowTransactions(show) => {
-                for id in &mut show.ids {
-                    self.visit_expr(id)?;
-                }
-                self.visit_show_tail(&mut show.where_expr, &mut show.stages)
-            }
-            Clause::TerminateTransactions(terminate) => {
-                for id in &mut terminate.ids {
-                    self.visit_expr(id)?;
-                }
-                Ok(())
-            }
-            Clause::Use(use_clause) => self.visit_expr(&mut use_clause.graph_expr),
-            Clause::Finish => Ok(()),
-            Clause::StandaloneOrderBy(order_by) => self.visit_stages(&mut order_by.stages),
-            Clause::Conditional(conditional) => {
-                for branch in &mut conditional.branches {
-                    self.visit_expr(&mut branch.predicate)?;
-                    self.resolve_statement(&mut branch.body)?;
-                }
-                if let Some(else_body) = &mut conditional.else_body {
-                    self.resolve_statement(else_body)?;
-                }
-                Ok(())
-            }
-            Clause::ShowGraphType(_) => Ok(()),
-            Clause::ShowCurrentGraphType(show) => {
-                self.visit_opt_expr(&mut show.where_expr)?;
-                self.visit_stages(&mut show.stages)
-            }
-            Clause::AlterCurrentGraphType(alter) => {
-                if let relate_parser::AlterCurrentGraphTypeTarget::Body(body) = &mut alter.target {
-                    self.visit_graph_type_body(body)?;
-                }
-                Ok(())
-            }
-            Clause::CreateGraphType(create) => self.visit_graph_type_body(&mut create.body),
-        }
-    }
-
-    /// An optional expression slot (`WHERE` on a SHOW clause): the visit
-    /// result propagates -- a rewrite error in a SHOW's WHERE is an
-    /// authored local-callable error like anywhere else.
-    fn visit_opt_expr(&mut self, expr: &mut Option<Expr>) -> Result<()> {
-        if let Some(expr) = expr {
-            self.visit_expr(expr)?;
-        }
-        Ok(())
-    }
-
-    /// Visit every `OPTIONS { key: value }` expression — the one rewrite
-    /// site all schema-DDL clauses share, so a newly added OPTIONS-bearing
-    /// clause cannot silently miss the local-callable rewrite.
-    fn visit_option_values(&mut self, options: &mut relate_parser::OptionsForm) -> Result<()> {
-        if let Some(entries) = options.literal_mut() {
-            for (_, value) in entries {
-                self.visit_expr(value)?;
-            }
-        }
-        Ok(())
-    }
-
-    /// The tail every SHOW clause shares: its own `WHERE` and its YIELD
-    /// paging sub-grammar. One method so a new SHOW arm cannot forget the
-    /// stages (a local-callable in `ORDER BY`/`SKIP`/`LIMIT` would otherwise
-    /// stay unrewritten); arms with extra slots (a name list, id list) visit
-    /// those first, then call this.
-    fn visit_show_tail(
-        &mut self,
-        where_expr: &mut Option<Expr>,
-        stages: &mut [PageStage],
-    ) -> Result<()> {
-        self.visit_opt_expr(where_expr)?;
-        self.visit_stages(stages)
-    }
-
-    fn visit_stages(&mut self, stages: &mut [PageStage]) -> Result<()> {
-        for stage in stages {
-            match stage {
-                PageStage::OrderBy(items) => {
-                    for item in items {
-                        self.visit_expr(&mut item.expr)?;
-                    }
-                }
-                PageStage::Skip(expr) | PageStage::Limit(expr) => {
-                    self.visit_expr(expr)?;
-                }
-            }
-        }
-        Ok(())
-    }
-
-    fn visit_graph_type_body(&mut self, body: &mut GraphTypeBody) -> Result<()> {
-        // Only constraint `OPTIONS {key: value}` entries carry
-        // expressions in a graph-type body; property types are types.
-        for constraint in &mut body.constraints {
-            self.visit_option_values(&mut constraint.options)?;
-        }
-        Ok(())
-    }
-
-    fn visit_set_items(&mut self, items: &mut [relate_parser::SetItem]) -> Result<()> {
-        for item in items {
-            if let Some(property) = &mut item.property {
-                self.visit_expr(&mut property.expr)?;
-                if let Some(key) = &mut property.key_expr {
-                    self.visit_expr(key)?;
-                }
-            }
-            if let Some(value) = &mut item.value {
-                self.visit_expr(value)?;
-            }
-            if let Some((expr, _)) = &mut item.labels_function {
-                self.visit_expr(expr)?;
-            }
-            for label in &mut item.labels {
-                self.visit_label_expr(label)?;
-            }
-        }
-        Ok(())
-    }
-
-    /// WITH/RETURN projection slots: items, ORDER BY, SKIP/LIMIT, and the
-    /// WITH's WHERE.
-    fn visit_projection(
-        &mut self,
-        items: &mut [ReturnItem],
-        order_by: &mut [relate_parser::OrderByItem],
-        skip: &mut Option<Expr>,
-        limit: &mut Option<Expr>,
-        group_by: Option<&mut relate_parser::GroupBySpec>,
-    ) -> Result<()> {
-        for item in items {
-            self.visit_expr(&mut item.expr)?;
-        }
-        for item in order_by {
-            self.visit_expr(&mut item.expr)?;
-        }
-        // GROUP BY keys are expression slots (`All` and `Empty` carry
-        // none).
-        if let Some(relate_parser::GroupBySpec::Keys(keys)) = group_by {
-            for key in keys.iter_mut() {
-                self.visit_expr(key)?;
-            }
-        }
-        for slot in [skip, limit] {
-            if let Some(expr) = slot.as_mut() {
-                self.visit_expr(expr)?;
-            }
         }
         Ok(())
     }
@@ -784,7 +506,7 @@ mod tests {
     #[test]
     fn yield_star_on_a_finish_body_names_its_own_rejection() {
         let error = err("DEFINE PROCEDURE foo() { CREATE (n:Void {id: 1}) FINISH } \
-             CALL foo() YIELD * RETURN 1 AS one");
+             CALL foo() YIELD *");
         assert!(
             error.contains("a procedure body with no terminal RETURN cannot be yielded with `*`"),
             "{error}"

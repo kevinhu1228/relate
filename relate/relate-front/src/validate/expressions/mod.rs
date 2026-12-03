@@ -162,7 +162,19 @@ impl ScopedExprVisitor for SubqueryExprVisitor {
         inner
             .names_mut()
             .extend(self.binders.names().iter().cloned());
-        validate_expression_constraints_in_clauses(&statement.clauses, &mut inner)
+        // Captured before the walk below: it commits projections into
+        // its own carrier, and the body's read walk must seed from the
+        // position's view, not the walk's end state.
+        let enclosing = inner.names().clone();
+        validate_expression_constraints_in_clauses(&statement.clauses, &mut inner)?;
+        // The body's projection items also resolve through the one
+        // sound read walk (UNION arms, nested bodies and `NEXT` stages
+        // carried; the isolated frame's shadowing untouched), seeded
+        // from the same view — an unbound name in an item, including
+        // one inside the operand a boolean constant fold later
+        // discards, is the compile-time `UndefinedVariable` here like
+        // everywhere else.
+        crate::call_scope::validate_subquery_body_items(statement, &enclosing)
     }
 }
 
@@ -470,21 +482,27 @@ fn validate_delete_clause(
     Ok(())
 }
 
+/// Aggregation functions are not allowed in procedure arguments. The one
+/// rejection both the clause rule below and the local-callable call-site
+/// validation (which judges the written call before its rewrite moves the
+/// arguments into a `WITH`) raise.
+pub(crate) fn reject_aggregate_call_args(args: &[Expr]) -> Result<(), EngineError> {
+    if args.iter().any(contains_aggregation) {
+        return Err(EngineError::semantic(
+            ErrorKind::InvalidAggregation,
+            "aggregation functions are not allowed in procedure call arguments".to_string(),
+        ));
+    }
+    Ok(())
+}
+
 /// The CallProcedure clause's expression constraints: the body of the clause
 /// dispatch above, over the shared scope and path-variable sets.
 fn validate_callprocedure_clause(
     cp: &relate_parser::CallProcedureClause,
     scope: &mut IdentHashSet<SmallName>,
 ) -> Result<(), EngineError> {
-    // Aggregation functions are not allowed in procedure arguments
-    for arg in &cp.args {
-        if contains_aggregation(arg) {
-            return Err(EngineError::semantic(
-                ErrorKind::InvalidAggregation,
-                "aggregation functions are not allowed in procedure call arguments".to_string(),
-            ));
-        }
-    }
+    reject_aggregate_call_args(&cp.args)?;
     // Add yielded variables to scope (the effective post-alias
     // name comes from the one YieldList model)
     for name in cp.yields.effective_names() {
@@ -508,24 +526,27 @@ fn validate_callsubquery_clause(
     scope.extend(exports);
     // `REPORT STATUS AS <var>` binds `<var>` into scope
     // for every clause after the CALL (newness of the name
-    // itself is checked separately by `validate_variable_types`).
-    if let Some(cit) = &csq.in_transactions {
-        if let Some(var) = &cit.report_status {
-            scope.insert(var.clone());
-        }
-        // A `DISJOINT BY` key partitions the batch's rows by
-        // value, which only holds when the key is deterministic per row —
-        // `randomUUID()` would put every row in its own partition (42N7B).
-        if let Some(relate_parser::DisjointBy::Expressions(keys)) = &cit.disjoint {
-            if keys
-                .iter()
-                .any(super::aggregation::contains_non_deterministic)
-            {
-                return Err(EngineError::semantic(
-                    ErrorKind::NonDeterministicDisjointBy,
-                    "'DISJOINT BY' expressions must be deterministic",
-                ));
-            }
+    // itself is checked separately by `validate_variable_types`;
+    // the extraction is the one shared `status_binding`).
+    if let Some(var) = crate::call_scope::status_binding(csq) {
+        scope.insert(var.clone());
+    }
+    // A `DISJOINT BY` key partitions the batch's rows by
+    // value, which only holds when the key is deterministic per row —
+    // `randomUUID()` would put every row in its own partition (42N7B).
+    if let Some(relate_parser::DisjointBy::Expressions(keys)) = csq
+        .in_transactions
+        .as_ref()
+        .and_then(|cit| cit.disjoint.as_ref())
+    {
+        if keys
+            .iter()
+            .any(super::aggregation::contains_non_deterministic)
+        {
+            return Err(EngineError::semantic(
+                ErrorKind::NonDeterministicDisjointBy,
+                "'DISJOINT BY' expressions must be deterministic",
+            ));
         }
     }
     Ok(())
@@ -610,14 +631,12 @@ fn check_set_items(
             super::pattern::check_no_pattern_in_value_position(val, "SET values")?;
             check_expr_vars_defined(val, scope)?;
         }
-        check_dynamic_label_expressions(&item.labels, scope)?;
-        if let Some(prop) = &item.property {
-            if let Expr::Variable(var_name) = &prop.expr {
-                check_name_defined(var_name, scope)?;
-            }
-        } else if let Some(var_name) = &item.variable {
-            check_name_defined(var_name, scope)?;
-        }
+        check_write_item(
+            &item.labels,
+            item.property.as_ref(),
+            item.variable.as_ref(),
+            scope,
+        )?;
     }
     Ok(())
 }
@@ -629,14 +648,32 @@ fn validate_remove_clause(
     scope: &IdentHashSet<SmallName>,
 ) -> Result<(), EngineError> {
     for item in &rc.items {
-        check_dynamic_label_expressions(&item.labels, scope)?;
-        if let Some(prop) = &item.property {
-            if let Expr::Variable(var_name) = &prop.expr {
-                check_name_defined(var_name, scope)?;
-            }
-        } else if let Some(var_name) = &item.variable {
+        check_write_item(
+            &item.labels,
+            item.property.as_ref(),
+            item.variable.as_ref(),
+            scope,
+        )?;
+    }
+    Ok(())
+}
+
+/// The write-item target rule SET and REMOVE share: the item's dynamic
+/// label expressions must be bound, and so must its target — a property
+/// access's variable root or a bare variable.
+fn check_write_item(
+    labels: &[relate_parser::LabelExpr],
+    property: Option<&relate_parser::PropertyAccess>,
+    variable: Option<&SmallName>,
+    scope: &IdentHashSet<SmallName>,
+) -> Result<(), EngineError> {
+    check_dynamic_label_expressions(labels, scope)?;
+    if let Some(prop) = property {
+        if let Expr::Variable(var_name) = &prop.expr {
             check_name_defined(var_name, scope)?;
         }
+    } else if let Some(var_name) = variable {
+        check_name_defined(var_name, scope)?;
     }
     Ok(())
 }

@@ -4,7 +4,7 @@ area: engine
 date: 2026-09-28
 deciders: CypherLite maintainers
 name: 0147-typed-namespace-values
-status: proposed
+status: accepted
 tags:
   - namespaces
   - values

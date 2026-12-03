@@ -6,10 +6,6 @@
 
 use crate::common;
 
-fn ids(c: &mut relate::Connection, q: &str) -> Vec<i64> {
-    common::first_column_ints(&common::run(c, q))
-}
-
 fn seeded() -> relate::Connection {
     let mut c = common::connection();
     common::run(&mut c, "UNWIND range(1, 25) AS i CREATE (:N {k: i})");
@@ -28,12 +24,12 @@ fn the_dropped_sort_answers_what_the_sort_answers() {
         "SKIP 100 LIMIT 3",
         "LIMIT 0",
     ] {
-        let fast = ids(
+        let fast = common::column_ints(
             &mut c,
             &format!("MATCH (n) RETURN id(n) AS i ORDER BY id(n) {page}"),
         );
         // The oracle sorts a projected column, a shape the rewrite never touches.
-        let oracle = ids(
+        let oracle = common::column_ints(
             &mut c,
             &format!("MATCH (n) WITH id(n) AS i ORDER BY i {page} RETURN i"),
         );
@@ -44,22 +40,46 @@ fn the_dropped_sort_answers_what_the_sort_answers() {
 #[test]
 fn shapes_outside_the_rewrite_keep_their_order() {
     let mut c = seeded();
-    let desc = ids(
+    let desc = common::column_ints(
         &mut c,
         "MATCH (n) RETURN id(n) AS i ORDER BY id(n) DESC LIMIT 3",
     );
     assert!(desc.windows(2).all(|w| w[0] > w[1]), "{desc:?}");
-    let labeled = ids(
+    let labeled = common::column_ints(
         &mut c,
         "MATCH (n:M) RETURN id(n) AS i ORDER BY id(n) LIMIT 3",
     );
     assert!(labeled.windows(2).all(|w| w[0] < w[1]), "{labeled:?}");
     // An alias named like the variable rebinds it: id(n) reads the alias.
-    let rebound = common::err_text(c.query("MATCH (n) RETURN n.k AS n ORDER BY id(n) LIMIT 3"));
-    assert!(
-        rebound.contains("id() needs a node or relationship"),
-        "{rebound}"
-    );
+    let rebound =
+        common::refused_literal(&mut c, "MATCH (n) RETURN n.k AS n ORDER BY id(n) LIMIT 3");
+    common::assert_error_class(&rebound, "TypeError", "the alias rebinds n");
+}
+
+/// The operator row that serves the statement's result under PROFILE: its
+/// details say `ordered` exactly when an ordered window is kept.
+fn profiled_window_is_ordered(c: &mut relate::Connection, query: &str) -> bool {
+    let result = c.query(&format!("PROFILE {query}")).unwrap();
+    common::plan::plan(&result).details.contains("ordered")
+}
+
+/// The differential test cannot see the rewrite stop firing (the answers
+/// agree either way): the plan can. The rewritten shape carries no ordered
+/// window; the shapes the rewrite refuses keep theirs.
+#[test]
+fn the_rewrite_fires_only_for_the_shape_it_covers() {
+    let mut c = seeded();
+    assert!(!profiled_window_is_ordered(
+        &mut c,
+        "MATCH (n) RETURN id(n) AS i ORDER BY id(n) LIMIT 3"
+    ));
+    for refused in [
+        "MATCH (n) RETURN id(n) AS i ORDER BY id(n) DESC LIMIT 3",
+        "MATCH (n:M) RETURN id(n) AS i ORDER BY id(n) LIMIT 3",
+        "MATCH p = (n) RETURN id(n) AS i ORDER BY id(n) LIMIT 3",
+    ] {
+        assert!(profiled_window_is_ordered(&mut c, refused), "{refused}");
+    }
 }
 
 /// A `NEXT` stage can import a bound `n`, which turns its `MATCH (n)` from a
@@ -70,6 +90,6 @@ fn a_later_stage_matching_an_imported_variable_keeps_its_sort() {
     let mut c = seeded();
     let q = "MATCH (n:N) WITH n ORDER BY id(n) DESC LIMIT 3 RETURN n NEXT \
              MATCH (n) RETURN id(n) AS i ORDER BY id(n) LIMIT 5";
-    let got = ids(&mut c, q);
+    let got = common::column_ints(&mut c, q);
     assert!(got.windows(2).all(|w| w[0] < w[1]), "{got:?}");
 }

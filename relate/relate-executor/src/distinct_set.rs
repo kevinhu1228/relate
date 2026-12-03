@@ -44,9 +44,10 @@ use crate::group_key::{row_key, GroupKey, KeyClass, WordTag};
 use crate::hash_seed::{seeded_set, SeededSet};
 use crate::tiered_set::{TieredWordSet, WordHash};
 use crate::workspace::{
-    charge_set_delta, distinct_row_insert_delta, distinct_row_set_bytes, group_key_insert_delta,
-    group_key_set_bytes, DISTINCT_PEAK_FAMILY,
+    charge_set_delta, distinct_row_insert_delta, group_key_insert_delta, DISTINCT_PEAK_FAMILY,
 };
+#[cfg(test)]
+use crate::workspace::{distinct_row_set_bytes, group_key_set_bytes};
 
 /// The tag→hasher policy of a word tier (ADR-0507 §4): engine ids hash
 /// under keyless Fx, client-derivable words under the seeded state.
@@ -109,11 +110,13 @@ impl Spill {
 
     /// The accounted bytes of the general tables (the parked word tiers
     /// bill themselves).
+    #[cfg(test)]
     fn general_bytes(&self) -> u64 {
         group_key_set_bytes(&self.singles) + distinct_row_set_bytes(&self.rows)
     }
 
     /// The uncharged contents copy: parked tiers and general tables.
+    #[cfg(test)]
     fn clone_contents(&self) -> Self {
         Self {
             parked: self
@@ -129,6 +132,7 @@ impl Spill {
     /// refusal propagates (the partially retained copy is dropped,
     /// releasing what it held). The general tables stay uncharged here —
     /// the set's own charge retains them.
+    #[cfg(test)]
     fn try_clone(&self) -> Result<Self> {
         let mut parked: [Option<TieredWordSet>; WordTag::ALL.len()] = Default::default();
         for (copy, tier) in parked.iter_mut().zip(&self.parked) {
@@ -169,6 +173,7 @@ impl Default for DistinctSet {
 impl DistinctSet {
     /// The contents without a workspace reservation: the copy a consumer
     /// falls back to when it decides a refused retain must not fail.
+    #[cfg(test)]
     pub(crate) fn clone_contents(&self) -> Self {
         Self {
             null: self.null,
@@ -196,6 +201,7 @@ impl DistinctSet {
     /// Clone with the workspace retain propagated: an empty set reserves
     /// nothing, a filled one retains its [`DistinctSet::bytes`], and a
     /// refusal is the caller's to decide (no silent fallback in the set).
+    #[cfg(test)]
     pub(crate) fn try_clone(&self) -> Result<Self> {
         // The word share of bytes() is retained by the tiers' own
         // try_clones (the active tier here, the parked ones in the spill);

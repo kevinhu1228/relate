@@ -20,6 +20,7 @@ use std::io::Write;
 
 use relate_formatter::{sanitize_error_text, Mode};
 
+use crate::progress::Progress;
 use crate::syntax_position::SyntaxPosition;
 use crate::{write_error, write_report};
 
@@ -29,7 +30,11 @@ use crate::{write_error, write_report};
 /// variant, so [`classify`] never returns it; the reserved codes (3, 4, 8)
 /// are documented but never produced here.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ErrorClass {
+pub(crate) enum ErrorClass {
+    /// Exit 2: a usage error — produced by commands whose own failures are
+    /// typed (`import`), never by a query run.
+    #[cfg(feature = "import")]
+    Usage,
     /// Exit 1: store open/IO, capacity, query execution, internal failures.
     Fatal,
     /// Exit 5: a write-write conflict, or a store locked by another opener.
@@ -41,8 +46,10 @@ enum ErrorClass {
 }
 
 impl ErrorClass {
-    fn exit_code(self) -> i32 {
+    pub(crate) fn exit_code(self) -> i32 {
         match self {
+            #[cfg(feature = "import")]
+            Self::Usage => 2,
             Self::Fatal => 1,
             Self::Conflict => 5,
             Self::Validation => 6,
@@ -52,6 +59,8 @@ impl ErrorClass {
 
     fn code(self) -> &'static str {
         match self {
+            #[cfg(feature = "import")]
+            Self::Usage => USAGE_ERROR_CODE,
             Self::Fatal => "fatal_error",
             Self::Conflict => "conflict",
             Self::Validation => "validation_error",
@@ -74,7 +83,7 @@ pub(crate) const EXIT_CODES: &[(i32, &str, &str)] = &[
     ),
     (
         2,
-        "usage_error",
+        USAGE_ERROR_CODE,
         "unknown flag, bad or missing value, extra positional",
     ),
     (
@@ -101,12 +110,33 @@ pub(crate) fn error_code_names() -> Vec<String> {
         .collect()
 }
 
+/// The classified code name of `e` — the agent-feedback hint's prefill
+/// fact, read by this module's process-stderr report and by the statement
+/// path's own error arm (whose injected-writer report never writes the
+/// hint; the outer process-stderr wrapper does).
+pub(crate) fn classified_code_name(e: &relate::Error) -> &'static str {
+    classify(e).class.code()
+}
+
+/// The timeout row's own code name — the statement path's timeout branch
+/// records it as the hint's prefill fact, derived from the one
+/// classification (never a second spelling of the table's string).
+pub(crate) fn timeout_code_name() -> &'static str {
+    Classified::timeout().class.code()
+}
+
+/// The usage-error row's own code name (exit 2) — the hint's prefill fact
+/// for a usage rejection. The `EXIT_CODES` row below names it through this
+/// constant, so the string has one home and no test is needed to keep a
+/// second spelling honest.
+pub(crate) const USAGE_ERROR_CODE: &str = "usage_error";
+
 /// The envelope's `kind`: the engine-error family, one variant per
 /// [`classify`] row. A type rather than a string so the open-site override
 /// can name the semantic family as the classification's own result instead
 /// of re-listing the engine variants that classify into it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ErrorFamily {
+pub(crate) enum ErrorFamily {
     Syntax,
     Semantic,
     Argument,
@@ -257,98 +287,6 @@ fn classify_open(e: &relate::Error) -> Classified {
     classified
 }
 
-/// Which statement of a multi-statement run is executing (ADR-0199). Built by
-/// the batch loop per statement; there is none for a single statement. The
-/// fields are private so the invariant the arithmetic below relies on, that
-/// `1 <= statement <= statements`, is established once, in [`Position::new`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct Position {
-    statement: usize,
-    statements: usize,
-}
-
-impl Position {
-    /// Statement number `statement` (1-based) of `statements`.
-    pub(crate) fn new(statement: usize, statements: usize) -> Self {
-        assert!(
-            (1..=statements).contains(&statement),
-            "statement {statement} of {statements}"
-        );
-        Self {
-            statement,
-            statements,
-        }
-    }
-}
-
-/// The one rendering of a position — `2 of 3` — shared by the ADR-0199
-/// progress line and the ADR-0402 zero-effect note, so the two cannot spell
-/// the numbering differently.
-impl std::fmt::Display for Position {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{} of {}", self.statement, self.statements)
-    }
-}
-
-/// Where a multi-statement run stood when one of its statements failed: its
-/// [`Position`] and whether an explicit `.begin` transaction was open, so the
-/// statements that completed before it are not durable.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct Progress {
-    pub at: Position,
-    pub in_transaction: bool,
-}
-
-impl Progress {
-    /// Statements that completed before the failed one.
-    fn completed(&self) -> usize {
-        self.at.statement - 1
-    }
-
-    /// Statements that completed and are durable: all of them, unless an
-    /// explicit transaction is open (nothing is committed until `.commit`).
-    /// The one place that decision is made; the stderr line and the error
-    /// object both read it.
-    fn committed(&self) -> usize {
-        if self.in_transaction {
-            0
-        } else {
-            self.completed()
-        }
-    }
-
-    /// Statements that never ran.
-    fn not_run(&self) -> usize {
-        self.at.statements - self.at.statement
-    }
-
-    /// The error-object fields for this failure (ADR-0199): the same facts as
-    /// the stderr line, as data.
-    fn error_fields(&self) -> [(String, serde_json::Value); 3] {
-        [
-            ("statement".into(), self.at.statement.into()),
-            ("statements".into(), self.at.statements.into()),
-            ("committed".into(), self.committed().into()),
-        ]
-    }
-
-    /// The stderr line: `statement 2 of 3 failed; 1 completed and committed;
-    /// 1 not run`.
-    pub(crate) fn line(&self) -> String {
-        let completed = self.completed();
-        let done = if self.in_transaction {
-            format!("{completed} completed, not committed (open transaction)")
-        } else {
-            format!("{} completed and committed", self.committed())
-        };
-        format!(
-            "statement {} failed; {done}; {} not run",
-            self.at,
-            self.not_run()
-        )
-    }
-}
-
 /// The one envelope-shape builder (ADR-0194): the five base fields plus the
 /// multi-statement progress fields (ADR-0199). Every failure envelope —
 /// classified engine errors and the ADR-0241 timeout alike — is assembled
@@ -369,7 +307,14 @@ fn error_map(
     .into_iter()
     .collect();
     if let Some(p) = progress {
-        error.extend(p.error_fields());
+        // The ADR-0199 progress fields, spelled here beside the five base
+        // fields they extend — the envelope's key vocabulary stays in this
+        // one builder, the durability facts come from `Progress`.
+        error.extend([
+            ("statement".into(), p.statement().into()),
+            ("statements".into(), p.statements().into()),
+            ("committed".into(), p.committed().into()),
+        ]);
     }
     error
 }
@@ -408,6 +353,24 @@ fn envelope_map(
 fn envelope_json(e: &relate::Error, progress: Option<Progress>) -> String {
     let (_, error) = envelope_map(e, progress);
     envelope_line(error)
+}
+
+/// The failure envelope of a command that is not a query run (`import`,
+/// ADR-0724): its typed failure classes ride the one [`error_map`] builder,
+/// so the (code, exit_code) pair and every envelope field come from the same
+/// place as a query-run failure. `message` is sanitized like the stderr line.
+#[cfg(feature = "import")]
+pub(crate) fn command_envelope(
+    class: ErrorClass,
+    family: ErrorFamily,
+    message: &str,
+) -> serde_json::Value {
+    let classified = Classified {
+        class,
+        kind: family,
+        retryable: false,
+    };
+    serde_json::json!({ "error": error_map(&classified, sanitize_error_text(message), None) })
 }
 
 /// The `{"error": ...}` root wrap as one compact JSON line (ADR-0194) — the
@@ -525,8 +488,10 @@ pub(crate) fn report_query_error(
     // LABS-1736: the process-stderr report path carries the agent feedback
     // pointer exactly as `print_error` does — the injected-writer form
     // below never does, so a test's captured sinks stay clean. The hint is
-    // the agent channel's own gate (`agent_feedback_cmd::error_hint`).
-    crate::agent_feedback_cmd::write_hint(&mut std::io::stderr());
+    // the agent channel's own gate (`agent_feedback_cmd::error_hint`), and
+    // the prefill fact rides the call: this error's classified code name
+    // (the exit table's own, a closed-set value).
+    crate::agent_feedback_cmd::write_hint(&mut std::io::stderr(), Some(classified_code_name(e)));
     code
 }
 
@@ -571,8 +536,9 @@ pub(crate) fn report_open_error(prefix: &str, e: &relate::Error, mode: &Mode) ->
     let error = envelope_map_for(&classified, e, None);
     let code = report_envelope(&classified, error, mode, None, &mut out, &mut diagnostics);
     // LABS-1736: the store-open path's process-stderr binding carries the
-    // same one pointer emission as every other path.
-    crate::agent_feedback_cmd::write_hint(&mut diagnostics);
+    // same one pointer emission as every other path, with this path's own
+    // classified code as the prefill fact.
+    crate::agent_feedback_cmd::write_hint(&mut diagnostics, Some(classified.class.code()));
     code
 }
 
@@ -601,6 +567,7 @@ pub(crate) fn report_timeout_to(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::progress::{Position, Progress};
     use relate::Error as E;
 
     /// The envelope for `e` and `progress`, parsed.
@@ -739,55 +706,6 @@ mod tests {
     }
 
     #[test]
-    fn progress_counts_what_completed_what_is_durable_and_what_never_ran() {
-        let p = |statement, statements, in_transaction| Progress {
-            at: Position::new(statement, statements),
-            in_transaction,
-        };
-        // The first statement fails: nothing completed, the rest never ran.
-        let first = p(1, 3, false);
-        assert_eq!(
-            first.line(),
-            "statement 1 of 3 failed; 0 completed and committed; 2 not run"
-        );
-        // The last fails: everything before it completed, nothing is left.
-        let last = p(3, 3, false);
-        assert_eq!(
-            last.line(),
-            "statement 3 of 3 failed; 2 completed and committed; 0 not run"
-        );
-        // In an open transaction nothing is durable, however much completed.
-        let open = p(3, 4, true);
-        assert_eq!(
-            open.line(),
-            "statement 3 of 4 failed; 2 completed, not committed (open transaction); 1 not run"
-        );
-        assert_eq!(
-            (open.completed(), open.committed(), open.not_run()),
-            (2, 0, 1)
-        );
-        assert_eq!(p(2, 3, false).committed(), 1);
-        // An open transaction is reported as such even when nothing completed
-        // yet, so the wording never claims a commit that did not happen.
-        assert_eq!(
-            p(1, 2, true).line(),
-            "statement 1 of 2 failed; 0 completed, not committed (open transaction); 1 not run"
-        );
-    }
-
-    #[test]
-    #[should_panic(expected = "statement 0 of 3")]
-    fn a_position_before_the_first_statement_is_rejected() {
-        let _ = Position::new(0, 3);
-    }
-
-    #[test]
-    #[should_panic(expected = "statement 4 of 3")]
-    fn a_position_past_the_last_statement_is_rejected() {
-        let _ = Position::new(4, 3);
-    }
-
-    #[test]
     fn envelope_carries_progress_only_for_a_multi_statement_run() {
         let err = E::syntax("x");
         let plain = envelope_value(&err, None);
@@ -797,10 +715,7 @@ mod tests {
                 "{key} on a single statement"
             );
         }
-        let with = Progress {
-            at: Position::new(2, 3),
-            in_transaction: false,
-        };
+        let with = Progress::new(Position::new(2, 3), 0, 0);
         let v = envelope_value(&err, Some(with));
         assert_eq!(v["error"]["statement"], 2);
         assert_eq!(v["error"]["statements"], 3);
@@ -808,12 +723,23 @@ mod tests {
         // The ADR-0194 fields are untouched.
         assert_eq!(v["error"]["code"], "validation_error");
         assert_eq!(v["error"]["exit_code"], 6);
-        let open = Progress {
-            in_transaction: true,
-            ..with
-        };
+        // A transaction opened by the first statement: nothing durable.
+        let open = Progress::new(Position::new(3, 4), 2, 0);
         let v = envelope_value(&err, Some(open));
         assert_eq!(v["error"]["committed"], 0);
+        // One opened mid-run: the statements before it are durable.
+        let mid = Progress::new(Position::new(3, 4), 1, 0);
+        assert_eq!(envelope_value(&err, Some(mid))["error"]["committed"], 1);
+        // A rolled-back block before the failure is durable none of itself.
+        let rolled = Progress::new(Position::new(5, 5), 0, 3);
+        assert_eq!(envelope_value(&err, Some(rolled))["error"]["committed"], 1);
+        // A transaction whose `.begin` was not a statement of this run: the
+        // conservative 0.
+        let unknown_origin = Progress::new(Position::new(2, 3), 1, 0);
+        assert_eq!(
+            envelope_value(&err, Some(unknown_origin))["error"]["committed"],
+            0
+        );
     }
 
     #[test]

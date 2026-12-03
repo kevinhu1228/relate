@@ -1,8 +1,9 @@
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::Path;
+use std::sync::{Arc, Mutex};
 
-use relate::{Database, Error, OpenOptions, Value};
+use relate::{CsvRemote, Database, Error, OpenOptions, RemoteFailure, Value};
 
 use crate::common;
 use common::local_file_url;
@@ -25,6 +26,15 @@ fn csv(db: &Database, source: &str) -> Result<Vec<Vec<Value>>, Error> {
     .map(|r| r.rows)
 }
 
+fn assert_remote_not_enabled(db: &Database, source: &str) {
+    let error = csv(db, source).unwrap_err();
+    assert_eq!(
+        error,
+        Error::execution("LOAD CSV remote sources are not enabled")
+    );
+    assert!(!error.to_string().contains(source));
+}
+
 fn assert_unavailable(db: &Database, source: &str) {
     let error = csv(db, source).unwrap_err();
     assert_eq!(error, Error::execution("LOAD CSV file unavailable"));
@@ -40,7 +50,7 @@ fn default_denies_existing_local_files_and_fixture_is_canned() {
     assert_unavailable(&db, path.to_str().unwrap());
     assert_unavailable(&db, &local_file_url(&path));
     assert_unavailable(&db, "file:///etc/passwd");
-    assert_unavailable(&db, "https://other.example/data.csv");
+    assert_remote_not_enabled(&db, "https://other.example/data.csv");
     let rows = csv(&db, "https://data.neo4j.com/bands/artists.csv").unwrap();
     assert_eq!(rows.len(), 3);
     assert_eq!(
@@ -86,7 +96,6 @@ fn opt_in_is_independent_of_database_uri_and_scopes_regular_files() {
             "names.csv/../names.csv",
             outside.to_str().unwrap(),
             "file://localhost/tmp/outside.csv",
-            "http://example.org/test.csv",
             "file:../outside.csv",
             "file:////dev/zero",
             "file:///etc/passwd",
@@ -96,6 +105,9 @@ fn opt_in_is_independent_of_database_uri_and_scopes_regular_files() {
         ] {
             assert_unavailable(&db, source);
         }
+        // A local root does not enable remote sources: an http URL is told
+        // apart from a missing file.
+        assert_remote_not_enabled(&db, "http://example.org/test.csv");
         assert_unavailable(&db, &local_file_url(&outside));
         assert_unavailable(&db, &format!("{}/../outside.csv", local_file_url(&root)));
         assert_unavailable(&db, &format!("{}/../csv/names.csv", local_file_url(&root)));
@@ -298,4 +310,234 @@ fn in_transactions_terminal_load_csv_keeps_per_row_row_count() {
         "two input rows x two CSV lines: the per-row path emits the body's \
          projected rows, never one pass-through outer row each"
     );
+}
+
+/// A host fetcher with a canned answer that records the URLs it was asked for.
+#[derive(Debug)]
+struct CannedRemote {
+    answer: Result<Vec<u8>, RemoteFailure>,
+    urls: Mutex<Vec<String>>,
+}
+
+impl CannedRemote {
+    fn new(answer: Result<Vec<u8>, RemoteFailure>) -> Arc<Self> {
+        Arc::new(Self {
+            answer,
+            urls: Mutex::new(Vec::new()),
+        })
+    }
+
+    fn serving(body: &str) -> Arc<Self> {
+        Self::new(Ok(body.as_bytes().to_vec()))
+    }
+
+    fn urls(&self) -> Vec<String> {
+        self.urls.lock().unwrap().clone()
+    }
+}
+
+impl CsvRemote for CannedRemote {
+    fn fetch(&self, url: &str, _max_bytes: u64) -> Result<Vec<u8>, RemoteFailure> {
+        self.urls.lock().unwrap().push(url.to_owned());
+        self.answer.clone()
+    }
+}
+
+fn remote_options(remote: &Arc<CannedRemote>) -> OpenOptions {
+    OpenOptions {
+        load_csv_remote: Some(remote.clone()),
+        mode: relate::OpenMode::Writable,
+        ..OpenOptions::default()
+    }
+}
+
+#[test]
+fn remote_sources_are_denied_unless_the_host_supplies_a_fetcher() {
+    let dir = tempfile::tempdir().unwrap();
+    // Neither the default open nor an open with a local root enables them.
+    let plain = Database::open(":memory:").unwrap();
+    assert_remote_not_enabled(&plain, "https://example.org/people.csv");
+    assert_remote_not_enabled(&plain, "http://example.org/people.csv");
+    let rooted = Database::open_with(":memory:", options(dir.path(), None)).unwrap();
+    assert_remote_not_enabled(&rooted, "https://example.org/people.csv");
+}
+
+#[test]
+fn a_host_fetcher_serves_http_sources_through_a_query() {
+    let remote = CannedRemote::serving("name,age\nAda,36\nLin,41\n");
+    let db = Database::open_with(":memory:", remote_options(&remote)).unwrap();
+    let mut conn = db.connect().unwrap();
+
+    // The same URL twice in one statement is one request, and the fragment
+    // never reaches the host.
+    let result = conn
+        .query(
+            "UNWIND [1, 2] AS i \
+             LOAD CSV WITH HEADERS FROM 'https://example.org/people.csv?sig=1#top' AS row \
+             RETURN i, row.name AS name ORDER BY i, name",
+        )
+        .unwrap();
+    assert_eq!(result.rows.len(), 4);
+    assert_eq!(result.rows[0][1], Value::String("Ada".into()));
+    assert_eq!(
+        remote.urls(),
+        vec!["https://example.org/people.csv?sig=1".to_owned()]
+    );
+
+    // A later statement is a new snapshot: it asks the host again.
+    conn.query("LOAD CSV FROM 'https://example.org/people.csv?sig=1' AS row RETURN count(*)")
+        .unwrap();
+    assert_eq!(remote.urls().len(), 2);
+}
+
+#[test]
+fn host_failures_surface_as_generic_typed_errors() {
+    for (failure, message) in [
+        (
+            RemoteFailure::Status(404),
+            "LOAD CSV remote source returned HTTP 404",
+        ),
+        (RemoteFailure::Timeout, "LOAD CSV remote source timed out"),
+        (RemoteFailure::Redirect, "LOAD CSV remote redirect refused"),
+        (
+            RemoteFailure::Unreachable,
+            "LOAD CSV remote source unreachable",
+        ),
+        (
+            RemoteFailure::ExceededLimit,
+            "LOAD CSV file exceeds byte limit",
+        ),
+    ] {
+        let remote = CannedRemote::new(Err(failure));
+        let db = Database::open_with(":memory:", remote_options(&remote)).unwrap();
+        let error = csv(&db, "https://private-host.example/secret/people.csv").unwrap_err();
+        assert_eq!(error, Error::execution(message));
+        assert!(!error.to_string().contains("private-host"), "{error}");
+    }
+}
+
+#[test]
+fn a_remote_fetcher_enables_neither_local_files_nor_credentials_in_urls() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("private.csv");
+    fs::write(&path, "secret\n").unwrap();
+    let remote = CannedRemote::serving("x\n");
+    let db = Database::open_with(":memory:", remote_options(&remote)).unwrap();
+
+    assert_unavailable(&db, path.to_str().unwrap());
+    assert_unavailable(&db, &local_file_url(&path));
+    let error = csv(&db, "https://user:hunter2@example.org/people.csv").unwrap_err();
+    assert_eq!(
+        error,
+        Error::execution("LOAD CSV remote URL must not carry credentials")
+    );
+    assert!(!error.to_string().contains("hunter2"));
+    assert!(remote.urls().is_empty());
+}
+
+#[test]
+fn a_local_root_and_a_remote_fetcher_work_side_by_side() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(dir.path().join("rows.csv"), "local\n").unwrap();
+    let remote = CannedRemote::serving("remote\n");
+    let db = Database::open_with(
+        ":memory:",
+        OpenOptions {
+            load_csv_dir: Some(dir.path().to_path_buf()),
+            load_csv_remote: Some(remote.clone()),
+            mode: relate::OpenMode::Writable,
+            ..OpenOptions::default()
+        },
+    )
+    .unwrap();
+    let local = csv(&db, "rows.csv").unwrap();
+    let remote_rows = csv(&db, "https://example.org/rows.csv").unwrap();
+    assert_eq!(local.len(), 1);
+    assert_eq!(remote_rows.len(), 1);
+    assert_eq!(remote.urls().len(), 1);
+}
+
+#[test]
+fn linenumber_and_file_describe_the_row_the_clause_is_reading() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(dir.path().join("people.csv"), "name\nAda\nLin\n").unwrap();
+    let db = Database::open_with(":memory:", options(dir.path(), None)).unwrap();
+    let mut conn = db.connect().unwrap();
+    // WITH HEADERS: the header is line 1, the first data row is line 2.
+    let headed = conn
+        .query(
+            "LOAD CSV WITH HEADERS FROM 'people.csv' AS row \
+             RETURN row.name AS name, linenumber() AS line, file() AS file",
+        )
+        .unwrap();
+    let file = Value::String("people.csv".into());
+    assert_eq!(
+        headed.rows,
+        vec![
+            vec![Value::String("Ada".into()), Value::Int(2), file.clone()],
+            vec![Value::String("Lin".into()), Value::Int(3), file.clone()],
+        ]
+    );
+    // Without headers every record is data: the first row is line 1.
+    let plain = conn
+        .query("LOAD CSV FROM 'people.csv' AS row RETURN linenumber()")
+        .unwrap();
+    assert_eq!(
+        plain.rows,
+        vec![
+            vec![Value::Int(1)],
+            vec![Value::Int(2)],
+            vec![Value::Int(3)]
+        ]
+    );
+    // `file()` is the spelling the query used: no host directory leaks.
+    let url = local_file_url(&dir.path().join("people.csv"));
+    let by_url = conn
+        .query_with_params(
+            "LOAD CSV FROM $src AS row RETURN file() LIMIT 1",
+            BTreeMap::from([("src".into(), Value::String(url.clone().into()))]),
+        )
+        .unwrap();
+    assert_eq!(by_url.rows, vec![vec![Value::String(url.into())]]);
+    // Outside `LOAD CSV` both are null.
+    let outside = conn.query("RETURN linenumber(), file()").unwrap();
+    assert_eq!(outside.rows, vec![vec![Value::Null, Value::Null]]);
+}
+
+#[test]
+fn a_load_csv_row_variable_is_visible_in_a_scoped_call_body() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("rows.csv");
+    fs::write(&path, "a\nb\n").unwrap();
+    let db = Database::open_with(":memory:", options(dir.path(), None)).unwrap();
+    let mut conn = db.connect().unwrap();
+    let params = BTreeMap::from([("src".into(), Value::String(local_file_url(&path).into()))]);
+    // The row variable of a LOAD CSV inside `CALL () { }` / `CALL (*) { }` /
+    // `CALL (x) { }` is a body binding, as it is inside a bare `CALL { }`.
+    for scope in ["()", "(*)", "", "(q)"] {
+        let query = format!(
+            "WITH 1 AS q CALL {scope} {{ LOAD CSV FROM $src AS row RETURN row[0] AS first }} \
+             RETURN first ORDER BY first"
+        );
+        let rows = conn
+            .query_with_params(&query, params.clone())
+            .unwrap_or_else(|e| panic!("{query}: {e}"))
+            .rows;
+        assert_eq!(
+            rows,
+            vec![
+                vec![Value::String("a".into())],
+                vec![Value::String("b".into())]
+            ],
+            "{query}"
+        );
+    }
+    // An undefined name in the body is still rejected.
+    let err = conn
+        .query_with_params(
+            "CALL () { LOAD CSV FROM $src AS row RETURN missing AS first } RETURN first",
+            params,
+        )
+        .unwrap_err();
+    assert!(err.to_string().contains("missing"), "{err}");
 }

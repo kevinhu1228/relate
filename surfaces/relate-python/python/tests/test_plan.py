@@ -52,6 +52,63 @@ def test_profile_carries_metrics_and_the_walk_start(native_db):
     assert actual["start"]["backward"] is False
 
 
+def _vector_store(db):
+    """A small FLOAT32 vector index the packed matrix can serve exactly."""
+    db.execute(
+        "CREATE VECTOR INDEX idx_doc FOR (n:Doc) ON (n.emb) WITH [n.grp] "
+        "OPTIONS {indexConfig: {`vector.dimensions`: 4, "
+        "`vector.similarity_function`: 'cosine'}}"
+    )
+    db.execute(
+        "UNWIND range(0, 19) AS i CREATE (:Doc {id: i, grp: i % 2, "
+        "emb: vector([toFloat(i % 5) / 4.0, 0.5, toFloat(i % 3) / 2.0, 0.25], "
+        "4, FLOAT32)})"
+    )
+
+
+_VECTOR_SEARCH = (
+    "PROFILE MATCH (n:Doc) SEARCH n IN (VECTOR INDEX idx_doc "
+    "FOR [1.0, 0.5, 0.0, 0.25] LIMIT 5) SCORE AS s RETURN n.id AS id, s"
+)
+
+
+def _vector_scan(doc):
+    """The ``vector_scan`` group of the one operator that ran a scan."""
+    groups = [
+        n["actual"]["vector_scan"]
+        for n in _walk(doc["root"])
+        if n["actual"] and "vector_scan" in n["actual"]
+    ]
+    assert len(groups) == 1, "exactly one operator reports the scan"
+    return groups[0]
+
+
+def test_profile_names_the_path_that_served_a_vector_search(native_db):
+    """The plan document carries the PROFILE vector-scan counts (ADR-0705): the
+    packed matrix answers an exact FLOAT32 view, and a view with an
+    uncommitted write declines to the value sweep — the one way a client
+    observes which path ran."""
+    _vector_store(native_db)
+
+    doc = native_db.execute(_VECTOR_SEARCH).plan
+    assert _vector_scan(doc) == {"matrix": 1, "value_scan": 0}
+
+    native_db.begin_transaction()
+    native_db.execute("CREATE (:Scratch)")
+    pending = native_db.execute(_VECTOR_SEARCH).plan
+    native_db.rollback_transaction()
+    assert _vector_scan(pending) == {"matrix": 0, "value_scan": 1}
+
+
+def test_an_operator_that_ran_no_vector_scan_carries_no_group(native_db):
+    """The counters are presence-only, like ``memo``: a plain scan's
+    operators carry no ``vector_scan`` key."""
+    native_db.execute("CREATE (:Person {name: 'Alice'})")
+    doc = native_db.execute("PROFILE MATCH (p:Person) RETURN p.name AS name").plan
+    for node in _walk(doc["root"]):
+        assert "vector_scan" not in (node["actual"] or {})
+
+
 def test_a_node_warning_carries_its_remedy(native_db):
     native_db.execute("CREATE (:Person)")
     native_db.execute("CREATE (:City)")

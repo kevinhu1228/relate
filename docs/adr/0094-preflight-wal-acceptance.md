@@ -4,7 +4,7 @@ area: engine
 date: 2026-09-24
 deciders: CypherLite maintainers
 name: 0094-preflight-wal-acceptance
-status: proposed
+status: accepted
 tags:
   - wal
 title: Preflight deterministic WAL acceptance before append

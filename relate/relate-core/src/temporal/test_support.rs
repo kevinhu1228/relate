@@ -11,6 +11,7 @@ pub(super) const EPOCH_REF_SECONDS: i64 = 469_020_674;
 
 use chrono::{NaiveDate, NaiveDateTime};
 
+use super::Temporal;
 use crate::Value;
 
 /// A UTC naive datetime from its components — the clock tests' instant
@@ -38,4 +39,11 @@ pub(super) fn component_map(entries: &[(&str, Value)]) -> Value {
             .collect::<BTreeMap<_, _>>()
             .into(),
     )
+}
+
+/// A duration from its ISO spelling — the one duration builder the
+/// component tests share, so no test hand-rolls the constructor call.
+pub(super) fn duration(iso: &str) -> Temporal {
+    super::construct_duration(Some(&Value::String(iso.into())))
+        .expect("a valid ISO duration spelling")
 }

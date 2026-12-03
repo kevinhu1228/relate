@@ -10,7 +10,7 @@ use relate_core::{Error, Result, Value};
 use relate_ir::{walk_scope_children, ChildScope, Expr};
 use relate_names::SmallName;
 
-use crate::eval::{eval, eval_case_with, expr_vars};
+use crate::eval::{binary, eval, eval_case_with, expr_vars, row_independent_leaf, short_circuit};
 use crate::overlay::ExecGraph;
 use crate::row::Row;
 
@@ -38,26 +38,19 @@ impl<'e> FoldedGroup<'e> {
     }
 }
 
-/// Where an aggregate call's value comes from: the group's resolved
-/// accumulators plus the `seed` row a non-aggregate leaf is asked about,
-/// or — in the discovery pass that finds the call sites the accumulators
-/// are built for — nowhere (the call is recorded and reads as null, and
-/// there is no seed row).
+/// The scope one aggregation evaluation reads, travelling through the
+/// recursion: where an aggregate call's value comes from. A folded group
+/// supplies the resolved accumulators plus the `seed` row a non-aggregate
+/// leaf is asked about; the discovery pass that finds the call sites the
+/// accumulators are built for supplies nowhere (the call is recorded and
+/// reads as null, and there is no seed row).
 #[derive(Clone, Copy)]
-enum AggSource<'a, 'e> {
+pub(crate) enum AggScope<'a, 'e> {
     Folded {
         folded: &'a FoldedGroup<'e>,
         seed: Option<&'a Row>,
     },
     Discover(&'a RefCell<Vec<&'e Expr>>),
-}
-
-/// The scope one aggregation evaluation reads, bundled so it travels
-/// through the recursion: the source of every aggregate call's value and,
-/// for a folded group, the seed row a non-aggregate leaf is asked about.
-#[derive(Clone, Copy)]
-pub(crate) struct AggScope<'a, 'e> {
-    source: AggSource<'a, 'e>,
 }
 
 impl<'a, 'e> AggScope<'a, 'e> {
@@ -71,32 +64,28 @@ impl<'a, 'e> AggScope<'a, 'e> {
     /// non-aggregate leaf asks about the row whose names the projection's
     /// aliases shadow.
     pub(crate) fn of_group(folded: &'a FoldedGroup<'e>, seed: Option<&'a Row>) -> Self {
-        Self {
-            source: AggSource::Folded { folded, seed },
-        }
+        Self::Folded { folded, seed }
     }
 
     /// The discovery pass: aggregate calls are recorded into `found`.
     pub(super) fn discovering(found: &'a RefCell<Vec<&'e Expr>>) -> Self {
-        Self {
-            source: AggSource::Discover(found),
-        }
+        Self::Discover(found)
     }
 
     /// The row a non-aggregate leaf is asked about; the discovery pass has
     /// none.
     fn seed(&self) -> Option<&'a Row> {
-        match self.source {
-            AggSource::Folded { seed, .. } => seed,
-            AggSource::Discover(_) => None,
+        match self {
+            Self::Folded { seed, .. } => *seed,
+            Self::Discover(_) => None,
         }
     }
 
     /// The value of the aggregate call at `call`, or its recording.
     fn aggregate_call(&self, call: &'e Expr) -> Result<Value> {
-        match self.source {
-            AggSource::Folded { folded, .. } => folded.value(call),
-            AggSource::Discover(found) => {
+        match self {
+            Self::Folded { folded, .. } => folded.value(call),
+            Self::Discover(found) => {
                 found.borrow_mut().push(call);
                 Ok(Value::Null)
             }
@@ -106,7 +95,7 @@ impl<'a, 'e> AggScope<'a, 'e> {
     /// Whether this is the discovery pass, whose combinators stop after
     /// their children are walked.
     fn is_discovery(&self) -> bool {
-        matches!(self.source, AggSource::Discover(_))
+        matches!(self, Self::Discover(_))
     }
 }
 
@@ -155,6 +144,18 @@ fn bind_child<'e>(children: &mut Vec<(String, &'e Expr)>, name: String, child: &
 /// The canonical rebuild ([`Expr::map_children`]) walks the same children
 /// in the same order, so the name stream and the rebuild positions cannot
 /// drift — the cursor's exhaustion is the invariant that pins it.
+///
+/// Each enclosing child is recursively `agg_eval`'d under its synthetic
+/// name and the rebuilt expression runs as scalar `eval` over a row seeded
+/// from the scope's seed row (a harmless superset of whatever the child
+/// leaves read). The single-wrapper positions (unary, property, IS TYPE,
+/// IS NORMALIZED, the chrono comparisons, subscripts, slices, map
+/// projections, non-aggregate calls) bind every child; the front leaves
+/// them open, this is the executor's classification. List and map
+/// literals ride the same walk, so scalar `eval`'s per-allocation charge
+/// holds on this second evaluation path. CASE keeps its own folded-pass
+/// arm — its arms must select before they evaluate — while its discovery
+/// rides this shared walk (ADR-0198 ruling 2).
 fn bind_enclosing_children<'e>(
     expr: &'e Expr,
     prefix: &str,
@@ -189,7 +190,6 @@ pub(crate) fn agg_eval<'e>(
     expr: &'e Expr,
     params: &BTreeMap<String, Value>,
 ) -> Result<Value> {
-    let seed = scope.seed();
     match expr {
         Expr::CountStar => scope.aggregate_call(expr),
         Expr::Function { name, .. } => {
@@ -230,27 +230,31 @@ pub(crate) fn agg_eval<'e>(
                 agg_eval(graph, scope, expr, params)
             })
         }
-        // Every compound arm rides the one bind-and-rebuild
-        // ([`bind_enclosing_children`]): each enclosing-scope child is
-        // recursively `agg_eval`'d and bound under its synthetic
-        // `__agg_c{i}` name, and the rebuilt expression — which references
-        // those names — runs as scalar `eval` over a row seeded from the
-        // scope's seed row (a harmless superset of whatever the child
-        // leaves read). The per-element bodies of the
-        // comprehension/quantifier/reduce forms stay their original
-        // subtrees (the scope model's classification), and the
-        // single-wrapper positions (LABS-744 — unary, property, IS TYPE,
-        // IS NORMALIZED, the chrono comparisons, subscripts, slices, map
-        // projections, non-aggregate calls) bind every child: the front
-        // leaves them open (its `agg_enter_child` vocabulary is
-        // narrower); this is the executor's classification. CASE keeps an
-        // arm above for the folded pass only — its arms must select
-        // before they evaluate; its discovery rides this shared walk
-        // with every other compound (ADR-0198 ruling 2).
-        // List and map literals ride the canonical walk too: the rebuilt
-        // literal goes through scalar `eval`'s own arms, whose
-        // per-allocation charge (REL8-1372) therefore holds on this second
-        // evaluation path with no second mechanism here.
+        // The same absorbing-constant fold `eval`'s scalar `Expr::Binary`
+        // arm applies (`count(*) OR true` never evaluates `count(*)`): tried
+        // before the bind-and-rebuild, which would otherwise `agg_eval` the
+        // discarded operand — discovering and computing an aggregate call
+        // the folded value never reads. A non-absorbing binary node falls
+        // through to the same compound path every other arm below rides.
+        Expr::Binary { op, left, right } => match op.absorbing_constant(left, right) {
+            Some(_) if scope.is_discovery() => Ok(Value::Null),
+            Some(folded) => Ok(Value::Bool(folded)),
+            // Outside discovery a decided left operand ends the connective
+            // as it does in `eval` (ADR-0761): the right operand's scalar
+            // parts (`1 / x`) are never evaluated. Both operands are read
+            // once — the left's aggregates are already bound — and combined
+            // directly, so a nested chain stays linear.
+            None if op.decisive_value().is_some() && !scope.is_discovery() => {
+                let l = agg_eval(graph, scope, left, params)?;
+                match short_circuit(*op, &l)? {
+                    Some(decided) => Ok(Value::Bool(decided)),
+                    None => binary(graph, *op, l, agg_eval(graph, scope, right, params)?),
+                }
+            }
+            None => agg_eval_compound(graph, scope, expr, params),
+        },
+        // Every compound arm rides the one bind-and-rebuild (see
+        // `bind_enclosing_children`, which owns the rationale).
         Expr::List(_)
         | Expr::Map(_)
         | Expr::ListComp { .. }
@@ -258,7 +262,6 @@ pub(crate) fn agg_eval<'e>(
         | Expr::Quantifier { .. }
         | Expr::Reduce { .. }
         | Expr::AllReduce { .. }
-        | Expr::Binary { .. }
         | Expr::Unary { .. }
         | Expr::Property { .. }
         | Expr::IsType { .. }
@@ -267,21 +270,15 @@ pub(crate) fn agg_eval<'e>(
         | Expr::Subscript { .. }
         | Expr::Slice { .. }
         | Expr::MapProjection { .. } => agg_eval_compound(graph, scope, expr, params),
-        Expr::Int(i) => Ok(Value::Int(*i)),
-        Expr::Float(f) => Ok(Value::Float(*f)),
-        Expr::Bool(b) => Ok(Value::Bool(*b)),
-        Expr::String(s) => Ok(Value::String(s.as_str().into())),
-        Expr::Null => Ok(Value::Null),
-        // A parameter does not need a row. An empty group still resolves
-        // it, so `count(a) > $p` and `collect(n) + [3]` keep the literal's
-        // result when the literal was auto-parameterized (ADR-0503).
-        Expr::Parameter(name) => params
-            .get(name)
-            .cloned()
-            .ok_or_else(|| Error::parameters_missing([name.as_str()])),
-        _ => match seed {
-            Some(row) => eval(graph, row, expr, params),
-            None => Ok(Value::Null),
+        // The row-independent leaves resolve without a seed, so an empty
+        // group keeps the literal's result (ADR-0503); every other leaf
+        // asks the seed row, and there is none for an empty group.
+        _ => match row_independent_leaf(expr, params) {
+            Some(leaf) => leaf,
+            None => match scope.seed() {
+                Some(row) => eval(graph, row, expr, params),
+                None => Ok(Value::Null),
+            },
         },
     }
 }
@@ -299,31 +296,31 @@ fn agg_eval_compound<'e>(
     let mut children = Vec::new();
     let prefix = fresh_prefix(graph, scope.seed(), expr);
     let rebuilt = bind_enclosing_children(expr, &prefix, &mut children);
-    agg_eval_combinator(graph, scope, &children, params, || rebuilt)
+    agg_eval_combinator(graph, scope, &children, params, rebuilt)
 }
 
 /// Shared shape of the transparent-combinator arms: recursively `agg_eval`
 /// each child, bind the results under their synthetic `__agg_*` names in a
 /// row seeded from the scope's seed row (cloned, or default when there is
-/// none), and delegate the `rebuild`'d combinator — which references those
+/// none), and delegate the `rebuilt` combinator — which references those
 /// names via `Expr::Variable` — to scalar `eval`.
-fn agg_eval_combinator<'e, S: AsRef<str>>(
+fn agg_eval_combinator<'e>(
     graph: &ExecGraph<'_>,
     scope: AggScope<'_, 'e>,
-    children: &[(S, &'e Expr)],
+    children: &[(String, &'e Expr)],
     params: &BTreeMap<String, Value>,
-    rebuild: impl FnOnce() -> Expr,
+    rebuilt: Expr,
 ) -> Result<Value> {
     let mut row = scope.seed().cloned().unwrap_or_default();
     for (name, child) in children {
-        row.insert(name.as_ref().into(), agg_eval(graph, scope, child, params)?);
+        row.insert(name.as_str().into(), agg_eval(graph, scope, child, params)?);
     }
     if scope.is_discovery() {
         // The children are walked and recorded; the wrapper runs over the
         // folded values only once a group has them.
         return Ok(Value::Null);
     }
-    eval(graph, &row, &rebuild(), params)
+    eval(graph, &row, &rebuilt, params)
 }
 
 #[cfg(test)]

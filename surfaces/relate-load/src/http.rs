@@ -417,35 +417,44 @@ impl ResultFormat {
     }
 }
 
+/// The one spelling of each versioned typed Query API media type — the
+/// entries the response-side `Accept` ladder below and the request-side
+/// dialect (`crate::push::wire::TypedRequestVersion::media_type`) both
+/// compose from, so a version's media type is spelled once.
+pub(crate) const TYPED_MEDIA_V1_0: &str = "application/vnd.neo4j.query.v1.0";
+pub(crate) const TYPED_MEDIA_V1_1: &str = "application/vnd.neo4j.query.v1.1";
+pub(crate) const TYPED_MEDIA_V1_2: &str = "application/vnd.neo4j.query.v1.2";
+
 /// The typed Query API media-type ladder (ADR-0181): `.v1.2` on Neo4j
 /// 2026.09, `.v1.0` on 5.26, the unversioned type last. `application/json`
 /// is deliberately absent — a source without typed JSON answers 406 and the
 /// pull fails loudly instead of silently loading untyped strings (LABS-186).
+/// Composed of the three version consts above; a unit test pins the
+/// composition (const `&str` concatenation is not stable, and a formatting
+/// dependency for one header would cost more than the pin).
 pub const TYPED_ACCEPT_HEADER: &str = "application/vnd.neo4j.query.v1.2;q=1.0, application/vnd.neo4j.query.v1.1;q=0.9, application/vnd.neo4j.query.v1.0;q=0.8, application/vnd.neo4j.query;q=0.7";
-
-/// The typed Query API v2 **request** media type: parameter values sent as
-/// `{"$type": …, "_value": …}` envelopes, the inverse of the typed response
-/// ladder above. The push client uses v1.2 for types added after the
-/// unversioned v1.0 dialect, including vectors and UUIDs (ADR-0401).
-pub const TYPED_CONTENT_TYPE: &str = "application/vnd.neo4j.query.v1.2";
 
 /// The request `Content-Type` a Query API v2 POST sends: plain JSON
 /// parameters (every existing caller) or the typed parameter envelopes (the
 /// push write path, which sends engine values as their `$type` tags so the
-/// remote keeps the Cypher type — ADR-0401).
+/// remote keeps the Cypher type — ADR-0401) under the media type the
+/// caller's dialect picked — the transport takes the media type as data
+/// and knows nothing about the versioned dialect that chose it.
 #[derive(Clone, Copy)]
 enum ContentFormat {
     /// `Content-Type: application/json`.
     PlainJson,
-    /// The v1.2 typed request form used by push (ADR-0401).
-    TypedJson,
+    /// The typed request form used by push (ADR-0401), at the media type
+    /// the batch's values gated
+    /// ([`crate::push::wire::TypedRequestVersion::media_type`]).
+    TypedJson(&'static str),
 }
 
 impl ContentFormat {
     fn content_type(self) -> &'static str {
         match self {
             ContentFormat::PlainJson => "application/json",
-            ContentFormat::TypedJson => TYPED_CONTENT_TYPE,
+            ContentFormat::TypedJson(media_type) => media_type,
         }
     }
 }
@@ -696,27 +705,28 @@ pub fn run_query(
     parameters: &serde_json::Map<String, Json>,
     allow_plaintext: bool,
 ) -> Result<Json, LoadError> {
-    let (url, _body_bytes, reader) = post_query(
+    buffered_query(
+        ContentFormat::PlainJson,
+        ResultFormat::PlainJson,
         creds,
         cypher,
         parameters,
         allow_plaintext,
-        ContentFormat::PlainJson,
-        ResultFormat::PlainJson,
-        BodyDeadline::Global,
-    )?;
-    let text = read_response_body(reader, &url)?;
-    parse_v2_response(&text)
+    )
+    .map(|(json, _)| json)
 }
 
-/// Run one buffered Query API v2 write whose **parameters** are typed
-/// envelopes (`Content-Type: application/vnd.neo4j.query.v1.2`, ADR-0401): the
-/// push write path's entry point, and the only caller that sends typed
-/// request bodies. Responses stay plain JSON (the write's own row data is
-/// ignored; errors surface through the shared non-2xx mapping). Returns the
-/// parsed response and the serialized request body's byte count, the number
-/// the push report's byte total sums.
-pub fn run_query_typed_params(
+/// The one buffered Query API v2 flow every non-streaming caller shares
+/// with [`run_query`]: POST through the shared [`post_query`] prelude,
+/// read the whole body (under the response cap), parse it as a v2
+/// response. Returns the parsed response and the serialized request
+/// body's byte count — the number the push report's byte total sums;
+/// plain callers ignore it. `content` picks the request `Content-Type`,
+/// `format` the `Accept` header, so the buffered paths cannot drift into
+/// separate request builders.
+fn buffered_query(
+    content: ContentFormat,
+    format: ResultFormat,
     creds: &Credentials,
     cypher: &str,
     parameters: &serde_json::Map<String, Json>,
@@ -727,13 +737,40 @@ pub fn run_query_typed_params(
         cypher,
         parameters,
         allow_plaintext,
-        ContentFormat::TypedJson,
-        ResultFormat::PlainJson,
+        content,
+        format,
         BodyDeadline::Global,
     )?;
     let text = read_response_body(reader, &url)?;
     let json = parse_v2_response(&text)?;
     Ok((json, body_bytes))
+}
+
+/// Run one buffered Query API v2 write whose **parameters** are typed
+/// envelopes (ADR-0401) under the given typed request media type: the
+/// push write path's entry point, and the only caller that sends typed
+/// request bodies. The transport takes the media type as data — which
+/// versioned dialect it names, and what a rejection of that dialect
+/// means, is the push side's knowledge
+/// ([`crate::push::wire::TypedRequestVersion`], which also interprets a
+/// 415 on it). Responses stay plain JSON (the write's own row data is
+/// ignored). Returns the parsed response and the serialized request
+/// body's byte count, the number the push report's byte total sums.
+pub(crate) fn run_query_typed_params(
+    creds: &Credentials,
+    cypher: &str,
+    parameters: &serde_json::Map<String, Json>,
+    content_type: &'static str,
+    allow_plaintext: bool,
+) -> Result<(Json, u64), LoadError> {
+    buffered_query(
+        ContentFormat::TypedJson(content_type),
+        ResultFormat::PlainJson,
+        creds,
+        cypher,
+        parameters,
+        allow_plaintext,
+    )
 }
 
 fn read_response_body(reader: impl Read, url: &str) -> Result<String, LoadError> {

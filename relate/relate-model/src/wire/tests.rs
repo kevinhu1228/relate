@@ -109,11 +109,10 @@ fn no_structured_variant_is_a_display_string() {
 
 #[test]
 fn vector_is_structured_not_display_string() {
-    let v = CypherValue::Vector {
-        coord: crate::value::VectorCoordKind::Int8,
-        dim: 2,
-        values: vec![CypherValue::Int(1), CypherValue::Int(-2)],
-    };
+    let v = CypherValue::vector(
+        crate::value::VectorCoordKind::Int8,
+        crate::vector::coords::VectorCoords::from_int(vec![1i64, -2]),
+    );
     let got = value_to_wire_json(&v);
     assert_eq!(
         got,
@@ -334,6 +333,31 @@ fn column_type_name_covers_the_adr_0224_set() {
     }));
     // Null stamps ANY (ADR-0224 stamping rule).
     assert_eq!(super::column_type_name(&CypherValue::Null), "ANY");
+}
+
+#[test]
+fn the_uuid_kind_classifies_and_crosses_its_wire_string() {
+    // ADR-0747: the reserved name goes live — a Uuid value classifies
+    // `UUID` on both sides of the bridge, and its wire JSON is the
+    // canonical hyphenated string (so the recording format is unchanged).
+    let u = CypherValue::Uuid(0x550e8400_e29b_41d4_a716_446655440000);
+    assert_eq!(super::column_type_name(&u), "UUID");
+    assert_eq!(
+        value_to_wire_json(&u),
+        serde_json::json!("550e8400-e29b-41d4-a716-446655440000")
+    );
+    // The display form is the bare text — not a quoted string.
+    assert_eq!(u.to_string(), "550e8400-e29b-41d4-a716-446655440000");
+    // Equality is within the kind only; two UUIDs never order.
+    assert_eq!(u, CypherValue::Uuid(0x550e8400_e29b_41d4_a716_446655440000));
+    assert_ne!(
+        u,
+        CypherValue::Str("550e8400-e29b-41d4-a716-446655440000".into())
+    );
+    assert_eq!(
+        u.partial_cmp(&CypherValue::Uuid(0x550e8400_e29b_41d4_a716_446655440001)),
+        None
+    );
 }
 
 #[test]

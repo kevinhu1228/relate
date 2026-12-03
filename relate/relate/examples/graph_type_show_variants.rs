@@ -1,13 +1,12 @@
-//! `SHOW CURRENT GRAPH TYPE AS CONSOLIDATED | AS FLATTENED` (CIP-275,
-//! ADR-0371 preview gate `graph-type-show-variants`): two display-only
-//! views of the stored graph type. `AS CONSOLIDATED` shows the independent
+//! `SHOW CURRENT GRAPH TYPE AS CONSOLIDATED | AS FLATTENED` (ADR-0638):
+//! two display-only views of the stored graph type. `AS CONSOLIDATED` shows the independent
 //! constraints as the element types they would be; `AS FLATTENED` inlines
 //! every inherited definition into each node element type. Neither alters
 //! the graph type.
 //!
 //! Run with `cargo run -p relate --example graph_type_show_variants`.
 
-use relate::{Database, Value};
+use relate::{Database, OpenOptions, PreviewFeature, PreviewFeatures, Value};
 
 /// The specification column of one `SHOW CURRENT GRAPH TYPE` statement.
 fn specification(conn: &mut relate::Connection, statement: &str) -> relate::Result<String> {
@@ -20,15 +19,22 @@ fn specification(conn: &mut relate::Connection, statement: &str) -> relate::Resu
 
 fn main() -> relate::Result<()> {
     // The variants and the implied-label inheritance they inline are
-    // preview features (ADR-0371). This in-process mutation is
-    // example-only: a library must not set the process environment, the
-    // process owner sets RELATE_PREVIEW before open. The variable is read
-    // once, at open.
-    std::env::set_var(
-        "RELATE_PREVIEW",
-        "graph-type-implied-labels,graph-type-show-variants",
-    );
-    let db = Database::open(":memory:")?;
+    // preview features (ADR-0371), and both scopes are hidden
+    // (ADR-0756): no preview source can name them, so the opt-in here
+    // is the typed open option — the embedder's choice, an
+    // already-resolved set built from the registry's own constructor
+    // (a library must not set the process environment). The set is
+    // read once, at open.
+    let preview = PreviewFeatures::none()
+        .with_feature(PreviewFeature::GraphTypeImpliedLabels)
+        .with_feature(PreviewFeature::GraphTypeShowVariants);
+    let db = Database::open_with(
+        ":memory:",
+        OpenOptions {
+            preview,
+            ..Default::default()
+        },
+    )?;
     let mut conn = db.connect()?;
 
     // A graph type with an inheritance edge (C implies A and D, A implies

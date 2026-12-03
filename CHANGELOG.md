@@ -7,6 +7,318 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.5.0] — 2026-12-01
+
+### Added
+
+- The agent-feedback pointer is now hard to miss (ADR-0588 revision): an
+  agent-mode run's first failing diagnostic carries a hint prefilled with
+  the failing command and its error code, worded by the grant — a live grant
+  gets the report-first, approval-gated instruction with a ready
+  `relate agent-feedback` command; no grant points at `relate feedback
+  enable`; an opted-out telemetry ladder shows nothing. `relate
+  agent-context` prints a `Feedback:` block, agent-mode `relate --help`
+  ends with one pointer line, and the skill bundle leads with an imperative
+  "report friction before moving on" section (draft the friction, show the
+  person, send only after their approval).
+- `relate extension install <name> --from URL` installs a package from a URL: the
+  manifest the URL names (a last path segment ending in `.json`), or a path
+  `extension.json` is appended to, with the executable fetched from the manifest's own
+  folder or a relative subfolder. A pasted `github.com` blob or tree URL is rewritten to
+  its raw-content form first, so the page you browsed installs as-is.
+- `LOAD CSV` reads `http://` and `https://` URLs when `relate query` is given
+  `--load-csv-remote`. Redirects are followed (up to 10 hops), an `https` URL never
+  downgrades to `http`, and the 8 MiB source limit binds the decoded body. The flag is
+  off by default, is not accepted by `relate serve`, and adds a `load-csv-remote` cargo
+  feature (in the `full` and `agent` bundles). Embedding applications opt in with
+  `OpenOptions::load_csv_remote`, supplying their own fetcher; the engine takes no
+  networking dependency (ADR-0723).
+- `relate import` builds a new store from neo4j-admin-style CSV or Parquet
+  files (local paths, globs, or http(s) URLs) in one streaming pass: delimiter
+  and column types are detected, ids resolve across files, and the store opens
+  with a clean WAL and a range index per named id property. An existing target
+  exits 5, rejected input exits 6 with the file and line (ADR-0724).
+- Parquet inputs keep their own column types; plain column names are mapped
+  with a two-row name-mapping file or an inline
+  `--nodes 'Tag={tagId:ID(Tag)=Id; name=TagName},tags.parquet'` mapping.
+- Parquet dates and timestamps import as `date`, `localdatetime` and `datetime`
+  values (or ISO-8601 text through a `:string` header type); spaces around the
+  commas of a file list are ignored.
+- Remote inputs include presigned S3 URLs (query string kept as given);
+  native `s3://` is not read.
+- `linenumber()` and `file()` now work inside `LOAD CSV`: `linenumber()` is
+  the 1-based record number (the header is line 1 under `WITH HEADERS`),
+  `file()` is the source as the query spelled it, and both are `null`
+  outside a `LOAD CSV`. They were listed but failed as unknown functions.
+- A relationship type list written with the deprecated `|:` separator
+  (`MATCH (n)-[:R|:T]->()`) now raises a `01N01` deprecation notification
+  (`':R|:T' is deprecated. It is replaced by ':R|T'.`), under `EXPLAIN` and
+  `PROFILE` (a plain run carries no statement-scoped notification).
+- `relate import` reads vector columns: a quoted
+  `"emb:vector{coordinateType:float,dimensions:768}"` header (neo4j-admin's
+  spelling; `byte`, `short`, `int`, `long`, `float` or `double`, 1 to 4096
+  dimensions) makes a CSV column of `;`-separated coordinates, or a Parquet
+  list or fixed-size-list column of numbers, a `VECTOR` value. A wrong length,
+  a non-number or an out-of-range integer is a rejected row. No vector index is
+  created; run `CREATE VECTOR INDEX` afterwards.
+- `PROFILE` of a vector `SEARCH` (and `db.index.vector.queryNodes`) now reports which path answered it: `VectorScanMatrix` and `VectorScanValue` count the scans the packed matrix and the `Value` scan each served, on the operator that ran them (`ClauseMetrics::vector_scan` in Rust).
+- A store may carry `relate.yaml` at its root — a markdown vault, a native
+  directory, or in-band inside a `.rl` bundle — declaring the preview features
+  its clients admit (`preview: [ontology]`). Every open of the store resolves
+  them with no environment variable or flag, as an additive union with
+  `RELATE_PREVIEW` and the new typed opt-in; an unknown key, feature name, or
+  format version refuses the open naming the file. An empty or comment-only
+  file declares nothing. `relate clone` carries the file into the clone, and
+  into a markdown vault also the committed ontology file (`ontology.yaml`, or
+  the file `markdown.ontology` names) at the same path (ADR-0719).
+- To set or change a `.rl` bundle's config, put a `relate.yaml` next to the
+  `.rl` file: the next writable open validates it, stores it in the bundle,
+  and renames it `relate.loaded.yaml`. An empty `relate.yaml` clears the
+  bundle's config; a read-only open leaves the file for the next writable one.
+- The typed preview opt-in: `--preview NAME[,NAME]` on `relate query` and
+  `relate serve`, `preview=` on the Python `connect`/`Connection`/`Database`,
+  and a `preview` parameter on the wasm `RelateDb` constructor and `open` —
+  the only preview source a wasm page has. A repeated `--preview` adds to the
+  set.
+- `SHOW SETTINGS` lists one `relate.preview.<name>` row per enabled feature,
+  its description naming which sources enabled it, and runs from any namespace.
+- `markdown.ontology` in `relate.yaml` relocates a vault's committed ontology
+  file; a JSON Schema for the file ships at
+  `relate/relate-storage/schema/relate-yaml-1.schema.json` for editor
+  validation.
+- Under `RELATE_PREVIEW=ontology`, `CALL dbms.listCapabilities()` lists an
+  `ontology.supported.version` row: the highest Ontology Graph Spec
+  version the engine accepts, today `1.1.0`, mirroring Neo4j's own
+  capability entry so ontology tooling reads the same fact from either
+  engine. Stores opened without the opt-in answer the same four rows as
+  before.
+- Embedded Rust API: `Connection::set_access_mode(AccessMode)` arms the same engine-side refusal for any caller (default `Write` refuses nothing).
+
+### Changed
+
+- `EXPLAIN` and `PROFILE` plan nodes show the planner's own estimate, with a
+  new `EstimateProvenance` (`measured`, `sampled`, `statistic` or `defaulted`) naming the
+  ladder level behind `EstimatedRows`, in the plan wire, the `relate.plan/v1`
+  document and the Go, Java, JavaScript and Python clients. A `defaulted`
+  estimate is the default-selectivity table's guess, not a measurement. A bare
+  relationship start (`MATCH ()-[:T]->()`) no longer shows the type's row
+  count, and a filtered scan no index serves shows its default-selectivity
+  estimate instead of the whole label count (ADR-0708, proposed).
+- Vector values now store their coordinates packed per family (4/8/8 bytes
+  per coordinate instead of 48): a 10k × 384 vector store uses ~45% less
+  process memory, vector `SEARCH` answers ~2× faster than the previous
+  packed-matrix release on the same workload, and bulk loads are ~3×
+  faster. Answers, scores, orderings and the durable JSON are unchanged.
+- The Go client's `relate.Vector` is replaced by `relate.IntVector`
+  (`DType`, `Ints`) and `relate.FloatVector` (`DType`, `Floats`): the
+  coordinate family is the type, so a vector binds through the matching
+  putter and a nil coordinate slice binds a zero-dimension vector.
+- `relate push --query` now fails with a shape error when a returned variable
+  holds a scalar at run time, such as `UNWIND [1, 2] AS n RETURN n` or
+  `WITH 1 AS n RETURN n` (both pass the static graph-shape check). The scalar
+  was previously dropped silently; a `null` cell (an absent `OPTIONAL MATCH`
+  element) is still skipped.
+- An `http(s)` `LOAD CSV` source now fails with `LOAD CSV remote sources are not enabled`
+  instead of the generic `LOAD CSV file unavailable`, and an enabled fetch reports one
+  generic reason (`HTTP <status>`, timed out, redirect refused, unreachable, invalid URL,
+  credentials in the URL) that never names the URL. Local-file messages are unchanged.
+- `SHOW DATABASES` reports the served endpoint in its `address` column — the
+  bound `host:port` of the Bolt (else HTTP) listener — instead of the fixed
+  `localhost:7687`, and null on an embedded store that no surface serves.
+- `relate agent-feedback` is gated by the person's feedback grant alone: `DO_NOT_TRACK`,
+  `RELATE_TELEMETRY` and the config `telemetry` key govern automatic usage metrics only
+  and no longer suppress a granted report, the agent error hint, or the `relate feedback`
+  state line. The install/upgrade grant ask stays quiet when telemetry is off.
+- Every `agent-feedback` outcome carries a plain-language `message` (also printed to
+  stderr) saying whether the report went out and what to do next, and only `sent` exits 0:
+  a `skipped` outcome now exits 1. The `do_not_track` and `telemetry_off` reasons are gone.
+- A FLOAT32 vector now counts 4 bytes per coordinate against a statement's workspace budget (it counted 8), and the vector `SEARCH` scan reads one property per candidate instead of rebuilding every candidate's full property map.
+- Native store directories now carry `.relate.lock` / `.relate.writer`
+  ownership markers with `RELATE-LOCK-v1 root|wal` role bytes instead of
+  the pre-rename `.cypherlite.*` spelling; a store still carrying the
+  legacy spelling is adopted in place at its first writable open, and a
+  read-only open of an un-adopted store refuses naming that repair
+  (ADR-0738).
+- A markdown vault's committed `ontology.yaml` no longer installs the ontology
+  document (`db.ontology.get`, `Database::ontology_document`) unless the
+  `ontology` preview feature is enabled by some source — declare it in the
+  vault's `relate.yaml` to keep the previous behavior. The file's key
+  bindings, relationship vocabulary, graph type and indexes still apply on
+  every open.
+- The copyright holder in the license notices now reads `Copyright 2026 Neo4j, Inc.` (was "The Relate Authors") — the LICENSE appendix and the copies shipped with the Python wheel, the .NET client and the binary releases, plus the third-party notices, matching the website.
+
+### Fixed
+
+- `round()`'s precision argument accepts the full int32 range instead of
+  erroring above 15: a precision at or above the value's own decimal scale
+  returns the value unchanged (live-verified against the reference engine),
+  a precision above the int32 range fails naming the bounds, and a negative
+  one keeps its ArgumentError with the reference engine's message.
+- The `duration.between`/`duration_between`/`duration.in*` family's rejection of
+  non-temporal operands now reports live Neo4j's message byte-for-byte —
+  `Invalid call signature for Between: Provided input was [String("abc"), String("def")]`,
+  the echoed inputs rendered as Neo4j's `AnyValue.prettyPrint()` prints them
+  (`Long(123)`, `Double(1.500000e+00)`, `Boolean('true')`, `List{…}`, `Map{k -> v, …}`,
+  bare-id entities, `ByteArray[…]`, `UUID(…)`, temporals/points in display form) —
+  instead of the engine's own `Invalid call signature: <spelling> needs temporal values`
+  wording. Class (`ProcedureError`), GQLSTATUS (42001) and the
+  `Neo.ClientError.Procedure.ProcedureCallFailed` Bolt code are unchanged. Every
+  rendering shape and both rounding-carry signs were probed against
+  Neo4j 2026.10.1 (REL8-2359).
+- A deprecated function called inside a SEARCH match filter (`id(m) IN …`) now reports one deprecation notification per call site, like every other call position, instead of one for the whole statement.
+- A scalar right operand of `IN` — e.g. a number, string, boolean or temporal parameter — now answers as membership in the one-element list holding it (`x IN 7` is `x IN [7]`), instead of raising a type error. Containers that are not lists (a map, a vector) still raise the type error, the compile-time literal form (`1 IN 2`) still rejects, and vector/fulltext search filters keep their own list rule.
+- A unit `CALL` subquery whose body ends in another `CALL` subquery no
+  longer changes the outer row count: the outer rows pass through
+  unchanged (an empty inner stream used to drop them, a many-row one
+  duplicated them), matching Neo4j; `WHEN` branch bodies ending in a
+  nested unit `CALL` keep the driving row the same way, and the
+  trailing `FINISH` workaround is no longer needed (#921)
+- A property predicate inside a fulltext `SEARCH` window's inner `WHERE` (e.g. `WHERE p.age > 20` in `SEARCH p IN (FULLTEXT INDEX ix FOR 'red' …)`) now rejects with Neo4j's invalid-predicate error instead of silently filtering; the same filtering remains available through the MATCH's own `WHERE`. Vector windows keep their predicate forms unchanged.
+- A builtin call whose declared return type is a list, used where a boolean is required (e.g. `WHERE tail([1,2,3])`, `x AND labels(n)`), now raises a compile-time coercion type error instead of taking the deprecated list-to-boolean conversion. Parameters, property reads and projections keep their answers.
+- A `--github` install records its pin before the package lands and rolls it back when
+  the landing fails, so a failed install can no longer leave an installed package whose
+  recorded pin is missing (which would have let a later install approve a moved pin
+  silently).
+- Component accessors (`.year`, `.month`, `.day`, `.week`, `.weekYear`, `.ordinalDay`, `.dayOfWeek`, the clock parts, `.offset`, `.timezone`, …) now read far-year values (±999999999) instead of failing with "no such component". `.epochSeconds`/`.epochMillis` on a far-year datetime read exactly while the millisecond count fits a 64-bit integer, and otherwise fail with a typed out-of-range error, as the reference engine does.
+- `USING INDEX n:L(p)` is accepted when the `WHERE` clause reads that property with `IS NOT NULL` (a range index serves it), instead of failing as an unfulfillable hint. `IS NULL` still cannot fulfil a hint.
+- Arrow vector columns record their coordinate kind in the field's value-type
+  marker (`relate.value_type=vector-v1:FLOAT16`, `vector-v1:BFLOAT16`, and the
+  other six kinds), and the decoder checks the physical Arrow dtype against it,
+  so a FLOAT16 or BFLOAT16 vector no longer round-trips as FLOAT32. The older
+  unkinded `vector-v1` marker still decodes, inferring the kind from the dtype;
+  readers older than this change reject the new marker.
+  The Arrow writer now also refuses a FLOAT16, BFLOAT16 or FLOAT32 coordinate
+  its kind cannot hold exactly (an integer such as 100000 under FLOAT16)
+  instead of writing a batch the reader rejects.
+- `relate.Point` is now hashable (consistent with `==`, `-0.0` and `0.0`
+  hash alike), so a point works as a dict key or set member, and
+  `Relationship` supports `in` over its properties like `Node` does.
+- A standalone call to a local procedure (`DEFINE PROCEDURE`, behind
+  `RELATE_PREVIEW=local-callables`) returns the procedure's columns: `CALL p(1)`
+  and `CALL p(1) YIELD *` no longer return an empty result, and `CALL p` takes
+  its arguments from same-named query parameters. Local calls also follow the
+  call-site rules of registered procedures: `YIELD *` is for a standalone call
+  only, a query cannot end with `CALL … YIELD`, an in-query call needs
+  parentheses, and an aggregate cannot be a call argument.
+  A literal argument that contradicts the declared parameter type is a
+  compile-time `Type mismatch` error, as a contradicting literal default already
+  is; `NULL` fits any type and an integer literal widens to `FLOAT`.
+- A graph expansion into a labelled node with inline equality filters
+  (`MATCH (e)<-[:MENTIONS]-(r:Memory) WHERE r.current = true AND
+  r.user_id = 'u0'`) no longer rebuilds the whole equality bucket for every
+  input row; the per-row cost is bounded by the frontier, up to 37× faster
+  on a 10,000-row bucket.
+- A `USING INDEX` hint is now accepted over a `point.withinBBox(…)` predicate on
+  the hinted property and on a relationship variable whose pattern carries the
+  hinted type (`MATCH ()-[r:REL]->() USING INDEX r:REL(age) WHERE r.age > 1`);
+  both were rejected as unfulfillable (42N76).
+- A `MATCH` with one pattern disconnected from an otherwise connected group
+  (`MATCH (a)-->(b), (b)-->(c), (x)-->(y)`) now raises the `03N90` cartesian
+  product notification; before, any two patterns sharing a variable silenced it.
+- An `ANY`/`SINGLE` predicate over `nodes(p)`/`relationships(p)` of a
+  `shortestPath` pattern now raises the `03N92` exhaustive-search notification.
+- A `COLLECT { … }` subquery used as a predicate (`WHERE`, `FILTER`, a
+  boolean operand) is now the compile-time list-to-boolean type error a
+  list-returning builtin already was, instead of coercing silently.
+- On the `system` database, a procedure call composed with `SHOW INDEXES`
+  or `SHOW CONSTRAINTS`, and `SHOW CURRENT GRAPH TYPE` composed with any
+  other command or `CALL` (whether `USE system` or the session routes the
+  statement), are now rejected instead of running.
+- `YIELD … WHERE` on a local procedure call (`DEFINE PROCEDURE`, behind
+  `RELATE_PREVIEW=local-callables`) filters the yielded rows instead of failing
+  with "not supported yet". The `WHERE` sees the yielded columns and the outer
+  row; `OPTIONAL CALL` keeps the outer row when the filter removes every yielded
+  row.
+- Procedure calls are judged by their call site exactly as Neo4j judges them. Only
+  the whole statement — one clause besides a leading `USE`, with no `UNION` arm and no
+  `NEXT` part — is the standalone call. A `NEXT` part or `UNION` arm can no longer
+  conclude with `CALL … YIELD`, and a call without parentheses or with `YIELD *` now
+  fails everywhere but the standalone call, including inside `CALL { … }`,
+  `EXISTS`/`COUNT`/`COLLECT` bodies and `WHEN`/`ELSE` arms. A lone non-void call without
+  `YIELD` in a `NEXT` part or `UNION` arm fails with the missing-`YIELD` error.
+  `USE <graph> CALL proc() YIELD …` now runs as the standalone call instead of failing.
+  Local procedures (`DEFINE PROCEDURE`, behind `RELATE_PREVIEW=local-callables`) get the
+  same verdict as registered ones at every position.
+- A `CALL { … }` body or `WHEN`/`ELSE` arm without `RETURN` that ends in a procedure
+  call now passes each outer row through once, as Neo4j does: a concluding
+  `CALL proc() YIELD …` no longer multiplies the outer row by the call's rows, a
+  concluding void call (`CALL db.awaitIndexes()`) no longer drops it, and a top-level
+  `WHEN` arm ending in a call returns no rows. A `NEXT` stage ending in a void call now
+  feeds the next stage one row, like a write stage. A standalone
+  `CALL proc() YIELD …` statement is unchanged.
+- Python threads no longer stall while a store opens or closes: the
+  binding releases the GIL around the open behind `relate.connect()` and
+  `reset()`, the checkpoint behind `flush()` and `close()`, and the
+  in-memory-graph teardown at `close()` — previously every other Python
+  thread in the process stopped for the whole of those calls (~0.4 s each
+  on a tens-of-thousands-of-nodes store).
+- `MERGE` now applies every repeated `ON CREATE SET` / `ON MATCH SET`
+  clause in written order; before, only the last clause of a repeated
+  kind applied and the earlier clauses' assignments were silently
+  dropped (`MERGE (n:N {k: 1}) ON CREATE SET n.a = 1 ON CREATE SET
+  n.b = 2` left `a` unset)
+- The Bolt server ignored the READ access mode: a write committed inside `session.execute_read(...)` and inside a session opened with `default_access_mode=READ`. A write, read-write or schema statement under `mode: "r"` (the `BEGIN` or auto-commit `RUN` extra) is now refused with `Neo.ClientError.Statement.AccessMode` before anything is written, as in Neo4j; `"w"` stays the default and reads are unchanged.
+- `relate push` of nodes carrying `datetime()`/UTC-zone datetimes, VECTOR
+  properties (every coordinate kind — previously all failed except
+  `FLOAT32`), or ±∞ FLOAT properties now succeeds against Neo4j/Aura
+  instead of failing with HTTP 400: the encoder emits the server's own
+  spellings (`OffsetDateTime …Z` for UTC-zone datetimes, the
+  `INT8`/`INT64`/`FLOAT64` `coordinatesType` vocabulary,
+  `Infinity`/`-Infinity`). A VECTOR property with `FLOAT16`/`BFLOAT16`
+  coordinates or a non-finite coordinate now fails before any request
+  with a named reason instead of a remote 400.
+
+### Notes
+
+- Planner (REL8-2249, stacked on the per-key statistics change, ADR-0696):
+  an unindexed equality of a key whose statistics are built now prices its
+  endpoint from them (the heavy-value count or rows over distinct values),
+  and a function-wrapped equality such as `tolower(p.gender) = ...` from the
+  raw distinct count, as a new `Estimate::Statistic` that carries the
+  provenance; the default table (ADR-0694) answers only where the statistics
+  return nothing. No query answers change.
+  A cached plan that now reads the statistics replans once when they are
+  first built (ADR-0700), then hits again.
+- Planner (REL8-2248, REL8-2241): when two orientations of a pattern price
+  the same on cost and seed rows, the seed whose estimate is the more
+  trustworthy now starts the walk (a key statistic over the default
+  table), instead of always keeping the written direction. A basis never
+  overrides a strictly cheaper price. The scan-floored estimate kinds fold
+  into one `Estimate::Scanned { rows, scan, basis }`, and `Basis` is now a
+  public ordered type.
+- Release tooling fix: a release cut's PyPI publish failed by
+  construction — `release.yml` chained `publish-registries.yml`, and
+  PyPI's Trusted Publishing does not support reusable workflows, so no
+  registration could accept the chained token (the v1.0.0, v1.3.0 and
+  v1.4.0 cuts each failed the leg and recovered by manual dispatch).
+  PyPI now publishes through the inline `publish-pypi` job in
+  `release.yml` (ADR-0710): a cut with `registries=true` lands
+  `relate-db` on PyPI green from its own run. `publish-registries.yml`
+  keeps its PyPI leg as the direct-dispatch recovery arm.
+- Planner (REL8-2352): a range predicate with a literal bound on an
+  unindexed key whose statistics are built now prices from the key's numeric
+  minimum and maximum (values assumed uniform between them) instead of the
+  default third; a parameter bound still prices from the default table. A
+  cached plan that reads the statistics replans once when they are first
+  built (ADR-0700). No query answers change.
+- CI: `relate-import` joins the storage test shard — the crate had
+  silently lost all PR test coverage when it landed; the shard-coverage
+  guard fails every open PR, and main's push pipeline never runs the
+  bats lane, so main carried the gap invisibly.
+- Consolidation (ADR-0740): the nested-body projects-rows descent — the
+  IR's `Query::projects_columns` and the executor's row-production
+  ladder, previously two lockstep recursions kept in coordinated twin
+  docs — is now one shared body-descent skeleton in the IR into which
+  each layer injects only its concluding-clause verdict (the naming
+  layer's `RETURN`-only base; the executor's planner-table base with its
+  any-branch breadth and batched-call ruling). The executor's second
+  recursion is deleted, the twins' divergent fabricated defaults over
+  degenerate shapes become surfaced structural invariants, the naming
+  verdict's match is exhaustive so a new IR clause variant is a compile
+  error in both verdicts' homes, and a regression test pins the two
+  verdicts' agreement over the nested-body vocabulary. Internal only —
+  no dialect, output, or API change.
+
 ## [1.4.0] — 2026-11-27
 
 ### Added
@@ -1442,8 +1754,9 @@ First release of Relate — the embedded, in-memory property graph engine
 with an openCypher query contract, WAL + snapshot durability, and Bolt
 serving. See the README for the full surface list.
 
-[Unreleased]: https://github.com/relatedb/relate/compare/v1.4.0...HEAD
+[Unreleased]: https://github.com/relatedb/relate/compare/v1.5.0...HEAD
 
+[1.5.0]: https://github.com/relatedb/relate/compare/v1.4.0...v1.5.0
 [1.4.0]: https://github.com/relatedb/relate/compare/v1.3.0...v1.4.0
 [1.3.0]: https://github.com/relatedb/relate/compare/v1.2.0...v1.3.0
 [1.2.0]: https://github.com/relatedb/relate/compare/v1.1.0...v1.2.0

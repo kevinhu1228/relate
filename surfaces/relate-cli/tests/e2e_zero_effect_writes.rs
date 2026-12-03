@@ -427,7 +427,7 @@ fn test_preview_gated_catalog_writes_are_not_reported() {
         let (status, stdout, stderr) = run_cli(
             Opts::new(&["--jsonl", "--database", "./db", "-c", statement])
                 .in_dir(dir.path())
-                .with_envs(&[("RELATE_PREVIEW", "ontology,graph-type-implied-labels")]),
+                .with_envs(&[("RELATE_PREVIEW", "ontology")]),
         );
         assert_eq!(status.code(), Some(0), "{statement}: {stderr}");
         assert!(

@@ -190,7 +190,7 @@
 (defn- wipe!
   "Empties the data volume with a throwaway busybox container, so every
   run starts from an empty store — /data/* plus the dotfiles serve
-  writes beside the store directory (.auth-token, .cypherlite.writer).
+  writes beside the store directory (.auth-token, .relate.writer).
   The DB container must be down.
 
   The wipe is TRUSTED, not exit-code-trusted: `docker run -v NAME:...`

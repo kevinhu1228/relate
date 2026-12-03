@@ -296,30 +296,46 @@ violations! {
         => TARGET_LABEL_EXISTENCE, creation_failure(endpoint("B"));
 }
 
-// Error selection: the first failure of the full scan (constraints in name
-// order, ids ascending, per-entity checks before uniqueness).
+// Error selection: a uniqueness violation is raised at the write that
+// introduced the duplicate (ADR-0765), ahead of every check the statement
+// boundary runs; among the boundary's checks the first failure of the full
+// scan wins (constraints in name order, ids ascending, per-entity checks
+// before uniqueness).
 violations! {
-    key_reports_the_missing_property_before_the_later_duplicate:
+    key_reports_the_duplicate_at_its_write_before_a_missing_property:
         ["CREATE CONSTRAINT k FOR (n:K) REQUIRE n.x IS NODE KEY"]
-        => "CREATE (:K {x: 5}), (:K), (:K {x: 5})", requires("k");
-    first_constraint_in_name_order_wins:
+        => "CREATE (:K {x: 5}), (:K), (:K {x: 5})", uniqueness("k");
+    key_reports_a_missing_property_without_a_duplicate:
+        ["CREATE CONSTRAINT k FOR (n:K) REQUIRE n.x IS NODE KEY"]
+        => "CREATE (:K {x: 5}), (:K), (:K {x: 6})", requires("k");
+    a_write_time_duplicate_outranks_an_earlier_named_constraint:
         ["CREATE CONSTRAINT b_unique FOR (n:P) REQUIRE n.id IS UNIQUE",
          "CREATE CONSTRAINT a_exists FOR (n:P) REQUIRE n.name IS NOT NULL",
          "CREATE (:P {id: 1, name: 'x'})"]
-        => "CREATE (:P {id: 1})", requires("a_exists");
-    // The first node now duplicates the third; the second lost its key.
-    // The full scan meets the second node's missing property before the
-    // duplicate, which it raises at the third node.
-    uniqueness_is_raised_at_the_later_id_of_a_pair:
+        => "CREATE (:P {id: 1})", uniqueness("b_unique");
+    first_constraint_in_name_order_wins:
+        ["CREATE CONSTRAINT b_exists FOR (n:P) REQUIRE n.id IS NOT NULL",
+         "CREATE CONSTRAINT a_exists FOR (n:P) REQUIRE n.name IS NOT NULL"]
+        => "CREATE (:P)", requires("a_exists");
+    // The first node's SET duplicates the third when it lands; the second
+    // node's later REMOVE cannot outrank it.
+    uniqueness_is_raised_at_the_write_before_a_later_missing_property:
         ["CREATE CONSTRAINT k FOR (n:K) REQUIRE n.x IS NODE KEY",
          "CREATE (:K {x: 1}), (:K {x: 2}), (:K {x: 3})"]
         => "MATCH (a:K {x: 1}) SET a.x = 3 WITH count(*) AS c \
             MATCH (b:K {x: 2}) REMOVE b.x",
-           requires("k");
+           uniqueness("k");
     uniqueness_before_a_later_missing_property:
         ["CREATE CONSTRAINT k FOR (n:K) REQUIRE n.x IS NODE KEY",
          "CREATE (:K {x: 1}), (:K {x: 2}), (:K {x: 3})"]
         => "MATCH (a:K {x: 1}) SET a.x = 2 WITH count(*) AS c \
             MATCH (b:K {x: 3}) REMOVE b.x",
            uniqueness("k");
+    // Two values swapped in one SET: the first write duplicates the second
+    // node's value when it lands (ADR-0765).
+    swapping_two_values_in_one_set_fails_at_the_first_write:
+        ["CREATE CONSTRAINT person_email FOR (n:Person) REQUIRE n.email IS UNIQUE",
+         "CREATE (:Person {email: 'a'}), (:Person {email: 'b'})"]
+        => "MATCH (x:Person {email: 'a'}), (y:Person {email: 'b'}) SET x.email = 'b', y.email = 'a'",
+           uniqueness("person_email");
 }

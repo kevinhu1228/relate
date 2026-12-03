@@ -2,7 +2,7 @@
 
 use relate_core::{Error, Result};
 use relate_ir::{
-    is_agg_expr, CallArgs, Clause, Expr, PathPattern, RemoveItem, SetItem, YieldItems,
+    is_agg_expr, CallArgs, Clause, Expr, PathPattern, Query, RemoveItem, SetItem, YieldItems,
 };
 use relate_names::SmallName;
 
@@ -12,7 +12,7 @@ use crate::agg::{
 };
 use crate::binding::{bind_create_path, bind_path, projected_bindings, Binding, Env, EnvBridge};
 use crate::expr_check::{check_expr, check_nonneg_int_arg, check_pred, is_delete_target};
-use crate::names::{catalog_output_names, query_output_names};
+use crate::names::catalog_output_names;
 use crate::pattern::{
     check_juxtaposition, check_path_exprs, check_write_label_exprs, check_write_rels,
     collect_qpp_group_names, element_has_qpp,
@@ -169,7 +169,7 @@ pub(super) fn check_merge_clause(
 pub(super) fn check_call_clause(
     env: &mut Env,
     is_write_procedure: &mut impl FnMut(&str) -> bool,
-    clauses: &[Clause],
+    position: ClausePosition<'_>,
     args: &CallArgs,
     yield_items: &YieldItems,
     where_clause: Option<&Expr>,
@@ -182,8 +182,11 @@ pub(super) fn check_call_clause(
             ));
         }
     }
+    // The IR backstop of the front end's call-site rule: it sees one part
+    // only, so it judges by the part's own substantive clauses — never
+    // stricter than the front end, which owns the whole-statement rule.
     let star = matches!(yield_items, YieldItems::Star);
-    if star && clauses.len() > 1 {
+    if star && !position.is_lone_substantive() {
         return Err(Error::syntax(
             "UnexpectedSyntax: YIELD * is not allowed in in-query CALL",
         ));
@@ -497,6 +500,36 @@ pub(super) fn check_load_csv_clause(
     Ok(())
 }
 
+/// One conditional arm's per-arm policy — the predicate scope check,
+/// the terminal-RETURN alias rule (this site's text), and the arm body's
+/// whole-chain stage validation ([`StageSeed::branch`]'s role: every
+/// stage validates, a conditional in a later `NEXT` stage included) —
+/// returning the arm's output columns (the driver's own names
+/// derivation, the same empty-seed computation every arm's always
+/// used). The one spelling the first arm and every later arm read.
+fn check_conditional_arm(
+    predicate: Option<&Expr>,
+    query: &Query,
+    env: &Env,
+    is_write_procedure: &mut impl FnMut(&str) -> bool,
+) -> Result<Vec<String>> {
+    if let Some(predicate) = predicate {
+        check_pred(env, is_write_procedure, predicate)?;
+    }
+    super::refuse_unaliased_terminal_returns(
+        query,
+        "NoExpressionAlias: expressions returned by conditional clauses must use AS",
+    )?;
+    super::chain::validate_query_with_env(
+        query,
+        super::chain::StageSeed::branch(env.clone()),
+        is_write_procedure,
+        // The arm body's final clause is the arm's own conclusion — its
+        // return/update discipline — so the conclude rule judges it.
+        super::chain::ConcludingScope::Judged,
+    )
+}
+
 pub(super) fn check_conditional_clause(
     env: &mut Env,
     is_write_procedure: &mut impl FnMut(&str) -> bool,
@@ -509,41 +542,33 @@ pub(super) fn check_conditional_clause(
     else {
         unreachable!("clause arm");
     };
-    // The WHEN branches and the ELSE arm are one policy: each body shares
-    // the enclosing scope, and the first body's column list is the shape
+    // The 42N3A compatibility rule first, as its own pass — the
+    // conditional module's refuse_mixed_arm_classes states the
+    // precedence — then the per-arm rules: each body shares the
+    // enclosing scope, and the first body's column list is the shape
     // every later one must match.
-    let bodies = branches
-        .iter()
-        .map(|(predicate, query)| (Some(predicate), query))
-        .chain(else_query.as_deref().map(|query| (None, query)));
-    let mut expected = None;
+    super::conditional::refuse_mixed_arm_classes(
+        branches,
+        else_query.as_deref(),
+        is_write_procedure,
+    )?;
+    let mut bodies = relate_ir::try_conditional_arm_bodies(branches, else_query.as_deref())?;
+    // The first arm sets the shape; the fallible enumeration refused the
+    // branchless conditional before this point, so the first body is
+    // known present — no Option to paper over.
+    let (predicate, first) = bodies
+        .next()
+        .expect("the fallible arm enumeration refused the branchless conditional");
+    let expected = check_conditional_arm(predicate, first, env, is_write_procedure)?;
     for (predicate, query) in bodies {
-        if let Some(predicate) = predicate {
-            check_pred(env, is_write_procedure, predicate)?;
-        }
-        // The branch body's terminal-RETURN alias rule — the one shared
-        // spelling, this site's text.
-        super::refuse_unaliased_terminal_returns(
-            query,
-            "NoExpressionAlias: expressions returned by conditional clauses must use AS",
-        )?;
-        for part in &query.parts {
-            validate_nested_body(
-                &part.clauses,
-                super::Scope::branch_body(env.clone()),
-                is_write_procedure,
-            )?;
-        }
-        let names = query_output_names(query)?;
-        if expected.as_ref().is_some_and(|e| e != &names) {
+        let names = check_conditional_arm(predicate, query, env, is_write_procedure)?;
+        if expected != names {
             return Err(Error::syntax(
                 "ColumnNameConflict: conditional branches must return the same columns",
             ));
         }
-        expected = Some(names);
     }
     *env = expected
-        .unwrap_or_default()
         .into_iter()
         .map(|name| (name, Binding::Value))
         .collect();

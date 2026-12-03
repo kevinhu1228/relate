@@ -3,7 +3,8 @@ type: adr
 area: cypher
 claim: 19376b050f5397470fb8d0a25f81c513b5680284
 name: 0511-boolean-sites-typed-invalid-argument-type
-status: proposed
+status: superseded
+status_note: by [ADR-0566](./0566-compile-time-static-rejections-are-syntax-errors.md)
 tags:
   - conformance
   - errors

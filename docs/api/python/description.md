@@ -80,7 +80,7 @@ stays an optional dependency, with a helpful `ImportError` when it is absent.
 
 Query parameters (ADR-0219) cover the Python types an application actually
 holds: beyond the scalars, temporals, lists and nested dicts, `uuid.UUID`
-crosses as its canonical string, `bytes`/`bytearray` (the PEP 249 `Binary`
+binds the UUID kind and queries return `uuid.UUID` back (ADR-0747), `bytes`/`bytearray` (the PEP 249 `Binary`
 constructor) cross as a list of byte values, tuples convert like lists, and
 returned maps keep their key order. Points are explicit-only — a plain dict
 with `srid` and coordinate keys is an ordinary map, never silently

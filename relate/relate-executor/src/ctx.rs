@@ -9,6 +9,7 @@ use std::collections::BTreeMap;
 use std::thread::LocalKey;
 
 use relate_core::{Result, Value};
+use relate_planner::{LogicalPlan, MatchStrategy};
 use web_time::Instant;
 
 use crate::metrics::PhaseTimes;
@@ -187,15 +188,48 @@ impl<'a> QueryCtx<'a> {
     }
 }
 
+/// Per-part view of the planner's `MatchStrategy` table for one stage part (ADR-0737).
+#[derive(Clone, Copy)]
+pub(crate) struct PartStrategies<'p> {
+    map: &'p BTreeMap<(usize, usize), MatchStrategy>,
+    part_idx: usize,
+    clause_offset: usize,
+}
+
+impl<'p> PartStrategies<'p> {
+    pub(crate) fn for_part(plan: &'p LogicalPlan, part_idx: usize) -> Self {
+        Self {
+            map: &plan.match_strategies,
+            part_idx,
+            clause_offset: 0,
+        }
+    }
+
+    pub(crate) fn get(self, clause_idx: usize) -> Option<MatchStrategy> {
+        self.map
+            .get(&(self.part_idx, self.clause_offset + clause_idx))
+            .copied()
+    }
+
+    pub(crate) fn at_clause_offset(self, offset: usize) -> Self {
+        Self {
+            clause_offset: self.clause_offset + offset,
+            ..self
+        }
+    }
+}
+
 /// Graph view + query parameters shared by clause execution and evaluation.
 /// `principal` is the connection's authenticated principal (ADR-0273), read
 /// by the `dbms.showCurrentUser` procedure arm; `None` when the surface set
-/// none.
+/// none. `strategies` carries the planner's per-clause `MatchStrategy` view
+/// (ADR-0737) rebased to the active clause slice.
 #[derive(Clone, Copy)]
 pub(crate) struct ExecCtx<'a> {
     pub graph: &'a ExecGraph<'a>,
     pub params: &'a BTreeMap<String, Value>,
     pub principal: Option<&'a str>,
+    strategies: Option<PartStrategies<'a>>,
 }
 
 impl<'a> ExecCtx<'a> {
@@ -204,6 +238,7 @@ impl<'a> ExecCtx<'a> {
             graph,
             params,
             principal: None,
+            strategies: None,
         }
     }
 
@@ -211,6 +246,25 @@ impl<'a> ExecCtx<'a> {
     pub(crate) fn with_principal(mut self, principal: Option<&'a str>) -> Self {
         self.principal = principal;
         self
+    }
+
+    /// ADR-0737: attach the planner's per-part `MatchStrategy` view.
+    pub(crate) fn with_strategies(mut self, strategies: Option<PartStrategies<'a>>) -> Self {
+        self.strategies = strategies;
+        self
+    }
+
+    /// Rebase the strategy view to a sub-slice starting at `offset` clauses
+    /// past the current base.
+    pub(crate) fn at_clause_offset(mut self, offset: usize) -> Self {
+        self.strategies = self.strategies.map(|s| s.at_clause_offset(offset));
+        self
+    }
+
+    /// Planner-selected `MatchStrategy` for `clause_idx` relative to this
+    /// context's clause base, if planned.
+    pub(crate) fn strategy(self, clause_idx: usize) -> Option<MatchStrategy> {
+        self.strategies.and_then(|s| s.get(clause_idx))
     }
 }
 

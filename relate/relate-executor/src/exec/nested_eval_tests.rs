@@ -282,11 +282,11 @@ fn the_counting_rule_ticks_each_event_once() {
     let wview = ExecGraph::write(&g, &scratch);
     try_exec_cypher_on(&wview, "FOREACH (i IN range(1, 5) | CREATE ())").unwrap();
     assert_eq!(wview.nested_evals().count(), 5);
-    // `CALL { … } IN TRANSACTIONS` (ADR-0669): an admissible body —
-    // reads included, the body runs in pipeline order over the batch —
-    // costs one pass per batch, 10 rows at OF 3 ROWS being four batches;
-    // a `WITH`-carrying body keeps the per-row path's one pass per row
-    // (10 here).
+    // `CALL { … } IN TRANSACTIONS` (ADR-0669, narrowed by ADR-0748): a
+    // write-only body costs one pass per batch — 10 rows at OF 3 ROWS
+    // being four batches; a body mixing graph reads with graph writes
+    // runs per row for Neo4j parity (10 here), as a `WITH`-carrying
+    // body always has.
     try_exec_cypher_on(
         &wview,
         "UNWIND range(1, 10) AS id CALL (id) { CREATE (:P {i: id}) } \
@@ -301,7 +301,7 @@ fn the_counting_rule_ticks_each_event_once() {
          IN TRANSACTIONS OF 3 ROWS",
     )
     .unwrap();
-    assert_eq!(wview.nested_evals().count(), 4);
+    assert_eq!(wview.nested_evals().count(), 10);
     try_exec_cypher_on(
         &wview,
         "UNWIND range(1, 10) AS id \

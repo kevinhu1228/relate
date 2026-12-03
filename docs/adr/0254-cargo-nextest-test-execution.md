@@ -2,7 +2,8 @@
 type: adr
 area: infra
 name: 0254-cargo-nextest-test-execution
-status: accepted
+status: superseded
+status_note: by [ADR-0294](./0294-tck-gate-under-nextest.md)
 tags:
   - ci
   - testing

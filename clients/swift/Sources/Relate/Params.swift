@@ -150,5 +150,11 @@ private func put(_ value: CypherValue, into builder: OpaquePointer, name: String
     case .node, .relationship, .path:
         throw RelateError.invalidParameter(
             "nodes, relationships and paths cannot be passed as parameters; pass their element id or properties")
+    case .uuid:
+        // The C ABI has no UUID putter (ADR-0747): the kind crosses results
+        // only. A caller binds the canonical hyphenated string explicitly —
+        // the error says so instead of silently re-typing the value.
+        throw RelateError.invalidParameter(
+            "UUID parameters are not supported through the C ABI; pass the canonical hyphenated string")
     }
 }

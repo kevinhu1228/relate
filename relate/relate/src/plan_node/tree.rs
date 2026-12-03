@@ -8,7 +8,7 @@
 //! from the other's.
 
 use relate_ir::{Clause, Query};
-use relate_planner::LogicalPlan;
+use relate_planner::{LogicalPlan, MatchStrategy};
 
 use super::clause::{clause_node, ClauseOperator};
 use super::{fused, notifications, warning, BuildCursor, ClauseMetricsMap, PlanNode};
@@ -29,6 +29,12 @@ pub(super) trait StageView {
     fn stage_shape(&self) -> StageShape<'_>;
     /// The next `NEXT`-chain stage, when the statement chains one.
     fn next_stage(&self) -> Option<&Self>;
+    /// Planner-selected [`MatchStrategy`] for `(part_index, clause_index)` in
+    /// this stage, when available (ADR-0737).
+    fn match_strategy(&self, part_index: usize, clause_index: usize) -> Option<MatchStrategy> {
+        let _ = (part_index, clause_index);
+        None
+    }
 }
 
 /// One stage's shape, read once per stage: a single part's clause
@@ -110,6 +116,9 @@ impl StageView for LogicalPlan {
     fn next_stage(&self) -> Option<&Self> {
         self.next.as_deref()
     }
+    fn match_strategy(&self, part_index: usize, clause_index: usize) -> Option<MatchStrategy> {
+        LogicalPlan::match_strategy(self, part_index, clause_index)
+    }
 }
 
 impl StageView for Query {
@@ -137,7 +146,7 @@ pub(super) fn stage_tree<S: StageView>(
     cursor: &mut BuildCursor,
 ) -> PlanNode {
     let mut node = match source.stage_shape() {
-        StageShape::Single(part) => part_tree(part, pos, metrics, stats, cursor),
+        StageShape::Single(part) => part_tree(part, source, pos, metrics, stats, cursor),
         // The joiner is uniform across boundaries (mixing UNION and UNION
         // ALL is a parse error), so the operator name carries it without
         // loss; children are the parts' pipelines in statement order.
@@ -152,6 +161,7 @@ pub(super) fn stage_tree<S: StageView>(
             for (index, part) in parts.iter().enumerate() {
                 node.children.push(part_tree(
                     part,
+                    source,
                     StagePos {
                         part_index: index,
                         ..pos
@@ -196,8 +206,9 @@ pub(super) fn stage_tree<S: StageView>(
 /// child stays first (the wire's `input_rows` reads it). The clause's
 /// operator-scoped notifications are staged under the node's id in the
 /// same pass — never through a positional list zipped by a later walk.
-pub(super) fn part_tree(
+pub(super) fn part_tree<S: StageView>(
     part: &[Clause],
+    source: &S,
     pos: StagePos,
     metrics: Option<&ClauseMetricsMap>,
     stats: &dyn PlanStats,
@@ -210,14 +221,18 @@ pub(super) fn part_tree(
     let base = cursor.reserve(part.len());
     let mut chain: Option<PlanNode> = None;
     for (clause_index, clause) in part.iter().enumerate() {
-        let facts = clause_node(clause, stats);
+        let facts = clause_node(
+            clause,
+            source.match_strategy(pos.part_index, clause_index),
+            stats,
+        );
         let mut node = PlanNode::new(
             facts.operator.name(),
             facts.details,
             facts.identifiers,
             Vec::new(),
         )
-        .with_estimated_rows(facts.estimated_rows)
+        .with_estimate_of(facts.estimate)
         .with_warnings(facts.warnings)
         .with_metrics(
             metrics
@@ -232,7 +247,7 @@ pub(super) fn part_tree(
         // metrics through the one derivation helper — the same 10x
         // policy the ratio cell's warning marker reads.
         if let Some(miss) =
-            warning::estimation_miss_warning(node.estimated_rows, node.metrics.map(|m| m.rows))
+            warning::estimation_miss_warning(node.estimated_rows(), node.metrics.map(|m| m.rows))
         {
             node.warnings.push(miss);
         }
@@ -240,7 +255,7 @@ pub(super) fn part_tree(
         // means: the data-flow child is the `chain` node, and reading it
         // by name here keeps the eager-buffer notification independent of
         // the children vector's position.
-        let input_rows = chain.as_ref().and_then(|child| child.estimated_rows);
+        let input_rows = chain.as_ref().and_then(|child| child.estimated_rows());
         // The facts bundle is consumed field by field — nothing is taken
         // through a `&mut` escape: the notifications move out here and
         // are staged at the loop's end.

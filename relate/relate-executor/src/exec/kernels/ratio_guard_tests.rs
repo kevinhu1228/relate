@@ -128,15 +128,23 @@ fn chain_count_beats_the_stood_down_walker() {
     );
 }
 
-/// The hub-star kernel (ADR-0473): a shared-terminal star whose per-hub
-/// combination is one reused buffer against the walker's per-row walks.
+/// The hash join operator (generalizing and subsuming hub_star): a shared-terminal
+/// star beats the stood-down walker.
 #[test]
-fn hub_star_beats_the_stood_down_walker() {
-    guard_case(
-        || star(400, 40),
-        "MATCH (h:H)-[:A]->(t:T), (h)-[:B]->(t) RETURN count(*) AS c",
-        7,
-    );
+fn hash_join_beats_the_stood_down_walker() {
+    let g = star(400, 40);
+    let cypher = "MATCH (h:H)-[:A]->(t:T), (h)-[:B]->(t) RETURN min(t.id) AS c";
+    crate::exec::hash_join::with_hash_join_forced(|| {
+        let _ = crate::exec::hash_join::take_hash_join_engagements();
+        let default_rows = exec_cypher(&g, cypher);
+        assert!(
+            crate::exec::hash_join::take_hash_join_engagements() >= 1,
+            "the hash join engages the case's shape"
+        );
+        let disabled_rows =
+            crate::exec::hash_join::with_hash_join_disabled(|| exec_cypher(&g, cypher));
+        assert!(same_rows(&default_rows, &disabled_rows));
+    });
 }
 
 /// The frontier family's count contraction (ADR-0478): a nine-level

@@ -277,8 +277,8 @@ pub(crate) fn leaf_seek(
     if let Some((key, seek)) = string_seek_expr(var, expr, graph, row, params) {
         return Some(Seek::Text(key, seek));
     }
-    if let Some((key, seek)) = range_seek_expr(var, expr, graph, row, params) {
-        return Some(Seek::Range(key, seek));
+    if let Some(seek) = range_seek_expr(var, expr, graph, row, params) {
+        return Some(seek);
     }
     point_seek_expr(var, expr, graph, row, params).map(|(key, seek)| Seek::Spatial(key, seek))
 }
@@ -316,35 +316,36 @@ fn range_seek_expr(
     graph: &ExecGraph<'_>,
     row: &Row,
     params: &BTreeMap<String, Value>,
-) -> Option<(String, RangeSeek)> {
+) -> Option<Seek> {
     let Expr::Binary { op, left, right } = expr else {
         return None;
     };
     let (key, bound_expr, op) = orient(|e| prop_key(e, var), left, right, *op)?;
-    // The bound side is served only through the readiness proof
-    // (`crate::eval::bound_ready`) — this recognizer is where the
-    // LABS-328 regression was caught the first time (the
-    // entity-resolution report cell's `WHERE c.key = c.cluster` returned
-    // 0 rows once the constraint's backing index materialized) and the
-    // null check below caught only the null-evaluating subset of that
-    // class. Null never satisfies an equality or a comparison, so
-    // declining to the scan tail plus the residual re-applying the
-    // predicate per candidate row is the same answer, correctly reached.
-    let bound = eval_bound(bound_expr, graph, row, params)?;
-    // A null bound is never servable.
-    if bound.is_null() {
+    if !matches!(
+        op,
+        BinaryOp::Eq | BinaryOp::In | BinaryOp::Lt | BinaryOp::Gt | BinaryOp::Lte | BinaryOp::Gte
+    ) {
         return None;
     }
+    // The bound side is served only through the readiness proof
+    // (`crate::eval::bound_ready`). Null never satisfies an equality, `IN`,
+    // or comparison predicate, so a null bound answers an exact empty id
+    // list — short-circuiting both standalone predicates and OR-union arms
+    // where one branch's row-bound variable evaluates to null.
+    let bound = eval_bound(bound_expr, graph, row, params)?;
+    if bound.is_null() {
+        return Some(Seek::Ids(Vec::new()));
+    }
     match op {
-        BinaryOp::Eq => Some((key, RangeSeek::Eq(bound))),
+        BinaryOp::Eq => Some(Seek::Range(key, RangeSeek::Eq(bound))),
         BinaryOp::In => {
             let Value::List(xs) = bound else {
                 return None;
             };
-            Some((key, RangeSeek::In(xs)))
+            Some(Seek::Range(key, RangeSeek::In(xs)))
         }
         BinaryOp::Lt | BinaryOp::Gt | BinaryOp::Lte | BinaryOp::Gte => {
-            Some((key, RangeSeek::Cmp { op, bound }))
+            Some(Seek::Range(key, RangeSeek::Cmp { op, bound }))
         }
         _ => None,
     }

@@ -14,19 +14,37 @@ use crate::codec::parquet::{
     MAX_PROMOTED_COLUMNS,
 };
 
-/// The member of `kept`, the part whose previous shard holds clean `id`
+/// The index in `kept` of the part whose previous shard holds clean `id`
 /// and the unit copies, or `None` to encode it: `id` is dirty, lies in a
-/// window (no previous shard), or belongs to a member the unit
-/// re-encodes (ADR-0534). `kept` are sorted and disjoint, so at most one
-/// covers `id` — the one predicate every run decision consults.
-fn source<'u>(kept: &[Member<'u>], dirty: &[i64], id: i64) -> Option<Member<'u>> {
+/// window (no previous shard), or belongs to a part the unit re-encodes
+/// (ADR-0534), which `kept` leaves out. `kept` are sorted and disjoint, so
+/// at most one covers `id` — the one predicate every run decision
+/// consults. The index is the part's identity: two ids copy from the same
+/// shard exactly when their indexes are equal.
+fn source(kept: &[&ShardPart], dirty: &[i64], id: i64) -> Option<usize> {
     if dirty.binary_search(&id).is_ok() {
         return None;
     }
-    let member = kept[..kept.partition_point(|member| member.part.id_lo <= id)]
-        .last()
-        .copied()?;
-    (id < member.part.id_hi && !member.reencode).then_some(member)
+    let index = kept
+        .partition_point(|part| part.id_lo <= id)
+        .checked_sub(1)?;
+    (id < kept[index].id_hi).then_some(index)
+}
+
+/// What a unit decided about its kept parts, fixed when it is built: the
+/// inputs every run decision and copy reads, apart from the cursor the
+/// copies advance.
+struct Inputs<'u> {
+    /// The kind this unit rewrites, fixed by its pass.
+    kind: Kind,
+    /// The kept parts whose previous shards hold the unit's clean rows and
+    /// which the unit copies; a part it re-encodes instead is not here
+    /// (ADR-0534).
+    kept: Vec<&'u ShardPart>,
+    dirty: &'u [i64],
+    /// The columns the kept parts' previous shards carry (ADR-0534): a
+    /// copied row's values live only through them.
+    carried: Vec<(String, ColumnType)>,
 }
 
 /// Writes one rewrite unit's planned files (Decision 3), each copying clean
@@ -35,49 +53,22 @@ fn source<'u>(kept: &[Member<'u>], dirty: &[i64], id: i64) -> Option<Member<'u>>
 /// carried from the parts it copies and promoted from the rows it encodes.
 pub(super) struct UnitWriter<'u, 'a> {
     ctx: &'u mut ShardWrite<'a>,
-    /// The kind this unit rewrites, fixed by its pass.
-    kind: Kind,
-    /// The parts of the unit's kept slots, whose previous shards hold the
-    /// unit's clean rows, each with whether the unit re-encodes it
-    /// instead of copying (ADR-0534).
-    kept: Vec<Member<'u>>,
-    dirty: &'u [i64],
-    /// The columns the kept parts' previous shards carry (ADR-0534): a
-    /// copied row's values live only through them.
-    carried: Vec<(String, ColumnType)>,
+    inputs: Inputs<'u>,
     /// The one previous shard held open.
-    open: Option<OpenShard<'u>>,
+    open: Option<OpenShard>,
 }
 
-/// What a unit copies and re-encodes (ADR-0534): the columns its kept
+/// What a unit copies and re-encodes (ADR-0534): the columns its copied
 /// parts' previous shards carry — a copied row's values live only through
-/// them — and the kept parts, each marked for copy or re-encode.
+/// them — and the kept parts it copies; the rest it re-encodes.
 struct Carried<'p> {
     columns: Vec<(String, ColumnType)>,
-    members: Vec<Member<'p>>,
+    copied: Vec<&'p ShardPart>,
 }
 
-/// One kept part of a unit, with the unit's decision about it (ADR-0534).
-#[derive(Clone, Copy)]
-pub(super) struct Member<'u> {
-    part: &'u ShardPart,
-    /// Whether the unit re-encodes this part's rows instead of copying
-    /// them: a part whose column disagrees with the unit's carries values
-    /// the copy cannot place, and a union wider than the column cap cannot
-    /// copy at all. Its rows come from the live graph, like dirty rows.
-    reencode: bool,
-}
-
-impl PartialEq for Member<'_> {
-    /// Two members are the same when they are the same kept part.
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self.part, other.part)
-    }
-}
-
-/// The previous shard the cursor reads: that of `member`.
-struct OpenShard<'u> {
-    member: Member<'u>,
+/// The previous shard the cursor reads: that of the kept part at `part`.
+struct OpenShard {
+    part: usize,
     cursor: ShardCursor,
 }
 
@@ -91,10 +82,12 @@ impl<'u, 'a> UnitWriter<'u, 'a> {
         let carried = Self::carried_columns(ctx, kind, kept)?;
         Ok(Self {
             ctx,
-            kind,
-            kept: carried.members,
-            dirty,
-            carried: carried.columns,
+            inputs: Inputs {
+                kind,
+                kept: carried.copied,
+                dirty,
+                carried: carried.columns,
+            },
             open: None,
         })
     }
@@ -113,33 +106,27 @@ impl<'u, 'a> UnitWriter<'u, 'a> {
         kept: &[&'p ShardPart],
     ) -> Result<Carried<'p>> {
         let mut carried = std::collections::BTreeMap::new();
-        let mut members = Vec::with_capacity(kept.len());
+        let mut copied = Vec::with_capacity(kept.len());
         for part in kept {
             // A kept part's rows are re-read, not re-derived (ADR-0534),
             // so its columns carry forward unchanged.
             let columns =
                 previous_shard_columns(Arc::clone(&ctx.target.vfs), &part.path, kind, span(part))?;
-            let mut reencode = false;
-            for (key, ty) in &columns {
-                if carried.get(key).is_some_and(|held| *held != *ty) {
-                    reencode = true;
-                    break;
-                }
-            }
-            if !reencode {
+            let disagrees = columns
+                .iter()
+                .any(|(key, ty)| carried.get(key).is_some_and(|held| *held != *ty));
+            if !disagrees {
                 carried.extend(columns);
+                copied.push(*part);
             }
-            members.push(Member { part, reencode });
         }
         if carried.len() > MAX_PROMOTED_COLUMNS {
             carried.clear();
-            for member in &mut members {
-                member.reencode = true;
-            }
+            copied.clear();
         }
         Ok(Carried {
             columns: carried.into_iter().collect(),
-            members,
+            copied,
         })
     }
 
@@ -210,34 +197,37 @@ impl<'u, 'a> UnitWriter<'u, 'a> {
         ids: &[i64],
         cap: u64,
     ) -> std::result::Result<ShardPart, ShardError> {
-        let (graph, ts, kind) = (self.ctx.graph, self.ctx.ts, self.kind);
+        let (graph, ts) = (self.ctx.graph, self.ctx.ts);
+        let Inputs {
+            kind,
+            kept,
+            dirty,
+            carried,
+        } = &self.inputs;
+        let kind = *kind;
         // ADR-0534: the rows the file encodes are its dirty and new ids
         // plus the rows of a kept part the unit re-encodes; `source` is
-        // the one predicate — a copyable member or `None` to encode. The
-        // run plan is decided before the writer opens, while the unit's
-        // own fields are still borrowable: the writer closure takes
-        // `&mut Self`, so it cannot borrow `self.kept` — it consumes the
-        // plan instead, never a clone of the members.
-        let runs: Vec<(&[i64], Option<Member<'u>>)> = ids
-            .chunk_by(|a, b| {
-                source(&self.kept, self.dirty, *a) == source(&self.kept, self.dirty, *b)
-            })
-            .map(|run| (run, source(&self.kept, self.dirty, run[0])))
+        // the one predicate — a copyable part or `None` to encode.
+        let runs: Vec<(&[i64], Option<usize>)> = ids
+            .chunk_by(|a, b| source(kept, dirty, *a) == source(kept, dirty, *b))
+            .map(|run| (run, source(kept, dirty, run[0])))
             .collect();
         // The part carries the unit's carried columns plus its encoded
         // rows' promoted keys — the wide schema with no promoted columns
         // when none promote (ADR-0534).
         let encoded: Vec<i64> = runs
             .iter()
-            .filter(|(_, member)| member.is_none())
+            .filter(|(_, part)| part.is_none())
             .flat_map(|(run, _)| run.iter().copied())
             .collect();
-        let columns = part_columns(kind, graph, ts, &encoded, &self.carried);
-        self.publish_candidate(file, &columns, cap, |me, writer| {
+        let columns = part_columns(kind, graph, ts, &encoded, carried);
+        let vfs = Arc::clone(&self.ctx.target.vfs);
+        let (inputs, open) = (&self.inputs, &mut self.open);
+        publish_candidate(self.ctx, kind, file, &columns, cap, |writer| {
             let mut written = 0;
-            for (run, member) in runs {
-                written += match member {
-                    Some(member) => me.copy(member, run, writer)?,
+            for (run, part) in runs {
+                written += match part {
+                    Some(part) => copy(open, &vfs, inputs, part, run, writer)?,
                     None => encode_wide_rows(writer, graph, ts, kind, run, &columns)?,
                 };
             }
@@ -250,122 +240,114 @@ impl<'u, 'a> UnitWriter<'u, 'a> {
             Ok(written)
         })
     }
+}
 
-    /// The one candidate-publication protocol every shard file runs
-    /// (ADR-0183): reserve a candidate under `file`, open its writer
-    /// under `columns` at `cap`, run `write` — which takes the writer and
-    /// the unit it copies from — then fsync the file and the kind's
-    /// directory, preflight what a reader runs, and stat the published
-    /// file. The candidate is discarded, its failure passed through, when
-    /// any step refuses.
-    fn publish_candidate(
-        &mut self,
-        file: &Range<i64>,
-        columns: &[(String, ColumnType)],
-        cap: u64,
-        write: impl FnOnce(
-            &mut Self,
-            &mut ShardWriter<&mut crate::vfs::CappedVfsWriter<'_>>,
-        ) -> std::result::Result<usize, ShardError>,
-    ) -> std::result::Result<ShardPart, ShardError> {
-        let (path, mut output) = self.reserve_candidate(file)?;
-        let kind = self.kind;
-        let result = with_part_shard_writer_to(&mut *output, kind, columns, cap, |writer| {
-            write(self, writer)
-        })
-        .and_then(|rows| {
+/// The one candidate-publication protocol every shard file runs
+/// (ADR-0183): reserve a candidate under `file`, open its writer
+/// under `columns` at `cap`, run `write` — which takes the writer — then
+/// fsync the file and the kind's directory, preflight what a reader runs,
+/// and stat the published file. The candidate is discarded, its failure
+/// passed through, when any step refuses.
+fn publish_candidate(
+    ctx: &mut ShardWrite<'_>,
+    kind: Kind,
+    file: &Range<i64>,
+    columns: &[(String, ColumnType)],
+    cap: u64,
+    write: impl FnOnce(
+        &mut ShardWriter<&mut crate::vfs::CappedVfsWriter<'_>>,
+    ) -> std::result::Result<usize, ShardError>,
+) -> std::result::Result<ShardPart, ShardError> {
+    let (path, mut output) = reserve_candidate(ctx, kind, file)?;
+    let result =
+        with_part_shard_writer_to(&mut *output, kind, columns, cap, write).and_then(|rows| {
             output.sync_all().map_err(ShardError::Fatal)?;
-            self.ctx
-                .target
+            ctx.target
                 .vfs
-                .sync_dir(self.kind.dir())
+                .sync_dir(kind.dir())
                 .map_err(ShardError::Fatal)?;
             Ok(rows)
         });
-        drop(output);
-        let result = result.and_then(|rows| {
-            let source =
-                VfsChunkReader::open(Arc::clone(&self.ctx.target.vfs), &path, file_ceiling())
-                    .map_err(ShardError::Fatal)?;
-            preflight(source).map_err(ShardError::Envelope)?;
-            Ok(rows)
-        });
-        match result {
-            Ok(rows) => {
-                let bytes = self
-                    .ctx
-                    .target
-                    .vfs
-                    .metadata(&path)
-                    .map_err(ShardError::Fatal)?
-                    .len;
-                Ok(ShardPart {
-                    path,
-                    id_lo: file.start,
-                    id_hi: file.end,
-                    rows: rows as u64,
-                    bytes,
-                })
-            }
-            Err(error) => Err(self.discard_candidate(&path, error)),
+    drop(output);
+    let result = result.and_then(|rows| {
+        let source = VfsChunkReader::open(Arc::clone(&ctx.target.vfs), &path, file_ceiling())
+            .map_err(ShardError::Fatal)?;
+        preflight(source).map_err(ShardError::Envelope)?;
+        Ok(rows)
+    });
+    match result {
+        Ok(rows) => {
+            let bytes = ctx
+                .target
+                .vfs
+                .metadata(&path)
+                .map_err(ShardError::Fatal)?
+                .len;
+            Ok(ShardPart {
+                path,
+                id_lo: file.start,
+                id_hi: file.end,
+                rows: rows as u64,
+                bytes,
+            })
         }
+        Err(error) => Err(discard_candidate(ctx, &path, error)),
     }
+}
 
-    fn reserve_candidate(
-        &mut self,
-        file: &Range<i64>,
-    ) -> std::result::Result<(String, Box<dyn crate::vfs::VfsFile>), ShardError> {
-        let target = self.ctx.target;
-        let dir = self.kind.dir();
-        prepare_object_dir(target, dir, "shard directory").map_err(ShardError::Fatal)?;
-        let (path, output) = reserve_exclusive(
-            &*target.vfs,
-            || ShardName::random(self.kind, file.start, file.end).map(|name| name.path()),
-            self.ctx.owned,
-            "Parquet shard part",
-        )
-        .map_err(ShardError::Fatal)?;
-        Ok((path, output))
-    }
+fn reserve_candidate(
+    ctx: &mut ShardWrite<'_>,
+    kind: Kind,
+    file: &Range<i64>,
+) -> std::result::Result<(String, Box<dyn crate::vfs::VfsFile>), ShardError> {
+    let target = ctx.target;
+    let dir = kind.dir();
+    prepare_object_dir(target, dir, "shard directory").map_err(ShardError::Fatal)?;
+    let (path, output) = reserve_exclusive(
+        &*target.vfs,
+        || ShardName::random(kind, file.start, file.end).map(|name| name.path()),
+        ctx.owned,
+        "Parquet shard part",
+    )
+    .map_err(ShardError::Fatal)?;
+    Ok((path, output))
+}
 
-    fn discard_candidate(&mut self, path: &str, error: ShardError) -> ShardError {
-        match self.ctx.target.vfs.remove_file(path) {
-            Ok(()) => {
-                self.ctx.owned.retain(|owned| owned != path);
-                error
-            }
-            Err(cleanup) => ShardError::Fatal(Error::storage(format!(
-                "{error:?}; could not remove failed Parquet candidate {path}: {cleanup}"
-            ))),
+fn discard_candidate(ctx: &mut ShardWrite<'_>, path: &str, error: ShardError) -> ShardError {
+    match ctx.target.vfs.remove_file(path) {
+        Ok(()) => {
+            ctx.owned.retain(|owned| owned != path);
+            error
         }
+        Err(cleanup) => ShardError::Fatal(Error::storage(format!(
+            "{error:?}; could not remove failed Parquet candidate {path}: {cleanup}"
+        ))),
     }
+}
 
-    /// Copy `run`, clean ids of `member`, out of its previous shard.
-    /// The held cursor serves the same member again: a unit's runs ascend,
-    /// and a halved file drops it before its halves, which start behind it.
-    /// Any other held shard is dropped before the next is read, so at most
-    /// one is held, and a failed copy consumes the cursor and holds none.
-    fn copy<W: std::io::Write + Send + crate::codec::parquet::OutputLimit>(
-        &mut self,
-        member: Member<'u>,
-        run: &[i64],
-        writer: &mut ShardWriter<W>,
-    ) -> std::result::Result<usize, ShardError> {
-        let held = self.open.take().filter(|open| open.member == member);
-        let cursor = match held {
-            Some(open) => open.cursor,
-            None => {
-                let part = member.part;
-                ShardCursor::open(
-                    Arc::clone(&self.ctx.target.vfs),
-                    &part.path,
-                    self.kind,
-                    span(part),
-                )?
-            }
-        };
-        let cursor = cursor.take(run, writer)?;
-        self.open = Some(OpenShard { member, cursor });
-        Ok(run.len())
-    }
+/// Copy `run`, clean ids of the kept part at `part`, out of its previous
+/// shard. The held cursor serves the same part again: a unit's runs
+/// ascend, and a halved file drops it before its halves, which start
+/// behind it. Any other held shard is dropped before the next is read, so
+/// at most one is held, and a failed copy consumes the cursor and holds
+/// none.
+fn copy<W: std::io::Write + Send + crate::codec::parquet::OutputLimit>(
+    open: &mut Option<OpenShard>,
+    vfs: &Arc<dyn crate::vfs::Vfs>,
+    inputs: &Inputs<'_>,
+    part: usize,
+    run: &[i64],
+    writer: &mut ShardWriter<W>,
+) -> std::result::Result<usize, ShardError> {
+    let held = open.take().filter(|open| open.part == part);
+    let cursor = match held {
+        Some(open) => open.cursor,
+        None => {
+            let kept = inputs.kept[part];
+            ShardCursor::open(Arc::clone(vfs), &kept.path, inputs.kind, span(kept))?
+        }
+    };
+    let cursor = cursor.take(run, writer)?;
+    *open = Some(OpenShard { part, cursor });
+    Ok(run.len())
 }

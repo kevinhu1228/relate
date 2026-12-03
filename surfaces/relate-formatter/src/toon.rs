@@ -99,7 +99,11 @@ fn toon_value(val: &CypherValue) -> io::Result<String> {
     // projects through the one wire encoder.
     match val {
         CypherValue::Str(s) => toon_token(s),
-        temporal if temporal.is_temporal() => toon_token(&temporal.to_string()),
+        // The bare-token scalars — the temporals and a UUID — render
+        // through their Display, each of which is its wire form
+        // (ADR-0239's scalars-bare contract; the one enumeration is the
+        // model's `is_wire_scalar`).
+        scalar if scalar.is_wire_scalar() => toon_token(&scalar.to_string()),
         other => serde_json::to_string(&wire::value_to_wire_json(other)).map_err(io::Error::other),
     }
 }

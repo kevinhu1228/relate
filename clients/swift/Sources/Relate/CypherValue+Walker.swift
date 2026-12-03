@@ -1,4 +1,5 @@
 import CRelate
+import Foundation
 
 // MARK: - The walker decoder (ADR-0502 §1)
 
@@ -111,6 +112,15 @@ extension CypherValue {
                 months: months, days: days, seconds: seconds, nanoseconds: nanoseconds))
         case .vector:
             return .vector(try vector(handle))
+        case .uuid:
+            // ADR-0747: the string accessor serves the canonical
+            // hyphenated text; Foundation's UUID is the natural value. The
+            // ABI guarantees the canonical spelling — anything else is a
+            // contract violation, refused like every other one.
+            guard let uuid = Foundation.UUID(uuidString: try string(handle)) else {
+                throw RelateError.decoding("the walker served a non-canonical UUID text")
+            }
+            return .uuid(uuid)
         }
     }
 

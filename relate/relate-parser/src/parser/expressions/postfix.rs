@@ -1,6 +1,7 @@
 //! Arithmetic precedence levels, unary operators and the postfix chain (property access, subscripts, calls).
 
 use super::*;
+use crate::parser::operators::{CONCAT, DIV, MINUS, MOD, MUL, PLUS, POW};
 
 impl<'a> Parser<'a> {
     pub(in crate::parser) fn parse_add_sub(&mut self) -> ParseResult<Expr> {
@@ -403,7 +404,7 @@ impl<'a> Parser<'a> {
                 }
                 // Note: the `variable:<label-expr>` predicate used to be
                 // parsed here (in `<postfix operator>`, tighter than `+`).
-                // CIP-190 moves it to `parse_string_null_check`'s `<advanced
+                // CIP-190 moves it to `parse_comparison_operand`'s `<advanced
                 // comparison predicate part 2>` level (looser than `+`,
                 // alongside the `IS <label-expr>` spelling) -- see
                 // label-expression-precedence.feature. `parse_postfix` no

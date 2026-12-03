@@ -115,23 +115,34 @@ pub(crate) fn display_labels(labels: &[String]) -> String {
 impl EntityKind {
     /// The writing kinds' scoped policy and statement — `Some` exactly for
     /// the kinds that write (`NodeLabel`, `NodeCreate`, `Rel`), the one
-    /// place the written-vs-counted partition is spelled. `None` for the
+    /// place the written-vs-counted partition is spelled; the group's rows
+    /// ride the same tuple, so [`PlannedEntity::rows`] derives from it
+    /// instead of a second `match`. `None` for the
     /// counted buckets (`NodeSkipped`, `RelSkipped`, `Dangling`), which
     /// never write: a fabricated `skip` policy there would name a real
     /// user-selectable policy the bucket never applies (LABS-932), and a
     /// writing group without a statement cannot be built, as the statement
     /// rides those variants beside their rows.
-    fn writing(&self) -> Option<(UpdatePolicy, &str)> {
+    fn writing(&self) -> Option<(UpdatePolicy, &str, &[PlanRow])> {
         match self {
             EntityKind::NodeLabel {
-                policy, statement, ..
+                policy,
+                statement,
+                rows,
+                ..
             }
             | EntityKind::NodeCreate {
-                policy, statement, ..
+                policy,
+                statement,
+                rows,
+                ..
             }
             | EntityKind::Rel {
-                policy, statement, ..
-            } => Some((*policy, statement)),
+                policy,
+                statement,
+                rows,
+                ..
+            } => Some((*policy, statement, rows)),
             EntityKind::NodeSkipped { .. }
             | EntityKind::RelSkipped { .. }
             | EntityKind::Dangling => None,
@@ -141,13 +152,13 @@ impl EntityKind {
     /// The scoped update policy — `Some` exactly for the writing kinds
     /// (see [`Self::writing`]).
     pub(crate) fn policy(&self) -> Option<UpdatePolicy> {
-        self.writing().map(|(policy, _)| policy)
+        self.writing().map(|(policy, ..)| policy)
     }
 
     /// The statement a group writes with — `Some` exactly for the writing
     /// kinds (see [`Self::writing`]).
     pub(crate) fn statement(&self) -> Option<&str> {
-        self.writing().map(|(_, statement)| statement)
+        self.writing().map(|(_, statement, _)| statement)
     }
 
     /// The policy of a keyed kind — the writing kinds that pre-read and
@@ -155,13 +166,6 @@ impl EntityKind {
     /// identity to classify by, so it answers `None` here: the keyed
     /// decision and its policy are one fact, never a flag beside an
     /// `Option`.
-    pub(crate) fn keyed_policy(&self) -> Option<UpdatePolicy> {
-        match self {
-            EntityKind::NodeCreate { .. } => None,
-            other => other.policy(),
-        }
-    }
-
     /// Whether the kind is a relationship entity (a written group, a
     /// skipped one, or the dangling bucket) — one exhaustive answer, so
     /// a new kind must state its side.
@@ -203,14 +207,7 @@ impl EntityKind {
 impl PlannedEntity {
     /// The group's rows, borrowed, in plan order.
     pub(crate) fn rows(&self) -> &[PlanRow] {
-        match &self.kind {
-            EntityKind::NodeLabel { rows, .. }
-            | EntityKind::NodeCreate { rows, .. }
-            | EntityKind::Rel { rows, .. } => rows,
-            EntityKind::NodeSkipped { .. }
-            | EntityKind::RelSkipped { .. }
-            | EntityKind::Dangling => &[],
-        }
+        self.kind.writing().map_or(&[], |(_, _, rows)| rows)
     }
 
     /// How many rows the group writes (counted buckets: none).
@@ -218,9 +215,15 @@ impl PlannedEntity {
         self.rows().len()
     }
 
-    /// The identity-column derivation of a keyed group; `None` for the
-    /// kinds that never pre-read (unkeyed `CREATE`, counted buckets).
-    pub(crate) fn identity_layout(&self) -> Option<IdentityLayout<'_>> {
+    /// The keyed facts of one written entity: the identity layout its
+    /// pre-read selects by and its row identity encodes, with the
+    /// update policy that scopes it — one value for the one
+    /// keyed-ness decision (ADR-0401 §1/§5), so the classifier matches
+    /// once and no caller re-derives keyedness with its own refusal.
+    /// `None` for the unkeyed kinds — the CREATE escape hatch, the
+    /// skipped groups, the dangling bucket — one exhaustive answer, so
+    /// a new kind states its side here once.
+    pub(crate) fn keyed(&self) -> Option<Keyed<'_>> {
         let run = |field, var, alias, props| IdentityRun {
             field,
             var,
@@ -228,19 +231,28 @@ impl PlannedEntity {
             props,
         };
         match &self.kind {
-            EntityKind::NodeLabel { .. } => Some(IdentityLayout {
-                runs: vec![run(IdentityField::Key, "n", "k", &self.merge_key)],
-                candidate_var: "n",
+            EntityKind::NodeLabel { policy, .. } => Some(Keyed {
+                layout: IdentityLayout {
+                    runs: vec![run(IdentityField::Key, "n", "k", &self.merge_key)],
+                    candidate_var: "n",
+                },
+                policy: *policy,
             }),
             EntityKind::Rel {
-                start_key, end_key, ..
-            } => Some(IdentityLayout {
-                runs: vec![
-                    run(IdentityField::Start, "a", "k", start_key),
-                    run(IdentityField::End, "b", "e", end_key),
-                    run(IdentityField::Key, "r", "r", &self.merge_key),
-                ],
-                candidate_var: "r",
+                policy,
+                start_key,
+                end_key,
+                ..
+            } => Some(Keyed {
+                layout: IdentityLayout {
+                    runs: vec![
+                        run(IdentityField::Start, "a", "k", start_key),
+                        run(IdentityField::End, "b", "e", end_key),
+                        run(IdentityField::Key, "r", "r", &self.merge_key),
+                    ],
+                    candidate_var: "r",
+                },
+                policy: *policy,
             }),
             EntityKind::NodeCreate { .. }
             | EntityKind::NodeSkipped { .. }
@@ -248,6 +260,17 @@ impl PlannedEntity {
             | EntityKind::Dangling => None,
         }
     }
+}
+
+/// The keyed facts [`PlannedEntity::keyed`] returns — the identity
+/// layout and the update policy together, one value for the one
+/// keyed-ness decision.
+pub(crate) struct Keyed<'a> {
+    /// Which identity columns the pre-read selects and the row identity
+    /// encodes.
+    pub(crate) layout: IdentityLayout<'a>,
+    /// The update policy scoped to the entity.
+    pub(crate) policy: UpdatePolicy,
 }
 
 /// The push options the plan needs (a slice of [`super::PushOpts`], split

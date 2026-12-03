@@ -1,19 +1,22 @@
-//! The ABI's one error channel (ADR-0502 §2), whole: the status enum, the
-//! C-string decodes, the shape's renderers (engine failure, boundary
-//! failure, caught panic) and the report into the caller's `error_json`
-//! out-param. One module because `tabular`, `params` and `value` are all
-//! clients of it — a client never imports its siblings' foundations —
-//! and a client of the channel imports it from this one site.
+//! The ABI's one error channel (ADR-0502 §2, ADR-0745), whole: the
+//! status enum, the C-string decodes, the shape's renderers (engine
+//! failure, boundary failure, caught panic) and the report into the
+//! caller's `error_json` out-param. One module because `tabular`,
+//! `params` and `value` are all clients of it — a client never imports
+//! its siblings' foundations — and a client of the channel imports it
+//! from this one site.
 //!
 //! There is no thread-local error slot, so the channel is async-safe by
 //! construction (a call run on a worker thread reports its own error).
 //! The shape is a JSON object rendered from the engine's one
-//! classification beside the failure's message:
+//! classification ([`relate::error_info`]) and binding kind
+//! ([`relate::binding_error_metadata`], ADR-0745) beside the failure's
+//! message:
 //!
 //! ```json
 //! {"code":"<Neo4j status code>","gql_status":"<GQLSTATUS>",
 //!  "stage":"compile|runtime|internal","retryable":<bool>,
-//!  "message":"<message>"}
+//!  "kind":"<binding kind>","message":"<message>"}
 //! ```
 
 #![allow(non_camel_case_types)]
@@ -23,8 +26,8 @@ use std::os::raw::c_char;
 use std::sync::OnceLock;
 
 use relate::{
-    client_message, error_info, log_internal_original, Error, ErrorInfo, INTERNAL_ERROR_INFO,
-    INTERNAL_MESSAGE,
+    binding_error_metadata, embedded_message, error_info, log_internal_original, Error, ErrorInfo,
+    INTERNAL_ERROR_INFO, INTERNAL_ERROR_KIND, INTERNAL_MESSAGE,
 };
 
 /// A failure already rendered into the one error shape of ABI v2
@@ -59,9 +62,9 @@ pub enum relate_status {
     RELATE_ERROR = 1,
 }
 
-/// Whether this boundary's own log of internal-class detail — the
-/// original internal message and panic payloads — is on. The embedding
-/// host's stderr is the host's channel, so redaction is the default and
+/// Whether this boundary's own log of panic payloads — the one text
+/// class that never crosses (ADR-0745) — is on. The embedding host's
+/// stderr is the host's channel, so redaction is the default and
 /// `RELATE_FFI_LOG=1` opts in for debugging (read once per process).
 fn internal_detail_log_enabled() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
@@ -69,8 +72,8 @@ fn internal_detail_log_enabled() -> bool {
 }
 
 /// The message a caught panic reports: the fixed internal-class message
-/// (ADR-0260, OPLANE_REQ-00340359). A panic payload is engine internals —
-/// type names, paths, assertion text — so it never crosses the boundary;
+/// (ADR-0260, ADR-0745). A panic payload is engine internals — type
+/// names, paths, assertion text — so it never crosses the boundary;
 /// with `RELATE_FFI_LOG=1` it is logged library-side (the payload is
 /// downcast first: `Box<dyn Any>`'s own Debug prints nothing usable).
 pub(crate) fn panic_message(payload: Box<dyn std::any::Any + Send>) -> String {
@@ -87,33 +90,37 @@ pub(crate) fn panic_message(payload: Box<dyn std::any::Any + Send>) -> String {
     INTERNAL_MESSAGE.to_string()
 }
 
-/// The one error shape of ABI v2 (ADR-0502 §2) as a typed document: the
-/// field order below is the shape's documented key order, and every
-/// string field crosses through the JSON serializer — the codes and the
-/// stage are constants today, but the document stays valid JSON the day
-/// one of them carries a character the format reserves.
+/// The one error shape of ABI v2 (ADR-0502 §2, ADR-0745) as a typed
+/// document: the field order below is the shape's documented key order,
+/// and every string field crosses through the JSON serializer — the
+/// codes, the kind and the stage are constants today, but the document
+/// stays valid JSON the day one of them carries a character the format
+/// reserves.
 #[derive(serde::Serialize)]
 struct ErrorShape<'a> {
     code: &'a str,
     gql_status: &'a str,
     stage: &'a str,
     retryable: bool,
+    kind: &'a str,
     message: &'a str,
 }
 
-/// Render the one error shape of ABI v2 (ADR-0502 §2): the engine's
-/// classification beside the failure's message, in the documented key
-/// order. Serializing a struct of strings and a bool cannot fail. The one
-/// construction site of [`RenderedError`] — both renderers below return
-/// its value directly, so the type's construction set is exactly the
-/// rendering of the shape.
-pub(crate) fn error_shape_json(info: &ErrorInfo, message: &str) -> RenderedError {
+/// Render the one error shape of ABI v2 (ADR-0502 §2, ADR-0745): the
+/// engine's classification and binding kind beside the failure's
+/// message, in the documented key order. Serializing a struct of
+/// strings and a bool cannot fail. The one construction site of
+/// [`RenderedError`] — both renderers below return its value directly,
+/// so the type's construction set is exactly the rendering of the
+/// shape.
+pub(crate) fn error_shape_json(info: &ErrorInfo, kind: &str, message: &str) -> RenderedError {
     RenderedError(
         serde_json::to_string(&ErrorShape {
             code: info.neo4j_code,
             gql_status: info.gql_status,
             stage: info.stage.as_str(),
             retryable: info.retryable,
+            kind,
             message,
         })
         .expect("serializing the error shape cannot fail"),
@@ -121,30 +128,38 @@ pub(crate) fn error_shape_json(info: &ErrorInfo, message: &str) -> RenderedError
 }
 
 /// Render the error shape for an engine failure: the engine's one
-/// classification ([`error_info`]) beside the message its
-/// [`ErrorInfo::client_message`] allows across — the ADR-0260
-/// message-exposure policy, single-sourced in `relate-error` beside
-/// the classification: the caller-facing classes' Display text, the fixed
-/// [`INTERNAL_MESSAGE`] for the internal class (engine-internal, IO,
-/// storage and locked messages can carry file paths and internals). With
-/// `RELATE_FFI_LOG=1` the internal class's original is logged
-/// library-side for debugging.
+/// classification ([`error_info`]) and binding kind
+/// ([`binding_error_metadata`]) beside the in-process embedder's message
+/// (ADR-0745): the engine's Display text through the one
+/// [`embedded_message`] helper the C ABI and Python read — the storage,
+/// locked and IO messages name the host's own store, so they cross —
+/// while the engine-internal variant keeps the helper's fixed
+/// [`INTERNAL_MESSAGE`] (its text is engine internals, including the
+/// panic payloads the engine's own containment wraps into it), and the
+/// remote boundaries (Bolt, HTTP) keep ADR-0260's genericized
+/// `client_message` for the whole internal stage.
 pub(crate) fn engine_error_json(e: &Error) -> RenderedError {
-    let info = error_info(e);
+    // The internal-stage original rides the host's stderr under the
+    // opt-in — the engine-internal variant's message is genericized in
+    // the shape (its Display carries the engine's wrapped panic
+    // payloads), so the log is the operator's only channel for it.
     if internal_detail_log_enabled() {
         log_internal_original(e, "ffi");
     }
-    error_shape_json(&info, &client_message(e))
+    let (kind, _) = binding_error_metadata(e);
+    error_shape_json(&error_info(e), kind, &embedded_message(e))
 }
 
-/// Render the error shape for an FFI-boundary failure — a null or poisoned
-/// handle, a caught panic, an argument the engine never saw: the
-/// internal-class row of the engine's table (ADR-0260 — not the statement's
-/// fault, never retryable), the row `relate-error` publishes as
-/// [`INTERNAL_ERROR_INFO`] for exactly the boundaries that fail without an
-/// engine error to classify, beside the boundary's own message.
+/// Render the error shape for an FFI-boundary failure — a null or
+/// poisoned handle, a caught panic, an argument the engine never saw:
+/// the internal-class row of the engine's table (ADR-0260 — not the
+/// statement's fault, never retryable), the row `relate-error`
+/// publishes as [`INTERNAL_ERROR_INFO`] for exactly the boundaries that
+/// fail without an engine error to classify, the boundary's internal
+/// kind ([`INTERNAL_ERROR_KIND`], ADR-0745), beside the boundary's own
+/// message.
 pub(crate) fn boundary_error_json(message: &str) -> RenderedError {
-    error_shape_json(&INTERNAL_ERROR_INFO, message)
+    error_shape_json(&INTERNAL_ERROR_INFO, INTERNAL_ERROR_KIND, message)
 }
 
 /// Read a C string argument, mapping null/invalid-UTF-8 to an error message.

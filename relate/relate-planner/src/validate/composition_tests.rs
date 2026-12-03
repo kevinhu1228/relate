@@ -14,6 +14,14 @@ use relate_ir::{Clause, Expr};
 
 use crate::rejection;
 
+/// The conclude rule's CE text — the planner-crate spelling of the one
+/// production text (`chain.rs`'s `CONCLUDE_REFUSAL`) and the facade
+/// suite's `MUST_CONCLUDE_SUFFIX` (a test-target boundary: the facade's
+/// test common is not importable here, and production constants are not
+/// a test's to import).
+const MUST_CONCLUDE: &str =
+    "InvalidClauseComposition: query must conclude with RETURN, FINISH, an update, or a unit subquery";
+
 /// The `USE` placement rule is positional: any clause ahead of it — write or
 /// read — makes it misplaced. (An earlier revision asked the write predicate
 /// here; the rule no longer reads write history, so the test pins the
@@ -168,5 +176,59 @@ fn a_grammar_ending_ddl_command_is_standalone() {
             ),
             "{cypher}: {err}"
         );
+    }
+}
+
+/// REL8-2594: a query's own conclusion may not be a result-returning
+/// `CALL { … }` — live Neo4j refuses the shape with its cannot-conclude
+/// error ("Query cannot conclude with CALL … a unit subquery call …").
+/// The rule is scoped to the conclusions live judges: the statement's
+/// final clause (the finding's two repros, scope-less and importing; a
+/// final `NEXT` part; the last `UNION` arm — the query's last written
+/// clause) and a `WHEN` arm body's (the arm-class round's probes).
+#[test]
+fn a_result_returning_call_subquery_cannot_conclude_a_part() {
+    for cypher in [
+        "CALL () { MATCH (g:Genre) RETURN g.name AS k }",
+        "MATCH (a:Person) CALL (a) { MATCH (a)-[:KNOWS]->(b) RETURN b.name AS k }",
+        "MATCH (n) RETURN 1 AS a NEXT CALL () { RETURN 2 AS b }",
+        "CALL () { RETURN 1 AS a } UNION ALL CALL () { RETURN 2 AS a }",
+        "WHEN true THEN { CALL () { RETURN 1 AS x } }",
+    ] {
+        let error = rejection(cypher);
+        assert!(
+            error.contains(MUST_CONCLUDE),
+            "{cypher}: unexpected error: {error}"
+        );
+    }
+}
+
+/// The positions upstream's acceptance corpus pins as legal — the
+/// narrow rule's boundary controls (correctness/AggregationAndGrouping's
+/// ordered-skip scenario, this suite's sibling in the harness): an
+/// exporting `OPTIONAL CALL` may end a `UNION` arm another arm's
+/// `RETURN` follows, and a nested exporting call may end a `CALL { … }`
+/// body. Those, the unit subquery call (a body with no exporting
+/// `RETURN` — an update tail, a void or lone-yield call tail), the
+/// procedure call, and every `CALL { … }` another clause follows all
+/// plan. So does the batched spelling, whatever its body — ADR-0210 §2
+/// gives the concluding `… IN TRANSACTIONS` call its own projection
+/// semantics, which this rule deliberately does not touch.
+#[test]
+fn unit_batched_and_followed_call_forms_stay_legal_conclusions() {
+    for cypher in [
+        "CALL () { CREATE (:X) }",
+        "MATCH (n) CALL (n) { CREATE (:X) }",
+        "CALL () { MATCH (n) CREATE (:X) }",
+        "CALL () { MATCH (g:Genre) RETURN g.name AS k } RETURN k",
+        "CALL () { MATCH (n) CALL () { RETURN 1 AS x } } RETURN 1 AS z",
+        "OPTIONAL CALL () { MATCH (n:A) WITH n ORDER BY n.name ASC SKIP 1 \
+         RETURN collect(n) AS data } \
+         UNION ALL \
+         WITH * WHERE false CALL () { MATCH (n:A) RETURN collect(n) AS data } RETURN *",
+        "CALL { MATCH (n) RETURN n } IN TRANSACTIONS",
+        "UNWIND [1, 2, 3] AS x CALL { WITH x RETURN x + 1 AS y } IN TRANSACTIONS OF 2 ROWS",
+    ] {
+        crate::plan_of(cypher);
     }
 }

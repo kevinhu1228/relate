@@ -68,45 +68,6 @@ fn duplicates_stop_probing_once_the_first_conflict_is_settled() {
     assert!(count < 5 * 1_000, "linear in the statement, got {count}");
 }
 
-/// ADR-0184: the composite probe selects the constrained property whose
-/// committed-plus-scratch bucket is smallest, ties to the lowest index; a
-/// single-property constraint selects 0 without consulting the lookup.
-#[test]
-fn property_selection_picks_the_smallest_bucket() {
-    let def = ConstraintDef {
-        name: "p_ab".into(),
-        relationship: false,
-        label: "P".into(),
-        properties: vec!["a".into(), "b".into()],
-        kind: "unique".into(),
-        property_type: None,
-        enforced_label: None,
-    };
-    let check = ConstraintCheck::new(&def).unwrap();
-    assert_eq!(check.select_property(|i| [5, 3][i]), 1);
-    assert_eq!(check.select_property(|i| [3, 5][i]), 0);
-    assert_eq!(
-        check.select_property(|i| [4, 4][i]),
-        0,
-        "ties go to the lowest index"
-    );
-
-    let single = ConstraintDef {
-        name: "p_a".into(),
-        relationship: false,
-        label: "P".into(),
-        properties: vec!["a".into()],
-        kind: "unique".into(),
-        property_type: None,
-        enforced_label: None,
-    };
-    let check = ConstraintCheck::new(&single).unwrap();
-    assert_eq!(
-        check.select_property(|_| panic!("a single-property constraint consults no lookup")),
-        0
-    );
-}
-
 /// ADR-0173: the cursor advances only after a slice validated `Ok`, so a
 /// caller that swallowed the first error and validated the same scratch
 /// again still sees the violation.

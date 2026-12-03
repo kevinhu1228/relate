@@ -362,9 +362,7 @@ fn an_index_backed_start_narrates_the_seek_on_the_bolt_wire() {
         Some("NodeIndexSeekByRange"),
         "{cypher}"
     );
-    let args = seek
-        .get("args")
-        .unwrap_or_else(|| panic!("the seek node carries an args map: {seek:?}"));
+    let args = required(seek, "args", "the seek node");
     assert_eq!(
         args.get("Details").and_then(Pack::as_str),
         Some(relate_test_support::range_index::RANGE_INDEX_DETAILS),

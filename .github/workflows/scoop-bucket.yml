@@ -20,6 +20,13 @@ on:
 permissions:
   contents: read
 
+# CI is not a user session: the CLI's anonymous usage metrics
+# (ADR-0079) are opted out on the `relate --version` spawn this lane
+# makes. Workflow-level — the ADR-0255 single-source placement, as in
+# release.yml.
+env:
+  DO_NOT_TRACK: "1"
+
 jobs:
   scoop:
     runs-on: windows-latest

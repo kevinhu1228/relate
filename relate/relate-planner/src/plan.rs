@@ -2,15 +2,18 @@
 //! validate it, and build the `LogicalPlan` the executor interprets
 //! (ADR-0009), with MATCH rewrites applied after bind (ADR-0024).
 
+use std::collections::BTreeMap;
+
 use relate_core::Result;
 use relate_ir::{Clause, Expr, Query};
 use relate_names::TokenResolver;
 
 use crate::names::stage_output_names;
+use crate::order::{plan_match_strategies, MatchStrategy};
 use crate::pattern::{label_expr_contains_dynamic, pattern_contains_dynamic_operands};
 use crate::rewrite;
 use crate::stats::{NoPatternStats, PatternStats, StatsMemo};
-use crate::validate::chain::{validate_query_with_env, StageSeed};
+use crate::validate::chain::{validate_query_with_env, ConcludingScope, StageSeed};
 
 /// Logical plan is a pipeline of clauses (plus UNION).
 ///
@@ -31,9 +34,17 @@ pub struct LogicalPlan {
     /// Always `None` on nested `NEXT`-stage plans; the top-level plan's
     /// resolution walks the whole statement.
     pub use_target: Option<relate_core::Namespace>,
+    /// Planner-selected physical `MatchStrategy` per `(part_idx, clause_idx)`
+    /// for `MATCH` clauses in this stage (ADR-0737).
+    pub match_strategies: BTreeMap<(usize, usize), MatchStrategy>,
 }
 
 impl LogicalPlan {
+    /// Look up the planned [`MatchStrategy`] for `clause_idx` in `part_idx` of
+    /// this stage, if one was selected.
+    pub fn match_strategy(&self, part_idx: usize, clause_idx: usize) -> Option<MatchStrategy> {
+        self.match_strategies.get(&(part_idx, clause_idx)).copied()
+    }
     /// Every stage of this plan, top-level first: the plan itself, then each
     /// `NEXT` stage. The one place the stage-level recursion lives — the
     /// stage-level walk ([`plan_output_names`]) rides it; part-level walks
@@ -62,6 +73,21 @@ impl LogicalPlan {
         (self.union_all.is_empty() && self.next.is_none())
             .then(|| self.parts.first().map(Vec::as_slice))
             .flatten()
+    }
+
+    /// Whether the statement has the standalone call shape: the
+    /// [`single_part`](Self::single_part) whole-statement shape whose one
+    /// substantive clause ([`clause_kind::sole_query_clause`]; a leading
+    /// `USE` routes and does not count: `USE system CALL db.info()` is
+    /// standalone) is a `CALL`. A lone clause of any other kind — a `WHEN`,
+    /// a `FOREACH`, a naked `CALL { … }` — is not the standalone call, and
+    /// the calls inside its body are in-query. Any other part — a `UNION`
+    /// arm, a `NEXT` part, a longer clause list — is in-query too. The
+    /// plan side's spelling of the front end's `CallSite::of_statement`.
+    pub fn is_standalone_call_shape(&self) -> bool {
+        self.single_part()
+            .and_then(crate::clause_kind::sole_query_clause)
+            .is_some_and(|clause| matches!(clause, Clause::Call { .. }))
     }
 }
 
@@ -397,12 +423,20 @@ pub(crate) fn plan_checked(
     is_write_procedure: &mut impl FnMut(&str) -> bool,
     stats: &dyn PatternStats,
 ) -> Result<LogicalPlan> {
-    validate_query_with_env(&query, StageSeed::statement(), is_write_procedure)?;
-    // The scan-order rewrite reads no scope, so it runs on the statement's
+    validate_query_with_env(
+        &query,
+        StageSeed::statement(),
+        is_write_procedure,
+        ConcludingScope::Judged,
+    )?;
+    // Both rewrites read no incoming scope, so they run on the statement's
     // first stage only: a `NEXT` stage can import a bound variable, which
-    // turns its `MATCH (n)` from a scan into a lookup.
+    // turns its `MATCH (n)` from a scan into a lookup and gives a leading
+    // `WITH` entering rows.
     let mut query = query;
     for part in &mut query.parts {
+        crate::const_with::propagate_and_elide_leading_const_with(&mut part.clauses);
+        crate::path_length::rewrite_length_only_paths(&mut part.clauses);
         crate::scan_order::drop_id_order_over_node_scan(&mut part.clauses);
     }
     Ok(plan_stages(query, stats))
@@ -423,12 +457,14 @@ fn plan_stages(query: Query, stats: &dyn PatternStats) -> LogicalPlan {
     for part in &mut parts {
         rewrite::rewrite_part(part, stats);
     }
+    let match_strategies = plan_match_strategies(&parts, stats);
     let next = next.map(|next| Box::new(plan_stages(*next, stats)));
     LogicalPlan {
         parts,
         union_all,
         next,
         use_target: None,
+        match_strategies,
     }
 }
 

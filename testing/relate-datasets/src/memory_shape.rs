@@ -25,7 +25,7 @@ use relate_test_support::relate_bin_or_default;
 
 mod progress;
 use crate::shapes::{
-    census, mid_degree_hops, rss_matrix, FillCursor, GraphShape, IndexCounts, ShapeScale,
+    mid_degree_hops, rss_matrix, FillCursor, GraphShape, IndexCounts, ShapeScale,
     DEFAULT_LOGICAL_TARGET_BYTES, DEFAULT_NODE_ATTRIBUTES, MID_DEGREE_LARGE_NODES,
 };
 use progress::{
@@ -247,7 +247,9 @@ fn measure_shape(
 
     let probe_started = Instant::now();
     let (logical_bytes, disk_bytes, nodes, relationships) =
-        probe_store(shape, attributes, indexes, limit, &store, live, true)?;
+        probe_store(shape, limit, &store, live, &mut |run_one| {
+            fill_to_target(shape, attributes, indexes, limit, live, "probe", run_one)
+        })?;
     progress(&format!(
         "      probe done   {nodes:>8} nodes   {relationships:>8} rels   logical {:>10}   disk {:>10}   {}",
         crate::memory_controls::format_mem(logical_bytes),
@@ -314,14 +316,20 @@ fn measure_shape(
     })
 }
 
+/// Fill the probe's store through `run_one`, one statement at a time.
+type ProbeFill<'a> =
+    &'a mut dyn FnMut(&mut dyn FnMut(&str) -> Result<(), String>) -> Result<Filled, String>;
+
+/// Open a fresh store under `limit`, fill it with `fill`, verify the counts,
+/// checkpoint, and measure it: `(used, disk, nodes, rels)`. The fill policy
+/// is the caller's: the run composes [`fill_to_target`], the capacity tests
+/// compose [`fill_until_capacity`].
 fn probe_store(
     shape: GraphShape,
-    attributes: u32,
-    indexes: IndexCounts,
     limit: u64,
     store: &Path,
     live: &Mutex<Live>,
-    fixed: bool,
+    fill: ProbeFill<'_>,
 ) -> Result<(u64, u64, u64, u64), String> {
     reset_store(store)?;
     let db = relate::Database::open_with(
@@ -334,16 +342,12 @@ fn probe_store(
     .map_err(|e| e.to_string())?;
     let filled = {
         let mut conn = db.connect().map_err(|e| e.to_string())?;
-        let run_one = |statement: &str| {
+        let mut run_one = |statement: &str| {
             conn.query(statement)
                 .map(|_| ())
                 .map_err(|e| format!("{statement}: {e}"))
         };
-        let filled = if fixed {
-            fill_to_target(shape, attributes, indexes, limit, live, "probe", run_one)?
-        } else {
-            fill_until_capacity(shape, attributes, indexes, limit, live, "probe", run_one)?
-        };
+        let filled = fill(&mut run_one)?;
         let nodes = scalar(&mut conn, "MATCH (n) RETURN count(n) AS n")?;
         let rels = scalar(&mut conn, "MATCH ()-[r]->() RETURN count(r) AS n")?;
         if nodes != filled.nodes || rels != filled.rels {
@@ -567,6 +571,7 @@ fn fill_to_target(
 ///
 /// The rejected batch is not committed. A ring closes with one relationship
 /// when that still fits. `base` writes nothing and does not hit the limit.
+#[cfg(test)]
 fn fill_until_capacity(
     shape: GraphShape,
     attributes: u32,
@@ -580,7 +585,7 @@ fn fill_until_capacity(
         None
     } else {
         Some(
-            census(
+            crate::shapes::census(
                 shape,
                 ShapeScale::Large {
                     logical_bytes: limit,

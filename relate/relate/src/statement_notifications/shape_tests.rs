@@ -461,13 +461,18 @@ fn complex_reference_requires_grouping_or_distinct() {
 }
 
 /// A scope-less call's legacy leading `WITH` imports bare variables and
-/// the `*` star — one set per UNION arm.
+/// the `*` star — one set per UNION arm. The call is embedded in a
+/// statement binding the outer names, so the front's item check resolves
+/// the arm's `WITH *, a` against a real outer scope.
 #[test]
 fn call_imports_read_each_arms_leading_with() {
-    let query = relate_front::parse_and_lower("CALL { WITH *, a RETURN a AS x } RETURN x").unwrap();
+    let query = relate_front::parse_and_lower(
+        "WITH 1 AS a, 2 AS b CALL { WITH *, a RETURN a AS x } RETURN x",
+    )
+    .unwrap();
     let Clause::CallSubquery {
         query: body, scope, ..
-    } = &query.parts[0].clauses[0]
+    } = &query.parts[0].clauses[1]
     else {
         panic!("expected a CALL subquery");
     };
@@ -530,6 +535,59 @@ fn relationship_quantifier_forces_exhaustive_shortest_path() {
         1,
         "a quantifier over a later relationship variable forces the exhaustive evaluation"
     );
+}
+
+/// Over the relationship *variable* every quantifier kind forces the
+/// exhaustive evaluation (the pinned `ALL(r IN rs WHERE type(rs[0]) =
+/// type(r))` row reads the whole list), while `NONE`/`ALL` over the path's
+/// element list stay silent — the two policies are deliberate.
+#[test]
+fn every_quantifier_over_the_relationship_variable_forces_exhaustive() {
+    // The exhaustive match over the real variants is the coverage: a new
+    // `QuantifierKind` fails to compile here until its spelling is added.
+    let spelling = |kind: QuantifierKind| match kind {
+        QuantifierKind::All => "ALL",
+        QuantifierKind::Any => "ANY",
+        QuantifierKind::None => "NONE",
+        QuantifierKind::Single => "SINGLE",
+    };
+    for kind in [
+        QuantifierKind::All,
+        QuantifierKind::Any,
+        QuantifierKind::None,
+        QuantifierKind::Single,
+    ] {
+        let keyword = spelling(kind);
+        assert_eq!(
+            exhaustive_shortest_path_count(&format!(
+                "MATCH p = shortestPath((a)-[r*]-(b)) \
+                 WHERE {keyword}(x IN r WHERE type(r[0]) = type(x)) RETURN p"
+            )),
+            1,
+            "{kind:?}"
+        );
+    }
+}
+
+/// An `ANY`/`SINGLE` over `nodes(p)`/`relationships(p)` is an existential
+/// predicate on the path no graph algorithm answers (03N92); `NONE`/`ALL`
+/// push into the algorithm, so they stay silent.
+#[test]
+fn existential_path_element_predicate_forces_exhaustive_shortest_path() {
+    for (predicate, expected) in [
+        ("ANY(n IN nodes(p) WHERE n:X)", 1),
+        ("SINGLE(r IN relationships(p) WHERE r.w = 1)", 1),
+        ("NONE(n IN nodes(p) WHERE n:X)", 0),
+        ("ALL(n IN nodes(p) WHERE n:X)", 0),
+    ] {
+        assert_eq!(
+            exhaustive_shortest_path_count(&format!(
+                "MATCH p = shortestPath((a)-[*0..]-(b)) WHERE {predicate} RETURN p"
+            )),
+            expected,
+            "{predicate}"
+        );
+    }
 }
 
 /// A `CALL { … }` inside an `EXISTS`/`COUNT`/`COLLECT` expression body

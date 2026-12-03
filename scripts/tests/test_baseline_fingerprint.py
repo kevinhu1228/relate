@@ -125,6 +125,23 @@ class BaselineFingerprintTests(unittest.TestCase):
             self.assertEqual(stamped["environment"]["ops"], 20000)
             self.assertEqual(stamped["environment"]["class"], env_mod.CLASS)
 
+    def test_detect_cpu_model_reads_proc_cpuinfo(self) -> None:
+        from unittest import mock
+
+        cpuinfo_data = "processor\t: 0\nmodel name\t: AMD EPYC 7763 64-Core Processor\n"
+        with mock.patch("builtins.open", mock.mock_open(read_data=cpuinfo_data)):
+            self.assertEqual(
+                fp_mod.detect_cpu_model(), "AMD EPYC 7763 64-Core Processor"
+            )
+
+    def test_detect_cpu_model_empty_returns_none(self) -> None:
+        from unittest import mock
+
+        with mock.patch("platform.processor", return_value=""):
+            with mock.patch("subprocess.run", side_effect=OSError):
+                with mock.patch("builtins.open", side_effect=OSError):
+                    self.assertIsNone(fp_mod.detect_cpu_model())
+
     def test_stamp_tolerates_a_list_valued_ops_knob(self) -> None:
         """The bulk report's `config.ops` is the list of op ids measured."""
         with tempfile.TemporaryDirectory() as tmp:

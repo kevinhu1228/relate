@@ -15,7 +15,7 @@ use crate::binding::{Binding, Env, EnvBridge};
 use crate::expr_text::expr_text;
 use crate::names::{explicit_return_names, query_with_persistent_imports};
 
-use super::chain::{validate_query_with_env, StageSeed};
+use super::chain::{validate_query_with_env, ConcludingScope, StageSeed};
 use super::in_transactions::check_in_transactions_modifiers;
 use super::query_contains_in_transactions;
 use super::write::ClausePosition;
@@ -109,6 +109,10 @@ pub(super) fn check_call_subquery_clause(
         &scoped_query,
         StageSeed::body(scope, imported, seed_names, import_names),
         is_write_procedure,
+        // A body's own conclusion is not the query's — upstream's
+        // acceptance corpus pins an exporting call ending a `CALL` body
+        // — so the conclude rule's subquery arm stands down here.
+        ConcludingScope::Body,
     )?;
     if let Some(tx) = in_transactions {
         check_in_transactions_modifiers(tx, env, is_write_procedure, position)?;

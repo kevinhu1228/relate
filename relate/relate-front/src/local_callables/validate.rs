@@ -1,4 +1,4 @@
-//! The CIP-231 define-time validators: the per-definition rules
+//! The CIP-231 validators: the define-time per-definition rules
 //! decidable before any call site exists (the CIP's authored 42I77/42NAF/
 //! 42NAG/42NAM/42NAI/42NAH/42N21-shaped errors and the
 //! REFERENCE-OUTER-DEFINITION-SCOPE-NO default-expression rule). Each
@@ -17,6 +17,7 @@ use relate_names::SmallName;
 use crate::ast::naming::item_variable;
 use crate::ast::tree::walker_error;
 use crate::ast::tree::{walk_expr, walk_statement_tree};
+use crate::validate::CallSite;
 
 /// The body of a definition, validated: the CIP-231 authored define-time
 /// rules that are decidable before any call site exists. A procedure
@@ -186,8 +187,7 @@ fn check_union_arms_export_head_names(body: &Statement) -> Result<()> {
     // terminal RETURN (the FINISH shape) leaves the arm check nothing
     // to compare -- the emitting-RETURN gate and the call site's own
     // rules own that shape; an unnameable item is the 42N21 gate's
-    // rejection (it runs first, so the propagated `Err` is the
-    // defensive arm). chain_links always pushes the head first, so the
+    // rejection, propagated. chain_links always pushes the head first, so the
     // head's names are the body's own -- no identity Option layer.
     let head_names = match terminal_names(body)? {
         Some(names) => names,
@@ -196,10 +196,10 @@ fn check_union_arms_export_head_names(body: &Statement) -> Result<()> {
     for arm in &links[1..] {
         let arm_names = match terminal_names(arm) {
             Ok(Some(names)) => names,
-            // No terminal RETURN, or an unnameable item (the 42N21
-            // gate's rejection, spelled per fact): nothing to compare
-            // either way.
-            Ok(None) | Err(_) => continue,
+            // No terminal RETURN: nothing to compare.
+            Ok(None) => continue,
+            // An unnameable item is the 42N21 gate's rejection: surface it.
+            Err(error) => return Err(error),
         };
         if arm_names != head_names {
             // The engine-level twin's contract: the same semantic error
@@ -425,22 +425,18 @@ fn check_scalar_shape(body: &Statement, name: &SmallName) -> Result<()> {
     }
     let links = chain_links(body);
     // One reason per body shape: a UNION body's reason (every arm can
-    // emit its own row), or the single link's own rejection shape --
-    // `None` when the body satisfies the rule.
+    // emit its own row), or the single link's own rejection shape.
     let reason = if links.len() > 1 {
         // chain_links order: the head link first, then each UNION arm.
-        Some(union_body_reason(links[0], &links[1..]))
+        union_body_reason(links[0], &links[1..])
     } else if let LinkShape::NonScalar(shape) = link_shape(body) {
         // No UNION: the body itself is the one link, and its own shape
         // decides.
-        Some(shape.single_link_reason())
+        shape.single_link_reason()
     } else {
-        None
+        return Ok(());
     };
-    if let Some(reason) = reason {
-        return Err(Error::syntax(non_scalar_message(name, reason)));
-    }
-    Ok(())
+    Err(Error::syntax(non_scalar_message(name, reason)))
 }
 
 /// A UNION body's Because-sentence (CIP-231's multi-link rule): every
@@ -519,4 +515,21 @@ pub(crate) fn body_export_names(body: &Statement) -> Option<Vec<SmallName>> {
         }
     }
     None
+}
+
+/// The call-site rules a local procedure call is judged by before the
+/// resolver rewrites it into a subquery (ADR-0382): the composition rules
+/// of registered procedures (missing parentheses, a query concluding with
+/// `CALL … YIELD`, a standalone call's `YIELD … WHERE`), the
+/// standalone-only `YIELD *`, and the no-aggregate-argument rule (the
+/// arguments move into a `WITH` prelude in the rewrite, where an aggregate
+/// would be legal).
+pub(super) fn validate_local_call_sites(clauses: &[Clause], site: CallSite) -> Result<()> {
+    crate::validate::validate_call_sites(clauses, site).map_err(walker_error)?;
+    for clause in clauses {
+        if let Clause::CallProcedure(call) = clause {
+            crate::validate::reject_aggregate_call_args(&call.args).map_err(walker_error)?;
+        }
+    }
+    Ok(())
 }

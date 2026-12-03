@@ -173,9 +173,10 @@ impl Wal {
             read_only,
             payload_cap,
             // Conservative default until the store layer reports the real
-            // ontology state: an active `MDBWAL02` segment means the WAL
-            // holds (or held) an ontology op, so keep writing `MDBWAL02`.
-            ontology_held: scan.current_magic == *ONTOLOGY_MAGIC,
+            // ontology state: an active ontology-magic segment (`MDBWAL04`,
+            // or `MDBWAL02` before ADR-0735) means the WAL holds (or held)
+            // an ontology op, so keep writing ontology-magic segments.
+            ontology_held: is_ontology_magic(&scan.current_magic),
             active_magic: scan.current_magic,
             source_released: false,
             #[cfg(test)]

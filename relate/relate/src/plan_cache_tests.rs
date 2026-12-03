@@ -52,6 +52,7 @@ fn a_grade_for_a_superseded_plan_is_dropped() {
         },
         // The stand-in re-plan consulted no statistics (ADR-0700).
         None,
+        ValueChurn::default(),
     );
     cache.record_grade("t", &served, 9.0);
     assert_eq!(
@@ -88,10 +89,12 @@ fn entry(template: &str, generation: u64, raw: &str) -> PlanCacheEntry {
             key_stats_epoch: None,
             dirty: false,
             grade: PlanGrade::default(),
+            churn: ValueChurn::default(),
         },
         raw: RawStatement {
             text: raw.into(),
             values: Arc::new(Vec::new()),
+            spellings: Arc::new(Vec::new()),
         },
         hold: None,
     }
@@ -139,6 +142,7 @@ fn template_lookup_hands_the_entry_handles() {
         rel_types: Vec::new(),
         prop_keys: Vec::new(),
         seeks: Vec::new(),
+        buckets: Vec::new(),
         absent: false,
     });
     cache.mark_dirty("t", 7);
@@ -152,6 +156,7 @@ fn template_lookup_hands_the_entry_handles() {
             epoch: 2,
         },
         Some(3),
+        ValueChurn::default(),
     );
     let replanned = cache.find_template("t").expect("present");
     assert_eq!(replanned.stamps.generation, 8);
@@ -215,6 +220,7 @@ fn hits_hand_the_footprint_out_as_a_pointer_clone() {
         rel_types: vec![(TokenId(4), Some(1))],
         prop_keys: vec![TokenId(5)],
         seeks: Vec::new(),
+        buckets: Vec::new(),
         absent: false,
     });
     let mut cache = PlanCache::default();
@@ -303,6 +309,10 @@ fn note_raw_remembers_the_latest_text_and_values() {
         "t",
         "RETURN 41 AS one",
         &[("__AUTO_INT_0__".into(), Value::Int(41))],
+        &vec![relate_parser::AuthoredSpelling {
+            placeholder: "__AUTO_INT_0__".to_string(),
+            authored: "41".to_string(),
+        }],
     );
     let hit = cache
         .lookup_raw("RETURN 41 AS one")
@@ -310,6 +320,15 @@ fn note_raw_remembers_the_latest_text_and_values() {
     assert_eq!(
         hit.values.as_ref(),
         &[("__AUTO_INT_0__".into(), Value::Int(41))]
+    );
+    // The recorded spellings ride with the raw hit (ADR-0718): the
+    // naming path's substitution input, remembered once.
+    assert_eq!(
+        hit.spellings.as_ref(),
+        &[relate_parser::AuthoredSpelling {
+            placeholder: "__AUTO_INT_0__".to_string(),
+            authored: "41".to_string(),
+        }]
     );
 }
 

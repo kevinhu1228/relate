@@ -4,7 +4,8 @@ area: surface
 date: 2026-09-29
 deciders: CypherLite maintainers
 name: 0269-bolt-route-self-routing-table
-status: accepted
+status: superseded
+status_note: by [ADR-0140](./0140-bolt-route-advertises-dialed-address.md)
 tags:
   - bolt
 title: Bolt ROUTE answers with a single-server self routing table

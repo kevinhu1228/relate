@@ -373,6 +373,13 @@ mod notifications_tests;
 #[path = "negotiation_tests.rs"]
 mod negotiation_tests;
 
+// The typed request dialect's value-contract tests, split from
+// `negotiation_tests.rs` by concern (the media-type suite there, the
+// typed-parameter contracts here).
+#[cfg(test)]
+#[path = "typed_params_tests.rs"]
+mod typed_params_tests;
+
 #[cfg(test)]
 #[path = "plan_tests.rs"]
 mod plan_tests;

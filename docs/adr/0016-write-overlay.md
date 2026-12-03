@@ -4,7 +4,8 @@ area: engine
 date: 2026-08-28
 deciders: MemoryDB maintainers
 name: 0016-write-overlay
-status: accepted
+status: superseded
+status_note: by [ADR-0018](./0018-concurrent-snapshot-reads.md)
 tags:
   - write-path
 title: Write execute uses a private overlay, not a graph clone

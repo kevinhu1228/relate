@@ -193,10 +193,17 @@ fn binder_scope(expr: &Expr) -> Option<BinderScope<'_>> {
             binders: vec![&q.variable],
         }),
         // The pattern edge comes first in the table: its names are read
-        // there, then bound around the WHERE and projection.
+        // there, then bound around the WHERE and projection. The
+        // comprehension's own path variable (`p = (n)-[:R]->(m) | p`)
+        // binds beside the pattern's names.
         Expr::PatternComprehension(c) => Some(BinderScope {
             outer: 0,
-            binders: pattern_vars(std::slice::from_ref(&c.pattern)),
+            binders: c
+                .path_variable
+                .as_ref()
+                .into_iter()
+                .chain(pattern_vars(std::slice::from_ref(&c.pattern)))
+                .collect(),
         }),
         _ => None,
     }

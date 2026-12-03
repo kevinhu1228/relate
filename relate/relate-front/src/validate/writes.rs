@@ -2,7 +2,8 @@
 //! directed relationships, no variable-length relationships or quantified
 //! path patterns in writes, CIP-156 parameter property-map shorthand
 //! (CREATE-only) and the CIP-156 dynamic label/type scope and quantifier
-//! rules. The constant dynamic-operand check lives in [`super::dynamic`].
+//! rules (the no-`$any()` half for SET/REMOVE label lists included).
+//! The constant dynamic-operand check lives in [`super::dynamic`].
 
 use crate::ident_hash::IdentHashSet;
 use relate_names::SmallName;
@@ -327,7 +328,9 @@ fn check_no_param_property_shorthand_in_elements(
 /// `42I55`) for both node labels and relationship types, since a
 /// conjunction is required to unambiguously determine what to create.
 /// `$(...)`/`$all(...)` remain allowed (checked at runtime by
-/// the executor's `eval::labels::resolve_write_labels`).
+/// the executor's `eval::labels::resolve_write_labels`); a SET/REMOVE
+/// label specification rejects `$any()` here instead
+/// ([`validate_set_remove_label_no_any`]).
 pub(crate) fn validate_dynamic_label_no_any(patterns: &[PatternPath]) -> Result<(), EngineError> {
     for path in patterns {
         for elem in &path.elements {
@@ -337,25 +340,78 @@ pub(crate) fn validate_dynamic_label_no_any(patterns: &[PatternPath]) -> Result<
                 PatternElement::Quantified(_) => continue,
             };
             if let Some(le) = label_expr {
-                check_no_any_quantifier(le)?;
+                check_no_any_quantifier(le, CREATE_MERGE_NO_ANY)?;
             }
         }
     }
     Ok(())
 }
 
-fn check_no_any_quantifier(expr: &LabelExpr) -> Result<(), EngineError> {
-    // The leaf rule only: the shared walker ([`walk_label_expr`]) owns the
-    // `Not`/`And`/`Or` fold.
+/// The no-`$any()` leaf rule every write position shares; the shared
+/// walker ([`walk_label_expr`]) owns the `Not`/`And`/`Or` fold, and
+/// `message` is the position's one authored spelling.
+fn check_no_any_quantifier(expr: &LabelExpr, message: &str) -> Result<(), EngineError> {
     walk_label_expr(expr, &mut |le| match le {
-        LabelExpr::Dynamic(d) if d.quantifier == relate_parser::DynamicLabelQuantifier::Any => {
-            Err(EngineError::semantic(
-                ErrorKind::InvalidLabelExpression,
-                "Dynamic labels/types using $any() are not allowed in CREATE/MERGE".to_string(),
-            ))
-        }
+        LabelExpr::Dynamic(d) if d.quantifier == relate_parser::DynamicLabelQuantifier::Any => Err(
+            EngineError::semantic(ErrorKind::InvalidLabelExpression, message.to_string()),
+        ),
         _ => Ok(()),
     })
+}
+
+/// The CREATE/MERGE pattern spelling of the no-`$any()` rule.
+const CREATE_MERGE_NO_ANY: &str =
+    "Dynamic labels/types using $any() are not allowed in CREATE/MERGE";
+
+/// The SET/REMOVE label-list spelling, the text the executor's backstop
+/// arm has always rendered.
+const SET_REMOVE_NO_ANY: &str = "$any() is not allowed in SET/REMOVE";
+
+/// The SET/REMOVE label-list half of the no-`$any()` rule (CIP-156:
+/// `$any()` is MATCH-only; live 2026.10 rejects `SET n:$any([1])` at
+/// parse time, 42I06, regardless of rows or matched data). The rule
+/// fired per row in the executor's `resolve_write_labels` until the
+/// null-target whole-RHS skip (REL8-2596) made a null-target row skip
+/// the item's payload -- and with it the rejection, so a statically
+/// invalid statement's outcome depended on matched data; the battery
+/// owns the row-invariant rule now, and the executor's arm stays as the
+/// backstop. Covers SET's items, MERGE's `ON CREATE`/`ON MATCH` items,
+/// and REMOVE's items -- every label list that lowers into a write.
+pub(crate) fn validate_set_remove_label_no_any(clauses: &[Clause]) -> Result<(), EngineError> {
+    for clause in clauses {
+        match clause {
+            // Each arm only selects its items' label lists; the one
+            // loop over them is the shared helper's.
+            Clause::Set(sc) => {
+                check_items_no_any(sc.items.iter().map(|item| item.labels.as_slice()))?
+            }
+            Clause::Merge(mc) => check_items_no_any(
+                mc.on_create
+                    .iter()
+                    .chain(&mc.on_match)
+                    .map(|item| item.labels.as_slice()),
+            )?,
+            Clause::Remove(rc) => {
+                check_items_no_any(rc.items.iter().map(|item| item.labels.as_slice()))?
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+/// The item-list half of [`validate_set_remove_label_no_any`]: every
+/// SET/REMOVE item's label list (a flat list by the parser's own
+/// contract -- see `SetItem::labels`) carries the rule.
+fn check_items_no_any<'a>(
+    lists: impl IntoIterator<Item = &'a [LabelExpr]>,
+) -> Result<(), EngineError> {
+    for labels in lists {
+        for label in labels {
+            check_no_any_quantifier(label, SET_REMOVE_NO_ANY)?;
+        }
+    }
+    Ok(())
 }
 
 /// CIP-156: a dynamic label/type expression (`$(...)`/`$all(...)`/`$any(...)`)
@@ -459,4 +515,44 @@ pub(crate) fn validate_merge_bindings(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod set_remove_no_any_tests {
+    use super::SET_REMOVE_NO_ANY;
+
+    /// The no-`$any()` rule for SET/REMOVE label lists is
+    /// row-independent (live 2026.10: a parse-time 42I06 rejection):
+    /// a null-target row, a zero-row MATCH, a present target, and
+    /// MERGE's two SET arms all reject identically — the outcome never
+    /// depends on matched data (REL8-2596 round 2: the per-row home the
+    /// executor kept made a null-target row skip the rejection with the
+    /// item's payload).
+    #[test]
+    fn any_quantifier_in_set_remove_labels_is_rejected_regardless_of_rows() {
+        for query in [
+            "OPTIONAL MATCH (n:Person {name:'nobody'}) SET n:$any([1])",
+            "MATCH (n:NoSuch) SET n:$any([1])",
+            "CREATE (n:Person {name:'x'}) SET n:$any([1])",
+            "MATCH (n:NoSuch) REMOVE n:$any([1])",
+            "MERGE (n:Person {name:'x'}) ON CREATE SET n:$any([1])",
+            "MERGE (n:Person {name:'x'}) ON MATCH SET n:$any([1])",
+        ] {
+            let error = super::super::parse_and_validate_tree(query).unwrap_err();
+            assert!(
+                error.contains(SET_REMOVE_NO_ANY),
+                "{query}: expected {SET_REMOVE_NO_ANY:?} in {error}"
+            );
+        }
+    }
+
+    /// A runtime `$(...)` operand stays legal in a SET label list: the
+    /// rule rejects the quantifier, not the dynamic feature.
+    #[test]
+    fn a_runtime_dynamic_label_atom_still_validates() {
+        super::super::parse_and_validate_tree(
+            "MATCH (h:Holder) MATCH (n:Thing) SET n:$(h.lbl) RETURN labels(n) AS ls",
+        )
+        .unwrap();
+    }
 }

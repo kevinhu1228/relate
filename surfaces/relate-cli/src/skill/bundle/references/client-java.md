@@ -35,6 +35,7 @@ try (Database db = Database.open(":memory:");          // or "./mydata" / "./tas
     // result.getPlan(): PlanDocument | null — EXPLAIN / PROFILE only
     // a seek-started MATCH nests display-only fused children (ADR-0622) — ordinary `children` entries; the wire plan marks them with `FusedInto`; this document adds `fused_into`/`fused_metrics` (null on a real operator)
     // PlanActual.memo: PlanMemo | null — expression-memo counters (probes, hits, inserts, refused, bytes, disabledCount; kinds on the root), null when no memo was probed (ADR-0654)
+    // PlanActual.vectorScan: PlanVectorScan | null — {matrix, valueScan}, the vector scans by serving path (ADR-0705), null when none ran; expandInto / hashJoin likewise (null unless that operator ran)
 }
 ```
 
@@ -50,6 +51,14 @@ explicit transaction; `commit()` returns its bookmark (or null when the
 transaction committed nothing). `Database.openReadOnly(path)` refuses
 writes and checkpoints (the store must exist). Errors throw typed
 exceptions — see gotchas.
+
+## Android
+
+`implementation("ai.relatedb:relate-android:0.1.0")` (an AAR: `arm64-v8a`
+and `x86_64` natives, minSdk 26; needs Android Gradle Plugin 8.5.1+ for
+16 KB page support). The `Database` API is identical; the loader resolves
+`librelate_ffi.so` from the APK by name, with no extraction. Use this
+artifact, not the plain `ai.relatedb:relate` jar, on Android.
 
 ## Gotchas
 
@@ -101,8 +110,11 @@ exceptions — see gotchas.
   workspace cap), `ClientException` for `Neo.ClientError.*`,
   `DatabaseException` for `Neo.DatabaseError.*`; every exception carries
   `getCode()`, `getGqlStatus()`, `getStage()` (the closed enum
-  `RelateException.Stage`: `COMPILE` / `RUNTIME` / `INTERNAL`) and
-  `isRetryable()`.
+  `RelateException.Stage`: `COMPILE` / `RUNTIME` / `INTERNAL`),
+  `isRetryable()` and `getKind()` (the machine binding kind, ADR-0745:
+  `"StorageError"`, `"SyntaxError"`, `"WriteConflict"` — branch on it,
+  never on the message, which is the engine's own text for every engine
+  error but the engine-internal variant, ADR-0745).
 - **Close what you open** — `Database` and `Connection` are
   `AutoCloseable`; without `close()` a file store cannot be reopened in
   the same JVM. A failed commit ends the transaction (no rollback needed).

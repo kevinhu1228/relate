@@ -53,7 +53,7 @@ pub(super) fn match_warnings(
     seek: Option<&IndexSeek>,
 ) -> Vec<PlanWarning> {
     let mut warnings = Vec::new();
-    if patterns.len() > 1 && !patterns_share_an_anchor(patterns) {
+    if !relate_ir::patterns_share_an_anchor(patterns) {
         warnings.push(PlanWarning::CartesianProduct);
     }
     // The scan warnings: the same subject shape the operator naming
@@ -148,31 +148,13 @@ fn scan_warning(
     Some(PlanWarning::LabelDisjunctionScan { indexes })
 }
 
-/// Whether the patterns share a join anchor: a node variable that appears
-/// in more than one pattern. A variable reused within one pattern joins
-/// inside it and is not an anchor across patterns.
-pub(crate) fn patterns_share_an_anchor(patterns: &[PathPattern]) -> bool {
-    let per_pattern: Vec<Vec<SmallName>> = patterns
-        .iter()
-        .map(relate_ir::pattern_node_anchor_variables)
-        .collect();
-    per_pattern.iter().enumerate().any(|(i, variables)| {
-        variables.iter().any(|variable| {
-            per_pattern
-                .iter()
-                .enumerate()
-                .any(|(j, others)| j != i && others.contains(variable))
-        })
-    })
-}
-
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeMap;
 
     use relate_ir::{BinaryOp, Expr, NodePattern};
 
-    use super::super::fixtures::{comparison, node, or_node, seeking};
+    use super::super::fixtures::{comparison, or_node, seeking};
     use super::*;
 
     /// A lone-node pattern — the scan shape.
@@ -180,6 +162,7 @@ mod tests {
         PathPattern {
             variable: None,
             subpath_variable: None,
+            length_variable: None,
             elements: Vec::new(),
             nodes: vec![node],
             rels: Vec::new(),
@@ -188,28 +171,6 @@ mod tests {
             selector: None,
             is_shortest_path_function: false,
         }
-    }
-
-    #[test]
-    fn patterns_without_a_shared_anchor_do_not_join() {
-        let disjoint = vec![
-            lone(node(Some("a"), &["Person"])),
-            lone(node(Some("b"), &["City"])),
-        ];
-        assert!(!patterns_share_an_anchor(&disjoint), "no shared variable");
-        let anchored = vec![
-            lone(node(Some("a"), &["Person"])),
-            lone(node(Some("a"), &["City"])),
-        ];
-        assert!(patterns_share_an_anchor(&anchored), "a joins both");
-        // A variable reused within one pattern only: not an anchor
-        // across patterns.
-        let mut within = lone(node(Some("a"), &["Person"]));
-        within.nodes.push(node(Some("a"), &["City"]));
-        assert!(
-            !patterns_share_an_anchor(&[within, lone(node(Some("b"), &[]))]),
-            "a within one pattern is not a cross-pattern anchor"
-        );
     }
 
     /// LABS-1083: the folded label disjunction that no seek serves warns

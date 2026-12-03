@@ -3,10 +3,13 @@
 //! sentinels, and the seek picks the plan tree narrates from the same
 //! derivation.
 
-use relate_ir::{orient, pattern_prop_key, var_prop_named, BinaryOp, Expr, NodePattern};
-use relate_names::{NamedToken, SmallName};
+use relate_ir::{
+    orient, pattern_prop_key, var_prop, walk_clauses, BinaryOp, Clause, Expr, NodePattern,
+};
+use relate_names::{NamedToken, SmallName, Token};
 
-use super::selectivity;
+use super::selectivity::{self, SelectivityBucket};
+use crate::plan::{walk_plan_parts, LogicalPlan};
 use crate::stats::{ContainsCount, PatternStats, Provenance};
 
 /// Synthetic row counts for the rank fallback. A higher rank is cheaper,
@@ -82,29 +85,47 @@ pub fn range_seek_gated(window: u64, scan_rows: Option<u64>) -> bool {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Estimate {
     Measured(u128),
-    /// A sampled `CONTAINS` seed: `rows` the sampled output estimate,
-    /// `scan` the label-bucket rows the unindexed filter still pays.
-    SampleScan {
+    /// A seed whose unseekable filter still pays the whole-label scan: `rows`
+    /// the estimated output, `scan` the label rows the filter reads, and
+    /// `basis` where `rows` came from — a sampled `CONTAINS` count, the
+    /// key statistics, or the default table. The walk compounds the two
+    /// costs as `max(scan, output x degree)` (ADR-0474).
+    Scanned {
         rows: u128,
         scan: u128,
-    },
-    /// Label rows scaled by the selectivity the key statistics give the
-    /// node's unindexed predicates: a statistic, tagged with the least
-    /// trustworthy provenance among its terms, carrying the whole-label scan
-    /// the unseekable filter still pays.
-    Statistic {
-        rows: u128,
-        scan: u128,
-        provenance: Provenance,
-    },
-    /// Label rows scaled by the default selectivity table for predicates
-    /// no statistic could price — a default, never a measurement. Like the sampled `CONTAINS` seed it
-    /// carries the whole-label scan the unseekable filter still pays.
-    Defaulted {
-        rows: u128,
-        scan: u128,
+        basis: Basis,
     },
     Rank(u128),
+}
+
+/// Where an estimate's rows came from, ordered by trust: a larger variant
+/// is more trustworthy. The ordering gates strategies and breaks ties
+/// between orientations the cost model prices alike; it never overrides a
+/// strictly cheaper cost (a default can win an anchor it genuinely prices
+/// lower).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Basis {
+    /// An unmeasured rank sentinel: no label count at all.
+    Rank,
+    /// The default selectivity table (ADR-0694).
+    Default,
+    /// A sampled count (a `CONTAINS` scan sample).
+    Sampled,
+    /// The per-key statistics, tagged with their own provenance (ADR-0696).
+    Statistic(Provenance),
+    /// A count read off an index or the label's own row count.
+    Measured,
+}
+
+impl Estimate {
+    /// The trust the estimate's rows carry.
+    pub fn basis(self) -> Basis {
+        match self {
+            Estimate::Measured(_) => Basis::Measured,
+            Estimate::Scanned { basis, .. } => basis,
+            Estimate::Rank(_) => Basis::Rank,
+        }
+    }
 }
 
 /// The where clause as its conjunct list — the ladder's CONTAINS level
@@ -168,20 +189,20 @@ pub fn endpoint_estimate<'a>(
 /// read's [`BinaryOp::Eq`] — so `best_seek` consumes the same
 /// derivation the ladder prices, never a second spelling of the min
 /// policy. `None` when the stats cannot speak for any pair.
-fn best_equality<'a>(node: &'a NodePattern, stats: &dyn PatternStats) -> Option<SeekPick<'a>> {
-    let Expr::Map(pairs) = node.properties.as_ref()? else {
-        return None;
-    };
+fn best_equality<'a>(
+    node: &'a NodePattern,
+    where_conjuncts: impl IntoIterator<Item = &'a Expr>,
+    stats: &dyn PatternStats,
+) -> Option<SeekPick<'a>> {
     // The argmin kept as references until the winner is known: only the
     // winning pick's property is classified into an owned name — building
     // a `SeekPick` (a property name clone) per (pair, label) candidate
     // allocated for a minimum only one of them wins. Consult order and
     // the first-wins tie-break are the collected form's.
     let mut best: Option<(&SmallName, NamedToken, &Expr, u64)> = None;
-    for (key, value) in pairs {
-        // A value-map key enters the name domain here, beside the token
-        // planning resolved for it.
-        let key = pattern_prop_key(&node.prop_keys, key);
+    let consider = |best: &mut Option<(&'a SmallName, NamedToken, &'a Expr, u64)>,
+                    key: NamedToken,
+                    value: &'a Expr| {
         for named in &node.labels {
             let Some(rows) = stats.equality_rows(named, &key, value) else {
                 continue;
@@ -190,7 +211,27 @@ fn best_equality<'a>(node: &'a NodePattern, stats: &dyn PatternStats) -> Option<
                 .as_ref()
                 .is_none_or(|(_, _, _, best_rows)| rows < *best_rows)
             {
-                best = Some((&named.0, key.clone(), value, rows));
+                *best = Some((&named.0, key.clone(), value, rows));
+            }
+        }
+    };
+    if let Some(Expr::Map(pairs)) = node.properties.as_ref() {
+        for (key, value) in pairs {
+            // A value-map key enters the name domain here, beside the token
+            // planning resolved for it.
+            let key = pattern_prop_key(&node.prop_keys, key);
+            consider(&mut best, key, value);
+        }
+    }
+    // Only scan unfolded WHERE equalities when `node.properties` did not
+    // already yield an indexed equality (e.g. varlen/GPM patterns where
+    // `fold_where` leaves `WHERE n.p = v` in the clause predicate).
+    if best.is_none() {
+        if let Some(var) = node.variable.as_ref() {
+            for expr in where_conjuncts {
+                if let Some((prop, bound)) = eq_prop(expr, var) {
+                    consider(&mut best, prop, bound);
+                }
             }
         }
     }
@@ -201,6 +242,18 @@ fn best_equality<'a>(node: &'a NodePattern, stats: &dyn PatternStats) -> Option<
         bound,
         rows,
     })
+}
+
+fn eq_prop<'a>(expr: &'a Expr, var: &SmallName) -> Option<(NamedToken, &'a Expr)> {
+    let Expr::Binary {
+        op: BinaryOp::Eq,
+        left,
+        right,
+    } = expr
+    else {
+        return None;
+    };
+    orient(|e| key_named(e, var), left, right, BinaryOp::Eq).map(|(prop, bound, _)| (prop, bound))
 }
 
 /// The range window level (ADR-0486) as an argmin over the where
@@ -280,15 +333,7 @@ pub(super) fn priced_by_stats(expr: &Expr, node: &NodePattern, stats: &dyn Patte
             .iter()
             .any(|label| stats.range_rows(label, &prop, op, bound).is_some());
     }
-    let Expr::Binary {
-        op: BinaryOp::Eq,
-        left,
-        right,
-    } = expr
-    else {
-        return false;
-    };
-    orient(|e| key_named(e, var), left, right, BinaryOp::Eq).is_some_and(|(prop, bound, _)| {
+    eq_prop(expr, var).is_some_and(|(prop, bound)| {
         node.labels
             .iter()
             .any(|label| stats.equality_rows(label, &prop, bound).is_some())
@@ -356,10 +401,11 @@ pub struct SeekPick<'a> {
 /// second spelling of the ranking.
 pub fn best_seek<'a>(
     node: &'a NodePattern,
-    where_conjuncts: impl IntoIterator<Item = &'a Expr>,
+    where_conjuncts: impl IntoIterator<Item = &'a Expr, IntoIter: Clone>,
     stats: &dyn PatternStats,
 ) -> Option<SeekPick<'a>> {
-    best_equality(node, stats).or_else(|| best_range(node, where_conjuncts, stats))
+    let conjuncts = where_conjuncts.into_iter();
+    best_equality(node, conjuncts.clone(), stats).or_else(|| best_range(node, conjuncts, stats))
 }
 
 /// The CONTAINS level with its provenance: the minimum count across the
@@ -384,17 +430,17 @@ fn contains_hits<'a>(
         .min_by_key(|count| count.rows())
         .map(|count| match count {
             ContainsCount::TextIndex(rows) => Estimate::Measured(u128::from(rows)),
-            ContainsCount::SampleScan { rows, scan } => Estimate::SampleScan {
+            ContainsCount::SampleScan { rows, scan } => Estimate::Scanned {
                 rows: u128::from(rows),
                 scan: u128::from(scan),
+                basis: Basis::Sampled,
             },
         })
 }
 
 /// The label level: the label's rows, scaled by the selectivity of the
 /// node's predicates that no measured level priced — a
-/// [`Estimate::Statistic`] when every term came from the key statistics,
-/// a [`Estimate::Defaulted`] when any term fell to the default table —
+/// [`Estimate::Scanned`] whose basis is the least trustworthy term's —
 /// else the plain [`Estimate::Measured`] label count. `None` without a
 /// label count.
 fn label_rung<'a>(
@@ -402,38 +448,109 @@ fn label_rung<'a>(
     where_conjuncts: impl Iterator<Item = &'a Expr>,
     stats: &dyn PatternStats,
 ) -> Option<Estimate> {
-    let label_rows = label_hits(node, stats)?;
-    let scan = u128::from(label_rows);
-    // A conjunct the stats price is a measurement the label count already
-    // answers for (a window the crossover gate declined); only the rest
-    // reaches the pricing.
-    let unpriced = where_conjuncts.filter(|expr| !priced_by_stats(expr, node, stats));
-    let ctx = selectivity::Context {
-        node,
-        label_rows,
-        stats,
-    };
+    let (ctx, unpriced) = pricing_setup(node, where_conjuncts, stats)?;
+    let scan = u128::from(ctx.label_rows);
     Some(match selectivity::price(&ctx, unpriced) {
         Some(priced) => {
             let rows = selectivity::scale_rows(scan, priced.selectivity);
-            match priced.basis {
-                selectivity::Basis::Default => Estimate::Defaulted { rows, scan },
-                selectivity::Basis::Statistic(provenance) => Estimate::Statistic {
-                    rows,
-                    scan,
-                    provenance,
-                },
+            Estimate::Scanned {
+                rows,
+                scan,
+                basis: priced.basis,
             }
         }
         None => Estimate::Measured(scan),
     })
 }
 
+/// What the label level prices a node with: the label's row count (the
+/// population a selectivity scales) and the conjuncts no measured level
+/// answered — a conjunct the stats price is a measurement the label count
+/// already answers for (a window the crossover gate declined). `None`
+/// without a label count. The one setup [`label_rung`] and the plan cache's
+/// bucket record share, so the record and the pricing cannot disagree.
+fn pricing_setup<'a, 's>(
+    node: &'s NodePattern,
+    where_conjuncts: impl Iterator<Item = &'a Expr> + 's,
+    stats: &'s dyn PatternStats,
+) -> Option<(
+    selectivity::Context<'s>,
+    impl Iterator<Item = &'a Expr> + 's,
+)> {
+    let label_rows = label_hits(node, stats)?;
+    let unpriced = where_conjuncts.filter(move |expr| !priced_by_stats(expr, node, stats));
+    Some((
+        selectivity::Context {
+            node,
+            label_rows,
+            stats,
+        },
+        unpriced,
+    ))
+}
+
+/// The buckets of the node's value-priced terms (ADR-0712 decision 1).
+fn node_value_buckets<'a>(
+    node: &NodePattern,
+    where_conjuncts: impl Iterator<Item = &'a Expr>,
+    stats: &dyn PatternStats,
+) -> Vec<Option<SelectivityBucket>> {
+    match pricing_setup(node, where_conjuncts, stats) {
+        Some((ctx, unpriced)) => selectivity::value_buckets(&ctx, unpriced),
+        None => Vec::new(),
+    }
+}
+
+/// The value-priced selectivity buckets of every MATCH pattern node of
+/// `plan`, in the clause walk's order, read through `stats`: what a cached
+/// plan records when it is compiled (ADR-0712 decision 1) and what a hit
+/// recomputes for its own parameter values (decision 2) — one function, so
+/// the two sides price identically. One slot per priced term; a node whose
+/// label has no count contributes none, so a changed length is a change.
+pub fn plan_value_buckets(
+    plan: &LogicalPlan,
+    stats: &dyn PatternStats,
+) -> Vec<Option<SelectivityBucket>> {
+    let mut buckets = Vec::new();
+    walk_plan_parts(plan, &mut |part| {
+        walk_clauses(
+            part,
+            &mut |clause| {
+                let Clause::Match {
+                    patterns,
+                    where_clause,
+                    ..
+                } = clause
+                else {
+                    return;
+                };
+                let conjuncts = where_conjuncts_of(where_clause.as_ref());
+                for pattern in patterns {
+                    for node in &pattern.nodes {
+                        buckets.extend(node_value_buckets(node, conjuncts.iter().copied(), stats));
+                    }
+                }
+            },
+            &mut |_| {},
+        );
+    });
+    buckets
+}
+
 pub(super) fn label_hits(node: &NodePattern, stats: &dyn PatternStats) -> Option<u64> {
-    node.labels
-        .iter()
-        .filter_map(|label| stats.label_rows(label))
-        .min()
+    min_over_labels(node, |label| stats.label_rows(label), |rows| *rows)
+}
+
+/// The answer ranked lowest by `rank` among the labels of `node` that
+/// answer at all (a multi-label node is the conjunction, so its smallest
+/// per-label answer is the tightest); `None` when no label answers. The
+/// one spelling of the "minimum over answered labels" fold.
+pub(super) fn min_over_labels<T, K: Ord>(
+    node: &NodePattern,
+    answer: impl FnMut(&NamedToken) -> Option<T>,
+    rank: impl FnMut(&T) -> K,
+) -> Option<T> {
+    node.labels.iter().filter_map(answer).min_by_key(rank)
 }
 
 fn each_conjunct<'a>(expr: &'a Expr, visit: &mut impl FnMut(&'a Expr)) {
@@ -450,11 +567,21 @@ fn each_conjunct<'a>(expr: &'a Expr, visit: &mut impl FnMut(&'a Expr)) {
     }
 }
 
+/// The one `var.key` recognizer of the order module: the key's borrowed
+/// name beside its plan-resolved token when `expr` reads a property of
+/// `var`. [`key_named`] and the selectivity pricing's `targeted_property`
+/// both derive from it.
+pub(super) fn var_key<'a>(expr: &'a Expr, var: &SmallName) -> Option<(&'a SmallName, Token)> {
+    let Expr::Property { key_id, .. } = expr else {
+        return None;
+    };
+    let (name, key) = var_prop(expr)?;
+    (name == var).then_some((key, *key_id))
+}
+
 /// `key_of` with the key beside its plan-resolved token.
 fn key_named(expr: &Expr, var: &SmallName) -> Option<NamedToken> {
-    var_prop_named(expr)
-        .filter(|(name, _)| *name == var)
-        .map(|(_, key)| key)
+    var_key(expr, var).map(|(key, token)| (key.clone(), token))
 }
 
 fn contains_prop<'a>(expr: &'a Expr, var: &SmallName) -> Option<(NamedToken, &'a Expr)> {

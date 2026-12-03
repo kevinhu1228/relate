@@ -149,33 +149,25 @@ fn keyed_label_seek(
         None => DisjunctionArms::single(single_static_label(node)?),
     };
     let var = node.variable.as_ref().map(|v| v.to_string());
-    let keys = super::subject::keyed_equalities(node, where_clause, pattern_vars);
-    // The map's anchored equalities serve as one per-arm lookup: EVERY
-    // map key must be index-served on every arm before the narration
-    // claims the seek — one unserved key falls to the scan. A WHERE
-    // conjunct is its own `Seek`: any one served key narrates.
+    // Every key in a candidate group must be index-served on every arm
+    // (the pattern map's anchored equalities serve as one unit; each WHERE
+    // conjunct is its own single-key candidate).
     let every_arm_serves = |key: &str| {
         arms.arms()
             .all(|mut arm| arm.any(|label| label.with_str(|l| stats.range_index_serves(l, key))))
     };
-    if !keys.map_keys.is_empty() && keys.map_keys.iter().all(|key| every_arm_serves(key)) {
-        let key = &keys.map_keys[0];
-        return Some(IndexSeek {
-            operator: NODE_BY_LABEL_SEEK,
-            line: keyed_seek_line(var.as_deref(), &arms, key),
-            rows: None,
-        });
-    }
-    for key in &keys.conjunct_keys {
-        if every_arm_serves(key) {
-            return Some(IndexSeek {
-                operator: NODE_BY_LABEL_SEEK,
-                line: keyed_seek_line(var.as_deref(), &arms, key),
-                rows: None,
-            });
-        }
-    }
-    None
+    let winner = super::subject::keyed_seek_candidates(node, where_clause, pattern_vars)
+        .into_iter()
+        .find(|cand| cand.keys.iter().all(|key| every_arm_serves(key)))?;
+    let operator = match winner.kind {
+        super::subject::KeyedSeekKind::Point => NODE_BY_LABEL_SEEK,
+        super::subject::KeyedSeekKind::Range => NODE_INDEX_SEEK_BY_RANGE,
+    };
+    Some(IndexSeek {
+        operator,
+        line: keyed_seek_line(var.as_deref(), &arms, &winner.keys[0]),
+        rows: None,
+    })
 }
 
 /// The keyed lookup's details line: `RANGE INDEX
@@ -514,10 +506,9 @@ mod tests {
         assert_eq!(seek.line, "RANGE INDEX m:Model(id)");
         // The counted estimate keeps the fused path: the keyed lookup
         // narrates without pricing, so the label count stays the hint.
-        assert_eq!(
-            super::super::subject::match_estimate(&map_patterns, &stats, seek.rows),
-            Some(4)
-        );
+        let estimate = super::super::estimate::match_estimate(&map_patterns, None, &stats)
+            .expect("the label count prices the keyed lookup's start");
+        assert_eq!(estimate.rows, 4);
         // An unindexed pair keeps the fused narration — the plan never
         // claims a seek the funnel would decline.
         let unindexed = seeking(&[("Model", 4)], &[], &[], BTreeMap::new());
@@ -547,5 +538,177 @@ mod tests {
         let one_arm = seeking(&[("Model", 4), ("Source", 6)], &[], &[], BTreeMap::new())
             .indexed(&[("Model", "id")]);
         assert!(index_seek(&patterns, Some(&where_eq), &one_arm).is_none());
+    }
+
+    /// Row-derived `IN` and comparison predicates (`<`, `<=`, `>`, `>=`)
+    /// narrate `NodeByLabelSeek` and `NodeIndexSeekByRange` when every arm
+    /// has a serving RANGE index, and decline when unindexed or when the
+    /// bound reads a variable introduced by the clause's own patterns.
+    #[test]
+    fn row_derived_in_and_range_comparisons_narrate_index_seeks() {
+        let stats = seeking(&[("Item", 10)], &[], &[], BTreeMap::new())
+            .indexed(&[("Item", "id"), ("Item", "score")]);
+        let patterns = [compact(vec![node(Some("n"), &["Item"])], Vec::new())];
+
+        // `WHERE n.id IN xs` -> NodeByLabelSeek.
+        let where_in = comparison(
+            "n",
+            "id",
+            BinaryOp::In,
+            Expr::Variable(SmallName::from_name("xs")),
+        );
+        let seek = index_seek(&patterns, Some(&where_in), &stats)
+            .expect("row-derived IN on an indexed pair narrates");
+        assert_eq!(seek.operator, "NodeByLabelSeek");
+        assert_eq!(seek.line, "RANGE INDEX n:Item(id)");
+        assert_eq!(seek.rows, None);
+
+        // `WHERE n.score > a.min_score` -> NodeIndexSeekByRange.
+        let where_gt = comparison("n", "score", BinaryOp::Gt, row_bound("a", "min_score"));
+        let seek = index_seek(&patterns, Some(&where_gt), &stats)
+            .expect("row-derived comparison on an indexed pair narrates");
+        assert_eq!(seek.operator, "NodeIndexSeekByRange");
+        assert_eq!(seek.line, "RANGE INDEX n:Item(score)");
+        assert_eq!(seek.rows, None);
+
+        // Mirrored `WHERE a.min_score < n.score` -> NodeIndexSeekByRange.
+        let mirrored = Expr::Binary {
+            op: BinaryOp::Lt,
+            left: Box::new(row_bound("a", "min_score")),
+            right: Box::new(row_bound("n", "score")),
+        };
+        let seek = index_seek(&patterns, Some(&mirrored), &stats)
+            .expect("mirrored row-derived comparison narrates");
+        assert_eq!(seek.operator, "NodeIndexSeekByRange");
+        assert_eq!(seek.line, "RANGE INDEX n:Item(score)");
+
+        // Same-clause variable on the bound side declines.
+        let self_ref = comparison("n", "score", BinaryOp::Gt, row_bound("n", "other"));
+        assert!(index_seek(&patterns, Some(&self_ref), &stats).is_none());
+
+        // Unindexed pair declines.
+        let unindexed = seeking(&[("Item", 10)], &[], &[], BTreeMap::new());
+        assert!(index_seek(&patterns, Some(&where_in), &unindexed).is_none());
+        assert!(index_seek(&patterns, Some(&where_gt), &unindexed).is_none());
+    }
+
+    /// End-to-end `EXPLAIN` / `PROFILE` plan-shape assertions for
+    /// row-derived equality, `IN`, and range comparisons.
+    #[test]
+    fn explain_and_profile_narrate_row_derived_index_seeks() {
+        let db = crate::Database::open(":memory:").unwrap();
+        let mut conn = db.connect().unwrap();
+        conn.execute("CREATE INDEX l_id FOR (n:L) ON (n.id)")
+            .unwrap();
+        conn.execute("CREATE INDEX l_score FOR (n:L) ON (n.score)")
+            .unwrap();
+        conn.execute(
+            "CREATE (:L {id: 1, score: 10}), (:L {id: 2, score: 20}), (:A {min_score: 15})",
+        )
+        .unwrap();
+
+        let has_op = |plan: &crate::PlanNode, op: &str, needle: &str| -> bool {
+            fn walk(node: &crate::PlanNode, op: &str, needle: &str) -> bool {
+                if node.operator == op && node.details.contains(needle) {
+                    return true;
+                }
+                node.children.iter().any(|c| walk(c, op, needle))
+            }
+            walk(plan, op, needle)
+        };
+
+        // 1. UNWIND ... MATCH (n:L {id: x})
+        let res = conn
+            .query("EXPLAIN UNWIND [1, 2] AS x MATCH (n:L {id: x}) RETURN n.id")
+            .unwrap();
+        let plan = &res.plan.as_ref().expect("EXPLAIN produces a plan").root;
+        assert!(
+            has_op(plan, "NodeByLabelSeek", "RANGE INDEX n:L(id)"),
+            "expected NodeByLabelSeek for UNWIND equality, got: {plan:#?}"
+        );
+
+        // 2. UNWIND ... WHERE n.id IN xs
+        let res = conn
+            .query("PROFILE UNWIND [[1, 2]] AS xs MATCH (n:L) WHERE n.id IN xs RETURN n.id")
+            .unwrap();
+        let plan = &res.plan.as_ref().expect("PROFILE produces a plan").root;
+        assert!(
+            has_op(plan, "NodeByLabelSeek", "RANGE INDEX n:L(id)"),
+            "expected NodeByLabelSeek for row-derived IN, got: {plan:#?}"
+        );
+
+        // 3. MATCH (a:A) MATCH (n:L) WHERE n.score > a.min_score
+        let res = conn
+            .query("EXPLAIN MATCH (a:A) MATCH (n:L) WHERE n.score > a.min_score RETURN n.id")
+            .unwrap();
+        let plan = &res.plan.as_ref().expect("EXPLAIN produces a plan").root;
+        assert!(
+            has_op(plan, "NodeIndexSeekByRange", "RANGE INDEX n:L(score)"),
+            "expected NodeIndexSeekByRange for row-derived range comparison, got: {plan:#?}"
+        );
+    }
+
+    /// ADR-0493 crossover regression: a wide literal or parameter range
+    /// window declined by `counted_seek` must NOT fall through to
+    /// `keyed_label_seek` and falsely narrate `NodeIndexSeekByRange` — it
+    /// keeps `NodeByLabelScan`, while a row-derived bound on the same
+    /// indexed property still narrates `NodeIndexSeekByRange`.
+    #[test]
+    fn crossover_declined_literal_or_param_range_keeps_label_scan() {
+        let db = crate::Database::open(":memory:").unwrap();
+        let mut conn = db.connect().unwrap();
+        conn.execute("CREATE INDEX l_score FOR (n:L) ON (n.score)")
+            .unwrap();
+        conn.execute("UNWIND range(1, 500) AS i CREATE (:L {score: i})")
+            .unwrap();
+
+        let has_op = |plan: &crate::PlanNode, op: &str| -> bool {
+            fn walk(node: &crate::PlanNode, op: &str) -> bool {
+                node.operator == op || node.children.iter().any(|c| walk(c, op))
+            }
+            walk(plan, op)
+        };
+
+        // Wide literal window (490/500 rows > 256 floor and >= 25% crossover): stays NodeByLabelScan.
+        let res = conn
+            .query("EXPLAIN MATCH (n:L) WHERE n.score > 10 RETURN n.score")
+            .unwrap();
+        let plan = &res.plan.as_ref().expect("EXPLAIN produces a plan").root;
+        assert!(
+            has_op(plan, "NodeByLabelScan"),
+            "wide literal range must keep NodeByLabelScan, got: {plan:#?}"
+        );
+        assert!(
+            !has_op(plan, "NodeIndexSeekByRange"),
+            "wide literal range must not narrate NodeIndexSeekByRange, got: {plan:#?}"
+        );
+
+        // Wide parameter window (490/500 rows): stays NodeByLabelScan.
+        let params = BTreeMap::from([("min_s".to_string(), crate::Value::Int(10))]);
+        let res = conn
+            .query_with_params(
+                "EXPLAIN MATCH (n:L) WHERE n.score > $min_s RETURN n.score",
+                params,
+            )
+            .unwrap();
+        let plan = &res.plan.as_ref().expect("EXPLAIN produces a plan").root;
+        assert!(
+            has_op(plan, "NodeByLabelScan"),
+            "wide parameter range must keep NodeByLabelScan, got: {plan:#?}"
+        );
+        assert!(
+            !has_op(plan, "NodeIndexSeekByRange"),
+            "wide parameter range must not narrate NodeIndexSeekByRange, got: {plan:#?}"
+        );
+
+        // Row-derived UNWIND bound on the same indexed property: narrates NodeIndexSeekByRange.
+        let res = conn
+            .query("EXPLAIN UNWIND [495] AS min_s MATCH (n:L) WHERE n.score > min_s RETURN n.score")
+            .unwrap();
+        let plan = &res.plan.as_ref().expect("EXPLAIN produces a plan").root;
+        assert!(
+            has_op(plan, "NodeIndexSeekByRange"),
+            "row-derived UNWIND range must narrate NodeIndexSeekByRange, got: {plan:#?}"
+        );
     }
 }

@@ -8,7 +8,7 @@ pub(crate) fn value_matches_type(value: &Value, ty: &TypeExpr) -> bool {
     match ty {
         TypeExpr::Predefined { kind, not_null } => {
             if value.is_null() {
-                return !not_null && *kind != PredefinedType::Nothing;
+                return accepts_null(*not_null) && *kind != PredefinedType::Nothing;
             }
             match kind {
                 PredefinedType::Nothing | PredefinedType::Null => false,
@@ -37,7 +37,7 @@ pub(crate) fn value_matches_type(value: &Value, ty: &TypeExpr) -> bool {
         }
         TypeExpr::List { element, not_null } => {
             if value.is_null() {
-                !not_null
+                accepts_null(*not_null)
             } else {
                 match value {
                     Value::List(xs) => xs.iter().all(|x| value_matches_type(x, element)),
@@ -51,7 +51,7 @@ pub(crate) fn value_matches_type(value: &Value, ty: &TypeExpr) -> bool {
         }
         TypeExpr::PropertyValue { not_null } => {
             if value.is_null() {
-                !not_null
+                accepts_null(*not_null)
             } else {
                 is_property_value(value)
             }
@@ -63,16 +63,23 @@ pub(crate) fn value_matches_type(value: &Value, ty: &TypeExpr) -> bool {
             not_null,
         } => {
             if value.is_null() {
-                return !not_null;
+                return accepts_null(*not_null);
             }
             matches!(
                 value,
-                Value::Vector { coord: actual, values }
+                Value::Vector { coord: actual, coords }
                     if coord.as_ref().is_none_or(|c| c == actual.canonical_name())
-                        && dimension.is_none_or(|d| d as usize == values.len())
+                        && dimension.is_none_or(|d| d as usize == coords.len())
             )
         }
     }
+}
+
+/// Whether a type carrying this `NOT NULL` flag admits null — the one
+/// null-acceptance predicate every arm reads (`Nothing` alone adds its own
+/// exception, since it admits no value at all).
+fn accepts_null(not_null: bool) -> bool {
+    !not_null
 }
 
 /// Whether `value` is storable as a property value — the exact predicate

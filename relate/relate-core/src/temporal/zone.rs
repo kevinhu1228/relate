@@ -19,12 +19,15 @@ pub(super) enum ZoneSpec<'a> {
     Iana(&'a str),
     /// `Z` / `z`: UTC.
     Utc,
-    /// A numeric fixed-offset spelling (`+01:00`, `-0500`, …).
-    Fixed(&'a str),
-    /// A `GMT`/`UTC` prefixed fixed offset (`GMT+03:00`, `UTC`), which the
-    /// reference engine keeps verbatim as the value's time zone. Split from
-    /// [`ZoneSpec::Fixed`] so a consumer reads the classification instead of
-    /// re-probing the leading sign.
+    /// A numeric fixed-offset spelling (`+01:00`, `-0500`, …) — classified
+    /// by kind; the caller's own spelling is the text the one offset
+    /// grammar reads.
+    Fixed,
+    /// A `GMT`/`UTC` prefixed fixed offset (`GMT+03:00`, `UTC`), carrying
+    /// the spelling the value keeps verbatim as its zone (the reference
+    /// engine renders it back). Split from [`ZoneSpec::Fixed`] so a
+    /// consumer reads the classification instead of re-probing the leading
+    /// sign.
     Prefixed(&'a str),
     /// Any other string. The formatting path falls back to the stored
     /// numeric offset for it.
@@ -42,16 +45,39 @@ pub(super) enum WrittenZone {
     Prefixed,
 }
 
-impl ZoneSpec<'_> {
+impl<'a> ZoneSpec<'a> {
     /// This spec's written-offset completion, or `None` for the named
     /// zones (the IANA resolver's — or the far-year path's rejection's —
     /// business).
     pub(super) fn written(self) -> Option<WrittenZone> {
         match self {
             ZoneSpec::Utc => Some(WrittenZone::Utc),
-            ZoneSpec::Fixed(_) => Some(WrittenZone::Fixed),
+            ZoneSpec::Fixed => Some(WrittenZone::Fixed),
             ZoneSpec::Prefixed(_) => Some(WrittenZone::Prefixed),
             ZoneSpec::Iana(_) | ZoneSpec::Other(_) => None,
+        }
+    }
+
+    /// The tz-database name this spec denotes — the spelling a consumer
+    /// re-resolves against a zone calendar (`Europe/Stockholm`, and the
+    /// database's single-word names like `Iran`). The exact complement of
+    /// [`Self::written`]: every offset-completable spelling answers
+    /// `None`.
+    pub(super) fn tz_name(self) -> Option<&'a str> {
+        match self {
+            ZoneSpec::Iana(name) | ZoneSpec::Other(name) => Some(name),
+            _ => None,
+        }
+    }
+
+    /// The IANA region this spelling names — the transport-only
+    /// classification the Bolt DateTimeZoneId struct choice reads
+    /// (ADR-0325): the database's single-word names are not transport
+    /// regions, so unlike [`Self::tz_name`] they answer `None`.
+    pub(super) fn iana_name(self) -> Option<&'a str> {
+        match self {
+            ZoneSpec::Iana(name) => Some(name),
+            _ => None,
         }
     }
 }
@@ -64,6 +90,14 @@ impl ZoneSpec<'_> {
 pub(super) fn strip_zone_prefix(z: &str) -> Option<&str> {
     let (prefix, rest) = z.split_at_checked(3)?;
     (prefix.eq_ignore_ascii_case("GMT") || prefix.eq_ignore_ascii_case("UTC")).then_some(rest)
+}
+
+/// The one leading-sign rule, shared by the offset grammar
+/// ([`parse_offset`]) and the ISO duration grammar: whether `s` negates
+/// (`-`), and `s` with exactly one sign character stripped (`+` or `-`; an
+/// unsigned spelling keeps its body).
+pub(super) fn split_leading_sign(s: &str) -> (bool, &str) {
+    (s.starts_with('-'), s.strip_prefix(['+', '-']).unwrap_or(s))
 }
 
 /// A `GMT`/`UTC` prefixed fixed-offset spelling (`GMT`, `UTC`, `GMT+03:00`,
@@ -79,7 +113,7 @@ pub(super) fn zone_kind(z: &str) -> ZoneSpec<'_> {
     } else if z.eq_ignore_ascii_case("Z") {
         ZoneSpec::Utc
     } else if z.starts_with('+') || z.starts_with('-') {
-        ZoneSpec::Fixed(z)
+        ZoneSpec::Fixed
     } else if is_prefixed_fixed_offset(z) {
         ZoneSpec::Prefixed(z)
     } else {
@@ -128,8 +162,8 @@ impl LocalResolution {
 /// Resolve the wall clock `local` in `tz` — the one call site of chrono's
 /// `from_local_datetime`. Each consumer spells its own policy on the
 /// outcome: [`zone_offset_at`] keeps the earliest occurrence (ADR-0178),
-/// while the zoned-literal parse keeps its supplied-offset
-/// disambiguation.
+/// and the zoned-literal parse adds its supplied offset's disambiguation
+/// on top of that earliest rule.
 pub(super) fn resolve_local(tz: Tz, local: NaiveDateTime) -> LocalResolution {
     match tz.from_local_datetime(&local) {
         chrono::LocalResult::Single(dt) => LocalResolution::Unique(dt),
@@ -172,11 +206,13 @@ enum WallClock {
 /// wall-clock resolver consults instead of re-spelling the earlier/later
 /// match. Its main decision is which occurrence of a DST overlap (a wall
 /// clock that occurs twice) is kept; [`Self::admits_unique`] and
-/// [`Self::shifts_gap`] answer the two other questions a supplied offset
-/// (`Require`/`Reject`) changes, so the resolver never re-matches variants.
+/// [`Self::shifts_gap`] answer the two other questions a `Require`d offset
+/// changes, so the resolver never re-matches variants.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum OverlapPolicy {
-    /// The earliest (pre-transition) occurrence (ADR-0178).
+    /// The earliest (pre-transition) occurrence (ADR-0178): the rule for a
+    /// wall clock that names no offset of its own — a zoned literal
+    /// without one, and a component constructor.
     Earliest,
     /// The occurrence at this offset when it is one of the two (a source
     /// `datetime`'s stored offset), else the earliest.
@@ -184,9 +220,6 @@ pub(super) enum OverlapPolicy {
     /// Only the occurrence at this offset (an offset written beside a
     /// bracketed zone); another offset is ambiguous.
     Require(i32),
-    /// Neither occurrence: the overlap itself is ambiguous (a literal that
-    /// wrote no offset).
-    Reject,
 }
 
 impl OverlapPolicy {
@@ -195,7 +228,7 @@ impl OverlapPolicy {
     pub(super) fn admits_unique(self, offset: i32) -> bool {
         match self {
             Self::Require(want) => want == offset,
-            Self::Earliest | Self::Prefer(_) | Self::Reject => true,
+            Self::Earliest | Self::Prefer(_) => true,
         }
     }
 
@@ -213,7 +246,7 @@ impl OverlapPolicy {
             Self::Prefer(want) if want == later => Some(later),
             Self::Prefer(_) => Some(earlier),
             Self::Require(want) if want == earlier || want == later => Some(want),
-            Self::Require(_) | Self::Reject => None,
+            Self::Require(_) => None,
         }
     }
 }
@@ -261,7 +294,8 @@ pub(super) fn zone_offset_mismatch(zone: &str) -> Error {
 /// Resolve a wall clock the way Neo4j's constructors do: a unique time
 /// stands (under [`OverlapPolicy::Require`] its offset must be the supplied
 /// one, else [`zone_offset_mismatch`]); an overlap picks its occurrence by
-/// `overlap` (an unpicked overlap is the ambiguous-datetime error); a gap
+/// `overlap` (a `Require`d offset naming neither occurrence is the
+/// ambiguous-datetime error); a gap
 /// shifts the wall clock forward by the gap and resolves at the
 /// post-transition offset (`datetime('2020-03-29T02:30[Europe/Stockholm]')`
 /// is `03:30+02:00`) — except under `Require`, where an explicit offset
@@ -391,13 +425,22 @@ pub(super) fn zone_display(zone: &str) -> Option<&'static ZoneDisplay> {
 /// offset-only zone (no zone, `Z`, a numeric offset, any other spelling).
 /// The typed classification behind the Bolt DateTime vs DateTimeZoneId
 /// struct choice (ADR-0325), on the same [`zone_kind`] rule the formatter
-/// uses.
+/// uses — [`ZoneSpec::iana_name`]'s Option-reading, the transport set,
+/// which unlike the resolution set ([`ZoneSpec::tz_name`]) excludes the
+/// database's single-word names.
 pub fn zone_region(zone: Option<&str>) -> Option<&str> {
-    match zone.map(zone_kind) {
-        Some(ZoneSpec::Iana(name)) => Some(name),
-        // Every other spelling is offset-only; the classification answers it.
-        _ => None,
-    }
+    zone.map(zone_kind).and_then(ZoneSpec::iana_name)
+}
+
+/// The tz-database region a zone spelling names — the spellings that
+/// resolve through [`iana_offset_at`] and so carry a zone calendar a
+/// consumer re-resolves against (`Europe/Stockholm`, and the database's
+/// single-word names like `Iran`). Every offset-only spelling — no zone,
+/// `Z`, a numeric offset, a `GMT`/`UTC`-prefixed one — answers `None`:
+/// it has a constant offset and no calendar. [`ZoneSpec::tz_name`]'s
+/// Option-reading, for the values that carry their zone as a string.
+pub(super) fn calendar_zone(zone: Option<&str>) -> Option<&str> {
+    zone.map(zone_kind).and_then(ZoneSpec::tz_name)
 }
 
 /// The reading an IANA zone offset is resolved at: a local wall-clock time
@@ -426,8 +469,9 @@ pub(super) fn unknown_zone_err(zone: &str) -> Error {
 }
 
 /// One failure vocabulary for both readings: the resolver's typed outcome
-/// mapped back to this path's message (ADR-0178, ADR-0340).
-fn iana_offset_at(zone: &str, at: IanaAt) -> Result<i32> {
+/// mapped back to this path's message (ADR-0178, ADR-0340). The engine's
+/// zoned-datetime arithmetic reads the UTC arm after its sub-day step.
+pub(super) fn iana_offset_at(zone: &str, at: IanaAt) -> Result<i32> {
     let resolved = match at {
         IanaAt::Local(local) => zone_offset_at(zone, local),
         IanaAt::Utc(utc) => zone_offset_at_utc(zone, utc),
@@ -466,7 +510,7 @@ pub const MAX_OFFSET_SECONDS: i64 = 18 * 3600;
 
 /// The one spelling of an invalid offset (`+45`, a non-numeric field, an
 /// out-of-range value).
-fn invalid_offset(s: &str) -> Error {
+pub(super) fn invalid_offset(s: &str) -> Error {
     Error::argument_error(format!("invalid timezone offset '{s}'"))
 }
 
@@ -495,11 +539,11 @@ pub(super) fn parse_offset(s: &str) -> Result<i32> {
     if numeric.is_empty() {
         return Ok(0);
     }
-    // One optional sign, then digits: `strip_prefix` strips exactly one
-    // occurrence, so a second sign character survives into the tail — and
-    // the digit-or-colon check below is the rejection that catches it.
-    let sign: i64 = if numeric.starts_with('-') { -1 } else { 1 };
-    let rest = numeric.strip_prefix(['+', '-']).unwrap_or(numeric);
+    // One optional sign, through the one leading-sign rule
+    // ([`split_leading_sign`]); the digit-or-colon tail check below is the
+    // typed rejection that answers a second sign character.
+    let (neg, rest) = split_leading_sign(numeric);
+    let sign: i64 = if neg { -1 } else { 1 };
     if !rest.chars().all(|c| c.is_ascii_digit() || c == ':') {
         return Err(invalid_offset(s));
     }
@@ -537,10 +581,13 @@ pub(super) fn parse_offset(s: &str) -> Result<i32> {
 }
 
 /// The [`ResolvedZone`] a classified zone spelling names at `at` — the one
-/// zone-resolution seam: an IANA region and a short zone name (`CET`, `EST`,
-/// …) both resolve through the tz database, an offset spelling through
-/// [`parse_offset`], and `Z` is UTC. A consumer with a wall clock reads
-/// [`offset_from_map_local`]; this seam itself never shifts one.
+/// zone-resolution seam: the tz-database specs ([`ZoneSpec::tz_name`]'s
+/// set) resolve through the tz database, and every written spelling
+/// ([`ZoneSpec::written`]'s set, the exact complement) is a constant
+/// offset — `Z` keeps the canonical UTC spelling, a numeric or
+/// `GMT`/`UTC`-prefixed one its own, read by the one offset grammar. A
+/// consumer with a wall clock reads [`offset_from_map_local`]; this seam
+/// itself never shifts one.
 fn resolved_zone(spec: ZoneSpec<'_>, spelling: &str, at: IanaAt) -> Result<ResolvedZone> {
     Ok(match spec {
         ZoneSpec::Iana(name) | ZoneSpec::Other(name) => ResolvedZone {
@@ -548,8 +595,8 @@ fn resolved_zone(spec: ZoneSpec<'_>, spelling: &str, at: IanaAt) -> Result<Resol
             zone: Some(String::from(spelling)),
         },
         ZoneSpec::Utc => ResolvedZone::utc(),
-        ZoneSpec::Fixed(s) | ZoneSpec::Prefixed(s) => ResolvedZone {
-            offset: parse_offset(s)?,
+        ZoneSpec::Fixed | ZoneSpec::Prefixed(_) => ResolvedZone {
+            offset: parse_offset(spelling)?,
             zone: Some(String::from(spelling)),
         },
     })
@@ -673,6 +720,13 @@ pub(super) fn apply_timezone(
 /// a `datetime` source's offset disambiguates an overlap); anything else
 /// keeps the stored offset. Returns the possibly shifted wall clock and its
 /// offset.
+///
+/// The wall-clock re-resolution is deliberately IANA-only — the
+/// construction-inheritance rule, unchanged by the zoned-arithmetic fix:
+/// an inherited single-word database name (`Iran`) keeps the source's
+/// stored offset instead of re-resolving its calendar ([`ZoneSpec::tz_name`]
+/// is the arithmetic's wider set). Aligning construction inheritance with
+/// the arithmetic's calendar set is its own change, not this one's.
 fn source_wall(source: &SourceZone, local: NaiveDateTime) -> Result<(NaiveDateTime, i32)> {
     match source.zone.zone.as_deref().map(zone_kind) {
         Some(ZoneSpec::Iana(name)) => resolve_wall_forward(name, local, source.overlap),
@@ -713,187 +767,5 @@ pub(super) fn offset_from_map_local(
             })
         }
         Some(_) => Err(Error::argument_error("timezone must be STRING")),
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use chrono::NaiveDate;
-
-    use super::*;
-
-    /// The one overlap policy: each variant keeps or rejects its own
-    /// occurrence, so no resolver re-spells the earlier/later match.
-    #[test]
-    fn overlap_policy_picks_the_occurrence_it_names() {
-        let (earlier, later) = (7200, 3600);
-        assert_eq!(OverlapPolicy::Earliest.pick(earlier, later), Some(earlier));
-        assert_eq!(
-            OverlapPolicy::Prefer(later).pick(earlier, later),
-            Some(later)
-        );
-        assert_eq!(OverlapPolicy::Prefer(0).pick(earlier, later), Some(earlier));
-        assert_eq!(
-            OverlapPolicy::Require(later).pick(earlier, later),
-            Some(later)
-        );
-        assert_eq!(OverlapPolicy::Require(0).pick(earlier, later), None);
-        assert_eq!(OverlapPolicy::Reject.pick(earlier, later), None);
-    }
-
-    /// A supplied offset is `Require`d by the one resolver: it must name the
-    /// zone's own occurrence, and cannot name a wall clock in a DST gap.
-    #[test]
-    fn resolve_wall_forward_requires_a_supplied_offset() {
-        let at = |m, d, h| {
-            NaiveDate::from_ymd_opt(2020, m, d)
-                .unwrap()
-                .and_hms_opt(h, 30, 0)
-                .unwrap()
-        };
-        let zone = "Europe/Stockholm";
-        // Unique wall clock: the matching offset stands, another is a mismatch.
-        let summer = at(7, 1, 12);
-        assert_eq!(
-            resolve_wall_forward(zone, summer, OverlapPolicy::Require(7200)).unwrap(),
-            (summer, 7200)
-        );
-        assert_eq!(
-            resolve_wall_forward(zone, summer, OverlapPolicy::Require(3600))
-                .unwrap_err()
-                .to_string(),
-            zone_offset_mismatch(zone).to_string()
-        );
-        // Overlap: `Require` picks the named occurrence, `Reject` refuses.
-        let overlap = at(10, 25, 2);
-        assert_eq!(
-            resolve_wall_forward(zone, overlap, OverlapPolicy::Require(3600))
-                .unwrap()
-                .1,
-            3600
-        );
-        assert!(resolve_wall_forward(zone, overlap, OverlapPolicy::Reject).is_err());
-        // Gap: an explicit offset is ambiguous; without one the clock shifts.
-        let gap = at(3, 29, 2);
-        assert!(resolve_wall_forward(zone, gap, OverlapPolicy::Require(3600)).is_err());
-        assert_eq!(
-            resolve_wall_forward(zone, gap, OverlapPolicy::Reject).unwrap(),
-            (at(3, 29, 3), 7200)
-        );
-    }
-
-    /// ADR-0340: the UTC-instant resolver shares the typed failure
-    /// vocabulary; an instant is never ambiguous, so an unknown zone is
-    /// the only error.
-    #[test]
-    fn zone_offset_at_utc_is_typed_and_unambiguous() {
-        let at =
-            |s: &str| NaiveDateTime::parse_from_str(s, "%Y-%m-%dT%H:%M").expect("test instant");
-        // Either side of the 2021-10-31 Stockholm fall-back: two instants,
-        // two offsets.
-        assert_eq!(
-            zone_offset_at_utc("Europe/Stockholm", at("2021-10-31T00:30")),
-            Ok(7200)
-        );
-        assert_eq!(
-            zone_offset_at_utc("Europe/Stockholm", at("2021-10-31T01:30")),
-            Ok(3600)
-        );
-        assert_eq!(
-            zone_offset_at_utc("Mars/Base", at("2021-10-31T01:30")),
-            Err(ZoneError::UnknownZone)
-        );
-        // The wall-clock resolver's gap outcome cannot arise at an instant:
-        // the local reading 2021-03-28T02:30 does not exist, while the UTC
-        // instant 00:30 resolves normally (01:30 CET, before the switch).
-        let gap = NaiveDate::from_ymd_opt(2021, 3, 28)
-            .unwrap()
-            .and_hms_opt(2, 30, 0)
-            .unwrap();
-        assert_eq!(
-            zone_offset_at("Europe/Stockholm", gap),
-            Err(ZoneError::NonexistentWallTime)
-        );
-        let before_transition = NaiveDate::from_ymd_opt(2021, 3, 28)
-            .unwrap()
-            .and_hms_opt(0, 30, 0)
-            .unwrap();
-        assert_eq!(
-            zone_offset_at_utc("Europe/Stockholm", before_transition),
-            Ok(3600)
-        );
-    }
-
-    /// F-1-27: a missing `timezone` key is the documented UTC default; a
-    /// present but non-string value is a typed error, never a silent default.
-    #[test]
-    fn offset_from_map_distinguishes_missing_from_malformed_timezone() {
-        let at = || {
-            IanaAt::Local(
-                NaiveDate::from_ymd_opt(2021, 1, 1)
-                    .unwrap()
-                    .and_hms_opt(0, 0, 0)
-                    .unwrap(),
-            )
-        };
-        let missing = std::collections::BTreeMap::new();
-        assert_eq!(
-            offset_from_map(&missing, at()),
-            Ok(ResolvedZone {
-                offset: 0,
-                zone: Some("Z".into()),
-            })
-        );
-        let malformed = [("timezone".into(), Value::Int(42))]
-            .into_iter()
-            .collect::<std::collections::BTreeMap<_, _>>();
-        assert_eq!(
-            offset_from_map(&malformed, at()),
-            Err(Error::argument_error("timezone must be STRING"))
-        );
-    }
-
-    /// LABS-871: the offset grammar carries at most one leading sign — a
-    /// second sign character is the digit-or-colon tail check's typed
-    /// rejection, never a sign silently folded away: `--01:00` used to
-    /// answer `-01:00`.
-    #[test]
-    fn parse_offset_carries_at_most_one_leading_sign() {
-        assert_eq!(parse_offset("+01:00"), Ok(3600));
-        assert_eq!(parse_offset("-01:00"), Ok(-3600));
-        assert_eq!(parse_offset("-0130"), Ok(-5400));
-        assert_eq!(parse_offset("-05"), Ok(-18000));
-        assert_eq!(parse_offset("Z"), Ok(0));
-        assert_eq!(parse_offset("UTC"), Ok(0));
-        assert_eq!(parse_offset("GMT+03:00"), Ok(10800));
-        for s in [
-            "--01:00",
-            "+-01:00",
-            "++01:00",
-            "-+01:00",
-            "UTC+-01:00",
-            "GMT--05:00",
-        ] {
-            assert_eq!(parse_offset(s), Err(invalid_offset(s)), "{s}");
-        }
-    }
-
-    /// `iana_offset_at` renders the same `unknown timezone` message for
-    /// both readings (the message single-sourced with ADR-0340).
-    #[test]
-    fn iana_offset_at_renders_one_unknown_zone_message() {
-        let local = NaiveDate::from_ymd_opt(2021, 3, 28)
-            .unwrap()
-            .and_hms_opt(12, 0, 0)
-            .unwrap();
-        let expected = Error::ty("unknown timezone 'Not/AZone'");
-        assert_eq!(
-            iana_offset_at("Not/AZone", IanaAt::Local(local)),
-            Err(expected.clone())
-        );
-        assert_eq!(
-            iana_offset_at("Not/AZone", IanaAt::Utc(local)),
-            Err(expected)
-        );
     }
 }

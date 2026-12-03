@@ -169,12 +169,7 @@ pub(super) fn parse(query: &str, analyzer: Analyzer) -> Result<Vec<Clause>> {
     for word in &words {
         parser.word(word)?;
     }
-    // Every operator-placement refusal is word-level, quoting the operator:
-    // the position carries the operator word when the query ends on one.
-    if let Position::Operator { word, .. } = parser.position {
-        return Err(malformed(word, "an operator needs a term after it"));
-    }
-    Ok(parser.clauses)
+    parser.finish()
 }
 
 /// Glue a detached suffix word (`term ~1`, `term ^2`, which Lucene reads
@@ -200,16 +195,30 @@ fn attach_suffixes(words: Vec<Word>) -> Vec<Word> {
 }
 
 impl<'w> Parser<'_, 'w> {
+    /// End of input: every operator-placement refusal is word-level, quoting
+    /// the operator, and the position carries the operator word when the
+    /// query ends on one.
+    fn finish(self) -> Result<Vec<Clause>> {
+        if let Position::Operator { word, .. } = self.position {
+            return Err(malformed(word, "an operator needs a term after it"));
+        }
+        Ok(self.clauses)
+    }
+
     /// One operator word's placement: `AND`/`OR` need a term on both sides,
     /// `NOT` a term after it, and the only operator that may follow another
     /// is `NOT` after `AND`/`OR` (`alpha AND NOT beta`).
-    fn operator(&mut self, occur: Occur, word: &'w str) -> Result<()> {
+    fn place_operator(&mut self, occur: Occur, word: &'w str) -> Result<()> {
         match self.position {
             // A doubled operator has no operand between the two; the one
             // operator that may follow another is `NOT` after `AND`/`OR`.
             Position::Operator {
                 occur: previous, ..
-            } if occur != Occur::MustNot || previous == Occur::MustNot => {
+            } if !matches!(
+                (previous, occur),
+                (Occur::Must | Occur::Should, Occur::MustNot)
+            ) =>
+            {
                 return Err(malformed(
                     word,
                     "an operator needs a term between it and the previous operator",
@@ -239,25 +248,24 @@ impl<'w> Parser<'_, 'w> {
 
     fn word(&mut self, word: &'w Word) -> Result<()> {
         if let Some(occur) = word.operator() {
-            return self.operator(occur, &word.text);
+            return self.place_operator(occur, &word.text);
         }
         let mut occur = match std::mem::replace(&mut self.position, Position::Term) {
             Position::Operator { occur, .. } => occur,
             Position::Nothing | Position::Term => Occur::Should,
         };
         // Every term start is judged for a leading form in the loop below;
-        // a `field:` word also judges its own start, which the field name
-        // hides from the term.
+        // a `field:` word's start is the field name, judged where it is bound.
         let (property, mut text) = split_field(&word.text);
-        if property.is_some() {
-            refuse_leading_form(&word.text, word.literal)?;
-        }
         // The optional `field:` prefix: an empty name is malformed, and `*:`
         // names every field, like no prefix at all.
         let mut property = match property {
             Some("") => return Err(malformed(&word.text, "a `:` needs a field name before it")),
             Some("*") | None => None,
-            Some(name) => Some(name),
+            Some(name) => {
+                refuse_leading_form(name, word.literal)?;
+                Some(name)
+            }
         };
         // Read the text once: the term and its `~N`/`^B` suffix, then any
         // remainder as its own word. Text left after a fuzzy suffix that is

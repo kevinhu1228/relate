@@ -46,9 +46,10 @@ fn wrap_acc_once(acc: Value, acc_depth: &mut u32) -> Result<Value> {
 fn accumulator_allocation_bytes(value: &Value) -> u64 {
     use crate::workspace::buffer_bytes;
     match value {
-        Value::List(xs) | Value::Vector { values: xs, .. } => {
-            buffer_bytes(xs.len(), std::mem::size_of::<Value>() as u64)
-        }
+        Value::List(xs) => buffer_bytes(xs.len(), std::mem::size_of::<Value>() as u64),
+        // The packed coordinates charge at the family's element width
+        // (ADR-0706) — the one width table, no per-family arms.
+        Value::Vector { coords, .. } => buffer_bytes(coords.len(), coords.element_bytes()),
         Value::Map(entries) => crate::workspace::map_entries_bytes(entries.len()),
         Value::String(text) => relate_core::str_logical_bytes(text),
         Value::Bytes(bytes) => relate_core::bytes_logical_bytes(bytes),
@@ -170,6 +171,10 @@ pub(crate) struct AllReduceFold<'e> {
     acc_name: String,
     ident_name: String,
     expression: &'e Expr,
+    /// REL8-2745: a large list carried through the state is depth-measured
+    /// once. Owned by the fold so every driver (reduce, allReduce, the QPP
+    /// inliner) gets it, and cloned with it.
+    _depths: relate_core::SharedDepthScope,
 }
 
 /// One element's verdict, as the fold's driver consumes it.
@@ -205,6 +210,7 @@ impl<'e> AllReduceFold<'e> {
             ident_name: ident.to_string(),
             acc,
             expression,
+            _depths: relate_core::SharedDepthScope::enter(),
         }
     }
 
@@ -376,6 +382,26 @@ mod tests {
         // The canonical wrap: one level per iteration, exact value.
         let wrapped = single_value("RETURN reduce(acc = [], x IN range(1, 3) | [acc]) AS v");
         assert_eq!(wrapped.depth(), 4);
+    }
+
+    /// REL8-2745: a large list carried unchanged in the reduce state is
+    /// shared and depth-measured once, not re-walked each step (100k elements
+    /// x 10k steps took 3.3 s), and the answer is unchanged.
+    #[test]
+    fn a_large_list_carried_in_a_reduce_state_is_not_rewalked_per_step() {
+        let started = std::time::Instant::now();
+        assert_eq!(
+            single_value(
+                "WITH [i IN range(1, 100000) | i % 10] AS big \
+                 RETURN reduce(st = [big, 0], i IN range(1, 10000) | [st[0], st[1] + 1])[1]"
+            ),
+            Value::Int(10000)
+        );
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(2),
+            "per-step full walk is back: {:?}",
+            started.elapsed()
+        );
     }
 
     /// Regression (PR #547 round-4, F-4-1/F-4-3): the wrap fast path may skip

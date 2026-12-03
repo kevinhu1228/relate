@@ -39,6 +39,7 @@ mod access;
 mod agg;
 mod binding;
 mod clause_kind;
+mod const_with;
 mod expr_check;
 mod expr_text;
 mod inline;
@@ -46,30 +47,38 @@ mod literal;
 mod names;
 mod namespaces;
 mod order;
+mod path_length;
 mod pattern;
 mod plan;
 mod query_type;
 mod resolve;
 mod rewrite;
+mod rewrite_exprs;
 mod scan_order;
 mod stats;
 mod use_target;
 mod validate;
 
 pub use crate::clause_kind::{
-    clause_is_ddl_command, clause_keyword, clause_mutates_store, clause_projects_rows,
+    clause_is_ddl_command, clause_is_with, clause_keyword, clause_mutates_store,
+    clause_projects_rows, clause_reads_graph, clause_writes_store, ClauseReadsGraph,
 };
 pub use crate::expr_text::expr_text;
 pub use crate::inline::{hit_is_inline_safe, plan_is_bounded_work, plan_references_auto_parameter};
 pub use crate::names::{conditional_declared_columns, query_with_persistent_imports};
 pub use crate::namespaces::{
     admin_command_heads_statement, composed_show_current_user, composed_show_databases,
-    composed_show_disallowed_clause, is_database_admin_command, is_show_databases_with_next,
-    is_write, plan_calls_write_procedure, unsupported_system_clause_names,
+    composed_system_offence, is_database_admin_command, is_show_databases_with_next, is_write,
+    plan_calls_write_procedure, unsupported_system_clause_names, SystemComposition,
 };
 pub use crate::order::{
-    apply_degree, apply_hop_bound, apply_path_degree, best_seek, endpoint_estimate,
-    seed_on_rel_start, seed_rows, walk_cost, where_conjuncts_of, Bound, Estimate, Hop, SeekPick,
+    apply_degree, apply_hop_bound, apply_path_degree, best_seek, can_reverse_path,
+    can_reverse_varlen_leg, detect_junction_split, endpoint_estimate, evaluate_cross_clause_cost,
+    junction_legs_have_cross_inline_refs, plan_value_buckets, plan_wcoj, reverse_path,
+    reverse_varlen_leg, seed_on_rel_start, seed_rows, split_junction_legs, walk_cost,
+    where_conjuncts_of, Basis, Bound, CrossClauseCost, CrossClauseSearchEnd, Estimate, Hop,
+    JunctionSplitPoint, MatchStrategy, SeekPick, SelectivityBucket, WcojBackEdge, WcojEdgeRef,
+    WcojPlan, WcojVertexPlan, HASH_JOIN_MIN_SIDE_ROWS,
 };
 /// ADR-0493's range-seek crossover policy — `pub` for the executor
 /// funnel, the policy's second consumer (the ladder is the first).
@@ -87,6 +96,7 @@ pub use crate::stats::{
     RowEstimate,
 };
 pub use crate::validate::check_union_joiners;
+pub use crate::validate::write::reject_subquery_expression_body;
 
 /// Test helper: parse `cypher` and plan it with no write procedures
 /// registered. Shared by the `namespaces`, `query_type` and `inline` test
@@ -113,7 +123,7 @@ pub(crate) fn part_error(query: &relate_ir::Query) -> String {
     };
     validate::validate_clauses_with_env(
         &part.clauses,
-        validate::Scope::stage(binding::Env::new()),
+        validate::Scope::stage(binding::Env::new(), crate::agg::Imports::new()),
         validate::write::WriteHistory::empty(),
         &mut |_| false,
     )

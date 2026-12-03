@@ -22,6 +22,7 @@ mod error;
 mod error_kinds;
 pub mod file_identity;
 pub mod integer_args;
+mod list_returns;
 mod literal;
 mod load_pool;
 mod memory_limit;
@@ -48,14 +49,16 @@ pub use dynamic::{
     dynamic_label_names, dynamic_property_key, DynamicAccessError, DynamicNameToken,
 };
 pub use error::{
-    expected_type_detail, invalid_argument_text, negative_page_bound_text,
-    uniqueness_violation_detail, ArgumentFault, ArithmeticFailure, CapacityKind, Error, Result,
-    NEGATIVE_PAGE_BOUND_DETAIL,
+    expected_type_detail, invalid_argument_text, map_entity_mismatch_detail,
+    negative_page_bound_text, number_out_of_range_text, uniqueness_violation_detail, ArgumentFault,
+    ArithmeticFailure, CapacityKind, Error, Result, NEGATIVE_PAGE_BOUND_DETAIL,
+    SUBSCRIPT_LIST_OR_MAP_DETAIL,
 };
 pub use error_kinds::{
     duplicate_variable_detail, undefined_variable_detail, unknown_function_detail, ErrorKind,
     TckErrorClass,
 };
+pub use list_returns::{builtin_returns_list, list_returning_names};
 pub use literal::{LiteralValueKind, TOSTRING_TYPE_ERROR_DETAIL};
 pub use load_pool::{
     current_load_threads, record_transient_lease, resolve_load_threads, run_load_tasks,
@@ -70,11 +73,12 @@ pub use namespace::{
     rel_element_id, ElementIdRef, Namespace, GRAPH_SELECTOR_FUNCTIONS,
     GRAPH_SELECTOR_FUNCTION_NAMES,
 };
-pub use output_safety::is_unsafe_output_char;
+pub use output_safety::{escape_unsafe_output, is_unsafe_output_char, quote_message};
 pub use presence_bits::PresenceBits;
 pub use preview::{
-    preview_feature_disabled_text, DetectorKind, GateSite, ParseOption, PreviewFeature,
-    PreviewFeatures, PREVIEW_FEATURES,
+    preview_feature_disabled_text, DetectorKind, GateOwner, GateSite, ParseOption, PreviewFeature,
+    PreviewFeatures, PreviewSource, PreviewSources, PREVIEW_ENV_VAR, PREVIEW_FEATURES,
+    STORE_CONFIG_FILE,
 };
 pub use temporal::{QueryClockGuard, Temporal, TransactionClock};
 pub use tokens::{ExecutionReceipt, TokenEstimate, TokenOutcome};
@@ -82,12 +86,13 @@ pub use traversal::{
     require_traversal_depth, traversal_depth_exceeded_message, MAX_TRAVERSAL_DEPTH,
     MAX_TRAVERSAL_DEPTH_CEILING,
 };
-pub use typename::{bare_type_name, expected_value_type_detail, value_type_name};
+pub use typename::{bare_type_name, camel_value_name, expected_value_type_detail, value_type_name};
 pub use value::{
-    bytes_logical_bytes, logical_bytes_within, logical_bytes_within_memo, next_depth,
-    point_component, str_logical_bytes, tagged_str, uuid_hyphenated, uuid_parse,
-    value_depth_exceeded, ExpansionMemo, Node, Path, PointValue, PropertyMap, Relationship,
-    TaggedStr, Value, VectorCoordKind, MAX_VALUE_DEPTH,
+    bytes_logical_bytes, crosses_uuid, logical_bytes_within, logical_bytes_within_memo, next_depth,
+    pack_decoded_values, point_component, point_to_string_text, str_logical_bytes, tagged_str,
+    uuid_hyphenated, uuid_parse, value_depth_exceeded, ExpansionMemo, Node, Path, PointValue,
+    PropertyMap, Relationship, SharedDepthScope, TaggedStr, Value, VectorCoordKind,
+    MAX_VALUE_DEPTH,
 };
 
 pub type NodeId = i64;

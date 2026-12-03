@@ -585,3 +585,11 @@ those numbers.
 - [ADR-0623](./0623-engine-sidecar-dir-rename.md) renames the sidecar directory this ADR placed at
   `.cypherlite/` to `.relate/`, adopting existing stores by one
   directory rename at their first writable open.
+- [ADR-0746](./0746-vault-open-refuses-unparseable-frontmatter.md) replaces §6's raw-file tolerance: a present-but-unparseable
+  frontmatter block now fails the open naming the file and the parse
+  error with its line, the same fail-closed shape as the key-mismatch
+  refusal — the tolerance's body-only load silently dropped every
+  property and outgoing edge of the file (the per-file warning §6
+  promised never shipped). The `raw_files` sidecar record and the
+  checkpoint's raw-passthrough machinery are gone; the env-gated
+  public-vault corpus only opens vaults whose frontmatter parses.

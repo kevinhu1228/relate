@@ -15,14 +15,14 @@
 //! row and never builds the batch's output.
 //!
 //! **Stages** (stream; hold at most a batch per stage):
-//! - a plain `MATCH` (default match mode, not `OPTIONAL`, not `SEARCH`);
+//! - a plain or `OPTIONAL` `MATCH` (default match mode, not `SEARCH`);
 //! - a projection-only `WITH`: no aggregation, `DISTINCT`, `ORDER BY`,
 //!   `SKIP` or `LIMIT` (the `WHERE` filter is per-row and streams).
 //!
 //! **Barriers** (the pipeline ends before them; the held path takes the
 //! rows): the breakers — aggregation, `DISTINCT`, `ORDER BY`, `SKIP`,
-//! `LIMIT` — and every clause kind not listed as a stage (`OPTIONAL MATCH`,
-//! `SEARCH`, `UNWIND`, `CALL`, subqueries, writes). An aggregating
+//! `LIMIT` — and every clause kind not listed as a stage (`SEARCH`,
+//! `UNWIND`, `CALL`, subqueries, writes). An aggregating
 //! `WITH`/`RETURN` right after the run is the one barrier the pipeline
 //! feeds directly: the run's last stage folds into it as rows are emitted
 //! (the #110 mechanism), so the breaker holds its own group state and
@@ -57,11 +57,14 @@ use std::collections::HashSet;
 
 use relate_core::Result;
 use relate_ir::{Clause, Expr, MatchMode, PathPattern};
+use relate_planner::MatchStrategy;
 
 use crate::ctx::ExecCtx;
 use crate::metrics::ParkedRecord;
 use crate::overlay::{ExecGraph, RetainedTotal};
 use crate::row::Row;
+
+use super::match_arm::hash_join_disabled;
 
 use super::aggregate::Aggregation;
 use super::classification::ProjectionClass;
@@ -95,8 +98,9 @@ const MAX_STAGES: usize = 16;
 /// What a stage does to a batch of rows, with everything only that kind of
 /// stage reads.
 enum Transform<'a> {
-    /// A plain `MATCH`.
+    /// A plain or `OPTIONAL` `MATCH`.
     Match {
+        optional: bool,
         patterns: &'a [PathPattern],
         where_clause: Option<&'a Expr>,
         /// The sink projection of the clause after the run, set on the
@@ -232,7 +236,7 @@ fn stage_transform<'a>(
 ) -> Result<Option<Transform<'a>>> {
     match &clauses[0] {
         Clause::Match {
-            optional: false,
+            optional,
             match_mode: MatchMode::DifferentRelationships,
             patterns,
             where_clause,
@@ -240,28 +244,42 @@ fn stage_transform<'a>(
             using_index: _,
             using_join: _,
         } => {
+            let optional = *optional;
             let ExecCtx { graph, params, .. } = ctx;
-            // The widest cap arming (one entering row) is the conservative
-            // question.
-            if match_limit_cap(
-                &clauses[1..],
-                patterns,
-                where_clause.as_ref(),
-                graph,
-                params,
-                1,
-            )?
-            .is_some()
+            // A MATCH planned as HashJoinCrossClause builds a hash table /
+            // SemiMask over the whole entering row set; chopping it into
+            // CHAIN_BATCH streaming batches would re-scan the unshared probe
+            // side once per batch instead of once for the whole clause.
+            if !optional
+                && ctx.strategy(0) == Some(MatchStrategy::HashJoinCrossClause)
+                && !hash_join_disabled()
             {
                 return Ok(None);
             }
-            // The fold family answers a `MATCH` plus its aggregate in one
-            // pass over the whole entering row set; a rung that would take
-            // this clause keeps it out of the streaming stages.
-            if fold_would_take(graph, clauses, params)? {
-                return Ok(None);
+            if !optional {
+                // The widest cap arming (one entering row) is the conservative
+                // question.
+                if match_limit_cap(
+                    &clauses[1..],
+                    patterns,
+                    where_clause.as_ref(),
+                    graph,
+                    params,
+                    1,
+                )?
+                .is_some()
+                {
+                    return Ok(None);
+                }
+                // The fold family answers a `MATCH` plus its aggregate in one
+                // pass over the whole entering row set; a rung that would take
+                // this clause keeps it out of the streaming stages.
+                if fold_would_take(graph, clauses, params)? {
+                    return Ok(None);
+                }
             }
             Ok(Some(Transform::Match {
+                optional,
                 patterns,
                 where_clause: where_clause.as_ref(),
                 projection: None,
@@ -291,7 +309,7 @@ fn stage_run<'a>(
         let Some(rest) = clauses.get(run.len()..).filter(|rest| !rest.is_empty()) else {
             break;
         };
-        let Some(transform) = stage_transform(ctx, rest, scope)? else {
+        let Some(transform) = stage_transform(ctx.at_clause_offset(run.len()), rest, scope)? else {
             break;
         };
         run.push(transform);
@@ -304,24 +322,39 @@ fn stage_run<'a>(
     Ok(run)
 }
 
+/// The two classification slots one query part threads through its `MATCH`
+/// consumers. They are distinct cells on purpose: a bounded sink that claimed
+/// the aggregation fold's cell would make a later `MATCH`'s fold decline to
+/// the held path (the folding-consumer-stops-folding class), so each consumer
+/// owns the cell its plan borrows from. Bundling them keeps the pair from
+/// being passed swapped: there is one parameter, and each use names its field.
+/// `sink` is declared first so it drops before `agg`, as the two separate
+/// locals did.
+#[derive(Default)]
+pub(crate) struct ClassSlots<'a> {
+    /// The bounded sink's classification slot.
+    pub(crate) sink: OnceCell<ProjectionClass<'a>>,
+    /// The streamed-aggregation fold's classification slot.
+    pub(crate) agg: OnceCell<ProjectionClass<'a>>,
+}
+
 /// Open the pipeline for the `MATCH` at `clauses[0]`: the stages that
 /// follow it, ending at the first barrier. `record` is the statement's
 /// PROFILE site paired with the head clause's index (the consumed stages
 /// report at `head clause + 1 + position`), `None` for an untimed run.
 /// `None` when no clause after the
 /// head streams. The caller has already decided the head streams to no
-/// other consumer (no cap or fold) and is neither `OPTIONAL` nor a
-/// `SEARCH`. `class_slot` is the part's one aggregation classification slot; it is
-/// claimed only once every other check has passed.
+/// other consumer (no cap or fold) and is not a `SEARCH` (`MATCH` and
+/// `OPTIONAL MATCH` both stream). `slots` is the part's classification slots;
+/// the aggregation slot is claimed only once every other check has passed.
 pub(crate) fn open_match_chain<'a>(
     ctx: ExecCtx<'a>,
     clauses: &'a [Clause],
-    class_slot: &'a OnceCell<ProjectionClass<'a>>,
-    sink_class: &'a OnceCell<ProjectionClass<'a>>,
+    slots: &'a ClassSlots<'a>,
     scope: Option<&'a Row>,
     record: Option<ParkedRecord<'a>>,
 ) -> Result<Option<MatchChain<'a>>> {
-    let mut transforms = stage_run(ctx, &clauses[1..], scope)?;
+    let mut transforms = stage_run(ctx.at_clause_offset(1), &clauses[1..], scope)?;
     let stages = transforms.len();
     if stages == 0 {
         return Ok(None);
@@ -331,7 +364,7 @@ pub(crate) fn open_match_chain<'a>(
     // fed directly (when its order slot is free); any other receives the
     // last stage's retained output.
     let after = clauses.get(1 + stages);
-    let terminal = match open_match_fold(graph, after, class_slot, params, scope)? {
+    let terminal = match open_match_fold(graph, after, &slots.agg, params, scope)? {
         Some(fold) => Next::Fold(Box::new(fold)),
         None => {
             // A last `MATCH` owns the barrier's sink projection. When that
@@ -349,7 +382,7 @@ pub(crate) fn open_match_chain<'a>(
                 if projection.is_some() {
                     collector.shape = Collected::SinkProjected;
                     sink = match after {
-                        Some(next) => open_sink(ctx, next, sink_class, None)?,
+                        Some(next) => open_sink(ctx, next, &slots.sink, None)?,
                         None => None,
                     };
                 } else {
@@ -429,6 +462,7 @@ impl<'a> Stage<'a> {
         };
         let rows = match &self.transform {
             Transform::Match {
+                optional,
                 patterns,
                 where_clause,
                 projection,
@@ -447,7 +481,7 @@ impl<'a> Stage<'a> {
                     self.ctx,
                     batch,
                     MatchClauseInputs {
-                        optional: false,
+                        optional: *optional,
                         match_mode: MatchMode::DifferentRelationships,
                         patterns,
                         where_clause: *where_clause,
@@ -456,6 +490,7 @@ impl<'a> Stage<'a> {
                     projection.as_ref(),
                     tail,
                     fold,
+                    None,
                 )?;
                 if let Some(stats) = stats {
                     stats.note_facts(facts);
@@ -653,7 +688,7 @@ pub(crate) enum LandingKind<'a> {
     Rows { rows: Vec<Row>, source: RowSource },
 }
 
-/// The consumer for the uncapped, non-`OPTIONAL` `MATCH` at `clauses[0]`,
+/// The consumer for the uncapped `MATCH` or `OPTIONAL MATCH` at `clauses[0]`,
 /// or `None` when its rows are collected. An aggregating clause right after
 /// takes them directly; otherwise the stages after it do — under PROFILE
 /// too. PROFILE observes the streamed run instead of holding the path —
@@ -664,16 +699,15 @@ pub(crate) enum LandingKind<'a> {
 pub(crate) fn open_match_consumer<'a>(
     ctx: ExecCtx<'a>,
     clauses: &'a [Clause],
-    class_slot: &'a OnceCell<ProjectionClass<'a>>,
-    sink_class: &'a OnceCell<ProjectionClass<'a>>,
+    slots: &'a ClassSlots<'a>,
     scope: Option<&'a Row>,
     record: Option<ParkedRecord<'a>>,
 ) -> Result<Option<MatchConsumer<'a>>> {
     let ExecCtx { graph, params, .. } = ctx;
-    if let Some(fold) = open_match_fold(graph, clauses.get(1), class_slot, params, scope)? {
+    if let Some(fold) = open_match_fold(graph, clauses.get(1), &slots.agg, params, scope)? {
         return Ok(Some(MatchConsumer::Fold(fold)));
     }
-    if let Some(chain) = open_match_chain(ctx, clauses, class_slot, sink_class, scope, record)? {
+    if let Some(chain) = open_match_chain(ctx, clauses, slots, scope, record)? {
         return Ok(Some(MatchConsumer::Chain(chain)));
     }
     // No intermediate stage: a named `DISTINCT` or an `ORDER BY … LIMIT`
@@ -685,7 +719,7 @@ pub(crate) fn open_match_consumer<'a>(
     let Some(projection) = sinkable_projection(graph, next) else {
         return Ok(None);
     };
-    Ok(open_sink(ctx, next, sink_class, Some(projection))?.map(MatchConsumer::Sink))
+    Ok(open_sink(ctx, next, &slots.sink, Some(projection))?.map(MatchConsumer::Sink))
 }
 
 impl<'a> MatchConsumer<'a> {

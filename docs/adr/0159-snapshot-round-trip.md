@@ -4,7 +4,8 @@ area: engine
 date: 2026-10-03
 deciders: CypherLite maintainers
 name: 0159-snapshot-round-trip
-status: accepted
+status: superseded
+status_note: by [ADR-0160](./0160-restore-without-options.md) and [ADR-0282](./0282-clone-covers-dir-bundle-matrix.md)
 tags:
   - load
   - storage

@@ -159,6 +159,24 @@ impl RelTypes {
             RelTypes::Only(types) => types.iter().any(|t| &*t.name == name),
         }
     }
+
+    /// Whether this filter and `other` admit no common relationship type.
+    ///
+    /// Two [`RelTypes::Only`] filters are disjoint iff no entry in `self`
+    /// matches any entry in `other`, comparing interned ids when both are
+    /// `Some` and written type names otherwise. [`RelTypes::Any`] on either
+    /// side returns `false`.
+    pub(crate) fn is_disjoint(&self, other: &Self) -> bool {
+        let (RelTypes::Only(a), RelTypes::Only(b)) = (self, other) else {
+            return false;
+        };
+        !a.iter().any(|ta| {
+            b.iter().any(|tb| match (ta.id, tb.id) {
+                (Some(ia), Some(ib)) => ia == ib,
+                _ => ta.name == tb.name,
+            })
+        })
+    }
 }
 
 #[cfg(test)]
@@ -208,5 +226,30 @@ mod tests {
         // and the chunk-length sums count a type once.
         let dup = RelTypes::from_interned([(id, i.get(id)), (id, i.get(id))]);
         assert_eq!(dup.ids().unwrap().collect::<Vec<_>>(), vec![id]);
+    }
+
+    #[test]
+    fn rel_types_is_disjoint() {
+        let i = Interner::default();
+        i.intern("KNOWS");
+        i.intern("HAS_INTEREST");
+        i.intern("LIKES");
+
+        let knows = RelTypes::resolve(&i, &["KNOWS"]);
+        let interest = RelTypes::resolve(&i, &["HAS_INTEREST"]);
+        let both = RelTypes::resolve(&i, &["KNOWS", "LIKES"]);
+        let ghost_a = RelTypes::resolve(&i, &["GHOST_A"]);
+        let ghost_b = RelTypes::resolve(&i, &["GHOST_B"]);
+
+        assert!(knows.is_disjoint(&interest));
+        assert!(interest.is_disjoint(&knows));
+        assert!(!knows.is_disjoint(&both));
+        assert!(interest.is_disjoint(&both));
+        assert!(!RelTypes::Any.is_disjoint(&knows));
+        assert!(!knows.is_disjoint(&RelTypes::Any));
+        assert!(!RelTypes::Any.is_disjoint(&RelTypes::Any));
+        assert!(ghost_a.is_disjoint(&ghost_b));
+        assert!(!ghost_a.is_disjoint(&ghost_a));
+        assert!(knows.is_disjoint(&ghost_a));
     }
 }

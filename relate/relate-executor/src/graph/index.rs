@@ -621,8 +621,8 @@ impl Graph {
 
     /// [`Graph::pattern_equality_rows`] for already-resolved token ids.
     pub fn pattern_equality_rows_by_id(&self, lid: u32, kid: u32, value: &Value) -> Option<u64> {
-        let ids = self.range_equality_ids(lid, kid, value)?;
-        Some(ids.len() as u64)
+        let count = self.range_equality_count(lid, kid, value)?;
+        Some(count as u64)
     }
 
     /// Range-window hits for one comparison predicate on a RANGE index

@@ -147,7 +147,12 @@ pub(crate) fn oriented_start(rp: &RelPattern, start: NodeId, end: NodeId) -> Opt
 /// enumeration-filtered (the LABS-161 rel seek, which can point at a
 /// since-deleted rel) spells its own miss handling — `SeekedRel::Gone`.
 pub(crate) fn expect_enumerated_candidate<T>(candidate: Option<T>, id: i64) -> T {
-    candidate.unwrap_or_else(|| panic!("enumerated candidate {id} vanished from the read snapshot"))
+    candidate.unwrap_or_else(|| vanished_enumerated_candidate(id))
+}
+
+/// The one spelling of the enumerated-candidate invariant's panic.
+fn vanished_enumerated_candidate(id: i64) -> ! {
+    panic!("enumerated candidate {id} vanished from the read snapshot")
 }
 
 /// The one SEARCH index resolution (stellar round 3, std-6): the schema
@@ -217,6 +222,42 @@ pub(crate) fn ranked_candidates(
         .collect()
 }
 
+/// The presence invariant of an enumerated node: the enumeration named it,
+/// so it must exist in the read snapshot — the shared panic, without
+/// fetching the record.
+fn expect_enumerated_node(graph: &ExecGraph<'_>, id: NodeId) {
+    if !graph.node_exists(id) {
+        vanished_enumerated_candidate(id);
+    }
+}
+
+/// One property of an enumerated node, by a single-key read. `None` only
+/// for a genuinely absent key: a node the enumeration named that has
+/// vanished from the read snapshot is an invariant violation, as
+/// [`index_population`]'s record read treats it.
+pub(crate) fn enumerated_node_prop(graph: &ExecGraph<'_>, id: NodeId, key: &str) -> Option<Value> {
+    let value = graph.node_prop(id, key);
+    if value.is_none() {
+        expect_enumerated_node(graph, id);
+    }
+    value
+}
+
+/// The node arm's enumeration alone — the exact per-label ids, sorted and
+/// deduplicated (the multi-label index is the union) — for a scan that
+/// reads one property per id instead of materializing every node's full
+/// map ([`index_population`] is this plus the record reads).
+pub(crate) fn node_population_ids(graph: &ExecGraph<'_>, detail: &IndexDetailSpec) -> Vec<NodeId> {
+    let mut ids: Vec<NodeId> = detail
+        .labels
+        .iter()
+        .flat_map(|label| graph.live_node_ids_with_label(label))
+        .collect();
+    ids.sort_unstable();
+    ids.dedup();
+    ids
+}
+
 /// One FULLTEXT/VECTOR index's entity population: every live entity the
 /// index covers as `(id, properties)` — the population half of the shared
 /// scan contract (the vector and fulltext scans both read it). It carries
@@ -254,14 +295,8 @@ pub(crate) fn index_population(
             })
             .collect()
     } else {
-        let mut ids: Vec<NodeId> = detail
-            .labels
-            .iter()
-            .flat_map(|label| graph.live_node_ids_with_label(label))
-            .collect();
-        ids.sort_unstable();
-        ids.dedup();
-        ids.into_iter()
+        node_population_ids(graph, detail)
+            .into_iter()
             .map(|id| {
                 let node = expect_enumerated_candidate(graph.node(id), id);
                 (id, Arc::clone(&node.properties))
@@ -312,16 +347,16 @@ impl PartialOrd for Ranked {
     }
 }
 
-/// What [`TopWindow`] does with a candidate: the admission decision
-/// (`None` drops it), so [`TopWindow::push`] enacts the decision instead
-/// of re-deriving it, and a scan can pre-gate per-candidate work on
-/// [`TopWindow::admits`] (ADR-0705's filter reads).
+/// What [`TopWindow`] does with a candidate, carrying the candidate it was
+/// decided for (`None` from `admission_for` drops it): the decision is
+/// enacted instead of re-derived, and [`TopWindow::push_if_passes`] pre-gates
+/// per-candidate work on it (ADR-0705's filter reads).
 enum Admission {
     /// Room in the window: append.
-    Append,
+    Append(Ranked),
     /// Window full and the candidate beats the worst retained entry:
     /// replace it.
-    Replace,
+    Replace(Ranked),
 }
 
 /// ADR-0256: the bounded top-k collector for the indexed scans — the one
@@ -355,40 +390,69 @@ impl TopWindow {
         }
     }
 
+    /// The window of a VECTOR source's scan: the LIMIT alone. The scan
+    /// ranks from the top — a VECTOR source admits no SKIP (the front's
+    /// 42N14) — and the caller's growth loop pages the survivors
+    /// (ADR-0678). The one home of that policy.
+    pub(crate) fn vector_window(limit: usize) -> Self {
+        Self::new(0, limit)
+    }
+
     /// The admission decision for `(score, id)`: what the window would do
     /// with it — `None` drops it. The window has room, or the candidate
     /// beats the worst retained entry; equal `(score, id)` pairs never
     /// displace each other, and ids are unique per candidate so an
     /// equal-ranked push is always the same candidate. The one spelling
-    /// of the decision: [`push`] enacts it, and a scan can pre-gate
-    /// per-candidate work on [`admits`] without re-deriving anything.
+    /// of the decision: [`Self::push`] and [`Self::push_if_passes`] both
+    /// enact it.
     fn admission_for(&self, score: f64, id: i64) -> Option<Admission> {
+        let candidate = Ranked { score, id };
         if self.worst_first.len() < self.window {
-            return Some(Admission::Append);
+            return Some(Admission::Append(candidate));
         }
         self.worst_first
             .peek()
-            .is_some_and(|worst| Ranked { score, id } > worst.0)
-            .then_some(Admission::Replace)
+            .is_some_and(|worst| candidate > worst.0)
+            .then_some(Admission::Replace(candidate))
     }
 
-    /// Whether the window would retain `(score, id)`: the pre-gate for a
-    /// scan that can skip per-candidate work (a filter's property reads,
-    /// ADR-0705) for a candidate that cannot place — the answer is the
-    /// same either way.
-    pub(crate) fn admits(&self, score: f64, id: i64) -> bool {
-        self.admission_for(score, id).is_some()
+    /// The one gated collector: push `(score, id)` only when the window
+    /// would keep it AND `passes` (the filter gate, evaluated lazily — a
+    /// row that cannot place never reads its properties) accepts it.
+    /// Every windowed scan (matrix, node, relationship) offers its
+    /// candidates through this, so the pre-ranking filter semantics have
+    /// one spelling.
+    pub(crate) fn push_if_passes(
+        &mut self,
+        score: f64,
+        id: i64,
+        passes: impl FnOnce() -> Result<bool>,
+    ) -> Result<()> {
+        // The decision is made once and enacted once: the window is
+        // untouched between the two.
+        let Some(admission) = self.admission_for(score, id) else {
+            return Ok(());
+        };
+        if passes()? {
+            self.enact(admission);
+        }
+        Ok(())
     }
 
-    /// Enact the admission decision: append into room, or replace the
-    /// worst of a full window. A window with no room and no worst entry
-    /// admits nothing (a zero window), which `admission_for` already
-    /// decided.
+    /// The ungated entry point: decide via `admission_for`, hand the
+    /// decision to `enact`.
     pub(crate) fn push(&mut self, score: f64, id: i64) {
-        let candidate = Ranked { score, id };
-        match self.admission_for(score, id) {
-            Some(Admission::Append) => self.worst_first.push(Reverse(candidate)),
-            Some(Admission::Replace) => {
+        if let Some(admission) = self.admission_for(score, id) {
+            self.enact(admission);
+        }
+    }
+
+    /// Enact a decided admission: append into room, or replace the worst
+    /// of a full window.
+    fn enact(&mut self, admission: Admission) {
+        match admission {
+            Admission::Append(candidate) => self.worst_first.push(Reverse(candidate)),
+            Admission::Replace(candidate) => {
                 // A retained entry exists exactly when the window is full,
                 // which is why this arm is Replace.
                 *self
@@ -396,7 +460,6 @@ impl TopWindow {
                     .peek_mut()
                     .expect("a full window has a worst entry") = Reverse(candidate);
             }
-            None => {}
         }
     }
 
@@ -421,31 +484,11 @@ pub(crate) fn node_ok(
     row: &Row,
     params: &BTreeMap<String, Value>,
 ) -> Result<bool> {
-    // Cypher keeps a deleted-but-bound entity addressable for the rest of
-    // the query: when the row already binds this candidate's variable to
-    // the node a DELETE removed, the checks below read that binding's
-    // tombstone (`refresh_rows` writes it: the same id, no labels, no
-    // properties) instead of the store, which no longer has the node. So
-    // `MATCH (u) DELETE u WITH u MATCH (u)` still matches, while a labelled
-    // re-match fails like it does against the tombstone's empty label set.
-    // Nothing else may see a deleted node — a pattern over an unbound
-    // variable still matches nothing.
-    let snapshot: Option<Arc<Node>> =
-        np.variable
-            .as_ref()
-            .and_then(|v| row.get_name(v))
-            .and_then(|value| match value {
-                Value::Node(n) if n.id == id && graph.is_deleted_node(id) => Some(Arc::clone(n)),
-                _ => None,
-            });
     // The tombstone-vs-store fork, decided once per candidate (F-1-8):
     // every read below — label, label list, bare visibility, property —
-    // goes through the view's one spelling of it, never four inline
-    // matches each deciding visibility differently.
-    let view = match snapshot.as_deref() {
-        Some(node) => ReadView::Tombstone(node),
-        None => ReadView::Store,
-    };
+    // goes through the view's own construction and reads, never four
+    // inline matches each deciding visibility differently.
+    let view = ReadView::of(graph, np, row, id);
     // One visibility read per path, and label checks without
     // materializing the label list (LABS-347, stellar F-1-17/F-1-36).
     match &np.label_expr {
@@ -453,12 +496,11 @@ pub(crate) fn node_ok(
         // synthesized static conjunction. Checking each label by name
         // pays one interner lookup per (candidate, label) — no
         // `Vec<String>` materialization, the q19 hot-path cost.
-        // A static conjunction implies a non-empty label list at every
-        // construction site (the planner's `add_labels` rebuilds
-        // `label_expr` as `And(...)` over exactly `n.labels`; nothing
-        // builds `And([])`), so the guard needs no labels cross-check —
-        // the same single criterion `NodePattern::has_static_labels` uses.
-        Some(expr) if expr.is_static_conjunction() => {
+        // `labels_serve_by_name` is the one by-name/evaluate decision
+        // (the same predicate the kernel gates read): an expression the
+        // retained list cannot serve by name keeps the evaluation arm
+        // below, never a vacuous by-name match.
+        Some(_) if np.labels_serve_by_name() => {
             if !np
                 .labels
                 .iter()
@@ -493,14 +535,34 @@ pub(crate) fn node_ok(
 /// deleted-but-bound node, or the store for every live candidate. The
 /// fork `node_ok` once re-decided at four reads — label, label list,
 /// bare visibility, property — each spelling visibility differently; it
-/// is spelled once here, as this type's reads.
+/// is spelled once here, as this type's construction and reads.
 #[derive(Clone, Copy)]
 enum ReadView<'a> {
     Tombstone(&'a Node),
     Store,
 }
 
-impl ReadView<'_> {
+impl<'a> ReadView<'a> {
+    /// The view of one candidate — the tombstone-vs-store decision
+    /// living with the reads it decides. Cypher keeps a
+    /// deleted-but-bound entity addressable for the rest of the query:
+    /// when the row already binds this candidate's variable to the
+    /// node a DELETE removed, the view's reads serve that binding's
+    /// tombstone (`refresh_rows` writes it: the same id, no labels, no
+    /// properties) instead of the store, which no longer has the node.
+    /// So `MATCH (u) DELETE u WITH u MATCH (u)` still matches, while a
+    /// labelled re-match fails like it does against the tombstone's
+    /// empty label set. Nothing else may see a deleted node — a
+    /// pattern over an unbound variable still matches nothing.
+    fn of(graph: &ExecGraph<'_>, np: &NodePattern, row: &'a Row, id: NodeId) -> Self {
+        // One match over the row read: the deleted binding's tombstone,
+        // or the store.
+        match np.variable.as_ref().and_then(|v| row.get_name(v)) {
+            Some(Value::Node(n)) if n.id == id && graph.is_deleted_node(id) => Self::Tombstone(n),
+            _ => Self::Store,
+        }
+    }
+
     /// One label check: the tombstone's own string list, or the
     /// interning check — whose `None` (an invisible node) fails the
     /// check exactly like an absent label.

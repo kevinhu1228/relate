@@ -126,12 +126,17 @@ export interface PlanActual {
   start: { element: number; backward: boolean; reason: PlanStartReason } | null;
 }
 
+/** The planner ladder level behind a plan node's estimate (ADR-0708). */
+export type EstimateProvenance = "measured" | "sampled" | "statistic" | "defaulted";
+
 /** One operator of a `relate.plan/v1` document (LABS-418, ADR-0381). */
 export interface PlanNode {
   operator: string;
   details: string;
   identifiers: string[];
   estimated_rows: number | null;
+  /** The planner ladder level behind `estimated_rows` (ADR-0708); null exactly when it is. */
+  estimate_provenance: EstimateProvenance | null;
   actual: PlanActual | null;
   children: PlanNode[];
   /** The operator's remedy-bearing notifications (ADR-0363), joined by id. */
@@ -149,13 +154,15 @@ export interface PlanDocument {
 }
 
 /**
- * The error every failing call throws (ADR-0502 §2): the engine's own
- * classification — never re-derived from message text. Retry a
- * `retryable` error (the write-write conflict, the retryable workspace
- * cap); everything else fails loudly. `stage === "internal"` means a
- * boundary failure (a poisoned handle, a caught panic, an argument that
- * failed to decode): close the handle and open a new one instead of
- * retrying.
+ * The error every failing call throws (ADR-0502 §2, ADR-0745): the
+ * engine's own classification and binding kind — never re-derived from
+ * message text. Retry a `retryable` error (the write-write conflict, the
+ * retryable workspace cap); everything else fails loudly. `stage ===
+ * "internal"` covers the engine's internal class (storage, locked, IO
+ * and engine-internal failures — whose messages name the store you
+ * supplied, ADR-0745) and the boundary's own failures (a poisoned
+ * handle, a caught panic, an argument that failed to decode): close the
+ * handle and open a new one instead of retrying.
  */
 export class RelateError extends Error {
   /** The Neo4j status code, e.g. "Neo.ClientError.Statement.ArithmeticError". */
@@ -166,9 +173,47 @@ export class RelateError extends Error {
   readonly stage: ErrorStage | null;
   /** The drivers' transient test: re-run the same work only when true. */
   readonly retryable: boolean;
+  /**
+   * The machine-readable binding kind, e.g. "StorageError",
+   * "SyntaxError", "WriteConflict" (ADR-0745): branch on the failure
+   * class without parsing the message. `null` on a client-side refusal.
+   */
+  readonly kind: string | null;
   /** The drivers' retriable spelling (=== retryable). */
   get isRetriable(): boolean;
 }
+
+/**
+ * The base of the two client-side refusals: every classified field is
+ * `null` and `retryable` is `false` — no engine classification ever —
+ * and the subclass is the discrimination.
+ */
+declare class RefusalError extends RelateError {
+  readonly code: null;
+  readonly gqlStatus: null;
+  readonly stage: null;
+  readonly kind: null;
+  readonly retryable: false;
+}
+
+/**
+ * A call on a handle whose `close()` already ran: a `RelateError` with
+ * no engine classification — `code`, `gqlStatus`, `stage` and `kind`
+ * are `null`, `retryable` `false`. Discriminate with
+ * `instanceof ClosedError` (the Go client's `ErrClosed`, the Java
+ * client's "database is closed"), never message text.
+ */
+export class ClosedError extends RefusalError {}
+
+/**
+ * A synchronous call (`query`, `begin`, `commit`, `rollback`,
+ * `setNamespace`, `setStatementTimeout`, `close`) on a connection with
+ * an async query in flight: the connection serves one call at a time
+ * (the ABI's contract), and the worker thread owns it right now. The
+ * same refusal facts as {@link ClosedError}; catch with
+ * `instanceof SyncRefusalError`.
+ */
+export class SyncRefusalError extends RefusalError {}
 
 /**
  * A FLOAT-typed parameter value: `float(1)` binds the FLOAT 1.0, not the
@@ -375,6 +420,18 @@ export class Database {
   connect(namespace?: string): Connection;
   /** Flush pending changes to disk (checkpoint). */
   checkpoint(): void;
+  /**
+   * Close the database and release the store: idempotent, and the one way
+   * a file store becomes reopenable in this process (the engine's
+   * shutdown checkpoints a writable store and releases the writer
+   * lease). Connections hold the engine — a live connection outlives
+   * this close and the store releases when the last one disconnects, so
+   * close connections first for a prompt release. Every method but
+   * close() itself on a closed database throws {@link ClosedError}; a
+   * database garbage-collected without close() is closed by a finalizer
+   * — a safety net, never the prompt path.
+   */
+  close(): void;
 }
 
 /**
@@ -410,8 +467,9 @@ export class Connection {
   /**
    * Run one statement synchronously. `params` is a plain object; Cypher
    * references the values as `$name`. Returns the materialized result.
-   * Throws `RelateError` if an async query is in flight on this
-   * connection (one call at a time is the connection contract).
+   * Throws `SyncRefusalError` if an async query is in flight on this
+   * connection (one call at a time is the connection contract) or
+   * `ClosedError` after `close()`.
    */
   query(cypher: string, params?: { [name: string]: ParamValue }): Result;
   /**
@@ -433,9 +491,9 @@ export class Connection {
   /** The async tagged-template form, same lowering as query's. */
   queryAsync(strings: TemplateStringsArray, ...values: unknown[]): Promise<Result>;
   /**
-   * Begin an explicit transaction. Like every synchronous call here
-   * (`commit`, `rollback`, `setNamespace` too), throws `RelateError`
-   * if an async query is in flight on this connection.
+   * Begin an explicit transaction. Every synchronous method refuses
+   * with `SyncRefusalError` while an async query is in flight on this
+   * connection.
    */
   begin(): void;
   /**
@@ -458,4 +516,13 @@ export class Connection {
    * the connection stays usable. `0` clears the bound (the default).
    */
   setStatementTimeout(milliseconds: number): void;
+  /**
+   * Close the connection: an open transaction is rolled back first (the
+   * engine's behavior on disconnect). Idempotent; every method but
+   * close() itself on a closed connection throws {@link ClosedError}. A
+   * synchronous close refuses with {@link SyncRefusalError} while an
+   * async query is in flight on this connection — await the query,
+   * then close.
+   */
+  close(): void;
 }

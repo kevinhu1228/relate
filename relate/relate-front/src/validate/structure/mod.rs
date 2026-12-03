@@ -444,15 +444,20 @@ fn check_shortest_path_relationships(
 /// first repeated relationship variable shares the path with a repeated
 /// node variable (the TCK `Match3` #29 shape).
 fn check_cycle_reuses_relationship(path: &PatternPath) -> Result<(), EngineError> {
-    let rel_names = path.elements.iter().filter_map(|elem| match elem {
-        PatternElement::Relationship(rp) => rp.variable.as_ref(),
-        PatternElement::Node(_) | PatternElement::Quantified(_) => None,
-    });
-    let node_names = path.elements.iter().filter_map(|elem| match elem {
-        PatternElement::Node(np) => np.variable.as_ref(),
-        PatternElement::Relationship(_) | PatternElement::Quantified(_) => None,
-    });
-    match (first_repeated(node_names), first_repeated(rel_names)) {
+    // One walk of the elements, split by kind.
+    let mut node_names: Vec<&SmallName> = Vec::new();
+    let mut rel_names: Vec<&SmallName> = Vec::new();
+    for elem in &path.elements {
+        match elem {
+            PatternElement::Node(np) => node_names.extend(np.variable.as_ref()),
+            PatternElement::Relationship(rp) => rel_names.extend(rp.variable.as_ref()),
+            PatternElement::Quantified(_) => {}
+        }
+    }
+    match (
+        first_repeated(node_names.into_iter()),
+        first_repeated(rel_names.into_iter()),
+    ) {
         (Some(_), Some(v)) => Err(EngineError::semantic(
             ErrorKind::RelationshipUniquenessViolation,
             format!("relationship '{v}' used more than once in the same MATCH pattern"),

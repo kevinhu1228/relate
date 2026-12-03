@@ -3,7 +3,8 @@ type: adr
 area: engine
 claim: c4b05d16146bdc3330d4895d33a392ab8381d9bf
 name: 0492-wal-payload-cap-typed-variant
-status: proposed
+status: superseded
+status_note: by [ADR-0494](./0494-wal-payload-cap-memory-limit-class.md)
 tags:
   - errors
   - memory

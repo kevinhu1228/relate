@@ -213,17 +213,8 @@ impl NativeVfs {
     }
 
     fn resolve(&self, virt: &str) -> Result<PathBuf> {
-        if virt.is_empty() {
-            return Ok(self.root.clone());
-        }
         let mut out = self.root.clone();
-        for part in virt.split('/') {
-            if part.is_empty() || part == "." {
-                continue;
-            }
-            if part == ".." || part.contains('\\') {
-                return Err(Error::storage(format!("invalid virtual path {virt}")));
-            }
+        for part in super::virtual_segments(virt)? {
             out.push(part);
         }
         Ok(out)

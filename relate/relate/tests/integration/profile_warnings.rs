@@ -7,7 +7,8 @@
 
 use crate::common;
 
-use common::{connection, find_node, has_notification, plan};
+use common::plan::{find_node, plan};
+use common::{connection, has_notification};
 use relate_model::wire::NotificationKind;
 
 /// A multi-pattern `MATCH` whose patterns share no join anchor: the
@@ -82,7 +83,7 @@ fn profile_warns_an_estimation_miss_on_a_ten_x_estimate_overshoot() {
     let tree = plan(&result);
     let affected = find_node(tree, "NodeByLabelScan").expect("the filtered scan");
     assert_eq!(
-        affected.estimated_rows,
+        affected.estimated_rows(),
         Some(25),
         "the estimate is the label count: {affected:?}",
     );

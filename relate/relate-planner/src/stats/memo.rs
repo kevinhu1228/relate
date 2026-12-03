@@ -364,6 +364,10 @@ impl PatternStats for StatsMemo<'_> {
         )
     }
 
+    fn bound_value(&self, bound: &Expr) -> Option<relate_core::Value> {
+        self.inner.bound_value(bound)
+    }
+
     fn degree_tail(&self, label: &NamedToken, rel_type: &NamedToken) -> Option<u64> {
         self.inner.degree_tail(label, rel_type)
     }

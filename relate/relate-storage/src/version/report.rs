@@ -28,6 +28,17 @@ impl std::fmt::Display for Subsystem {
     }
 }
 
+impl Subsystem {
+    /// The marker label this subsystem's legacy-error context names —
+    /// the one per-variant wording, beside the vocabulary it labels.
+    pub(crate) fn marker_label(self) -> &'static str {
+        match self {
+            Self::Manifest => "manifest version",
+            Self::ValueEncoding => "value_encoding",
+        }
+    }
+}
+
 /// Record of what migrate-on-open rewrote (ADR-0127 Decision 8): the one
 /// migration this open performed — "subsystem X was at version N,
 /// published at M", both ends recorded by the one site that knows what
@@ -82,17 +93,15 @@ pub(crate) fn with_version_context(error: Error, context: std::fmt::Arguments<'_
 /// context wording is per subsystem and lives here alone, so every legacy
 /// gate phrases it identically.
 pub(crate) fn annotate_legacy_failure(error: Error, marker: SnapshotMarker) -> Error {
-    let SnapshotMarker::Legacy(subsystem, version) = marker else {
+    let SnapshotMarker::Legacy(legacy) = marker else {
         return error;
     };
-    match subsystem {
-        Subsystem::Manifest => with_version_context(
-            error,
-            format_args!("store snapshot is at manifest version {version}"),
+    with_version_context(
+        error,
+        format_args!(
+            "store snapshot is at {} {}",
+            legacy.subsystem.marker_label(),
+            legacy.from
         ),
-        Subsystem::ValueEncoding => with_version_context(
-            error,
-            format_args!("store snapshot is at value_encoding {version}"),
-        ),
-    }
+    )
 }

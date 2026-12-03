@@ -15,7 +15,10 @@ fn probe_at(shape: GraphShape, limit: u64) -> (tempfile::TempDir, PathBuf, u64, 
     let live = Mutex::new(Live::default());
     let dir = tempfile::tempdir().unwrap();
     let store = dir.path().join(shape.to_string());
-    let probed = probe_store(shape, 1, IndexCounts::NONE, limit, &store, &live, false).unwrap();
+    let probed = probe_store(shape, limit, &store, &live, &mut |run_one| {
+        fill_until_capacity(shape, 1, IndexCounts::NONE, limit, &live, "probe", run_one)
+    })
+    .unwrap();
     (dir, store, probed.0, probed.1, probed.2, probed.3)
 }
 

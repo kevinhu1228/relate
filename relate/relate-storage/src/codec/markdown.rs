@@ -4,11 +4,12 @@
 //! ## Layout
 //!
 //! This module is the family's wiring and shared-policy home: the
-//! open-time guards and the identity policies both pipelines consult
-//! (the case fold, the vault-key join, the key-property inference, the
-//! raw node document, the relationship identity). The pipelines live
-//! in child modules — [`load`] (parse the walked vault into the
-//! graph), [`checkpoint`] (render the graph back into the vault),
+//! open-time guards, the identity policies, and the plan vocabulary
+//! both pipelines consult (the case fold, the vault-key join, the
+//! key-property inference, the placement decision and the node plan,
+//! the relationship identity). The pipelines live in child modules —
+//! [`load`] (parse the walked vault into the graph),
+//! [`checkpoint`] (render the graph back into the vault),
 //! [`journal`], [`manifest`], [`vault`], and [`views`].
 //!
 //! ## Load
@@ -73,6 +74,7 @@ pub(crate) use manifest::probe_manifest_at;
 pub(crate) use manifest::refuse_reset;
 #[cfg(not(target_arch = "wasm32"))]
 use manifest::sidecar_at_either;
+pub(crate) use ontology::carry_committed_ontology;
 // The adoption family (`adoption_refusal`, the legacy spellings) rides
 // ungated: the caller-supplied-VFS adoption compiles on wasm32 and
 // speaks the same refusals the native adoption does.
@@ -329,6 +331,65 @@ fn vault_key(label: &str, name: &str) -> String {
     format!("{label}/{name}")
 }
 
+/// The plan's one placement value: where the node's file lives in the
+/// vault, decided exactly once in the plan loop. The single carrier of
+/// the root-vs-directory verdict — the planned `path` rides beside it,
+/// and every downstream question (the view render's label grouping,
+/// the link target's label segment) matches the placement, never a
+/// second bool copy of the verdict.
+enum Placement {
+    /// A root file: the bare `{name}.md` at the vault root — no label
+    /// directory of its own and no label index (the vault root has
+    /// none); its link targets speak the canonical reserved label.
+    Root,
+    /// A label-directory file: `{dir}/{name}.md`.
+    Label { dir: String },
+}
+
+impl Placement {
+    /// The label segment a full-form wikilink to this node carries:
+    /// the canonical reserved label for a root file, the node's own
+    /// directory otherwise — the one spelling the link plan and the
+    /// vault key's `label/name` composition both consult.
+    fn link_label(&self) -> &str {
+        match self {
+            Placement::Root => VAULT_LABEL,
+            Placement::Label { dir } => dir,
+        }
+    }
+}
+
+/// One node's file plan — the plan loop's decision carried as data:
+/// where the node lands (path, directory, name), its identity (the
+/// vault key `label/name`), and its labels. The render pass, the view
+/// render, and the manifest's stable-id maps all read the plan; none
+/// re-derives the decision (the root-vs-directory branch is made
+/// exactly once, in the plan loop). The checkpoint and view passes —
+/// sibling modules of this one — both read the vocabulary here, its
+/// one home; neither imports it from the other.
+struct NodePlan {
+    /// The node's primary label, unsanitized — the doc's
+    /// `primary_label` and the vector-property filter key.
+    primary: String,
+    /// Where the file lives — the one placement decision, made exactly
+    /// once (the primary label's fold, ADR-0406 §2). A label like
+    /// `` `Vault ` `` sanitizes into the reserved root directory while
+    /// not being a root label; the plan refuses that case, so the
+    /// placement and the path it implies cannot disagree.
+    placement: Placement,
+    /// The sanitized key value — the filename stem.
+    name: String,
+    /// The vault key `label/name` — the codec's identity convention
+    /// (ADR-0406 §5's stable-id maps key on it). The view render reads
+    /// it (the changelog's linkability set).
+    vault_key: String,
+    /// Labels beyond the primary, sorted.
+    extra_labels: Vec<String>,
+    /// The planned file path implied by the placement: the bare
+    /// `{name}.md` for a root file, `{dir}/{name}.md` otherwise.
+    path: String,
+}
+
 /// The one key-property inference core for labels the learned schema
 /// does not know (ADR-0406 §2): `name`, then `title`, then the
 /// alphabetically first property every entry carries as a string — so
@@ -377,29 +438,6 @@ fn infer_key_for_load(properties: &[&BTreeMap<String, Json>], file_names: &[&str
 /// property fits.
 fn infer_key_for_checkpoint(properties: &[&BTreeMap<String, Json>]) -> String {
     infer_key(properties, |_, _| true)
-}
-
-/// The raw-file tolerance's one construction (ADR-0406 §6, ADR-0460):
-/// an unparseable-frontmatter file loads body-only — the label's
-/// **first** body property holds `parse_body`'s normalization of the
-/// raw text (nothing at all when the body is not representable, the
-/// non-empty no-outer-whitespace rule). Load's raw arm builds the
-/// node's document with it; the checkpoint's unmodified check derives
-/// its expectation from the same construction, never a second
-/// hand-spelled fingerprint of the shape.
-fn raw_node_doc(label: &str, raw_body: &str, body_list: &[String]) -> Result<md::NodeDoc> {
-    // The caller passes a list a boundary materialized — `parse` or
-    // `resolve_bodies`, both of which leave the default non-empty and
-    // validate every per-label list non-empty — so an empty list here
-    // is a caller bug, never a silent default.
-    let first = body_list
-        .first()
-        .expect("body lists from parse()/resolve_bodies() are never empty");
-    Ok(md::NodeDoc {
-        primary_label: label.to_string(),
-        ..md::NodeDoc::default()
-    }
-    .with_body_property(first, md::parse_body(raw_body)?))
 }
 
 /// A relationship's canonical identity (ADR-0406 §5's stable-id

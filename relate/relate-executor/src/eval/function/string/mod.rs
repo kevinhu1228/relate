@@ -284,8 +284,10 @@ fn split_per_code_point(graph: &ExecGraph<'_>, source: &str) -> Result<Vec<Value
 /// - otherwise the input is cut at the earliest occurrence of any
 ///   delimiter, keeping empty parts.
 ///
-/// Empty input never takes the whole-input rule: `split('', [''])` and
-/// `split('', '')` both yield `[]`.
+/// The input is never empty here: `bi_split` answers an empty input with
+/// one empty part before a mode is selected, so the whole-input rule above
+/// cannot fire on it (Neo4j answers the empty input in its Cypher layer,
+/// above `StringValue.split`, for the same reason).
 enum SplitMode<'a> {
     /// The whole input equals one delimiter.
     WholeInput,
@@ -309,7 +311,7 @@ fn split_mode<'a>(source: &str, delimiters: Vec<&'a str>) -> SplitMode<'a> {
             distinct.push(delimiter);
         }
     }
-    if !source.is_empty() && distinct.contains(&source) {
+    if distinct.contains(&source) {
         SplitMode::WholeInput
     } else if distinct.iter().any(|delimiter| delimiter.is_empty()) {
         SplitMode::PerCodePoint {
@@ -368,10 +370,29 @@ pub(super) fn bi_split(graph: &ExecGraph<'_>, _n: &str, vals: Vec<Value>) -> Res
     let Value::String(source) = source else {
         return Err(Error::invalid_argument_type("split input must be STRING"));
     };
+    // A null separator is null before anything else, empty input included
+    // (`split('', null)` is null); a null inside a separator list is only
+    // checked when the list is decoded, after the empty-input answer below.
+    if vals[1].is_null() {
+        return Ok(Value::Null);
+    }
+    // An empty input is one empty part, whatever the separator shape:
+    // Neo4j's split answers it before the separators are decoded, so
+    // `split('', '')` and `split('', [''])` are both `['']` — not `[]` —
+    // and the separator is never examined: even a wrongly typed one is
+    // accepted, as in the reference runtime, whose compile-time signature
+    // check is the only rejection and whose runtime path answers the
+    // empty input first. The one-part bound is charged (ADR-0463)
+    // through the same helper: an empty source scans no delimiter bytes.
+    if source.is_empty() {
+        charge_split_bound(graph, source, 0)?;
+        return Ok(Value::List(
+            vec![Value::String(String::new().into())].into(),
+        ));
+    }
     // Decode and validate the delimiter shape before charging, so a bad
     // shape never pays for the split bound.
     let delimiters: Vec<&str> = match &vals[1] {
-        Value::Null => return Ok(Value::Null),
         Value::String(delimiter) => vec![&**delimiter],
         Value::List(delimiters) => {
             if delimiters.iter().any(Value::is_null) {

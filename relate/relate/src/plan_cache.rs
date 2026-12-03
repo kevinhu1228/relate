@@ -145,15 +145,21 @@ pub(crate) struct PlanCacheEntry {
     pub(crate) hold: Option<PlanHold>,
 }
 
-/// The raw-string fast path's memory: one exact statement text and the
-/// values its literals extracted. The same text always extracts the same
-/// values, so the pair stays valid for as long as the entry does.
+/// The raw-string fast path's memory: one exact statement text, the
+/// values its literals extracted, and each extracted literal's authored
+/// spelling (ADR-0718 — the naming path's substitution input, recorded
+/// once so a raw hit never normalizes). The same text always extracts
+/// the same values and spellings, so the triple stays valid for as long
+/// as the entry does.
 pub(crate) struct RawStatement {
     pub(crate) text: Box<str>,
     /// Shared so a raw hit hands the values out as a pointer clone: the
     /// hit path's only copy is the one it must make anyway, into the
     /// statement's effective parameter map.
     pub(crate) values: Arc<Vec<(String, Value)>>,
+    /// The `(placeholder, authored spelling)` pairs, parallel to
+    /// `values` — shared for the same reason.
+    pub(crate) spellings: Arc<relate_parser::AuthoredSpellings>,
 }
 
 /// The entry's shared handles a lookup hit carries (ADR-0503): its
@@ -197,6 +203,42 @@ pub(crate) struct EntryHandles {
     /// the gate a dirty entry re-plans on. A re-plan clears it — the new
     /// plan starts over — while a re-stamp or a dirty mark leaves it.
     pub(crate) grade: PlanGrade,
+    /// How often this template re-planned because a value moved its
+    /// priced buckets, and whether that settled it as value-volatile
+    /// (ADR-0712 decision 5).
+    pub(crate) churn: ValueChurn,
+}
+
+/// The value-driven re-plan budget of one template (ADR-0712 decision 5).
+/// A template whose recorded buckets keep moving re-plans at most
+/// [`VALUE_REPLAN_LIMIT`] times; past it the entry is value-volatile — it
+/// plans from the key's distribution, records no buckets, and is never
+/// re-planned for a value again — so a workload sweeping one parameter
+/// across the whole range converges on one plan instead of one per hit.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct ValueChurn {
+    replans: u8,
+}
+
+/// Re-plans a template may spend on moved value buckets before it settles
+/// as value-volatile. A tunable of the cost model, not a contract: the
+/// contract is that a recorded bucket is re-checked and a mismatch
+/// re-plans.
+pub(crate) const VALUE_REPLAN_LIMIT: u8 = 8;
+
+impl ValueChurn {
+    /// The budget after one more value-driven re-plan.
+    pub(crate) fn spent_one(self) -> ValueChurn {
+        ValueChurn {
+            replans: self.replans.saturating_add(1),
+        }
+    }
+
+    /// Whether the budget is spent: the template plans from the
+    /// distribution and is never re-planned for a value again.
+    pub(crate) fn volatile(self) -> bool {
+        self.replans >= VALUE_REPLAN_LIMIT
+    }
 }
 
 impl EntryHandles {
@@ -232,6 +274,10 @@ impl PlanCacheEntry {
 pub(crate) struct HitPayload {
     pub(crate) handles: EntryHandles,
     pub(crate) values: Arc<Vec<(String, Value)>>,
+    /// The statement's authored spellings (ADR-0718): stage 1's come from
+    /// the entry's recorded triple, stage 2's from the normalization that
+    /// just ran — either way, one pointer clone beside the values.
+    pub(crate) spellings: Arc<relate_parser::AuthoredSpellings>,
     /// Which lookup stage produced the hit (LABS-1120), typed as the
     /// outcome it becomes when admission serves it as carried — the hit
     /// flavor itself, never a second vocabulary it converts into.
@@ -354,9 +400,11 @@ impl PlanCache {
             .position(|entry| entry.raw.text.as_ref() == cypher)?;
         let handles = self.entries[index].handles();
         let values = Arc::clone(&self.entries[index].raw.values);
+        let spellings = Arc::clone(&self.entries[index].raw.spellings);
         let hit = HitPayload {
             handles,
             values,
+            spellings,
             stage: PlanCacheOutcome::HitRawFastPath,
         };
         self.touch_at(index);
@@ -390,6 +438,7 @@ impl PlanCache {
         footprint: Arc<PlanFootprint>,
         stamps: PlanStamps,
         key_stats_epoch: Option<u64>,
+        churn: ValueChurn,
     ) {
         if let Some(index) = self.position_of(template) {
             let entry = &mut self.entries[index];
@@ -399,6 +448,7 @@ impl PlanCache {
                 &plan,
                 &entry.raw.text,
                 &entry.raw.values,
+                &entry.raw.spellings,
                 &footprint,
             );
             // A re-plan must land even when the pool cannot grow the hold:
@@ -411,6 +461,7 @@ impl PlanCache {
             entry.handles.footprint = footprint;
             entry.handles.stamps = stamps;
             entry.handles.key_stats_epoch = key_stats_epoch;
+            entry.handles.churn = churn;
             entry.handles.dirty = false;
             entry.handles.grade = PlanGrade::default();
         }
@@ -463,7 +514,13 @@ impl PlanCache {
     /// a raw hit carries are, by construction, the ones the entry already
     /// remembers. Ownership is taken only in the record arm, where the
     /// slice is cloned into the entry.
-    pub(crate) fn note_raw(&mut self, template: &str, text: &str, values: &[(String, Value)]) {
+    pub(crate) fn note_raw(
+        &mut self,
+        template: &str,
+        text: &str,
+        values: &[(String, Value)],
+        spellings: &relate_parser::AuthoredSpellings,
+    ) {
         // The same memory bound the insert enforces: a template hit can
         // carry a text far larger than the one the entry was built from
         // (whitespace and comments normalize away), and the raw memory
@@ -475,7 +532,10 @@ impl PlanCache {
         }
         if let Some(index) = self.position_of(template) {
             let entry = &mut self.entries[index];
-            if entry.raw.text.as_ref() == text && entry.raw.values.as_slice() == values {
+            if entry.raw.text.as_ref() == text
+                && entry.raw.values.as_slice() == values
+                && entry.raw.spellings.as_slice() == spellings
+            {
                 return;
             }
             let logical = entry_bytes(
@@ -484,6 +544,7 @@ impl PlanCache {
                 &entry.handles.plan,
                 text,
                 values,
+                spellings,
                 &entry.handles.footprint,
             );
             // A larger raw text is remembered only when the cache hold can
@@ -496,6 +557,7 @@ impl PlanCache {
             entry.raw = RawStatement {
                 text: text.into(),
                 values: Arc::new(values.to_vec()),
+                spellings: Arc::new(spellings.to_vec()),
             };
         }
     }

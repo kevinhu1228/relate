@@ -135,6 +135,15 @@ gated_diff -13 "$sandbox/targets" "$sandbox/annotated" \
 gated_diff -3 "$sandbox/annotated" "$sandbox/phony" \
 	".PHONY is exactly the annotated inventory (both directions)"
 
+# `make help` renders every `^## ` line, while ANNOTATED (and so .PHONY and
+# the diffs above) reads only names that satisfy TARGET_NAME. A `## ` line
+# that is neither a `## <name>:` annotation nor a `##   ` continuation would
+# be printed by help yet never reach the inventory — report it.
+grep -E '^## ' "$MAKEFILE" \
+	| grep -Ev "^## ${NAME_GRAMMAR}:|^##   " >"$sandbox/help-offenders"
+must_be_empty "$sandbox/help-offenders" \
+	"every '## ' line is a target annotation or a '##   ' continuation"
+
 # --- every suite runner hangs off the one owner ------------------------------
 
 # Targets whose recipes run a scripts/tests suite (a tab-indented recipe

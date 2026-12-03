@@ -291,12 +291,15 @@ fn boundary_guard_shapes_answer_identically_on_both_legs() {
 /// record's `frontier.levels`), so the error is the rung's own.
 #[test]
 fn erroring_interior_guard_errors_on_both_legs() {
-    /// Whether any operator of the tree ran the frontier family — its
-    /// `frontier.levels > 0` engagement mark.
-    fn frontier_engaged(node: &relate::PlanNode) -> bool {
-        node.metrics.as_ref().is_some_and(|m| m.frontier.levels > 0)
-            || node.children.iter().any(frontier_engaged)
-    }
+    // Whether any operator of the tree ran the frontier family — its
+    // `frontier.levels > 0` engagement mark, asked through the
+    // family's predicate probe.
+    let frontier_engaged = |node: &relate::PlanNode| {
+        common::plan::find_node_where(node, |node| {
+            common::plan::metrics(node).is_some_and(|m| m.frontier.levels > 0)
+        })
+        .is_some()
+    };
 
     let seed = "CREATE \
                 (n0:N {id: 0, k: 1}), (n1:N {id: 1, k: 1}), (n2:N {id: 2, k: 1}), \
@@ -310,7 +313,7 @@ fn erroring_interior_guard_errors_on_both_legs() {
     let served = run(&mut nfa, &format!("PROFILE {}", shape("1")));
     assert!(!served.rows.is_empty(), "the evaluable guard answers");
     assert!(
-        frontier_engaged(common::plan(&served)),
+        frontier_engaged(common::plan::plan(&served)),
         "the forced leg serves the shape on the frontier rung"
     );
     let nfa_class = common::error_class_literal(&mut nfa, &shape("1/0"));
@@ -469,5 +472,43 @@ fn twelve_level_branching_reachability_counts_answer_without_enumeration() {
             elapsed < std::time::Duration::from_secs(10),
             "{query} took {elapsed:?} — the path enumeration is back"
         );
+    }
+}
+
+/// A quantified group predicate over a singleton declared after the group
+/// is decided per iteration against that singleton's final binding, and
+/// both forced legs answer identically: the frontier rung declines such a
+/// group (the walker answers on the `nfa` leg too).
+#[test]
+fn later_declared_group_predicate_answers_identically_on_both_legs() {
+    const CHAIN: &str = "CREATE (a:N {h:5})-[:R]->(b:N {h:1})-[:R]->(u:N {h:3})-[:R]->(:N {h:0})";
+    let queries = [
+        (
+            "MATCH ((a)-[e]->(b) WHERE u.h IS NULL)+ (u) RETURN count(*) AS c",
+            0,
+        ),
+        (
+            "MATCH ((a)-[e]->(b) WHERE u.h IS NOT NULL)+ (u) RETURN count(*) AS c",
+            6,
+        ),
+        (
+            "MATCH ((a)-[e]->(b) WHERE a.h > u.h)+ (u) RETURN count(*) AS c",
+            4,
+        ),
+        (
+            "MATCH (x)((:N)-[:R]->(:N) WHERE u.h > 2){1,2} (u) RETURN count(*) AS c",
+            2,
+        ),
+    ];
+    for engine in ["nfa", "walk"] {
+        let mut conn = open_with_engine(engine);
+        run(&mut conn, CHAIN);
+        for (query, expected) in queries {
+            assert_eq!(
+                rows(&mut conn, query),
+                vec![vec![relate::Value::Int(expected)]],
+                "{engine}: {query}"
+            );
+        }
     }
 }

@@ -111,26 +111,30 @@ impl BatchScan {
         let mut last_reset = None;
         let mut reachable_runs = 0;
         for (index, payload) in batch.iter().enumerate() {
-            match decode_message(payload, limit) {
-                Ok(pack) => {
-                    if request(pack, version).is_err() {
-                        break;
-                    }
-                }
+            let message = match decode_message(payload, limit) {
+                Ok(pack) => match request(pack, version) {
+                    Ok((message, _fields)) => message,
+                    Err(_) => break,
+                },
                 Err(error) if error.is_fatal() => break,
-                Err(_) => {}
-            }
-            if carries(payload, Message::Goodbye, version) {
-                break;
-            }
-            if carries(payload, Message::Reset, version) {
+                // An over-budget message is not fatal (ADR-0577): it is
+                // classified by its struct tag, the two wire bytes.
+                Err(_) => match tag_message(payload, version) {
+                    Some(message) => message,
+                    None => continue,
+                },
+            };
+            match message {
+                Message::Goodbye => break,
                 // A RESET supersedes everything queued before it: the RUNs
                 // ahead of the last reachable RESET answer IGNORED, so the
                 // count restarts there.
-                last_reset = Some(index);
-                reachable_runs = 0;
-            } else if carries(payload, Message::Run, version) {
-                reachable_runs += 1;
+                Message::Reset => {
+                    last_reset = Some(index);
+                    reachable_runs = 0;
+                }
+                Message::Run => reachable_runs += 1,
+                _ => {}
             }
         }
         Self {
@@ -156,12 +160,12 @@ impl BatchScan {
     }
 }
 
-/// Whether `payload`'s struct tag names `message` at `version`: two wire
-/// bytes, no decode and no allocation — the one payload predicate the
-/// pre-scan's RESET, RUN and GOODBYE checks share, classified through
-/// [`Message::from_signature`] so the version gate is the crate's one table.
-fn carries(payload: &[u8], message: Message, version: BoltVersion) -> bool {
-    struct_tag(payload).and_then(|tag| Message::from_signature(tag, version)) == Some(message)
+/// The message `payload`'s struct tag names at `version`: two wire bytes, no
+/// decode and no allocation, classified through [`Message::from_signature`]
+/// so the version gate is the crate's one table. Used only for a message too
+/// large to decode, which has no decoded form to read.
+fn tag_message(payload: &[u8], version: BoltVersion) -> Option<Message> {
+    struct_tag(payload).and_then(|tag| Message::from_signature(tag, version))
 }
 
 #[cfg(test)]

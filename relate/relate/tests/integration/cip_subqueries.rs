@@ -315,17 +315,21 @@ fn optional_wildcard_call_null_pad_keeps_outer_values() {
     assert_eq!(result.rows, vec![vec![Value::Int(1), Value::Null]]);
 }
 
-/// A concluding `CALL { … RETURN *, <expr> AS extra }` projects the star's
-/// names *and* the explicit item: the export set is the RETURN's whole
-/// column list, not the star scope alone (which dropped `extra`).
+/// A `CALL { … RETURN *, <expr> AS extra }` exports the star's names
+/// *and* the explicit item — the export set is the RETURN's whole column
+/// list, not the star scope alone (which dropped `extra`). A scope clause
+/// declares the import, so the body's `WITH m AS a` is an ordinary
+/// projection (a naked importing WITH may not alias — 42I28, live
+/// Neo4j). The call may no longer *conclude* the statement (REL8-2594),
+/// so the export set is read through the following `RETURN`.
 #[test]
-fn concluding_call_return_star_keeps_its_explicit_items() {
+fn followed_call_return_star_keeps_its_explicit_items() {
     let mut connection = connection();
     let result = connection
-        // A scope clause declares the import, so the body's `WITH m AS a`
-        // is an ordinary projection (a naked importing WITH may not alias —
-        // 42I28, live Neo4j).
-        .query("UNWIND [1] AS m CALL (m) { WITH m AS a RETURN *, a + 1 AS extra }")
+        .query(
+            "UNWIND [1] AS m CALL (m) { WITH m AS a RETURN *, a + 1 AS extra } \
+                RETURN a, extra",
+        )
         .unwrap();
     assert_eq!(
         result.header.columns,
@@ -672,7 +676,10 @@ fn mixed_union_joiners_in_subquery_expression_bodies_fail_typed() {
 
 /// A UNION arm whose final clause is a projecting CALL subquery exports the
 /// body's columns (plus whatever was already in scope), and an arm that
-/// filters to zero rows still matches the other arm's shape.
+/// filters to zero rows still matches the other arm's shape — the
+/// position upstream's acceptance corpus pins as legal, outside the
+/// conclude rule's scope (an arm is not the query's own conclusion; the
+/// last arm's `RETURN` is).
 #[test]
 fn union_arm_ending_in_a_projection_call_exports_the_body_columns() {
     let mut connection = connection();

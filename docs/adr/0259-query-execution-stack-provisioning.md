@@ -4,7 +4,7 @@ area: engine
 date: 2026-09-22
 deciders: CypherLite maintainers
 name: 0259-query-execution-stack-provisioning
-status: proposed
+status: accepted
 tags:
   - executor
 title: "Query-execution stack provisioning: big-stack worker thread at the engine layer"

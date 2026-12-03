@@ -29,7 +29,54 @@ _env = importlib.util.module_from_spec(_spec)
 assert _spec.loader is not None
 _spec.loader.exec_module(_env)
 environment_from = _env.environment_from
+normalize_cpu_model = _env.normalize_cpu_model
 runner_label = _env.runner_label
+
+
+def detect_cpu_model() -> str | None:
+    """Detect the host CPU model name, trimmed and whitespace-collapsed.
+
+    Reads `/proc/cpuinfo` on Linux, `sysctl -n machdep.cpu.brand_string` on
+    macOS, falling back to `platform.processor()`. Returns None if unresolvable.
+    """
+    # Linux /proc/cpuinfo
+    try:
+        with open("/proc/cpuinfo", "r", encoding="utf-8", errors="replace") as f:
+            for line in f:
+                if line.startswith("model name") and ":" in line:
+                    norm = normalize_cpu_model(line.split(":", 1)[1])
+                    if norm:
+                        return norm
+    except (OSError, UnicodeError):
+        pass
+
+    # macOS sysctl
+    if sys.platform == "darwin":
+        try:
+            res = subprocess.run(
+                ["sysctl", "-n", "machdep.cpu.brand_string"],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            if res.returncode == 0:
+                norm = normalize_cpu_model(res.stdout)
+                if norm:
+                    return norm
+        except OSError:
+            pass
+
+    # Fallback to platform.processor()
+    try:
+        import platform
+
+        norm = normalize_cpu_model(platform.processor())
+        if norm:
+            return norm
+    except Exception:
+        pass
+
+    return None
 
 
 def pinned_reference(image: str, inspected: str) -> str:
@@ -132,6 +179,7 @@ def discover_environment(report: dict[str, Any], args: argparse.Namespace) -> di
     arch = args.arch or container_uname_m(run_image)
     build_pin = args.build_image_pin or docker_image_pin(build_image)
     run_pin = args.run_image_pin or docker_image_pin(run_image)
+    cpu_model = args.cpu_model or detect_cpu_model()
     return environment_from(
         arch=arch,
         os_name=args.os,
@@ -145,6 +193,7 @@ def discover_environment(report: dict[str, Any], args: argparse.Namespace) -> di
         warmup=config_int(report, "warmup"),
         workers=config_int(report, "workers"),
         runner=args.runner or runner_label(),
+        cpu_model=cpu_model,
     )
 
 
@@ -171,6 +220,7 @@ def main() -> int:
     sp.add_argument("--cpu-quota-us", type=int)
     sp.add_argument("--memory")
     sp.add_argument("--runner")
+    sp.add_argument("--cpu-model", default=None, help="explicit host cpu_model stamp override")
 
     args = p.parse_args()
     if args.cmd == "stamp":

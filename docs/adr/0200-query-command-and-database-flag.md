@@ -4,7 +4,8 @@ area: cli
 date: 2026-10-10
 deciders: CypherLite maintainers
 name: 0200-query-command-and-database-flag
-status: proposed
+status: superseded
+status_note: by [ADR-0231](./0231-bare-invocation-opens-shell-on-tty.md)
 tags:
   - commands
 title: "`query` command and `--database`"

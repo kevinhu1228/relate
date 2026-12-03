@@ -107,24 +107,40 @@ pub fn connect_and_hello(port: u16, auth: &str) -> std::net::TcpStream {
 }
 
 /// On the session [`connect_and_hello`] leaves open (HELLO already
-/// answered): RUN `RETURN 1 AS n`, PULL it, and assert the RECORD carries
-/// the 1. The one copy of the RUN/PULL/RECORD choreography the serve e2e
-/// tests drive.
-pub fn assert_run_pull_returns_one_row<S: Read + Write>(client: &mut S) {
+/// answered): RUN `cypher`, PULL everything, and return each RECORD's
+/// value list. The one copy of the RUN/PULL/RECORD choreography the serve
+/// e2e tests drive.
+pub fn run_and_pull_rows<S: Read + Write>(client: &mut S, cypher: &str) -> Vec<Vec<Pack>> {
     send_struct(
         client,
         0x10, // RUN
         vec![
-            Pack::String("RETURN 1 AS n".into()),
+            Pack::String(cypher.into()),
             Pack::Map(vec![]),
             Pack::Map(vec![]),
         ],
     );
     success_map(read_msg(client));
     send_struct(client, 0x3F, vec![Pack::Map(vec![])]); // PULL
-    let record = read_msg(client);
-    assert!(
-        matches!(&record, Pack::Struct { tag: 0x71, fields } if fields.first() == Some(&Pack::List(vec![Pack::Int(1)]))),
-        "the RECORD carries 1: {record:?}"
+    let mut rows = Vec::new();
+    loop {
+        match read_msg(client) {
+            Pack::Struct { tag: 0x71, fields } => match fields.into_iter().next() {
+                Some(Pack::List(values)) => rows.push(values),
+                other => panic!("a RECORD carries one value list: {other:?}"),
+            },
+            Pack::Struct { tag: 0x70, .. } => return rows,
+            other => panic!("expected RECORD or SUCCESS for {cypher:?}, got {other:?}"),
+        }
+    }
+}
+
+/// [`run_and_pull_rows`] `RETURN 1 AS n`, asserting the one RECORD carries
+/// the 1.
+pub fn assert_run_pull_returns_one_row<S: Read + Write>(client: &mut S) {
+    assert_eq!(
+        run_and_pull_rows(client, "RETURN 1 AS n"),
+        vec![vec![Pack::Int(1)]],
+        "the one RECORD carries 1"
     );
 }

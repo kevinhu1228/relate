@@ -6,10 +6,6 @@
 
 use crate::common;
 
-fn ids(c: &mut relate::Connection, q: &str) -> Vec<i64> {
-    common::first_column_ints(&common::run(c, q))
-}
-
 fn seeded() -> relate::Connection {
     let mut c = common::connection();
     common::run(&mut c, "UNWIND range(1, 40) AS i CREATE (:N {k: i})");
@@ -30,13 +26,13 @@ const PAGES: [&str; 5] = [
 fn an_id_ordered_labeled_window_answers_what_the_sort_answers() {
     let mut c = seeded();
     for page in PAGES {
-        let fast = ids(
+        let fast = common::column_ints(
             &mut c,
             &format!("MATCH (n:N) RETURN id(n) AS i ORDER BY id(n) {page}"),
         );
         // The oracle orders a projected column: the alias-scoped key keeps the
         // whole row path, never the keyed window.
-        let oracle = ids(
+        let oracle = common::column_ints(
             &mut c,
             &format!("MATCH (n:N) WITH id(n) AS i ORDER BY i {page} RETURN i"),
         );
@@ -48,11 +44,11 @@ fn an_id_ordered_labeled_window_answers_what_the_sort_answers() {
 fn a_property_column_beside_an_id_key_is_the_kept_rows_property() {
     let mut c = seeded();
     for page in PAGES {
-        let fast = ids(
+        let fast = common::column_ints(
             &mut c,
             &format!("MATCH (n:N) RETURN n.k AS k ORDER BY id(n) {page}"),
         );
-        let oracle = ids(
+        let oracle = common::column_ints(
             &mut c,
             &format!("MATCH (n:N) WITH n.k AS k, id(n) AS i ORDER BY i {page} RETURN k"),
         );
@@ -64,11 +60,11 @@ fn a_property_column_beside_an_id_key_is_the_kept_rows_property() {
 fn a_property_key_window_answers_what_the_sort_answers() {
     let mut c = seeded();
     for page in PAGES {
-        let fast = ids(
+        let fast = common::column_ints(
             &mut c,
             &format!("MATCH (n:N) RETURN n.k AS k ORDER BY n.k DESC {page}"),
         );
-        let oracle = ids(
+        let oracle = common::column_ints(
             &mut c,
             &format!("MATCH (n:N) WITH n.k AS k ORDER BY k DESC {page} RETURN k"),
         );
@@ -83,7 +79,10 @@ fn shapes_with_more_than_one_stream_keep_the_full_scan() {
     // stream's full window must not end the second's.
     let q = "UNWIND [1, 2] AS x MATCH (n:N) RETURN id(n) AS i ORDER BY id(n) LIMIT 6";
     let oracle = "UNWIND [1, 2] AS x MATCH (n:N) WITH id(n) AS i ORDER BY i LIMIT 6 RETURN i";
-    assert_eq!(ids(&mut c, q), ids(&mut c, oracle));
+    assert_eq!(
+        common::column_ints(&mut c, q),
+        common::column_ints(&mut c, oracle)
+    );
     // A comma join, a property map and a WHERE: not a bare node scan.
     for (q, oracle) in [
         (
@@ -99,7 +98,11 @@ fn shapes_with_more_than_one_stream_keep_the_full_scan() {
             "MATCH (n:N) WHERE n.k > 20 WITH id(n) AS i ORDER BY i LIMIT 4 RETURN i",
         ),
     ] {
-        assert_eq!(ids(&mut c, q), ids(&mut c, oracle), "{q}");
+        assert_eq!(
+            common::column_ints(&mut c, q),
+            common::column_ints(&mut c, oracle),
+            "{q}"
+        );
     }
 }
 
@@ -133,11 +136,11 @@ fn a_property_filtered_id_window_answers_what_the_sort_answers() {
             "n.k > 'x'",
         ] {
             for page in PAGES {
-                let fast = ids(
+                let fast = common::column_ints(
                     &mut c,
                     &format!("MATCH (n:N) WHERE {filter} RETURN n.k AS k ORDER BY id(n) {page}"),
                 );
-                let oracle = ids(
+                let oracle = common::column_ints(
                     &mut c,
                     &format!(
                         "MATCH (n:N) WHERE {filter} \

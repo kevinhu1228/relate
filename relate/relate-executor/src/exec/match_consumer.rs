@@ -21,11 +21,11 @@ use relate_ir::Clause;
 use relate_names::SmallName;
 
 use crate::ctx::ExecCtx;
+use crate::eval::bound_is_row_invariant;
 use crate::overlay::ExecGraph;
 use crate::row::Row;
 
 use super::classification::{ProjectionClass, ProjectionShape};
-use super::kernels::program::bound_is_row_invariant;
 use super::match_chain::{Landing, LandingKind};
 use super::match_clause::charge_and_fold;
 use super::pattern_policies::RowFold;

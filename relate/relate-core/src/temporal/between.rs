@@ -8,13 +8,15 @@
 //! `Err(Error::ty(..))` on out-of-range results. Nothing in this module may
 //! panic on query input.
 
-use chrono::{Datelike, Duration as ChronoDur, NaiveDateTime, NaiveTime};
+use std::cmp::Ordering;
+
+use chrono::{NaiveDateTime, NaiveTime};
 
 use crate::{Error, Result};
 
-use super::arith::{add_months, checked_add_dur};
+use super::arith::{civil_add_months, month_index, ymd_from_days, Ymd};
 use super::zone::{add_offset, sub_offset, zone_offset_at, zone_region};
-use super::{civil_epoch_days, range_err, time_to_nanos, utc_time_nanos, Temporal, NANOS_PER_DAY};
+use super::{range_err, time_to_nanos, utc_time_nanos, Temporal, NANOS_PER_DAY};
 
 fn utc_in_zone(local: NaiveDateTime, zone: &str) -> Option<NaiveDateTime> {
     // The single-or-earliest rule is the exported resolver (ADR-0178); its
@@ -100,26 +102,6 @@ fn time_nanos_of(t: &Temporal, as_utc: bool) -> Option<i64> {
     }
 }
 
-/// `t` overshot `db` when stepping away from `da`: the tentative result
-/// landed on the far side of `db` in the direction of travel.
-fn overshot(da: NaiveDateTime, db: NaiveDateTime, t: NaiveDateTime) -> bool {
-    if db >= da {
-        t > db
-    } else {
-        t < db
-    }
-}
-
-/// The exact i128 nanosecond difference between two in-chrono-range
-/// datetimes, read as whole calendar days plus within-day nanos: two chrono
-/// datetimes can differ by more than i64 nanoseconds (±262143 years
-/// ≈ ±8.8e21 ns), where `TimeDelta::num_nanoseconds` returns `None`.
-fn nanos_between(da: NaiveDateTime, db: NaiveDateTime) -> i128 {
-    i128::from((db.date() - da.date()).num_days()) * NANOS_PER_DAY
-        + i128::from(time_to_nanos(db.time()))
-        - i128::from(time_to_nanos(da.time()))
-}
-
 /// One difference in the producer's own terms: the calendar decomposition
 /// (`months`, then `days`, then sub-day `nanos`) that `Full` and `Months`
 /// read, and the whole-span `span_days` / `span_nanos` that `Days` and
@@ -127,10 +109,10 @@ fn nanos_between(da: NaiveDateTime, db: NaiveDateTime) -> i128 {
 /// [`shaped_duration`] selects, so no producer pre-projects for a unit.
 struct BetweenFields {
     months: i64,
-    /// Producer-bounded: a within-month adjusted day count
-    /// ([`calendar_between`]) or a day-of-month difference ([`civil_fields`]),
-    /// so it fits `i64` by construction. The unbounded magnitude is
-    /// `span_days`, range-checked only when the `Days` unit keeps it.
+    /// Producer-bounded: the epoch-day remainder after the month step
+    /// ([`calendar_fields`]) — at most the days of two consecutive
+    /// months — so it fits `i64` by construction. The unbounded magnitude
+    /// is `span_days`, range-checked only when the `Days` unit keeps it.
     days: i64,
     nanos: i128,
     span_days: i128,
@@ -174,43 +156,11 @@ fn shaped_duration(fields: BetweenFields, unit: BetweenUnit) -> Result<Temporal>
     Temporal::duration_checked(months, days, nanos)
 }
 
-/// The calendar difference between two in-chrono-range datetimes: months and
-/// days adjusted so the remainder is under one month and one day
-/// respectively, the sub-day remainder, and the whole-span day and
-/// nanosecond counts.
-fn calendar_between(da: NaiveDateTime, db: NaiveDateTime) -> Result<BetweenFields> {
-    // Chrono-range years are i32-bounded, so this difference cannot overflow.
-    let months =
-        i64::from(db.year() - da.year()) * 12 + i64::from(db.month()) - i64::from(da.month());
-    let step = if db >= da { 1 } else { -1 };
-    let mut adj_months = months;
-    let tentative = add_months(da, adj_months)?;
-    if overshot(da, db, tentative) {
-        adj_months -= step;
-    }
-    let after_m = add_months(da, adj_months)?;
-    let days = (db.date() - after_m.date()).num_days();
-    let mut adj_days = days;
-    let after_d = checked_add_dur(after_m, ChronoDur::try_days(adj_days))?;
-    if overshot(da, db, after_d) {
-        adj_days -= step;
-    }
-    let after_d = checked_add_dur(after_m, ChronoDur::try_days(adj_days))?;
-    // `after_d` is within a day of `db`.
-    Ok(BetweenFields {
-        months: adj_months,
-        days: adj_days,
-        nanos: nanos_between(after_d, db),
-        span_days: i128::from((db - da).num_days()),
-        span_nanos: nanos_between(da, db),
-    })
-}
-
 pub fn duration_between(a: &Temporal, b: &Temporal) -> Result<Temporal> {
     duration_between_unit(a, b, BetweenUnit::Full)
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 pub enum BetweenUnit {
     Full,
     Months,
@@ -218,22 +168,36 @@ pub enum BetweenUnit {
     Seconds,
 }
 
-/// A civil value's parts: the unbounded i64 year, month, day, and the
-/// within-day nanosecond count, named so call sites cannot swap fields.
+/// A civil value's parts: the unbounded-year calendar date ([`Ymd`]) and
+/// the within-day nanosecond count, named so call sites cannot swap
+/// fields.
 #[derive(Clone, Copy)]
 struct CivilParts {
-    year: i64,
-    month: u32,
-    day: u32,
+    date: Ymd,
     nanos: i64,
+}
+
+/// The parts of an in-chrono-range datetime — the one lowering from
+/// chrono's world into the parts every date-like pair decomposes through:
+/// the chrono-range domains (wall, instant, zoned-as-UTC) lower their
+/// resolved datetimes into it ([`calendar_duration`]), and `civil_parts`
+/// lowers its in-range operands the same way. The proleptic civil
+/// calendar is the same calendar inside chrono's range.
+fn datetime_parts(dt: NaiveDateTime) -> CivilParts {
+    CivilParts {
+        date: Ymd::from(dt.date()),
+        nanos: time_to_nanos(dt.time()),
+    }
 }
 
 fn civil_parts(t: &Temporal) -> Option<CivilParts> {
     match t {
         Temporal::CivilDate { year, month, day } => Some(CivilParts {
-            year: *year,
-            month: *month,
-            day: *day,
+            date: Ymd {
+                year: *year,
+                month: *month,
+                day: *day,
+            },
             nanos: 0,
         }),
         Temporal::CivilDateTime {
@@ -242,23 +206,15 @@ fn civil_parts(t: &Temporal) -> Option<CivilParts> {
             day,
             time,
         } => Some(CivilParts {
-            year: *year,
-            month: *month,
-            day: *day,
+            date: Ymd {
+                year: *year,
+                month: *month,
+                day: *day,
+            },
             nanos: time_to_nanos(*time),
         }),
-        Temporal::Date(d) => Some(CivilParts {
-            year: i64::from(d.year()),
-            month: d.month(),
-            day: d.day(),
-            nanos: 0,
-        }),
-        Temporal::LocalDateTime(dt) => Some(CivilParts {
-            year: i64::from(dt.year()),
-            month: dt.month(),
-            day: dt.day(),
-            nanos: time_to_nanos(dt.time()),
-        }),
+        Temporal::Date(d) => Some(datetime_parts(d.and_time(NaiveTime::MIN))),
+        Temporal::LocalDateTime(dt) => Some(datetime_parts(*dt)),
         _ => None,
     }
 }
@@ -281,32 +237,99 @@ fn civil_parts_pair(a: &Temporal, b: &Temporal) -> Option<(CivilParts, CivilPart
     Some((civil_parts(a)?, civil_parts(b)?))
 }
 
-/// The civil difference in the same shape [`calendar_between`] produces: the
-/// day-of-month difference is the `Full` day field (civil values carry no
-/// month-relative day breakdown), and the whole-span day count feeds `Days`
-/// and `Seconds`.
-fn civil_fields(a: CivilParts, b: CivilParts) -> Result<BetweenFields> {
-    // Civil years are unbounded i64; compute in i128 and error when the
-    // result does not fit the Duration fields.
-    let months =
-        (i128::from(b.year) - i128::from(a.year)) * 12 + i128::from(b.month) - i128::from(a.month);
-    let months = i64::try_from(months).map_err(|_| range_err())?;
-    let span_days =
-        civil_epoch_days(b.year, b.month, b.day) - civil_epoch_days(a.year, a.month, a.day);
-    let nanos = i128::from(b.nanos) - i128::from(a.nanos);
-    Ok(BetweenFields {
-        months,
-        days: i64::from(b.day) - i64::from(a.day),
-        nanos,
-        span_days,
-        // Fits i128 for any i64 year (~5.8e35 ns at ±i64::MAX years).
-        span_nanos: span_days * NANOS_PER_DAY + nanos,
-    })
+/// The month count of the calendar difference `a → end`, over the pair's
+/// start and its crossing-adjusted end ([`crossed_day_parts`]) — the one
+/// rule every `duration.between` / `duration.inMonths` decomposition
+/// reads. Neo4j's `TemporalValue.until` hands the pair to java.time
+/// (`LocalDate`'s date rule, after `LocalDateTime`'s crossing
+/// adjustment), whose private `monthsUntil` packs each side's proleptic
+/// month index with its day of month and divides the packed difference
+/// by the pack width with truncation, so a month counts only once the
+/// end day of month has covered the start's — `2024-01-31 → 2024-02-29`
+/// is zero months, where a clamp-overshoot probe counts one because the
+/// clamped step (`01-31 + 1M = 02-29`) lands on the end without passing
+/// it — and the truncated (not floored) division keeps the backward
+/// direction symmetric (`2024-03-31 → 2024-02-29` stays minus one month,
+/// not two).
+fn months_between(a: CivilParts, end: CivilParts) -> i128 {
+    /// The pack width: one past the longest month, so the day of month
+    /// rides in the packed value without carrying into the month index.
+    const PACK: i128 = 32;
+    let pack =
+        |p: CivilParts| month_index(p.date.year, p.date.month) * PACK + i128::from(p.date.day);
+    (pack(end) - pack(a)) / PACK
 }
 
-/// The exact civil difference shaped per `unit`.
-fn civil_duration(a: CivilParts, b: CivilParts, unit: BetweenUnit) -> Result<Temporal> {
-    shaped_duration(civil_fields(a, b)?, unit)
+/// `b` at the day the pair's time of day crosses — the end-date
+/// adjustment java.time's `LocalDateTime.until(other, MONTHS)` makes
+/// before its date-only month count: `b`'s date steps back one day when
+/// `b` reads later in the calendar but earlier in the day, forward one
+/// day in the mirrored case, and not at all otherwise (a pair with no
+/// time of day, or an equal one, never crosses).
+fn crossed_day_parts(a: CivilParts, b: CivilParts) -> CivilParts {
+    let a_days = a.date.epoch_days();
+    let b_days = b.date.epoch_days();
+    let shift = match (b_days.cmp(&a_days), b.nanos.cmp(&a.nanos)) {
+        (Ordering::Greater, Ordering::Less) => -1,
+        (Ordering::Less, Ordering::Greater) => 1,
+        _ => 0,
+    };
+    if shift == 0 {
+        return b;
+    }
+    CivilParts {
+        date: ymd_from_days(b_days + shift),
+        nanos: b.nanos,
+    }
+}
+
+/// The calendar difference between two date-like parts — the one
+/// decomposition every domain lowers into: the chrono-range domains
+/// through [`datetime_parts`] ([`calendar_duration`]), the unbounded
+/// civil pair directly ([`PairDomain::Civil`]). The one crossing
+/// adjustment ([`crossed_day_parts`]), the [`months_between`] count over
+/// it, the clamped month step ([`civil_add_months`]), the day remainder
+/// to the crossed end, and the exact sub-day remainder; the whole-span
+/// magnitudes feed the `Days` and `Seconds` units.
+///
+/// A raw day-of-month difference used to shape the civil path's month-end
+/// spans as `P1M-2D` (`+…-01-31 → +…-02-29`) and cross-sign spans as
+/// `P1M-15D` where the same calendar positions in chrono range answer
+/// `P16D`.
+fn calendar_fields(a: CivilParts, b: CivilParts) -> Result<BetweenFields> {
+    // The one crossing adjustment: the month count, the day remainder and
+    // the sub-day remainder all read `b` at the day the pair's time of
+    // day crosses ([`crossed_day_parts`]).
+    let end = crossed_day_parts(a, b);
+    // Unbounded i64 years: the month count and the spans are i128, the
+    // month count checked into the Duration field's i64.
+    let months = i64::try_from(months_between(a, end)).map_err(|_| range_err())?;
+    // The clamped month step lands the calendar month; the time of day is
+    // `a`'s own — a month step never changes it.
+    let after_m = civil_add_months(a.date, months)?;
+    let a_days = a.date.epoch_days();
+    let b_days = b.date.epoch_days();
+    let end_days = end.date.epoch_days();
+    // The day remainder to the crossed end, bounded by the days of (at
+    // most) two consecutive months since the month step lands within one
+    // calendar month of it.
+    let days = end_days - after_m.epoch_days();
+    // The sub-day remainder after both steps: the stepped date is within
+    // a day of `b`, so this stays inside one day of nanoseconds.
+    let nanos = (b_days - end_days) * NANOS_PER_DAY + i128::from(b.nanos - a.nanos);
+    // The whole-span magnitudes: the exact nanosecond total, and whole
+    // days truncated toward zero out of it — the days covered in the
+    // direction of travel, the reference engine's `inDays` answer for a
+    // datetime pair. Fits i128 for any i64 year (~5.8e35 ns at
+    // ±i64::MAX years).
+    let span_nanos = (b_days - a_days) * NANOS_PER_DAY + i128::from(b.nanos) - i128::from(a.nanos);
+    Ok(BetweenFields {
+        months,
+        days: i64::try_from(days).map_err(|_| range_err())?,
+        nanos,
+        span_days: span_nanos / NANOS_PER_DAY,
+        span_nanos,
+    })
 }
 
 /// The one classification of the operand pair that selects the comparison
@@ -413,9 +436,14 @@ fn between_err() -> Error {
     Error::ty("duration.between")
 }
 
-/// Shape the difference between the pair's two resolved datetimes per `unit`.
+/// Shape the difference between the pair's two resolved datetimes per
+/// `unit`: both lower to [`CivilParts`] ([`datetime_parts`]) and the one
+/// [`calendar_fields`] decomposition shapes them.
 fn calendar_duration(da: NaiveDateTime, db: NaiveDateTime, unit: BetweenUnit) -> Result<Temporal> {
-    shaped_duration(calendar_between(da, db)?, unit)
+    shaped_duration(
+        calendar_fields(datetime_parts(da), datetime_parts(db))?,
+        unit,
+    )
 }
 
 pub fn duration_between_unit(a: &Temporal, b: &Temporal, unit: BetweenUnit) -> Result<Temporal> {
@@ -423,7 +451,7 @@ pub fn duration_between_unit(a: &Temporal, b: &Temporal, unit: BetweenUnit) -> R
         PairDomain::Civil {
             a: a_parts,
             b: b_parts,
-        } => civil_duration(a_parts, b_parts, unit),
+        } => shaped_duration(calendar_fields(a_parts, b_parts)?, unit),
         PairDomain::TimeOnly { as_utc, both_times } => {
             let (a_nanos, b_nanos) = map_pair(a, b, |t| time_nanos_of(t, as_utc))?;
             // Two times have no date at all, so a month- or day-sized unit

@@ -317,8 +317,10 @@ impl CorpusMemo {
         // meters by the one comparison — the new corpus against the
         // evicted refund.
         let corpus = Rc::new(Corpus::build(graph, detail, index));
-        let ceiling = state.ledger.live().table_ceiling() as u64;
-        if state.ledger.is_frozen() || state.ledger.charged() >= ceiling {
+        if !state
+            .ledger
+            .admits(state.ledger.charged(), state.ledger.table_ceiling())
+        {
             return corpus;
         }
         let bytes = corpus.heap_bytes() as u64;
@@ -442,6 +444,15 @@ mod tests {
         });
     }
 
+    /// The one overflow fixture: build `MEMO_CAPACITY + 2` distinct corpora
+    /// so the table fills to the cap and evicts twice. The byte-counter pins
+    /// share this fill and state only the meter each one reads.
+    fn overflowed(graph: &ExecGraph<'_>, memo: &CorpusMemo) {
+        for slot in 0..MEMO_CAPACITY + 2 {
+            memo.corpus(graph, &detail(&format!("n{slot}")), Analyzer::Standard);
+        }
+    }
+
     /// The byte bound: the charged total equals the sum over exactly the
     /// retained slots' own estimates — each overflow's eviction refunds the
     /// evicted slot's charge, so the total never sums everything ever
@@ -449,9 +460,7 @@ mod tests {
     #[test]
     fn the_charged_total_is_the_retained_slots_sum() {
         with_memo(|graph, memo| {
-            for slot in 0..MEMO_CAPACITY + 2 {
-                memo.corpus(graph, &detail(&format!("n{slot}")), Analyzer::Standard);
-            }
+            overflowed(graph, memo);
             assert_eq!(charged_bytes(memo), retained_sum(memo));
             assert!(retained_sum(memo) > 0);
             assert_eq!(live_slots(memo), MEMO_CAPACITY);
@@ -465,9 +474,7 @@ mod tests {
     #[test]
     fn the_shared_live_counter_tracks_the_retained_sum() {
         with_memo(|graph, memo| {
-            for slot in 0..MEMO_CAPACITY + 2 {
-                memo.corpus(graph, &detail(&format!("n{slot}")), Analyzer::Standard);
-            }
+            overflowed(graph, memo);
             assert_eq!(graph.memo_live().live_bytes(), retained_sum(memo));
         });
     }

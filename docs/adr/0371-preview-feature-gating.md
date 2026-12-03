@@ -16,6 +16,8 @@ REFERENCES:
   - "[[adr/0378-ontology-procedures-preview-gate]]"
   - "[[adr/0497-catalogue-corpus-alignment]]"
   - "[[adr/0593-system-ontologies-visibility-preview-gate]]"
+  - "[[adr/0719-store-committed-config-file]]"
+  - "[[adr/0756-hidden-preview-rows]]"
 ---
 
 # ADR-0371: Preview Cypher feature gating via CYPHERLITE_PREVIEW
@@ -40,7 +42,14 @@ lands: one mechanism every later feature PR plugs into.
 One global opt-in, `CYPHERLITE_PREVIEW`: a comma-separated list of
 kebab-case feature names, read once at `Database::open` (the same
 config/open path as `CYPHERLITE_MEMORY_LIMIT` and the [ADR-0209](./0209-batched-global-bulk-writes.md) bulk-batch
-knobs, fail-closed on a bad value).
+knobs, fail-closed on a bad value). The opt-in resolves as the union
+of three sources, all read once at that open and all additive
+([ADR-0719](./0719-store-committed-config-file.md)): the environment
+variable (the machine's local extra), the store-committed
+`relate.yaml` `preview:` list (the store's declared contract, carried
+in version control), and the typed `OpenOptions.preview` field (the
+embedder's choice — the only source a wasm host has). No source
+removes; the presence of a committed ontology file implies nothing.
 
 - **Registry**: one canonical feature-name table in the engine,
   `cypherlite-core/src/preview.rs` (`PREVIEW_FEATURE_TABLE`). Every
@@ -84,12 +93,21 @@ knobs, fail-closed on a bad value).
   clients — opens the same `Database`), and it is configured once per
   store, not per CLI invocation; the env var flows through the single
   existing open-config path, and no new CLI flag grammar is invented
-  (AGENTS.md CLI rules).
+  (AGENTS.md CLI rules). (Amended by [ADR-0719](./0719-store-committed-config-file.md):
+  the flag returns as the spelling of the typed `OpenOptions.preview`
+  carrier — one grammar, one resolution seam, configured per store
+  open — not a per-feature flag grammar; the engine-ownership concern
+  stands.)
 - **A database-level stored setting (`ALTER DATABASE … SET PREVIEW`).**
   Rejected: the supported database-administration set is fixed by
  [ADR-0116](./0116-fixed-namespaces-community-edition-semantics.md), and a stored setting would make the dialect floor
   store-dependent and persistent across versions — the preview window is
-  a process-level decision, not a data one.
+  a process-level decision, not a data one. (Amended by
+  [ADR-0719](./0719-store-committed-config-file.md): what a store may
+  carry is committed content — a `relate.yaml` declaring which preview
+  surfaces its clients admit, read once at open, additive only, never
+  WAL state — not a stored setting; the dialect floor itself stays
+  store-independent.)
 
 ## Consequences
 
@@ -141,3 +159,14 @@ knobs, fail-closed on a bad value).
   name cannot name it in an error without advertising it. Syntax-only remains
   the default; three rows carry the class (`coll-zip`, `coll-has`,
   `gql-stddev-aliases`), each removed with its CIP's release.
+- [ADR-0719](./0719-store-committed-config-file.md) widens the resolution contract: the opt-in is the union
+  of the environment variable, the store-committed `relate.yaml`
+  `preview:` list, and the typed `OpenOptions.preview` field — one
+  grammar, read once at open, additive only. The registry, the
+  fail-closed semantics and the scope policy are unchanged, and the
+  presence of a committed ontology file implies no feature.
+- [ADR-0756](./0756-hidden-preview-rows.md) adds a third registry row state, hidden: a hidden row's
+  name resolves through no carrier (the fail-closed known-names list
+  renders listed rows only) and its gate stays closed with the row's own
+  authored text. The registry, the carriers and the fail-closed
+  semantics are unchanged for listed rows.

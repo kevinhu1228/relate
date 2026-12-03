@@ -67,6 +67,8 @@ mod parity_tests;
 #[cfg(test)]
 mod postfilter_tests;
 #[cfg(test)]
+mod qpp_tests;
+#[cfg(test)]
 mod reach_tests;
 #[cfg(test)]
 mod reject_tests;
@@ -79,6 +81,19 @@ mod where_seek_tests;
 thread_local! {
     static FORCE_GPM: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static ROUTE_RUNS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    static QPP_PLANS: std::cell::RefCell<Vec<guard::InnerPlanKind>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+#[cfg(test)]
+#[inline(always)]
+pub(crate) fn note_qpp_plan(kind: guard::InnerPlanKind) {
+    QPP_PLANS.with(|c| c.borrow_mut().push(kind));
+}
+
+#[cfg(test)]
+pub(crate) fn take_qpp_plans() -> Vec<guard::InnerPlanKind> {
+    QPP_PLANS.with(|c| std::mem::take(&mut *c.borrow_mut()))
 }
 
 /// Count one (pattern, input row) evaluation the route accepted. The

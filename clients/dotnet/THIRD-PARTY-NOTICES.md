@@ -44,5 +44,5 @@ SOFTWARE.
 - Source: https://github.com/relatedb/relate
 - Native asset: `relate_ffi.dll`, `librelate_ffi.dylib` or `librelate_ffi.so`,
   according to the package RID
-- Copyright 2026 The Relate Authors
+- Copyright 2026 Neo4j, Inc.
 - License: Apache License, Version 2.0 (full text in [`LICENSE`](LICENSE))

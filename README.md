@@ -214,7 +214,7 @@ An existing vault of `<Label>/<name>.md` notes opens the same way:
 | **Geospatial** | WGS-84 and Cartesian points (2D/3D), `point.distance()`, radius and bounding-box predicates (`point.withinBBox`), and R-tree point indexes (`CREATE POINT INDEX`). The dialect covers points only — richer geometry is host-language work. |
 | **Profiling** | `EXPLAIN` renders the plan tree; `PROFILE` adds per-operator rows and time. Profiling costs nothing on non-PROFILE runs. |
 | **CLI shell** | Interactive REPL with readline-style editing, dot-commands, output modes `table`, `csv`, `json`, `jsonl`, `markdown`, `cypher`. |
-| **Import / sync** | `LOAD CSV` directly in Cypher; `--fetch-params` binds a fetched URL/file JSON document as a parameter; `pull`/`push` mirror subgraphs between Relate and a Neo4j/Aura instance; `clone` copies a whole store across layouts — directory ↔ `.rl` bundle, optionally transcoding the snapshot codec. |
+| **Import / sync** | `LOAD CSV` directly in Cypher (local files, or http(s) URLs with `--load-csv-remote`); `--fetch-params` binds a fetched URL/file JSON document as a parameter; `pull`/`push` mirror subgraphs between Relate and a Neo4j/Aura instance; `clone` copies a whole store across layouts — directory ↔ `.rl` bundle, optionally transcoding the snapshot codec. |
 | **Read-only & follow** | `--read-only` opens an existing store without writing or checkpointing; `--read-only=live` follows a native directory's WAL while another process writes it. The same access modes — snapshot and live freshness — ride `serve` and the Rust API (`OpenMode::ReadOnly` / `Follow`, ADR-0136). |
 | **Surfaces** | Rust crate, Python + Arrow IPC, JS/Java/Go/Swift over the typed C ABI, Bolt, HTTP, MCP, WASM. |
 
@@ -294,7 +294,7 @@ quickest try is a [JBang](https://www.jbang.dev/) script — save it as
 
 ```java
 ///usr/bin/env jbang "$0" "$@" ; exit $?
-//DEPS ai.relatedb:relate:1.4.1
+//DEPS ai.relatedb:relate:1.5.1
 //RUNTIME_OPTIONS --enable-native-access=ALL-UNNAMED
 
 import ai.relatedb.Database;
@@ -421,6 +421,7 @@ relate clone ./friends ./friends-backup.rl
 | `--durability-mode MODE` | WAL durability: `full` (default), `everysecond`, `snapshot` |
 | `--logical-graph-size-limit SIZE` | Live graph + index cap in logical bytes |
 | `--load-csv-dir PATH` | Allow local `LOAD CSV` under this directory (default denied) |
+| `--load-csv-remote` | Allow `LOAD CSV` to read http(s) URLs (default denied) |
 | `-h`, `--help` / `--version` | Usage / version (with `--json`: one JSON object) |
 
 Full flag table, env vars, and per-command flags:

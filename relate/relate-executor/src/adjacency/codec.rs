@@ -96,7 +96,7 @@ pub(crate) fn encode_stream(hops: &[Hop], out: &mut Vec<u8>, widths: &mut impl W
         for &ts in rest {
             // ts is non-increasing, so the gap is non-negative; wrapping
             // subtraction keeps an i64::MAX..i64::MIN span exact in u64.
-            gaps.push(prev.wrapping_sub(ts) as u64);
+            gaps.push(ts_gap(prev, ts));
             prev = ts;
         }
         for block in gaps.chunks(TS_BLOCK) {
@@ -153,31 +153,49 @@ pub(crate) fn stream_len(bytes: &[u8], n: usize) -> usize {
 /// each packed section's width through `widths` (inline for the codec, the
 /// page header's table for the paged format).
 pub(crate) fn stream_len_with(bytes: &[u8], n: usize, widths: &mut impl WidthReader) -> usize {
-    let bitmap_len = n.div_ceil(8);
-    let present: usize = bytes[..bitmap_len]
-        .iter()
-        .map(|b| b.count_ones() as usize)
-        .sum();
-    let mut rest = &bytes[bitmap_len..];
-    let mut consumed = bitmap_len;
-    if present > 0 {
-        consumed += section_len(&mut rest, present, TS_BLOCK, widths);
-    }
-    if n > 0 {
-        consumed += section_len(&mut rest, n, ID_BLOCK, widths);
-    }
+    let (bitmap, present, mut rest) = split_head(bytes, n);
+    let mut consumed = bitmap.len();
+    consumed += section_len(&mut rest, present, TS_BLOCK, widths);
+    consumed += section_len(&mut rest, n, ID_BLOCK, widths);
     consumed
+}
+
+/// Split a stream's head for `n` hops: the ts-presence bitmap, the count of
+/// present timestamps it encodes, and the bytes after it. The one head read
+/// the length scan and the decoder share.
+fn split_head(bytes: &[u8], n: usize) -> (&[u8], usize, &[u8]) {
+    let (bitmap, rest) = bytes.split_at(n.div_ceil(8));
+    let present = bitmap.iter().map(|b| b.count_ones() as usize).sum();
+    (bitmap, present, rest)
+}
+
+/// The gap from the previous (larger or equal) timestamp `prev` down to
+/// `ts`, as the unsigned value the bit-packer stores. Wrapping subtraction
+/// keeps an `i64::MAX..i64::MIN` span exact in `u64`; [`ts_from_gap`] is its
+/// inverse.
+fn ts_gap(prev: i64, ts: i64) -> u64 {
+    prev.wrapping_sub(ts) as u64
+}
+
+/// The timestamp `gap` below `prev`: the inverse of [`ts_gap`].
+fn ts_from_gap(prev: i64, gap: u64) -> i64 {
+    prev.wrapping_sub(gap as i64)
 }
 
 /// The byte length of one framed section of `count` values — the 8-byte raw
 /// head, then the packed blocks of the remaining `count - 1` — advancing
-/// `rest` past it.
+/// `rest` past it. An empty section (`count == 0`) has no frame: zero bytes.
+/// The one place the "a section exists iff `count > 0`" rule is enforced for
+/// the length scan, as [`decode_section`] does for decoding.
 fn section_len(
     rest: &mut &[u8],
     count: usize,
     block: usize,
     widths: &mut impl WidthReader,
 ) -> usize {
+    if count == 0 {
+        return 0;
+    }
     *rest = &rest[8..];
     8 + walk_section(rest, count - 1, block, widths, |_, _, _| {})
 }
@@ -221,9 +239,13 @@ fn decode_section(
 ) -> Vec<i64> {
     let mut out = Vec::with_capacity(count);
     if count > 0 {
-        let (raw, tail) = rest.split_at(8);
+        // A stream holding `count` values always frames an 8-byte head; a
+        // truncated stream is the one failure, and it fails here.
+        let (raw, tail) = rest
+            .split_first_chunk::<8>()
+            .expect("codec: truncated section head");
         *rest = tail;
-        let mut prev = i64::from_le_bytes(raw.try_into().expect("codec: section head"));
+        let mut prev = i64::from_le_bytes(*raw);
         out.push(prev);
         walk_section(rest, count - 1, block, widths, |width, packed, take| {
             let mut r = BitReader::new(packed);
@@ -246,14 +268,10 @@ pub(crate) fn decode_chunk(bytes: &[u8], n: usize) -> Vec<Hop> {
 /// through `widths` (inline for the codec, the page header's table for the
 /// paged format). The one decoder both formats route through.
 pub(crate) fn decode_stream(bytes: &[u8], n: usize, widths: &mut impl WidthReader) -> Vec<Hop> {
-    let bitmap_len = n.div_ceil(8);
-    let (bitmap, mut rest) = bytes.split_at(bitmap_len);
+    let (bitmap, present, mut rest) = split_head(bytes, n);
 
     // (a) ts stream, (b) id stream.
-    let present = bitmap.iter().map(|b| b.count_ones() as usize).sum();
-    let tss = decode_section(&mut rest, present, TS_BLOCK, widths, |prev, v| {
-        prev.wrapping_sub(v as i64)
-    });
+    let tss = decode_section(&mut rest, present, TS_BLOCK, widths, ts_from_gap);
     let ids = decode_section(&mut rest, n, ID_BLOCK, widths, |prev, v| {
         prev.wrapping_add(unzigzag(v))
     });

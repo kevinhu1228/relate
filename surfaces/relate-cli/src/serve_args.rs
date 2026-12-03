@@ -1,6 +1,7 @@
 //! The `serve` argument layer (ADR-0232, LABS-381, ADR-0368): the
 //! `ServeCmd` value, its `parse_serve_args` grammar, the compiled-in
-//! surface-flag facts, and the shared value/once parsers — the parse half
+//! surface-flag facts, and the once-only flag mechanics (the per-value
+//! parsers live in `serve_args/values.rs`) — the parse half
 //! of the `serve` command, split from `serve_cmd`'s process orchestration
 //! (LABS-392).
 
@@ -17,6 +18,9 @@ mod unbound;
 
 #[cfg(all(test, feature = "mcp"))]
 pub(crate) use unbound::listener_flag_spellings;
+
+mod values;
+use values::*;
 
 /// The parsed origin-flag value type (round 4, F-4-2): the shared
 /// grammar's typed product ([`OriginFlagValue::parse`]), stored in
@@ -195,6 +199,12 @@ pub(crate) struct ServeCmd {
     /// parses (flags.rs). `None` defers to the engine's own resolution
     /// (`RELATE_SNAPSHOT_FORMAT`, then the build default).
     pub snapshot_format: Option<relate::SnapshotCodecKind>,
+    /// `--preview NAME[,NAME]` (ADR-0719): the typed preview opt-in —
+    /// resolved once at parse time through the same grammar the query
+    /// session's flag uses, so serve and the query session cannot drift
+    /// on one store. Empty leaves the open's own union (the variable ∪
+    /// the store's `relate.yaml`).
+    pub preview: relate::PreviewFeatures,
     /// The store's open mode, resolved from the post-verb access slot
     /// through `parse_error::resolve_access` (`None` = the no-flag
     /// `OpenMode::Writable` default) — with the one `--load` implication
@@ -360,6 +370,7 @@ pub(crate) fn parse_serve_args(rest: &[String]) -> Result<ServeCmd, ParseError> 
     let mut expression_memory_limit = None;
     let mut durability_mode = None;
     let mut snapshot_format = None;
+    let mut preview = relate::PreviewFeatures::none();
     // The access flag is a post-verb arm here, and the local `access`
     // slot parks through the shared helpers — `parse_access_sighting` and
     // `set_access_once` in parse_error.rs own the grammar and the
@@ -460,7 +471,13 @@ pub(crate) fn parse_serve_args(rest: &[String]) -> Result<ServeCmd, ParseError> 
             }
             #[cfg(feature = "bolt")]
             "--ws-allow-origin" => {
-                repeatable_origin_flag(&mut args, "--ws-allow-origin", &mut ws_allow_origins)?;
+                accumulating_flag(
+                    &mut args,
+                    "--ws-allow-origin",
+                    ORIGIN_HINT,
+                    parse_origin,
+                    |origin| ws_allow_origins.push(origin),
+                )?;
             }
             #[cfg(any(feature = "http", feature = "mcp"))]
             "--header-deadline-secs" => {
@@ -567,6 +584,17 @@ pub(crate) fn parse_serve_args(rest: &[String]) -> Result<ServeCmd, ParseError> 
                     parse_snapshot_format,
                 )?;
             }
+            // A set, additive like the other preview sources (ADR-0719):
+            // a repeat accumulates — the query flag agrees.
+            "--preview" => {
+                accumulating_flag(
+                    &mut args,
+                    "--preview",
+                    crate::parse_error::PREVIEW_HINT,
+                    parse_preview,
+                    |named| preview = preview.union(named),
+                )?;
+            }
             #[cfg(feature = "bolt")]
             "--bolt-identity" => {
                 value_flag(
@@ -579,7 +607,9 @@ pub(crate) fn parse_serve_args(rest: &[String]) -> Result<ServeCmd, ParseError> 
             }
             #[cfg(feature = "http")]
             "--origin" => {
-                repeatable_origin_flag(&mut args, "--origin", &mut origins)?;
+                accumulating_flag(&mut args, "--origin", ORIGIN_HINT, parse_origin, |origin| {
+                    origins.push(origin)
+                })?;
             }
             other => {
                 return Err(ParseError::unexpected("serve", other));
@@ -638,6 +668,7 @@ pub(crate) fn parse_serve_args(rest: &[String]) -> Result<ServeCmd, ParseError> 
         expression_memory_limit,
         durability_mode,
         snapshot_format,
+        preview,
         access,
         load,
     };
@@ -802,138 +833,24 @@ pub(crate) fn http_based_surface_flag() -> &'static str {
         .flag
 }
 
-/// `--expression-memory-limit`'s value parse (ADR-0463): the query path's
-/// `parse_expression_memory_limit` grammar — bytes, mb/mib/gb/gib, or the
-/// `none`/`0` opt-out — with the module's "serve {flag} expects …" policy.
-fn parse_expression_size(flag: &str, value: &str) -> Result<u64, ParseError> {
-    relate::parse_expression_memory_limit(value).map_err(|e| {
-        format!("serve {flag} expects a size (bytes, mb/mib/gb/gib, or none), got {value:?}: {e}")
-            .into()
-    })
-}
-
-/// `--logical-graph-size-limit`'s value parse (ADR-0390): the query path's size
-/// grammar through `relate::parse_memory_limit`, with the module's
-/// "serve {flag} expects …, got {value:?}" message policy stated once —
-/// the named sibling of [`parse_count`], so every value-taking serve flag
-/// routes through a named parser.
-fn parse_size(flag: &str, value: &str) -> Result<u64, ParseError> {
-    relate::parse_memory_limit(value).map_err(|e| {
-        format!("serve {flag} expects a size (bytes or mb/mib/gb/gib), got {value:?}: {e}").into()
-    })
-}
-
-fn parse_count(flag: &str, value: &str) -> Result<u64, ParseError> {
-    value
-        .parse::<u64>()
-        .map_err(|_| format!("serve {flag} expects a non-negative integer, got {value:?}").into())
-}
-
-/// `--max-traversal-depth`'s value (LABS-610): an integer in
-/// `1..=MAX_TRAVERSAL_DEPTH_CEILING`, with the same named-parser message
-/// policy as [`parse_count`].
-fn parse_traversal_depth(flag: &str, value: &str) -> Result<u32, ParseError> {
-    let n = value
-        .parse::<u32>()
-        .map_err(|_| format!("serve {flag} expects a non-negative integer, got {value:?}"))?;
-    if (1..=relate::MAX_TRAVERSAL_DEPTH_CEILING).contains(&n) {
-        Ok(n)
-    } else {
-        Err(format!(
-            "serve {flag} expects 1 through {}, got {value:?}",
-            relate::MAX_TRAVERSAL_DEPTH_CEILING
-        )
-        .into())
-    }
-}
-
-/// `--durability-mode`'s value (ADR-0470): the engine's mode grammar
-/// through `DurabilityMode::from_str` — the one statement of the
-/// `full`/`everysecond`/`snapshot` vocabulary — with the module's
-/// named-parser message policy: the engine's own reason names the
-/// expected values, so this wrapper only names the flag and the value.
-fn parse_durability_mode(flag: &str, value: &str) -> Result<relate::DurabilityMode, ParseError> {
-    value
-        .parse::<relate::DurabilityMode>()
-        .map_err(|e| format!("serve {flag} expects a durability mode, got {value:?}: {e}").into())
-}
-
-// ADR-0163: the flag's values are the codec names, the same grammar the
-// query session's `--snapshot-format` parses (flags.rs), so serve and
-// the query session cannot drift on one store.
-fn parse_snapshot_format(flag: &str, value: &str) -> Result<relate::SnapshotCodecKind, ParseError> {
-    crate::flags::parse_snapshot_format(value)
-        .map_err(|e| format!("serve {flag} expects a snapshot format, got {value:?}: {e}").into())
-}
-
-// Live only through a surface feature (the `--http`/`--bolt` port flags
-// and mcp's keyword/port split); a serve-only build knows no port flag
-// (LABS-638).
-#[cfg(feature = "surface")]
-fn parse_port(flag: &str, value: &str) -> Result<u16, ParseError> {
-    // The parser proper is relate-serve's, shared with the container
-    // entrypoint; here only the error type adapts.
-    relate_serve::parse_port(flag, value).map_err(Into::into)
-}
-
-/// The `--mcp` value (LABS-381, ADR-0368): the `stdio` keyword selects the
-/// foreground stdio transport; anything else is the streamable-HTTP transport's port
-/// through the shared port parser — a typo like `stio` or `standrd` is a
-/// loud usage error, never a silent default. The parse is pure so the
-/// keyword/port split is unit-testable without a process.
-#[cfg(feature = "mcp")]
-fn parse_mcp(flag: &str, value: &str) -> Result<McpMode, ParseError> {
-    if value == "stdio" {
-        return Ok(McpMode::Stdio);
-    }
-    match parse_port(flag, value) {
-        Ok(port) => Ok(McpMode::Http(port)),
-        // The shared port parser's own reason (non-numeric, out of range) is
-        // kept verbatim; the wrapper only adds the keyword the port-shaped
-        // error cannot know about.
-        Err(err) => Err(format!("{err} (or stdio)").into()),
-    }
-}
-
-/// [`value_flag`]'s pass-through parser for a string-valued flag (`--auth`,
-/// `--bolt-identity`).
-fn parse_string(_flag: &str, value: &str) -> Result<String, ParseError> {
-    Ok(value.to_string())
-}
-
-/// [`value_flag`]'s host parser: the one `--host` normalization.
-fn parse_host(_flag: &str, value: &str) -> Result<String, ParseError> {
-    Ok(normalize_host(value))
-}
-
-/// The one browser-Origin value parse both origin flags share —
-/// `--origin` and `--ws-allow-origin` (round 3, F-1-5; ADR-0459): the
-/// module's named-parser pattern, the `parse_size`/`parse_count`/`parse_mcp`
-/// sibling. The validity grammar is the shared
-/// [`OriginFlagValue::parse`] (round 3, F-1-9); this wrapper only names the
-/// flag in the error, the module's message policy, and yields the grammar's
-/// typed value so the parse's classification flows into
-/// [`ServeCmd::origins`] / [`ServeCmd::ws_allow_origins`] and the policies
-/// they build — no builder re-tests the strings (round 4, F-4-2). Pure so
-/// the grammar is unit-testable without a process.
+/// The origin flags' value hint, one spelling for both.
 #[cfg(any(feature = "http", feature = "bolt"))]
-fn parse_origin(flag: &str, value: &str) -> Result<OriginFlagValue, ParseError> {
-    OriginFlagValue::parse(value).map_err(|reason| format!("serve {flag} {reason}").into())
-}
+const ORIGIN_HINT: &str = "an origin URL or *";
 
-/// The repeatable origin flags' one parse-and-push — the accumulating
-/// sibling of [`value_flag`] (`--origin` and `--ws-allow-origin`): take the
-/// flag's value, parse it through [`parse_origin`], and append it. The
-/// flags accumulate by design, so there is no once-only check here: an
-/// explicit list replaces the surface's default at the policy builder.
-#[cfg(any(feature = "http", feature = "bolt"))]
-fn repeatable_origin_flag<'a>(
+/// The accumulating flags' one parse-and-fold — the sibling of
+/// [`value_flag`] for a flag that may repeat by design (`--origin`,
+/// `--ws-allow-origin`, `--preview`): take the flag's value, parse it with
+/// the grammar the caller names, and hand it to `fold` — append to a list,
+/// or union into a set. There is no once-only check here.
+fn accumulating_flag<'a, T>(
     args: &mut impl Iterator<Item = &'a String>,
     flag: &str,
-    values: &mut Vec<OriginFlagValue>,
+    value_hint: &str,
+    parse: fn(&str, &str) -> Result<T, ParseError>,
+    fold: impl FnOnce(T),
 ) -> Result<(), ParseError> {
-    let value = flag_value(args, flag, "an origin URL or *")?;
-    values.push(parse_origin(flag, value)?);
+    let value = flag_value(args, flag, value_hint)?;
+    fold(parse(flag, value)?);
     Ok(())
 }
 

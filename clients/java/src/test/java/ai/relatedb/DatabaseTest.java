@@ -225,6 +225,10 @@ public class DatabaseTest {
                 + "\"budget_fraction\":0.5},\"frontier_decline\":\"table-budget\",\"start\":null,"
                 + "\"memo\":{\"probes\":20,\"hits\":18,\"inserts\":2,\"refused\":1,"
                 + "\"bytes\":4096,\"disabled_count\":1,\"kinds\":[\"datetime\"]},"
+                + "\"vector_scan\":{\"matrix\":21,\"value_scan\":22},"
+                + "\"expand_into\":{\"probes\":23,\"reversed\":24},"
+                + "\"hash_join\":{\"build_rows\":25,\"probe_rows\":26,"
+                + "\"semi_mask_rejected\":27},"
                 + "\"kernel\":{\"rung\":\"nfa\",\"hops\":2}}", PlanActual.class);
         assertEquals(2.5, a.totalTimeMs);
         assertEquals(0.25, a.walkMs);
@@ -242,12 +246,22 @@ public class DatabaseTest {
         assertEquals(4096, a.memo.bytes);
         assertEquals(1, a.memo.disabledCount);
         assertEquals(java.util.List.of("datetime"), a.memo.kinds);
+        assertEquals(21, a.vectorScan.matrix);
+        assertEquals(22, a.vectorScan.valueScan);
+        assertEquals(23, a.expandInto.probes);
+        assertEquals(24, a.expandInto.reversed);
+        assertEquals(25, a.hashJoin.buildRows);
+        assertEquals(26, a.hashJoin.probeRows);
+        assertEquals(27, a.hashJoin.semiMaskRejected);
     }
 
     @Test
     void planActualMemoIsAbsentWhenNoMemoWasUsed() throws Exception {
         PlanActual a = Json.PLAN.readValue("{\"rows\":1}", PlanActual.class);
         assertNull(a.memo);
+        assertNull(a.vectorScan, "the operator counter groups are presence-only too");
+        assertNull(a.expandInto);
+        assertNull(a.hashJoin);
     }
 
     @Test

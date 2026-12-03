@@ -28,7 +28,7 @@ fn database_open_rejects_corrupt_json_snapshot_without_rewriting_it() {
     let path = dir.path().join("graph.json");
     let mut data: serde_json::Value =
         serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
-    assert_eq!(data["value_encoding"], 2);
+    assert_eq!(data["value_encoding"], 4);
     assert_eq!(data["nodes"].as_array().unwrap().len(), 2);
     assert_eq!(data["nodes"][1]["properties"]["point"]["__type"], "point");
     data["nodes"][1]["properties"]["point"] =

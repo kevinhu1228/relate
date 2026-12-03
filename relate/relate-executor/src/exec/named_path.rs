@@ -52,7 +52,7 @@ pub(crate) fn bind_named_path(
                 &graph.seat_prefixes(),
                 &path.nodes[0],
                 0,
-                path.has_path_name(),
+                path.binds_path_value(),
                 |name| row_node(row, name),
             )
             .flatten()

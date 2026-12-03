@@ -455,16 +455,41 @@ impl<'a> Parser<'a> {
     /// True if the token `offset` ahead could begin a label-expression
     /// primary: a label name (any keyword, ADR-0169), the `%` wildcard, a
     /// `!` negation, a `(`/`[` grouping, or a `$`/`$all`/`$any` dynamic
-    /// atom opener (CIP-249/221). One offset-aware truth table shared by the
-    /// expression-level reader above and the pattern-name lookahead's `IS`
-    /// arm (`peek_pattern_name_is_variable`), which must agree on when a
-    /// leading `IS` introduces a label spec rather than binding the element
-    /// variable.
+    /// atom opener (CIP-249/221). One offset-aware truth table shared by
+    /// the expression-level reader above and the leading-`IS` policy
+    /// (`peek_is_binds_pattern_name_at`), which must agree on when a
+    /// leading `IS` introduces a label spec rather than binding the
+    /// element variable.
     pub(super) fn peek_can_start_label_expr_at(&self, offset: usize) -> bool {
         matches!(
             self.peek_at(offset).ty,
             TokenType::Percent | TokenType::Bang | TokenType::LeftParen | TokenType::LeftBracket
         ) || self.peek_at(offset).ty.is_schema_name()
             || self.dynamic_label_quantifier_at(offset).is_some()
+    }
+
+    /// True when a leading `IS` at `offset` binds the pattern element's
+    /// variable rather than introducing a variable-less label spec --
+    /// the one home of that policy, consulted by
+    /// `peek_pattern_name_is_variable`'s `IS` arm. The base answer
+    /// derives from the starter above: an `IS` whose next token cannot
+    /// begin a label expression is the variable (`(IS)`, `[IS:R]`),
+    /// otherwise the introducer (`(IS A&B)`, `-[IS R]->`). A doubled
+    /// `IS` shifts the question one token further out: the
+    /// introducer-first reading of `IS IS` needs the second `IS` alone
+    /// to be the whole label body (a label named `IS`), viable only
+    /// when the token after it cannot continue a label expression --
+    /// so `[ IS IS !R]`/`( IS IS A)` bind the first `IS` as the
+    /// variable and the second as the introducer (live Neo4j 2026.10
+    /// gives the form that reading), while `[ IS IS]`, `[ IS IS *1..2]`
+    /// and `[ IS IS {p: 1}]` keep the introducer + label-named-`IS`
+    /// reading (a `*`, `{` or `$param` tail cannot continue a label
+    /// body).
+    pub(super) fn peek_is_binds_pattern_name_at(&self, offset: usize) -> bool {
+        if self.peek_at(offset + 1).ty == TokenType::IS {
+            self.peek_can_start_label_expr_at(offset + 2)
+        } else {
+            !self.peek_can_start_label_expr_at(offset + 1)
+        }
     }
 }

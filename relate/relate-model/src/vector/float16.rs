@@ -74,6 +74,19 @@ pub(crate) fn f16_bits_to_f32(h: u16) -> f32 {
     f32::from_bits(bits)
 }
 
+/// The half-width widenings' one home (ADR-0736): a 16-bit pattern read as
+/// `f64`. `VectorCoords`' three coordinate reads and the kinds' narrowing
+/// (`VectorCoordKind::narrow_float`) all widen through these, so a pattern
+/// cannot widen two ways.
+pub(crate) fn f16_to_f64(bits: u16) -> f64 {
+    f64::from(f16_bits_to_f32(bits))
+}
+
+/// [`f16_to_f64`]'s bfloat16 twin.
+pub(crate) fn bf16_to_f64(bits: u16) -> f64 {
+    f64::from(bf16_bits_to_f32(bits))
+}
+
 /// bfloat16 encoding of an f32 with round-to-nearest-even: the top 16 bits
 /// of the binary32 pattern. NaN payloads stay NaN.
 pub(crate) fn bfloat16_bits(f: f32) -> u32 {
@@ -85,9 +98,53 @@ pub(crate) fn bfloat16_bits(f: f32) -> u32 {
     bits.wrapping_add(0x7fff + lsb) & 0xffff_0000
 }
 
+/// The bfloat16 bit pattern of an f32 as a stored `u16` (ADR-0736): the
+/// top half of [`bfloat16_bits`]' rounded binary32 pattern.
+pub(crate) fn f32_to_bf16_bits(f: f32) -> u16 {
+    (bfloat16_bits(f) >> 16) as u16
+}
+
+/// Widening of a stored bfloat16 bit pattern back to f32 — exact: the
+/// pattern is the top half of a binary32.
+pub(crate) fn bf16_bits_to_f32(b: u16) -> f32 {
+    f32::from_bits(u32::from(b) << 16)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bf16_bits_round_trip_through_the_widening() {
+        // Stored patterns survive widen-then-narrow unchanged: zeros, the
+        // smallest subnormal, 1.0, -2.0, 256.0 and the largest finite.
+        for bits in [0x0000u16, 0x8000, 0x0001, 0x3f80, 0xc000, 0x4380, 0x7f7f] {
+            assert_eq!(f32_to_bf16_bits(bf16_bits_to_f32(bits)), bits);
+        }
+        assert_eq!(bf16_bits_to_f32(0xc000), -2.0);
+    }
+
+    #[test]
+    fn the_u16_bf16_encoder_is_the_top_half_of_the_u32_one() {
+        // `3.0e38` and `2^-133` are rounding and subnormal cases, not stored
+        // patterns: this is the encoder-equivalence check.
+        for value in [
+            0.0f32,
+            -0.0,
+            1.0,
+            -2.0,
+            256.0,
+            257.0,
+            3.0e38,
+            2f32.powi(-133),
+        ] {
+            assert_eq!(
+                u32::from(f32_to_bf16_bits(value)) << 16,
+                bfloat16_bits(value)
+            );
+        }
+        assert_eq!(f32_to_bf16_bits(1.0), 0x3f80);
+    }
 
     #[test]
     fn f32_to_f16_bits_encodes_the_common_values() {

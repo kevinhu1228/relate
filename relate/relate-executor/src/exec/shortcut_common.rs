@@ -8,7 +8,7 @@
 
 use indexmap::IndexMap;
 use relate_core::{Result, Value};
-use relate_ir::{Clause, Expr, MatchMode, OrderItem, PathPattern, Projection};
+use relate_ir::{Clause, Expr, OrderItem, PathPattern, Projection};
 use relate_names::SmallName;
 
 use crate::ctx::ExecCtx;
@@ -52,7 +52,7 @@ pub(super) fn node_population(np: &relate_ir::NodePattern) -> Pop<'_> {
     let plain = np.properties.is_none() && np.where_clause.is_none();
     if np.labels.len() == 1 && plain && super::label_expr_ok(&np.label_expr, &np.labels) {
         Pop::Label(&np.labels[0].0)
-    } else if np.labels.is_empty() && np.label_expr.is_none() && plain {
+    } else if np.is_unconstrained() {
         Pop::Any
     } else {
         Pop::No
@@ -65,19 +65,9 @@ pub(super) fn node_population(np: &relate_ir::NodePattern) -> Pop<'_> {
 /// classifier share — the pattern-level gates (single pattern, no GPM, no
 /// inline predicate) stay with each caller.
 pub(super) fn plain_match_patterns(clause: &Clause) -> Option<&[PathPattern]> {
-    let Clause::Match {
-        optional: false,
-        match_mode: MatchMode::DifferentRelationships,
-        patterns,
-        where_clause: None,
-        search: None,
-        using_index: _,
-        using_join: _,
-    } = clause
-    else {
-        return None;
-    };
-    Some(patterns)
+    // The gate is the IR's one recognizer ([`Clause::plain_match`]); hints
+    // are a facet this rung ignores.
+    Some(clause.plain_match()?.patterns)
 }
 
 /// The one pattern of a plain whole-population `MATCH` — the recognizer
@@ -124,10 +114,7 @@ fn single_node_population(pattern: &PathPattern) -> Option<(&SmallName, Pop<'_>)
 /// the whole node population ([`Pop::Any`]: no label, no property, no
 /// inline WHERE). `None` for an anonymous node and every other shape.
 pub(super) fn whole_population_node_var(pattern: &PathPattern) -> Option<&SmallName> {
-    match single_node_population(pattern)? {
-        (var, Pop::Any) => Some(var),
-        (_, Pop::Label(_) | Pop::No) => None,
-    }
+    Some(pattern.whole_population_node()?.variable)
 }
 
 /// The variable and label of a one-node, relationship-free pattern whose
@@ -146,11 +133,11 @@ pub(super) fn single_label_node(pattern: &PathPattern) -> Option<(&SmallName, &S
 /// `None` every other expression — the one spelling every count-shaped
 /// consumer (`is_node_count`, the count-only recognizer) derives from.
 #[derive(Clone, Copy, Debug)]
-pub(super) enum Count<'a> {
+pub(crate) enum Count<'a> {
     Star,
     Of(&'a SmallName),
 }
-pub(super) fn count_of(expr: &Expr) -> Option<Count<'_>> {
+pub(crate) fn count_of(expr: &Expr) -> Option<Count<'_>> {
     match expr {
         Expr::CountStar => Some(Count::Star),
         Expr::Function {

@@ -144,6 +144,7 @@ mod tests {
             "nodes\\0-1.parquet",
             "nodes/0-1\\.parquet",
             "wal/.cypherlite.lock",
+            "wal/.relate.lock",
             "relationships/0-1.parquet.tmp",
             "nodes/0-1-ABCDEF0123456789abcdef0123456789.parquet",
             "nodes/0-1-0123456789abcdef0123456789abcde.parquet",

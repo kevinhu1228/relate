@@ -1,47 +1,17 @@
-//! Aggregate folding (ADR-0036): the shared scaffolding both folds read
-//! — the RETURN gate and [`FoldOutput`], [`Rank`] and the one projection
-//! over it, `finish_folded_rows`, the derived group key. The folds
-//! themselves live in their own modules: the one-hop fold in [`one_hop`],
-//! the fixed-length path fold in [`path`] (its compile half in
-//! [`plan`]), the streaming accumulators in [`acc`].
-
-mod acc;
-mod one_hop;
-mod path;
-mod plan;
+//! Aggregate folding (ADR-0036): shared scaffolding for aggregate folding —
+//! the RETURN gate and [`FoldOutput`], [`Rank`] and the one projection
+//! over it, `finish_folded_rows`.
 
 #[cfg(test)]
 use std::cell::Cell;
-use std::collections::{BTreeMap, HashSet};
+use std::collections::BTreeMap;
 
 use relate_core::{Result, Value};
-use relate_ir::{Clause, Expr, OrderItem, PathPattern, Projection};
+use relate_ir::{Clause, Expr, OrderItem, Projection};
 
 use crate::eval::is_agg_expr;
-use crate::group_key::GroupKey;
 use crate::overlay::{ExecGraph, MaterializeCache};
 use crate::row::Row;
-pub(in crate::exec) use acc::StreamAgg;
-pub(crate) use one_hop::try_fold_one_hop_aggs;
-pub(crate) use path::try_fold_path_aggs;
-pub(in crate::exec) use plan::is_pred_op;
-
-/// Shared fold scaffolding: the derived group key beside the key values
-/// it was built from, so a repeat of the same key values reuses both.
-/// The path fold's per-node key cache (path.rs `FoldCaches.keys`) stores
-/// it; the one-hop fold builds one inline through [`CachedKey::from_vals`].
-#[derive(Clone)]
-struct CachedKey {
-    key: Vec<GroupKey>,
-    vals: Vec<Value>,
-}
-
-impl CachedKey {
-    fn from_vals(vals: Vec<Value>) -> Self {
-        let key = vals.iter().map(GroupKey::new).collect();
-        Self { key, vals }
-    }
-}
 
 use super::order::{
     folded_order_names, page, park_values, resolve_page_bounds, sort_rows_by_parked_keys,
@@ -49,22 +19,6 @@ use super::order::{
 };
 use super::scope::{has_star_item, projection_collides_with_internal_names, result_column};
 use super::QueryResult;
-
-pub(crate) fn fold_hop_vars(path: &PathPattern) -> HashSet<String> {
-    // Text render: the hop-var set is the String slot domain.
-    let mut v = HashSet::new();
-    for n in &path.nodes {
-        if let Some(name) = &n.variable {
-            v.insert(name.to_string());
-        }
-    }
-    for r in &path.rels {
-        if let Some(name) = &r.variable {
-            v.insert(name.to_string());
-        }
-    }
-    v
-}
 
 #[cfg(test)]
 thread_local! {
@@ -77,20 +31,26 @@ pub(crate) fn take_path_fold_bindings() -> u64 {
     PATH_FOLD_BINDINGS.with(|count| count.replace(0))
 }
 
-pub(super) fn note_path_binding() {
-    #[cfg(test)]
-    PATH_FOLD_BINDINGS.with(|count| count.set(count.get() + 1));
+pub(crate) fn note_path_binding() {
+    note_path_bindings(1);
 }
 
-/// Shared RETURN gate for both folds: no DISTINCT, no GROUP BY, no `RETURN *`,
+pub(crate) fn note_path_bindings(count: u64) {
+    #[cfg(test)]
+    PATH_FOLD_BINDINGS.with(|c| c.set(c.get() + count));
+    #[cfg(not(test))]
+    let _ = count;
+}
+
+/// Shared RETURN gate: no DISTINCT, no GROUP BY, no `RETURN *`,
 /// at least one aggregate, no user alias in the internal `__` namespace
 /// (the reservation [`super::scope::projection_collides_with_internal_names`]
 /// owns — the contract and its rationale live there), and every `ORDER BY`
 /// key answerable from the folded row (the fold keeps no input rows; see
 /// [`folded_order_names`]). The gate fills the shared [`FoldOutput`]
-/// directly — the run's params and Cypher version ride in, so no second
+/// directly — the run's params ride in, so no second
 /// struct transcribes the gated fields beside it.
-pub(super) fn fold_return<'a>(
+pub(crate) fn fold_return<'a>(
     suffix: &'a [Clause],
     params: &'a BTreeMap<String, Value>,
 ) -> Option<FoldOutput<'a>> {
@@ -128,12 +88,12 @@ pub(super) fn fold_return<'a>(
     })
 }
 
-/// What the RETURN gate fills and both folds finish through: the gated
+/// What the RETURN gate fills and finishes through: the gated
 /// projection shape — items, ORDER BY keys and their sources, SKIP and
-/// LIMIT — beside the run's params and Cypher version. One struct, no
+/// LIMIT — beside the run's params. One struct, no
 /// transcription twin.
-pub(super) struct FoldOutput<'a> {
-    items: &'a [Projection],
+pub(crate) struct FoldOutput<'a> {
+    pub(crate) items: &'a [Projection],
     /// Per `ORDER BY` key: the key and the output column its folded value
     /// was written to (`folded_order_names`), resolved once here — one entry
     /// per key, owned so the output outlives the [`FoldedReturn`] it was
@@ -151,7 +111,7 @@ struct FoldOrderKey<'a> {
     source: String,
 }
 
-pub(super) fn finish_folded_rows(
+pub(crate) fn finish_folded_rows(
     graph: &ExecGraph<'_>,
     output: &FoldOutput<'_>,
     mut out: Vec<Row>,
@@ -180,34 +140,16 @@ pub(super) fn finish_folded_rows(
     Ok(folded_return(graph, page(out, bounds), output.items))
 }
 
-/// One projection item's rank within its half — the one classification
-/// table both folds build over their items: `Key(i)` reads the fold's
-/// key half at `i` (the path plan's key list, the one-hop fold's key
-/// values), `Agg(i)` its aggregate half at `i` (the plan's count seats,
-/// the one-hop fold's stream seats). Both folds project their output
-/// rows through the one shared [`project_ranked_row`] over these ranks
-/// — no parallel per-item table and no second projection loop exists
-/// at either fold.
-pub(super) enum Rank {
+/// One projection item's rank within its half: `Key(i)` reads the fold's
+/// key half at `i`, `Agg(i)` its aggregate half at `i`.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum Rank {
     Key(usize),
     Agg(usize),
 }
 
-/// Project one group into its output row — the one shared projection
-/// over the [`Rank`] table both folds call: the key arm reads the
-/// group's key values at the rank's position, the aggregate arm the
-/// fold-supplied finisher at its own. Each fold supplies only its
-/// aggregate accessor (the one-hop fold's `StreamSeat`, the path fold's
-/// `(CountSeat, StreamAgg)` pair), so a new rank kind updates this one
-/// match and both folds.
-///
-/// Input contract, stated at the boundary: `ranks` is the one-per-item
-/// classification of `items` (asserted below), every `Key(i)` indexes
-/// `key_vals` — the key half the classify pass sized; an out-of-range
-/// rank fails loudly here, never silently drops a column — and every
-/// `Agg(i)` is backed by the caller's `finish`. The item and its rank
-/// travel together (zip), never re-joined by index.
-pub(super) fn project_ranked_row<F>(
+/// Project one group into its output row.
+pub(crate) fn project_ranked_row<F>(
     items: &[Projection],
     ranks: &[Rank],
     key_vals: &[Value],
@@ -230,7 +172,7 @@ where
                     name,
                     key_vals
                         .get(*key)
-                        .expect("every Key rank indexes key_vals, the classify pass's key half")
+                        .expect("every Key rank indexes key_vals")
                         .clone(),
                 );
             }
@@ -242,8 +184,7 @@ where
     row
 }
 
-/// A MATCH fold that already built the following RETURN (ADR-0036: one-hop
-/// MATCH + streamable RETURN aggregates, no row per edge).
+/// A MATCH fold that already built the following RETURN (ADR-0036).
 pub(crate) struct FoldedReturn {
     pub rows: Vec<Row>,
     pub result: QueryResult,
@@ -269,10 +210,6 @@ pub(crate) fn result_from_projected(
         .enumerate()
         .map(|(i, p)| p.output_name(i))
         .collect();
-    // The folded one-hop aggregate path (ADR-0036) binds labels-only entity
-    // stubs (ADR-0033) and skips `project_rows`, so the RETURN-time refresh
-    // (ADR-0170) has to happen here -- otherwise a projected node or
-    // relationship would reach the caller clipped to its labels/type.
     let mut cache = MaterializeCache::default();
     let data: Vec<Vec<Value>> = rows
         .iter()

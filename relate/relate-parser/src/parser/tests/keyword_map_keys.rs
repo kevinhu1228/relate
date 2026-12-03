@@ -107,35 +107,36 @@ fn map_projection_keyword_variable_and_property_selectors() {
     }
 }
 
-/// ADR-0191 point 5: node and relationship pattern property maps both call
-/// `parse_map_literal`, so both accept a keyword key with its spelling.
+/// ADR-0191 point 5 / the map-key grammar split: node and relationship
+/// pattern property maps both call `parse_map_literal` under the wider
+/// `MapKeyGrammar::NameOrString`, so every key spelling that grammar
+/// accepts — a keyword (`MATCH`, `WHERE`) and a quoted string literal
+/// (`'a'`, `"b"`) — parses with its spelling kept.
 #[test]
-fn pattern_property_map_keys_accept_keywords() {
-    let stmt = parse_ok("MATCH (n {MATCH: 1}) RETURN n");
-    match &stmt.clauses[0] {
-        Clause::Match(m) => match &m.pattern[0].elements[0] {
+fn pattern_property_map_keys_accept_keyword_and_quoted_string_spellings() {
+    for (query, element, expected_key, expected_value) in [
+        ("MATCH (n {MATCH: 1}) RETURN n", 0, "MATCH", 1),
+        ("MATCH (n {'a': 1}) RETURN n", 0, "a", 1),
+        ("MATCH ()-[r {WHERE: 2}]->() RETURN r", 1, "WHERE", 2),
+        ("MATCH ()-[r {\"b\": 2}]->() RETURN r", 1, "b", 2),
+    ] {
+        let stmt = parse_ok(query);
+        let m = match_clause(&stmt);
+        let properties = match &m.pattern[0].elements[element] {
             PatternElement::Node(n) => {
-                assert!(n.has_properties);
-                assert_eq!(n.properties.len(), 1);
-                assert_eq!(n.properties[0].0, "MATCH");
-                assert_eq!(n.properties[0].1, Expr::Literal(LiteralValue::Integer(1)));
+                assert!(n.has_properties, "{query}");
+                &n.properties
             }
-            other => panic!("expected node pattern, got {other:?}"),
-        },
-        other => panic!("expected match clause, got {other:?}"),
-    }
-
-    let stmt = parse_ok("MATCH ()-[r {WHERE: 2}]->() RETURN r");
-    match &stmt.clauses[0] {
-        Clause::Match(m) => match &m.pattern[0].elements[1] {
-            PatternElement::Relationship(rel) => {
-                assert_eq!(rel.properties.len(), 1);
-                assert_eq!(rel.properties[0].0, "WHERE");
-                assert_eq!(rel.properties[0].1, Expr::Literal(LiteralValue::Integer(2)));
-            }
-            other => panic!("expected relationship pattern, got {other:?}"),
-        },
-        other => panic!("expected match clause, got {other:?}"),
+            PatternElement::Relationship(rel) => &rel.properties,
+            other => panic!("{query}: expected a node or relationship pattern, got {other:?}"),
+        };
+        assert_eq!(properties.len(), 1, "{query}");
+        assert_eq!(properties[0].0, expected_key, "{query}");
+        assert_eq!(
+            properties[0].1,
+            Expr::Literal(LiteralValue::Integer(expected_value)),
+            "{query}"
+        );
     }
 }
 

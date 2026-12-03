@@ -15,7 +15,7 @@ fn existence_matches_the_probe() {
         &g,
         "MATCH (h:Hub)-[:A]->(t:Tag), (h)-[:B]->(u:Tag) WHERE t.name = 'x' \
          RETURN count(DISTINCT h.k) > 0 AS has_pair",
-        ExpectedEngagement::Engaged,
+        ExpectedEngagement::Declined,
     );
     assert_eq!(has_pair.rows, vec![vec![Value::Bool(true)]]);
 
@@ -24,16 +24,16 @@ fn existence_matches_the_probe() {
         &g,
         "MATCH (h:Hub)-[:A]->(t:Tag), (h)-[:B]->(u:Tag) WHERE t.name = 'zz' \
          RETURN count(DISTINCT h.k) > 0 AS has_pair",
-        ExpectedEngagement::Engaged,
+        ExpectedEngagement::Declined,
     );
     assert_eq!(no_pair.rows, vec![vec![Value::Bool(false)]]);
 
-    // The shared-terminal cycle and the chain family's existence.
+    // The shared-terminal cycle declines kernel compilation (handled by hash join/probe).
     differential(
         &g,
         "MATCH (h:Hub)-[:C]->(m:Mid)-[:D]->(t:Tag), (h)-[:A]->(t) \
          RETURN count(DISTINCT h.k) > 0 AS has_cycle",
-        ExpectedEngagement::Engaged,
+        ExpectedEngagement::Declined,
     );
     differential(
         &g,

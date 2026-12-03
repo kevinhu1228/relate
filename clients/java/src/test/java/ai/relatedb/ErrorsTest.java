@@ -22,6 +22,7 @@ public class ErrorsTest {
         assertEquals("22G03", e.getGqlStatus());
         assertEquals(RelateException.Stage.RUNTIME, e.getStage());
         assertFalse(e.isRetryable());
+        assertEquals("TypeError", e.getKind());
         assertNotNull(e.getMessage());
     }
 
@@ -68,6 +69,22 @@ public class ErrorsTest {
         assertEquals("Neo.TransientError.Transaction.Outdated", e.getCode());
         assertTrue(e.isRetryable(), "the retry verdict comes from the engine's table");
         assertEquals(RelateException.Stage.RUNTIME, e.getStage());
+        assertEquals("WriteConflict", e.getKind());
+    }
+
+    @Test
+    void aStorageFailureCarriesItsOwnMessageAndKind() {
+        // ADR-0745: the internal class's storage messages name the store
+        // the caller supplied, beside the machine kind — where this
+        // boundary used to answer the fixed "internal error" (the
+        // undiagnosable build failure of gh #1083).
+        DatabaseException e = assertThrows(DatabaseException.class,
+                () -> Database.open("s3://bucket/db"));
+        assertEquals(RelateException.Stage.INTERNAL, e.getStage());
+        assertFalse(e.isRetryable());
+        assertEquals("StorageError", e.getKind());
+        assertTrue(e.getMessage().contains("s3://"),
+                "the engine's own storage text crosses: " + e.getMessage());
     }
 
     @Test

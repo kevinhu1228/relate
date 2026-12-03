@@ -30,12 +30,13 @@ result, err := conn.QueryParams("RETURN $n AS n", map[string]any{"n": 1})
 a missing store at open, in both target forms (a Native directory and a
 `.rl` bundle).
 
-## Errors (ADR-0502 §2, §3)
+## Errors (ADR-0502 §2, §3; ADR-0745)
 
 Two classes of error reach the caller:
 
 - **Engine and boundary failures** are a `*relate.Error`, decoded from the
-  ABI's error shape (`code`, `gql_status`, `stage`, `retryable`, `message`).
+  ABI's error shape (`code`, `gql_status`, `stage`, `retryable`, `kind`,
+  `message`).
 - **Client-side refusals** are plain `error` values, not `*Error`. See the
   end of this section.
 
@@ -47,7 +48,8 @@ type Error struct {
     GQLStatus string // five-character GQLSTATUS, e.g. "22G03"
     Stage     Stage  // StageCompile | StageRuntime | StageInternal
     Retryable bool   // true exactly when re-running the same work may succeed
-    Message   string // the engine's message, or the boundary's for StageInternal
+    Kind      string // the binding kind (ADR-0745): "StorageError", "SyntaxError", "WriteConflict" — the class to branch on
+    Message   string // the engine's own text for every engine error but Error::Internal (the internal stage's storage/locked/IO messages name the store the caller supplied, ADR-0745; the engine-internal variant keeps the fixed text); the boundary's for StageInternal
 }
 func (e *Error) Error() string // returns Message
 ```
@@ -112,11 +114,13 @@ maps to one Go type:
 | `DATETIME` | `relate.DateTime{Year…Nanosecond, OffsetSeconds int64, Zone string}` |
 | `LOCAL_DATETIME` | `relate.LocalDateTime{Year…Nanosecond int64}` |
 | `DURATION` | `relate.Duration{Months, Days, Seconds, Nanos int64}` |
-| `VECTOR` | `relate.Vector{DType string, Ints []int64, Floats []float64}` (the slice for the other family is nil) |
+| `VECTOR` | `relate.IntVector{DType string, Ints []int64}` for the `INTEGER*` dtypes, `relate.FloatVector{DType string, Floats []float64}` for the `FLOAT*` ones |
 
 Temporals are components. The zoned kinds report their local wall clock; `Zone`
 is the IANA id, or `""` when the value carries only an offset. Byte arrays come
-back as `[]any` of `int64`, and a UUID as `string`. A node's `ElementID` is `""`
+back as `[]any` of `int64`; a UUID comes back as its kind's canonical
+hyphenated `string` (ADR-0747 — Go's stdlib has no UUID type, so the text
+is the value). A node's `ElementID` is `""`
 in the `system` namespace, which has no element ids. Every entity also carries
 the deprecated numeric entity ids (ADR-0506): `Node.ID` / `Relationship.ID` are
 exactly the INTEGER Cypher `id()` returns for the same entity, and
@@ -142,7 +146,7 @@ value maps to one value kind:
 | `map[string]T` (string keys) | `MAP`, keys sorted before binding |
 | `Date`, `LocalTime`, `Time`, `LocalDateTime`, `DateTime`, `Duration` | the matching temporal kind, from components — never ISO text |
 | `Point` | `POINT` (z crosses only when `Dimension` is 3) |
-| `Vector` | `VECTOR` — `Ints` through the integer putters, `Floats` through the floating ones |
+| `IntVector`, `FloatVector` | `VECTOR` — `IntVector` through the integer putter, `FloatVector` through the floating one |
 | struct (any other) | `MAP` of its exported fields, keyed by the `json` tag name; `json:"-"` is skipped and `omitempty` drops a zero value |
 
 The client's own scalar value types (the structs a result decodes into,
@@ -153,9 +157,10 @@ any depth (a list item, a map value, a struct field, behind a pointer). A
 the zone and resolves the offset at that wall clock, ignoring the
 `OffsetSeconds` the struct carried; an empty `Zone` binds offset-only. A
 `Time` binds offset-only — the kind keeps no zone id. A `Point` refuses a
-`Dimension` outside {2, 3}. A `Vector` binds from the slice its dtype's
-family names: `Ints` for the `INTEGER*` dtypes, `Floats` for the `FLOAT*`
-ones. Entities — `Node`, `Relationship`, `Path` — do not bind as
+`Dimension` outside {2, 3}. A vector's coordinate family is its Go type
+(`IntVector` or `FloatVector`), which picks the putter; a nil coordinate
+slice binds a zero-dimension vector, as the walker decodes one. A dtype
+of the other family is refused by the engine. Entities — `Node`, `Relationship`, `Path` — do not bind as
 parameters (no putter carries them, and a reflected struct MAP of their
 fields is a shape no query expects): pass `Node.Properties` /
 `Relationship.Properties`, or a path's elements, explicitly.
@@ -170,7 +175,6 @@ plain `error` (not `*Error`). The message names the parameter, prefixed
 | unsigned integer above `MaxInt64` | `unsigned value N exceeds the INT range` |
 | map whose key type is not a string (a nil map is null whatever its key type) | `map key type K is not a string` |
 | struct with no exported fields (`time.Time` among them) | `struct type T has no exported fields to bind` |
-| `Vector` carrying neither or both coordinate slices | `vector dtype D must carry exactly one coordinate slice, Ints or Floats` |
 | `Point` with a `Dimension` outside {2, 3} | `point dimension N is neither 2 nor 3` |
 | entity value (`Node`, `Relationship`, `Path`) | `entity type T does not bind as a parameter; pass its Properties (a Path: its elements) explicitly` |
 | a value nesting deeper than 100 levels (a cyclic value — a map holding itself, a self-referential struct pointer — reaches the same refusal) | `value nests deeper than 100 levels` |
@@ -227,7 +231,7 @@ alive:
   place.
 - `Result.Plan` — the statement's structured plan (LABS-418, ADR-0381) as typed
   values: `*PlanDocument` (`Schema`, `Profiled`, `Statement`, `Root`), `PlanNode`
-  (`Operator`, `Details`, `Identifiers`, `EstimatedRows`, `Actual`, `Children`,
+  (`Operator`, `Details`, `Identifiers`, `EstimatedRows`, `EstimateProvenance`, `Actual`, `Children`,
   `Warnings`), `PlanActual` (the PROFILE metrics) and `PlanStart`; `nil` on a plain
   run. Each node's `Warnings` carry the operator's remedy-bearing notifications
   (ADR-0363), joined by operator id.

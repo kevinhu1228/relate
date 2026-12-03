@@ -412,7 +412,7 @@ pub(crate) fn walk_exact_trail(
         ids,
         graph,
         rel_idx,
-        path.has_path_name(),
+        path.binds_path_value(),
         rung,
     ) {
         return Ok(());
@@ -475,7 +475,7 @@ pub(crate) fn walk_var_length(
     state: PathRow,
     vw: VarWalk,
     admit: &dyn Fn(&Row, &UsedRels, &[RelId], NodeId, RelId) -> Result<Option<NodeId>>,
-    descend: &mut dyn FnMut(Row, UsedRels, NodeId) -> Result<bool>,
+    descend: &mut dyn FnMut(Row, UsedRels, NodeId, u32) -> Result<bool>,
 ) -> Result<bool> {
     let PathRow { row, used } = state;
     let VarWalk {
@@ -492,9 +492,9 @@ pub(crate) fn walk_var_length(
         // The one commit step (reconcile → bind → consume, stamping the
         // walk's precomputed rel rung); a trail that does not reconcile
         // with a pre-bound binding is skipped as an answer, never a
-        // prune of the walk (LABS-811): a pre-bound trail longer than
-        // this prefix extends through the rejected prefix, so the
-        // enumeration below must keep going.
+        // prune of the walk: a pre-bound trail longer than this prefix
+        // extends through the rejected prefix, so the enumeration below
+        // must keep going.
         if commit_trail(
             &mut row2,
             &mut used2,
@@ -502,10 +502,10 @@ pub(crate) fn walk_var_length(
             &trail,
             graph,
             rel_idx,
-            path.has_path_name(),
+            path.binds_path_value(),
             rung,
         ) {
-            halted = descend(row2, used2, current)?;
+            halted = descend(row2, used2, current, hops)?;
         }
     }
     if hops >= max_h || halted {

@@ -501,12 +501,6 @@ pub fn lower_type_expr(t: &cl::TypeExpr) -> mdb::TypeExpr {
     }
 }
 
-/// Whether `e` is the boolean literal `want` — the absorbing constant of
-/// `x OR true` / `x AND false`.
-fn is_bool_literal(e: &cl::Expr, want: bool) -> bool {
-    matches!(e, cl::Expr::Literal(cl::LiteralValue::Bool(v)) if *v == want)
-}
-
 /// The top-level `AND` conjuncts of a boolean expression, flattened
 /// left-recursively and paren-transparent — the one spelling every
 /// AND-splitting reader of the parser AST calls (the SEARCH inner-WHERE
@@ -568,27 +562,21 @@ pub(super) fn unary_op(op: &str) -> Result<mdb::UnaryOp> {
     })
 }
 
-/// A boolean connective's absorbing-constant fold (the reference engine's
-/// rewriter folds it before variable resolution, so the unreachable operand
-/// is never planned or evaluated: `MiscAcceptance` "IN predicate with
-/// undefined variable is accepted when it can be rewritten away"). Exact
-/// under Cypher's three-valued logic (`null OR true` is `true`, `null AND
-/// false` is `false`).
+/// A boolean connective lowers both operands unconditionally — including
+/// one that is an absorbing boolean constant (`x OR true`, `x AND
+/// false`): live Neo4j still resolves the other operand's variables in
+/// that shape (`true OR zz` raises `Variable 'zz' not defined`), so
+/// folding the dead operand away here, before the planner's variable
+/// resolution ever sees it, would silently accept what live rejects.
+/// [`mdb::BinaryOp::absorbing_constant`] reads the same shape after
+/// lowering: the planner uses it to exempt a statically non-boolean dead
+/// operand from the static-type rule (ADR-0511), and the executor uses it
+/// to skip evaluating the dead operand's value, so neither needs a fold
+/// here.
 fn binary_expr(b: &cl::BinaryExpr) -> Result<mdb::Expr> {
-    let op = bin_op(b.op)?;
-    match op {
-        mdb::BinaryOp::Or if is_bool_literal(&b.left, true) || is_bool_literal(&b.right, true) => {
-            Ok(mdb::Expr::Bool(true))
-        }
-        mdb::BinaryOp::And
-            if is_bool_literal(&b.left, false) || is_bool_literal(&b.right, false) =>
-        {
-            Ok(mdb::Expr::Bool(false))
-        }
-        _ => Ok(mdb::Expr::Binary {
-            op,
-            left: Box::new(lower_expr(&b.left)?),
-            right: Box::new(lower_expr(&b.right)?),
-        }),
-    }
+    Ok(mdb::Expr::Binary {
+        op: bin_op(b.op)?,
+        left: Box::new(lower_expr(&b.left)?),
+        right: Box::new(lower_expr(&b.right)?),
+    })
 }

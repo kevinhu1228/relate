@@ -11,6 +11,7 @@ title: The obfuscated literal gates at the lexer
 REFERENCES:
   - "[[adr/0371-preview-feature-gating]]"
   - "[[adr/0378-ontology-procedures-preview-gate]]"
+  - "[[adr/0756-hidden-preview-rows]]"
 ---
 
 # ADR-0454: The obfuscated literal gates at the lexer
@@ -74,3 +75,10 @@ resolved preview set, so no second configuration surface exists.
 - The disabled form's error text is the parser's ordinary
   `unexpected token "*"` message, not the authored preview text; that is
   the pinned Neo4j behavior, accepted deliberately.
+
+## Later references
+
+- [ADR-0756](./0756-hidden-preview-rows.md) hides this row: its scope name resolves
+  through no preview source. The gate and the lexer option stay; the
+  disabled form was already the parser's own syntax error, so nothing
+  about the closed side changes.

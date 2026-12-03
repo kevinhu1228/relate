@@ -20,8 +20,10 @@ pub mod checkpoint;
 pub mod env_seam;
 pub mod fulltext;
 pub mod ontology;
+pub mod plan;
 pub mod show_variants;
 pub mod store;
+pub mod vault;
 
 use std::collections::BTreeMap;
 
@@ -78,12 +80,18 @@ pub fn set_preview_once(features: &str) {
 
 /// Assert that `query` fails closed with the authored preview-gate error for
 /// `feature` (ADR-0371) — the one closed-side assertion every gated-feature
-/// test binary shares. The expected text comes from
-/// [`relate_core::preview_feature_disabled_text`], the engine's single
-/// source of the message, so no fixture re-spells it.
-pub fn assert_preview_closed(feature: relate_core::PreviewFeature, query: &str) {
+/// test binary shares, over a caller-owned connection: the expected text
+/// comes from [`relate_core::preview_feature_disabled_text`], the engine's
+/// single source of the message, so no fixture re-spells it. Returns the
+/// rendered error, so a caller pins further properties of the same run
+/// instead of re-running the query.
+pub fn assert_preview_closed_on(
+    connection: &mut relate::Connection,
+    feature: relate_core::PreviewFeature,
+    query: &str,
+) -> String {
     let expected = relate_core::preview_feature_disabled_text(feature);
-    let error = connection()
+    let error = connection
         .query(query)
         .expect_err("a gated feature must fail closed without the opt-in");
     let rendered = error.to_string();
@@ -91,6 +99,12 @@ pub fn assert_preview_closed(feature: relate_core::PreviewFeature, query: &str) 
         rendered.contains(&expected),
         "{query}: expected the authored preview error {expected:?}, got {rendered}"
     );
+    rendered
+}
+
+/// [`assert_preview_closed_on`] on a fresh connection — the common case.
+pub fn assert_preview_closed(feature: relate_core::PreviewFeature, query: &str) {
+    assert_preview_closed_on(&mut connection(), feature, query);
 }
 
 /// A fresh connection on a fresh in-memory store, its session namespace set
@@ -114,6 +128,30 @@ pub fn connection() -> relate::Connection {
 /// so the one documented test-store open path stays the only one.
 pub fn connection_with(options: relate::OpenOptions) -> relate::Connection {
     env_seam::open(":memory:", options).connect().unwrap()
+}
+
+/// The gated suites' typed opt-in (ADR-0756): `OpenOptions` carrying
+/// `features`, built from the registry's own fixture constructor — the
+/// one construction every gated fixture shares, so a suite opts in by
+/// naming only its feature list. A hidden scope's enabled path is opted
+/// in the same way as a listed one's: through the typed option, never a
+/// name-resolved source.
+pub fn preview_options(features: &[relate::PreviewFeature]) -> relate::OpenOptions {
+    let preview = features
+        .iter()
+        .fold(relate::PreviewFeatures::none(), |set, feature| {
+            set.with_feature(*feature)
+        });
+    relate::OpenOptions {
+        preview,
+        ..Default::default()
+    }
+}
+
+/// [`connection_with`] on [`preview_options`] — the gated suite's
+/// connection in one call.
+pub fn gated_connection(features: &[relate::PreviewFeature]) -> relate::Connection {
+    connection_with(preview_options(features))
 }
 
 /// A fresh `Database` handle on a fresh in-memory store, for the tests
@@ -284,6 +322,16 @@ pub fn first_column_ints(result: &relate::QueryResult) -> Vec<i64> {
     })
 }
 
+/// [`run`] `query`, then its first column as `i64`s ([`first_column_ints`]).
+pub fn column_ints(connection: &mut relate::Connection, query: &str) -> Vec<i64> {
+    first_column_ints(&run(connection, query))
+}
+
+/// [`run`] `query`, then its first column as `String`s ([`first_column_strings`]).
+pub fn column_strings(connection: &mut relate::Connection, query: &str) -> Vec<String> {
+    first_column_strings(&run(connection, query))
+}
+
 /// The first column of every result row as a `Value` — the Value twin of
 /// [`first_column_strings`], the shape the LABS-1584 gap-4 visibility
 /// assertions spelled inline four times over.
@@ -348,13 +396,6 @@ pub fn two_label_store() -> relate::Connection {
     conn.query("CREATE (:City)").unwrap();
     conn
 }
-/// The plan tree an `EXPLAIN`/`PROFILE` statement stamps on its result —
-/// the shared guarded accessor: the per-test files never re-spell
-/// `plan_root().expect(…)`.
-pub fn plan(result: &relate::QueryResult) -> &relate::PlanNode {
-    result.plan_root().expect("EXPLAIN/PROFILE stamps the plan")
-}
-
 /// The notification kinds of one result, in list order — the shared
 /// helper of the notification test files.
 pub fn kinds(result: &relate::QueryResult) -> Vec<relate_model::wire::NotificationKind> {
@@ -409,51 +450,6 @@ pub fn only_notification(
     }
 }
 
-/// The first node with the given operator name, pre-order — the shared
-/// fixture for pinning an affected operator in a plan tree (ADR-0359:
-/// the engine emits the tree only, so assertions target operators, not
-/// rendered lines).
-/// The first (pre-order) node with the given operator name — the
-/// early-return view of [`find_nodes`], one recursion for the one
-/// matching policy.
-pub fn find_node<'a>(node: &'a relate::PlanNode, operator: &str) -> Option<&'a relate::PlanNode> {
-    find_nodes(node, operator).into_iter().next()
-}
-
-/// Every node with the given operator name, pre-order — the shared
-/// fixture for counting a statement's occurrences of an operator.
-pub fn find_nodes<'a>(node: &'a relate::PlanNode, operator: &str) -> Vec<&'a relate::PlanNode> {
-    let mut collected = Vec::new();
-    collect_nodes(node, operator, &mut collected);
-    collected
-}
-
-/// One plan-tree metric, folded: `of` over every node's stamped
-/// metrics, summed — a whole statement's store work, for shapes too
-/// small to pin per operator. An unstamped node (a never-executed arm)
-/// contributes zero: it did no work.
-pub fn tree_metric(node: &relate::PlanNode, of: fn(&relate::ClauseMetrics) -> u64) -> u64 {
-    node.metrics.as_ref().map_or(0, of)
-        + node
-            .children
-            .iter()
-            .map(|child| tree_metric(child, of))
-            .sum::<u64>()
-}
-
-fn collect_nodes<'a>(
-    node: &'a relate::PlanNode,
-    operator: &str,
-    collected: &mut Vec<&'a relate::PlanNode>,
-) {
-    if node.operator == operator {
-        collected.push(node);
-    }
-    for child in &node.children {
-        collect_nodes(child, operator, collected);
-    }
-}
-
 /// `Value::List` from a Rust vec (F-1-4: one definition — the three test
 /// files that each copied it now share this one).
 pub fn list(values: Vec<relate::Value>) -> relate::Value {
@@ -469,6 +465,14 @@ pub fn params(entries: &[(&str, relate::Value)]) -> BTreeMap<String, relate::Val
         .iter()
         .map(|(name, value)| ((*name).to_string(), value.clone()))
         .collect()
+}
+
+/// A temporal DATE value built from its ISO text — the bound-parameter
+/// fixture the boolean-operand and `keys()` suites share, so the
+/// constructor spelling and its `expect` live once.
+pub fn date_value(text: &str) -> relate::Value {
+    relate_core::temporal::construct_named("date", &[relate::Value::String(text.into())])
+        .expect("the fixture text parses")
 }
 
 /// The `file://` URL of a local path, as the `LOAD CSV` local-file policy
@@ -710,6 +714,13 @@ pub fn scalar_one(connection: &mut relate::Connection, query: &str) -> relate::V
     let mut rs = rows(connection, query);
     assert_eq!(rs.len(), 1, "{query}: expected a single row");
     rs.remove(0).remove(0)
+}
+
+/// The single-row integer `count(…)` of `query`, which must succeed.
+pub fn count(connection: &mut relate::Connection, query: &str) -> i64 {
+    scalar_one(connection, query)
+        .as_int()
+        .unwrap_or_else(|| panic!("{query}: expected an integer scalar"))
 }
 
 /// Every column of the exactly-one row (the all-columns twin of

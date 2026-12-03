@@ -428,28 +428,30 @@ impl<'a> Parser<'a> {
         }
         let pattern = paths.into_iter().next().unwrap();
 
+        // openCypher's grammar allows any number of action clauses after the
+        // pattern (`(ON CREATE SET items | ON MATCH SET items)*`), including
+        // the same kind twice — each applies, in written order, so repeated
+        // clauses accumulate rather than replace.
         let mut on_create = Vec::new();
         let mut on_match = Vec::new();
 
         while self.peek_type() == TokenType::ON {
             self.next_token();
             let tok = self.next_token();
-            match tok.ty {
-                TokenType::CREATE => {
-                    self.expect(TokenType::SET)?;
-                    on_create = self.parse_set_items()?;
-                }
-                TokenType::MATCH => {
-                    self.expect(TokenType::SET)?;
-                    on_match = self.parse_set_items()?;
-                }
+            // The match selects the accumulator; the `ON <kind> SET <items>`
+            // grammar step below is stated once for both kinds.
+            let items = match tok.ty {
+                TokenType::CREATE => &mut on_create,
+                TokenType::MATCH => &mut on_match,
                 _ => {
                     return Err(self.error_at_token(
                         &tok,
                         format!("expected CREATE or MATCH after ON, got {:?}", tok.literal),
                     ));
                 }
-            }
+            };
+            self.expect(TokenType::SET)?;
+            items.extend(self.parse_set_items()?);
         }
 
         Ok(Clause::Merge(MergeClause {

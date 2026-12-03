@@ -1,19 +1,30 @@
 //! OpenCypher AST (ADR-0007): the statement and clause model, with the pure
 //! `Expr`-shape recognizers beside it. The expression model itself
 //! ([`Expr`] and its two carried types) lives in [`expr`], the pattern
-//! model ([`PathPattern`] and its element, label and type vocabularies) in
-//! [`pattern`], and both are re-exported here, so the public path stays
-//! `ast::*`.
+//! model ([`PathPattern`] and its element vocabulary) in [`pattern`],
+//! the label and type expression vocabulary ([`LabelExpr`] and kin) in
+//! [`label_expr`], the shared body-descent classification fold
+//! ([`ConcludingVerdict`] and its two entries) in [`body_descent`], and
+//! all four are re-exported here, so the public path stays `ast::*`.
 
 use relate_names::SmallName;
 
 use crate::search::SearchSpec;
 
+mod body_descent;
+#[cfg(any(test, feature = "test-hooks"))]
+#[doc(hidden)]
+pub mod body_descent_fixtures;
+#[cfg(test)]
+mod body_descent_tests;
 mod call;
 mod expr;
+mod label_expr;
 mod pattern;
+pub use body_descent::*;
 pub use call::*;
 pub use expr::*;
+pub use label_expr::*;
 pub use pattern::*;
 
 #[derive(Debug, Clone, PartialEq)]
@@ -46,41 +57,6 @@ impl Query {
     /// pass, ADR-0669), so none re-spells the two conjuncts.
     pub fn is_single_flat_part(&self) -> bool {
         self.next.is_none() && self.parts.len() == 1
-    }
-
-    /// Whether this query projects columns: its true final stage (the end of
-    /// its `NEXT` chain, not merely its own part list) ends in a `RETURN`,
-    /// or in a `CONDITIONAL` / nested `CALL { … }` that projects. A body
-    /// that does not — an update clause, a bare procedure call — leaves a
-    /// `CALL { … }` a *unit* subquery.
-    ///
-    /// The one IR spelling of the fact: the planner's subquery-scope fold
-    /// and the redundant-`OPTIONAL` notification detector both read it.
-    pub fn projects_columns(&self) -> bool {
-        // A `Query` invariantly carries at least one part (the executor
-        // spells the same invariant at its `stage_export_columns` sites); an
-        // empty `parts` is a broken invariant to surface, never a "does not
-        // project" verdict.
-        let part = self
-            .final_stage()
-            .parts
-            .last()
-            .expect("a Query invariantly carries at least one part");
-        match part.clauses.last() {
-            Some(Clause::Return { .. }) => true,
-            // A `WHEN` clause invariantly carries at least one branch — the
-            // grammar pushes one before its loop can break — so the first
-            // branch stands in for the whole clause, as the front
-            // validator's twin spells it.
-            Some(Clause::Conditional { branches, .. }) => {
-                let (_, branch) = branches
-                    .first()
-                    .expect("a WHEN clause has at least one branch");
-                branch.projects_columns()
-            }
-            Some(Clause::CallSubquery { query, .. }) => query.projects_columns(),
-            _ => false,
-        }
     }
 }
 
@@ -414,6 +390,24 @@ impl Clause {
             _ => None,
         }
     }
+
+    /// Whether this clause is a void procedure call by its written tail —
+    /// a `CALL` with no `YIELD`. The compile-time 42N25 check rejects a
+    /// non-void call without `YIELD` anywhere inside a query — top-level
+    /// parts and every nested body alike — so a written tail without
+    /// `YIELD` always denotes the void call and no reader of this fact
+    /// needs a registry lookup. The one spelling of the void-tail fact:
+    /// the executor's concluding-clause decision (its `Call` arm's
+    /// seeding answer), the expression-subquery row fold
+    /// (`subquery_eval`), and the planner's conditional arm
+    /// classification all derive it here rather than re-reading
+    /// `YieldItems::has_yield`.
+    pub fn is_void_call(&self) -> bool {
+        matches!(
+            self,
+            Clause::Call { yield_items, .. } if !yield_items.has_yield()
+        )
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -578,6 +572,27 @@ pub enum BinaryOp {
     Regex,
 }
 
+/// The comparison-operator vocabulary every predicate consumer shares —
+/// aggregate folds, the batch scan-filter chain, the contracted kernel
+/// programs, the scan-predicate specialization, and the flat node-predicate
+/// bytecode evaluator — one table, every consumer, never a second list.
+pub fn is_pred_op(op: BinaryOp) -> bool {
+    matches!(
+        op,
+        BinaryOp::Eq
+            | BinaryOp::Neq
+            | BinaryOp::Lt
+            | BinaryOp::Gt
+            | BinaryOp::Lte
+            | BinaryOp::Gte
+            | BinaryOp::In
+            | BinaryOp::StartsWith
+            | BinaryOp::EndsWith
+            | BinaryOp::Contains
+            | BinaryOp::Regex
+    )
+}
+
 impl Projection {
     /// Column name of this projection item.
     ///
@@ -687,6 +702,7 @@ mod tests {
         PathPattern {
             variable: variable.map(SmallName::from_name),
             subpath_variable: subpath_variable.map(SmallName::from_name),
+            length_variable: None,
             elements: vec![],
             nodes: vec![],
             rels: vec![],

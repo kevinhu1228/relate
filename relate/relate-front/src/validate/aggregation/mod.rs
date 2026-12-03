@@ -32,7 +32,7 @@ use relate_parser::{
 };
 
 use crate::agg::contains_aggregation;
-use crate::ast::collect::{clause_introduced_names, collect_expr_variables, projected_names};
+use crate::ast::collect::collect_expr_variables;
 use crate::ast::naming::effective_expr;
 use crate::ast::tree::{unparen, var_property, walk_expr_with, SubqueryDescent};
 
@@ -269,21 +269,6 @@ fn collect_non_agg_variables(expr: &Expr, vars: &mut IdentHashSet<SmallName>) {
     );
 }
 
-/// The mixed-star projection policy, the one spelling both projection
-/// consumers in this module use (the RETURN DISTINCT orderable set and
-/// the WITH scope reset): the canonical [`projected_names`] sliced from
-/// the first `*` item — the star carries the incoming scope through,
-/// post-star items add their names on top, pre-star items are replaced
-/// away; no star, the slice is the whole list (the engine's established
-/// mixed-star dialect; `WITH a, *` parses and runs).
-fn star_sliced_names(
-    items: &[ReturnItem],
-    bound: &IdentHashSet<SmallName>,
-) -> IdentHashSet<SmallName> {
-    let star = items.iter().position(|i| i.all).unwrap_or(0);
-    projected_names(&items[star..], bound)
-}
-
 /// The one "is this expression verbatim one of the clause's projected
 /// items" predicate. The ORDER BY restated-projection exemptions
 /// (`RETURN DISTINCT length(p) ORDER BY length(p)`, ReturnOrderBy6 [5]'s
@@ -343,14 +328,10 @@ fn check_projection_items(
 }
 
 /// A projection clause (`RETURN`/`WITH`) as one value: the parts every
-/// projection check consumes, plus which kind it is (a WITH replaces the
-/// scope driver's scope; a RETURN is final). The one extraction — the scope
-/// driver and the ORDER BY battery both consume it
-/// (AGENTS.md one-canonical-helper-per-policy).
+/// projection check consumes. The one extraction — the scope driver and
+/// the ORDER BY battery both consume it (AGENTS.md
+/// one-canonical-helper-per-policy).
 struct ProjectionParts<'a> {
-    /// Which projection kind the clause is: a WITH replaces the scope
-    /// driver's scope; a RETURN is final.
-    kind: ProjectionKind,
     items: &'a [ReturnItem],
     group_by: Option<&'a GroupBySpec>,
     order_by: &'a [OrderByItem],
@@ -361,17 +342,10 @@ struct ProjectionParts<'a> {
     distinct: bool,
 }
 
-/// The two projection kinds.
-enum ProjectionKind {
-    Return,
-    With,
-}
-
 /// The projection parts of a clause, or `None` for a non-projection clause.
 fn projection_parts(clause: &Clause) -> Option<ProjectionParts<'_>> {
     match clause {
         Clause::Return(rc) => Some(ProjectionParts {
-            kind: ProjectionKind::Return,
             items: &rc.items,
             group_by: rc.group_by.as_ref(),
             order_by: &rc.order_by,
@@ -379,7 +353,6 @@ fn projection_parts(clause: &Clause) -> Option<ProjectionParts<'_>> {
             distinct: rc.distinct,
         }),
         Clause::With(wc) => Some(ProjectionParts {
-            kind: ProjectionKind::With,
             items: &wc.items,
             group_by: wc.group_by.as_ref(),
             order_by: &wc.order_by,
@@ -387,17 +360,6 @@ fn projection_parts(clause: &Clause) -> Option<ProjectionParts<'_>> {
             distinct: wc.distinct,
         }),
         _ => None,
-    }
-}
-
-/// The scope-absorption policy, one owner: a non-projection clause extends
-/// the driver's scope with the names the canonical per-clause fold
-/// introduces (LABS-518) — except MERGE and CALL-procedure, which stay
-/// deliberately out (never tracked here; the scope feeds only the
-/// DISTINCT/ORDER BY checks).
-fn extend_aggregation_scope(scope: &mut IdentHashSet<SmallName>, clause: &Clause) {
-    if !matches!(clause, Clause::Merge(_) | Clause::CallProcedure(_)) {
-        scope.extend(clause_introduced_names(clause));
     }
 }
 
@@ -415,38 +377,39 @@ pub fn validate_aggregation_semantics(stmt: &Statement) -> Result<(), EngineErro
     let mut scope: IdentHashSet<SmallName> = IdentHashSet::default();
 
     for clause in &stmt.clauses {
-        // Both projection kinds run one check sequence (LABS-665): the item
-        // checks, then the clause-level ORDER BY policy — a WITH additionally
-        // replaces the scope with its projected variables.
-        match projection_parts(clause) {
-            Some(parts) => {
-                check_grouping_element_aliases(parts.group_by, parts.items)?;
-                // Collect grouping key expressions once for the clause
-                // (explicit GROUP BY keys when present, otherwise the
-                // non-aggregation items); the item checks and the ORDER BY
-                // check share them.
-                let grouping_key_exprs = grouping_key_exprs(parts.group_by, parts.items);
-                check_projection_items(parts.items, &grouping_key_exprs)?;
-                check_clause_aggregate_arity(parts.items, &grouping_key_exprs, parts.order_by)?;
+        // Both projection kinds run one check sequence (LABS-665) over the
+        // incoming scope: the item checks, then the clause-level ORDER BY
+        // policy.
+        if let Some(parts) = projection_parts(clause) {
+            check_grouping_element_aliases(parts.group_by, parts.items)?;
+            // Collect grouping key expressions once for the clause
+            // (explicit GROUP BY keys when present, otherwise the
+            // non-aggregation items); the item checks and the ORDER BY
+            // check share them.
+            let grouping_key_exprs = grouping_key_exprs(parts.group_by, parts.items);
+            check_projection_items(parts.items, &grouping_key_exprs)?;
+            check_clause_aggregate_arity(parts.items, &grouping_key_exprs, parts.order_by)?;
 
-                // No local no-aggregation ORDER BY re-check: the battery's
-                // validate_order_by_aggregation (which runs at validate
-                // time, before lowering calls this validator, lower/mod.rs)
-                // already rejects it with the identical predicate —
-                // including the DISTINCT and explicit GROUP BY exemptions
-                // (ADR-0453) — one owner for the policy.
-                order_by::check_projection_subclauses(&parts, &grouping_key_exprs, &scope)?;
-
-                // A WITH replaces the scope with its projected variables
-                // through [`star_sliced_names`]; a RETURN is final.
-                if matches!(parts.kind, ProjectionKind::With) {
-                    scope = star_sliced_names(parts.items, &scope);
-                }
-            }
-            // [`extend_aggregation_scope`] owns the fold and its two
-            // exclusions (MERGE, CALL-procedure).
-            None => extend_aggregation_scope(&mut scope, clause),
+            // No local no-aggregation ORDER BY re-check: the battery's
+            // validate_order_by_aggregation (which runs at validate
+            // time, before lowering calls this validator, lower/mod.rs)
+            // already rejects it with the identical predicate —
+            // including the DISTINCT and explicit GROUP BY exemptions
+            // (ADR-0453) — one owner for the policy.
+            order_by::check_projection_subclauses(&parts, &grouping_key_exprs, &scope)?;
         }
+        // Every clause advances the scope through the one scope-lifecycle
+        // fold (LABS-518) — the same canonical WITH star rule every other
+        // scope walk applies (a `*` item carries the incoming scope
+        // through and every explicit item lands), with a RETURN
+        // introducing nothing (a no-op advance). Every binding kind joins
+        // the scope exactly like every other: a CALL-procedure's yields,
+        // a MERGE's pattern variables, a `CALL { }` subquery's exports.
+        // This scope is what a DISTINCT/aggregating projection's
+        // subclause checks resolve a `*` item against, so a clause kind
+        // the fold drops made `WITH DISTINCT * WHERE <binding>` fail with
+        // `variable not defined` while its MATCH-sourced twin passed.
+        crate::call_scope::advance_scope(&mut scope, clause);
     }
     Ok(())
 }
@@ -593,7 +556,10 @@ fn check_grouping_element_aliases(
                     "invalid grouping element. The grouping element '{}' is not a valid \
                      grouping key. A grouping element that references the projection item \
                      alias `{base}` must be a simple variable reference",
-                    grouping_element_text(key)
+                    // The one structural renderer, with this rejection's
+                    // placeholder for a shape outside the grouping
+                    // vocabulary.
+                    crate::ast::structural_expr_text(key, "<grouping element>")
                 ),
             ));
         }
@@ -619,27 +585,6 @@ fn projection_item_expr<'a>(items: &'a [ReturnItem], name: &SmallName) -> Option
                     && matches!(effective_expr(item), Expr::Variable(v) if v == name))
         })
         .map(effective_expr)
-}
-
-/// Render a grouping element for the 42I80 description: the expression's
-/// source text is not kept on the AST node, so the two shapes a grouping
-/// element takes in this rejection — a property access and a binary
-/// expression — are spelled structurally.
-fn grouping_element_text(expr: &Expr) -> String {
-    match expr {
-        Expr::Property(property) => match &property.expr {
-            Expr::Variable(base) => format!("{base}.{}", property.property),
-            other => format!("{}.{}", grouping_element_text(other), property.property),
-        },
-        Expr::Variable(name) => name.to_string(),
-        Expr::Binary(binary) => format!(
-            "{} {} {}",
-            grouping_element_text(&binary.left),
-            binary.op,
-            grouping_element_text(&binary.right)
-        ),
-        _ => "<grouping element>".to_string(),
-    }
 }
 
 #[cfg(test)]

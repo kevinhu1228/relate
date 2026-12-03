@@ -2,7 +2,8 @@
 type: adr
 area: infra
 name: 0212-tck-release-in-ci
-status: proposed
+status: superseded
+status_note: by [ADR-0252](./0252-corpus-family-single-job.md)
 tags:
   - ci
   - conformance

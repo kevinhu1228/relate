@@ -5,7 +5,7 @@
 
 use crate::common;
 
-use common::{connection, first_column_ints, list, map, params, run, scalar_one};
+use common::{column_ints, connection, count, list, map, params, run};
 use relate::{Connection, Database, Value};
 use relate_test_support::uri;
 
@@ -61,15 +61,6 @@ fn point_index_seek_correct_after_file_reopen() {
     let db = Database::open(uri(dir.path())).unwrap();
     let mut c = db.connect().unwrap();
     near_point_queries(&mut c);
-}
-
-fn ids(c: &mut Connection, statement: &str) -> Vec<i64> {
-    first_column_ints(&run(c, statement))
-}
-
-/// The single-row integer `count(…)` of `statement`, which must succeed.
-fn count(c: &mut Connection, statement: &str) -> i64 {
-    scalar_one(c, statement).as_int().expect("count")
 }
 
 /// The corpus distance predicate: `point.distance(n.geo, origin) [op] radius`.
@@ -134,16 +125,22 @@ fn wgs84_distance_seek_past_a_quarter_circumference_matches_the_scan() {
     ];
     let statement =
         |predicate: String| format!("MATCH (n:A) WHERE {predicate} RETURN n.id AS id ORDER BY id");
+    // Before the index exists only the general path can answer: pin the
+    // table there independently of the seek.
     for (origin, radius, op, want) in cases {
         let stmt = statement(distance_scan(origin, *radius, op));
-        assert_eq!(ids(&mut c, &stmt), *want, "scan: {stmt}");
+        assert_eq!(column_ints(&mut c, &stmt), *want, "scan: {stmt}");
     }
     run(&mut c, "CREATE POINT INDEX geo41 FOR (n:A) ON (n.geo)");
     for (origin, radius, op, want) in cases {
         let indexed = statement(distance_seek(origin, *radius, op));
-        assert_eq!(ids(&mut c, &indexed), *want, "seek: {indexed}");
+        assert_eq!(column_ints(&mut c, &indexed), *want, "seek: {indexed}");
         let control = statement(distance_scan(origin, *radius, op));
-        assert_eq!(ids(&mut c, &control), *want, "control (no seek): {control}");
+        assert_eq!(
+            column_ints(&mut c, &control),
+            *want,
+            "control (no seek): {control}"
+        );
     }
 }
 
@@ -151,10 +148,11 @@ fn wgs84_distance_seek_past_a_quarter_circumference_matches_the_scan() {
 /// residual uses — the oracle for this class is the formula, not live
 /// Neo4j (which disagrees with its own scans past a quarter
 /// circumference).
-fn haversine_m(a_lon: f64, a_lat: f64, b_lon: f64, b_lat: f64) -> f64 {
-    let (lat1, lat2) = (a_lat.to_radians(), b_lat.to_radians());
+/// Points are `[longitude, latitude]` pairs in degrees.
+fn haversine_m(a: [f64; 2], b: [f64; 2]) -> f64 {
+    let (lat1, lat2) = (a[1].to_radians(), b[1].to_radians());
     let alpha = ((lat2 - lat1) / 2.0).sin().powi(2)
-        + lat1.cos() * lat2.cos() * ((b_lon - a_lon).to_radians() / 2.0).sin().powi(2);
+        + lat1.cos() * lat2.cos() * ((b[0] - a[0]).to_radians() / 2.0).sin().powi(2);
     EARTH_RADIUS_METERS * 2.0 * alpha.sqrt().atan2((1.0 - alpha).sqrt())
 }
 
@@ -200,14 +198,19 @@ fn wgs84_distance_seek_matches_haversine_up_to_half_a_circumference() {
     run(&mut c, "CREATE POINT INDEX g41 FOR (n:G) ON (n.geo)");
     let half = std::f64::consts::PI * EARTH_RADIUS_METERS;
     for _ in 0..20 {
-        let (olon, olat) = (
-            (rng.unit() * 2.0 - 1.0) * 180.0,
-            (rng.unit() * 2.0 - 1.0) * 90.0,
-        );
+        // One rounding policy: the origin is rounded once to the nine
+        // decimals the statement renders, and the oracle measures from
+        // that same pair.
+        let round9 = |v: f64| (v * 1e9).round() / 1e9;
+        let origin_pair = [
+            round9((rng.unit() * 2.0 - 1.0) * 180.0),
+            round9((rng.unit() * 2.0 - 1.0) * 90.0),
+        ];
+        let [olon, olat] = origin_pair;
         let radius = rng.unit() * half;
         let want = pts
             .iter()
-            .filter(|(lon, lat)| haversine_m(olon, olat, *lon, *lat) < radius)
+            .filter(|(lon, lat)| haversine_m(origin_pair, [*lon, *lat]) < radius)
             .count() as i64;
         let origin = format!("point({{longitude: {olon:.9}, latitude: {olat:.9}}})");
         let seek = format!(

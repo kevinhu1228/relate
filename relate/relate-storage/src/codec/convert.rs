@@ -79,12 +79,19 @@ pub fn props_from_cypher_json<'a>(
     props: impl IntoIterator<Item = (&'a String, &'a JsonValue)>,
     value_encoding: u64,
 ) -> Result<BTreeMap<String, Value>> {
-    let decoded = match value_encoding {
-        1 => try_json_entries_to_props_legacy(props),
-        // Encoding 3 is value encoding 2 plus the inline ontology field
-        // (ADR-0120 §6); the property encoding is identical.
-        2 | 3 => try_json_entries_to_props_v2(props),
-        _ => return Err(Error::storage("unsupported graph value encoding")),
+    // The one decoder-selection table (ADR-0747): the registry answers
+    // which property codec a marker decodes — never a numeric range
+    // re-derived here. The v2 codec reads both vector spellings and the
+    // `uuid` tag; the pre-packed pair (ADR-0735) is v2 with the
+    // element-wise vector spelling.
+    let decoded = match crate::version::value_encoding::property_codec(value_encoding) {
+        Some(crate::version::value_encoding::PropertyCodec::Legacy) => {
+            try_json_entries_to_props_legacy(props)
+        }
+        Some(crate::version::value_encoding::PropertyCodec::V2) => {
+            try_json_entries_to_props_v2(props)
+        }
+        None => return Err(Error::storage("unsupported graph value encoding")),
     }
     .map_err(|e| Error::storage(format!("invalid graph property {e}")))?;
     // The core bridge maps Geometry to Null, including inside lists and maps.

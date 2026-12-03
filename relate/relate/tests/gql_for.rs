@@ -155,10 +155,10 @@ fn for_shows_the_unwind_plan_operator() {
         .unwrap();
     // The operator shape is identical (the plan's `statement_echo` field
     // alone carries the differing query text).
-    let for_unwind = common::find_node(common::plan(&result), "Unwind")
+    let for_unwind = common::plan::find_node(common::plan::plan(&result), "Unwind")
         .expect("the FOR plan shows the Unwind operator");
-    let unwind_op =
-        common::find_node(common::plan(&unwind), "Unwind").expect("the UNWIND operator");
+    let unwind_op = common::plan::find_node(common::plan::plan(&unwind), "Unwind")
+        .expect("the UNWIND operator");
     assert_eq!(for_unwind, unwind_op);
 }
 

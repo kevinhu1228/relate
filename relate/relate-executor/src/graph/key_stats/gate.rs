@@ -7,6 +7,8 @@
 
 use relate_core::Value;
 
+use super::sketch::identity_hash;
+
 /// Longest string, in bytes, the statistics admit. Short strings are the
 /// structured text (ids, codes, enum labels, names); a longer one is prose
 /// nobody compares for equality, and hashing it costs by length.
@@ -34,6 +36,19 @@ pub(super) enum KeyClass {
     Text,
 }
 
+impl Admission {
+    /// The budget class of an admitted value; `None` for a declined one.
+    /// `KeyClass` is `Admission` without `Declined`, so this is the one
+    /// mapping between them.
+    pub(super) fn class(self) -> Option<KeyClass> {
+        match self {
+            Admission::Structured => Some(KeyClass::Structured),
+            Admission::Text => Some(KeyClass::Text),
+            Admission::Declined => None,
+        }
+    }
+}
+
 /// The gate. An exhaustive match: a new `Value` variant must pick a side
 /// here.
 pub(super) fn admission(value: &Value) -> Admission {
@@ -56,6 +71,14 @@ pub(super) fn admission(value: &Value) -> Admission {
         | Value::Vector { .. }
         | Value::Bytes(_) => Admission::Declined,
     }
+}
+
+/// The one decline decision for a value to read: its class and equality
+/// identity hash, or `None` when the gate declines it or the index declines
+/// its identity (a NaN anywhere inside it).
+pub(super) fn gated(value: &Value) -> Option<(KeyClass, u64)> {
+    let class = admission(value).class()?;
+    Some((class, identity_hash(value)?))
 }
 
 /// Whether the statistics read `value` at all.

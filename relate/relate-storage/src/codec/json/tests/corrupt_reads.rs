@@ -224,3 +224,23 @@ fn json_snapshot_rejects_geometry_v1_v2_memory_vfs() {
     let store = crate::memory_store_with_codec(SnapshotCodecKind::Json).unwrap();
     assert_geometry_snapshots_fail_open(&store, &store.clone());
 }
+
+/// ADR-0747: a `uuid` tag's text is parsed strictly — a malformed value
+/// is refused loudly at the named property path through the load, never
+/// a silent fallback to a user map or a string.
+#[test]
+fn load_rejects_malformed_uuid_at_the_named_property_path() {
+    let store = crate::memory_store_with_codec(SnapshotCodecKind::Json).unwrap();
+    let body = serde_json::json!({
+        "value_encoding": 2,
+        "nodes": [{"id": 1, "labels": ["N"], "properties":
+            {"u": {"__type": "uuid", "value": "not-a-uuid"}}}],
+        "relationships": [], "next_node_id": 2, "next_rel_id": 1
+    });
+    crate::snapshot::put_object(&store, GRAPH_JSON, &serde_json::to_vec(&body).unwrap()).unwrap();
+    let err = load_with_checkpoint_lsn::<relate_executor::Graph>(&store)
+        .err()
+        .unwrap()
+        .to_string();
+    assert!(err.contains("invalid graph property $.u.value"), "{err}");
+}

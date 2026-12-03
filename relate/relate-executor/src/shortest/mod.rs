@@ -18,11 +18,13 @@
 //!
 //! Searches take the graph and the pattern's direction, types and hop
 //! bounds, and return relationship-id trails; callers build paths with
-//! [`path_from_trail`]. Every node entry is one cancellation check
-//! (ADR-0111) and every followed relationship one counted expansion.
+//! [`path_from_trail`]. Every node entry and every followed relationship
+//! is one cancellation check (ADR-0111, ADR-0757), and every followed
+//! relationship one counted expansion.
 
 use std::cell::RefCell;
 use std::collections::HashSet;
+use std::rc::Rc;
 
 use relate_core::{Error, NodeId, Path, RelId, Result};
 use relate_ir::{Direction, NodePattern, PathPattern, RelPattern};
@@ -145,9 +147,33 @@ pub(crate) struct Search<'a, 'g> {
     /// The batched hop reader's reusable buffers, held for the search's
     /// life instead of allocated per node entered.
     pub scratch: RefCell<HopBuf>,
+    /// Optional admission predicate for interior nodes (used by 1-hop
+    /// quantified path patterns carrying inner node labels or predicates).
+    /// `None` admits every interior node without overhead.
+    pub interior: Option<Rc<dyn Fn(NodeId) -> Result<bool> + 'a>>,
 }
 
 impl Search<'_, '_> {
+    /// Whether this search filters interior nodes through an admission predicate.
+    pub(super) fn filters_interior(&self) -> bool {
+        self.interior.is_some()
+    }
+
+    /// Whether `node` may appear as an interior node on a searched path.
+    pub(super) fn admits_interior(&self, node: NodeId) -> Result<bool> {
+        match &self.interior {
+            None => Ok(true),
+            Some(pred) => pred(node),
+        }
+    }
+
+    /// Degree of `node` along this search's direction and types — the
+    /// O(1) edge-count heuristic used by bidirectional searches to expand
+    /// the cheaper frontier side first.
+    #[inline]
+    pub(crate) fn node_degree(&self, node: NodeId) -> usize {
+        self.graph.base().typed_adj_len(node, self.dir, &self.types)
+    }
     /// The same search along the reversed direction.
     pub(crate) fn reversed(&self) -> Self {
         Self {
@@ -166,9 +192,13 @@ impl Search<'_, '_> {
 
     /// Call `f` once per batch of at most `HOP_BATCH` relationships
     /// followed out of `node` along `dir`, each with the node it reaches,
-    /// resolved at the snapshot. This is the one place a node entry is
-    /// polled for cancellation: the sampled tick runs once per entry, never
-    /// per relationship, so callers do not tick again before calling it.
+    /// resolved at the snapshot. This is the one place a node entry and
+    /// the relationships it follows are polled for cancellation
+    /// (ADR-0757): the entry ticks once, and each batch ticks once per
+    /// relationship it hands out, so callers do not tick again around a
+    /// call. The window therefore counts relationships, not entries — a
+    /// hub's one entry can follow thousands of relationships, and the
+    /// kill latency stays bounded by one window of them.
     fn each_hop_batch_along(
         &self,
         dir: Direction,
@@ -182,6 +212,7 @@ impl Search<'_, '_> {
         let result = self
             .graph
             .try_for_each_hop_batch(node, dir, &self.types, &mut buf, |hops| {
+                self.graph.cancel_ticks_n(hops.len())?;
                 note_expands(hops.len());
                 f(hops)
             });
@@ -212,8 +243,8 @@ impl Search<'_, '_> {
 pub(crate) fn followable(start: &NodePattern, rel: &RelPattern, end: &NodePattern) -> bool {
     rel.types_are_complete_filter()
         && rel.properties.is_none()
-        && start.has_static_labels()
-        && end.has_static_labels()
+        && start.labels_serve_by_name()
+        && end.labels_serve_by_name()
 }
 
 /// Whether no relationship occurs twice in `trail`.

@@ -268,8 +268,15 @@ fn exec_ontology_apply(graph: &ExecGraph<'_>) -> Result<ApplyOutcome> {
         relate_parser::AlterGraphTypeVerb::Set,
         &mapping.body,
     )?;
+    // The applied model's name else id — the published model spells a
+    // missing name as the empty string.
+    let named = if doc.name.is_empty() {
+        doc.id.as_str()
+    } else {
+        doc.name.as_str()
+    };
     Ok(ApplyOutcome {
-        ontology: doc.name().unwrap_or_else(|| doc.id()).into(),
+        ontology: named.into(),
         created: delta.created,
         dropped: delta.dropped,
         skipped: mapping.skipped,
@@ -436,7 +443,7 @@ fn compose_ontology_source<'a, P>(
 where
     P: FnMut(&Row) -> Result<Produced> + 'a,
 {
-    let columns: Vec<&'static str> = signature.returns.iter().map(|ret| ret.name).collect();
+    let columns: Vec<&'static str> = signature.return_columns().collect();
     ComposeSource::new(
         &columns,
         yield_items,

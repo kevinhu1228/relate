@@ -10,13 +10,17 @@ use relate_engine_api::RedoOp;
 
 use crate::vfs::{MemoryVfs, Vfs, VfsFile, VfsOpen};
 
+pub(crate) use crate::version::wal::is_ontology_magic;
 /// WAL segment identity header. Shared with native ownership admission so a
 /// segment is recognized by one byte string (ADR-0090). The marker lives in
 /// the store-version registry (ADR-0127); re-exported for existing sites.
 pub use crate::version::wal::CURRENT_MAGIC as MAGIC;
 /// Magic of a segment created while the store holds an ontology
-/// (ADR-0120 §4). Re-exported for the scanner's corruption check and tests.
-pub(crate) use crate::version::wal::ONTOLOGY_MAGIC;
+/// (ADR-0120 §4), beside [`MAGIC`] on the crate's public path so a fixture
+/// that stamps it re-points with the registry. Re-exported for the scanner's
+/// corruption check and tests.
+#[doc(hidden)]
+pub use crate::version::wal::ONTOLOGY_MAGIC;
 pub const CHECKPOINT_BYTES: u64 = 64 * 1024 * 1024;
 pub const CHECKPOINT_COMMITS: u64 = 10_000;
 
@@ -82,8 +86,8 @@ pub struct WalPreflight {
     /// The record's encoding, header stamped in. It also carries whether the
     /// record holds a store-level ontology op (ADR-0120 §3), so
     /// [`Wal::append_preflighted`] applies the §4 rule without re-decoding
-    /// the payload: such an op never lands in an `MDBWAL01` segment — the
-    /// WAL first rotates to a fresh `MDBWAL02` segment.
+    /// the payload: such an op never lands in an `MDBWAL03` segment — the
+    /// WAL first rotates to a fresh `MDBWAL04` segment.
     encoded: EncodedOps,
 }
 
@@ -175,14 +179,14 @@ pub struct Wal {
     read_only: bool,
     /// Whether the store currently holds an ontology, committed or still
     /// pending in this WAL (ADR-0120 §4). Segments created while set start
-    /// with `MDBWAL02`; otherwise `MDBWAL01`. The store layer owns this
+    /// with `MDBWAL04`; otherwise `MDBWAL03`. The store layer owns this
     /// state and drives it through [`Wal::set_ontology_held`]; the WAL
     /// itself sets it when it rotates for an ontology op, and defaults it
     /// from the active segment's magic at open.
     ontology_held: bool,
     /// Identity magic of the active segment. An ontology op may only be
-    /// appended to an `MDBWAL02` segment (ADR-0120 §4); appending one while
-    /// this is `MDBWAL01` rotates to a fresh `MDBWAL02` segment first.
+    /// appended to an `MDBWAL04` segment (ADR-0120 §4); appending one while
+    /// this is `MDBWAL03` rotates to a fresh `MDBWAL04` segment first.
     active_magic: [u8; 8],
     /// The per-record WAL payload cap this handle enforces (ADR-0650): the
     /// bounded encode and the preflight read it at write admission. The
@@ -344,7 +348,7 @@ impl Wal {
     /// re-checked here.
     ///
     /// ADR-0120 §4: a record carrying an ontology op never lands in an
-    /// `MDBWAL01` segment — the WAL first rotates to a fresh `MDBWAL02`
+    /// `MDBWAL03` segment — the WAL first rotates to a fresh `MDBWAL04`
     /// segment.
     pub fn append_preflighted(&mut self, proof: WalPreflight) -> Result<AppendCommitStats> {
         self.ensure_writable()?;
@@ -357,7 +361,7 @@ impl Wal {
         if !tip.admits_lsn(lsn) || !tip.admits_commit_ts(commit_ts) {
             return Err(Error::storage("stale WAL preflight proof"));
         }
-        if encoded.ontology_op() && self.active_magic != *ONTOLOGY_MAGIC {
+        if encoded.ontology_op() && !is_ontology_magic(&self.active_magic) {
             self.rotate_for_ontology_op()?;
         }
         let t0 = Instant::now();
@@ -618,23 +622,23 @@ impl Wal {
             offset: MAGIC.len() as u64,
             commit_ts: self.last_commit_ts,
         });
-        // A follower that has not yet applied the checkpoint reloads rather
-        // than retarget; the cursor's disappearance alone is the walk's to
-        // classify, and an empty inventory is likewise the walk's `Gap`.
+        // The handle's own policy: a follower that has not yet applied the
+        // checkpoint, and whose segment is gone, reloads from the snapshot
+        // instead of retargeting onto the WAL that remains. Every other
+        // verdict — including the cursor's segment being gone for a
+        // follower that has applied the checkpoint — is `follow_walk`'s.
         if !ids.contains(&cursor.seg_id) && self.lsn < checkpoint_lsn {
             return Ok(WalCatchUp::Gap);
         }
-        // The segment walk — which segments a follower reads, the
-        // torn-header tolerance, the shrink exemption — lives in `scan.rs`,
-        // the declared home of framing shared by recovery and follow; this
-        // handle owns the cursor state and the catch-up bookkeeping.
+        // The segment walk lives in `scan.rs`; this handle owns the cursor
+        // state and the catch-up bookkeeping.
         match follow_walk(&*self.inner.vfs, &self.inner.prefix, &ids, cursor)? {
             FollowOutcome::Records { records, next } => Ok(WalCatchUp::Records {
                 records,
                 cursor: next,
             }),
-            FollowOutcome::Idle { at } => {
-                self.commit_follow_cursor(at);
+            FollowOutcome::Idle { next } => {
+                self.commit_follow_cursor(next);
                 Ok(WalCatchUp::Idle)
             }
             FollowOutcome::Gap => Ok(WalCatchUp::Gap),
@@ -672,9 +676,9 @@ impl Wal {
 
     /// ADR-0120 §4: tell the WAL whether the store currently holds an
     /// ontology — committed, or still pending in the WAL. Segments created
-    /// while `held` is set start with `MDBWAL02`; otherwise `MDBWAL01`
+    /// while `held` is set start with `MDBWAL04`; otherwise `MDBWAL03`
     /// (ADR-0120 §8: after the ontology is dropped and a checkpoint
-    /// publishes, new segments are `MDBWAL01` again). The store layer owns
+    /// publishes, new segments are `MDBWAL03` again). The store layer owns
     /// this state; the WAL also sets it itself when it rotates for an
     /// ontology op, and defaults it from the active segment's magic at
     /// open.
@@ -682,7 +686,7 @@ impl Wal {
         self.ontology_held = held;
     }
 
-    /// Whether this WAL currently creates `MDBWAL02` segments (ADR-0120 §4).
+    /// Whether this WAL currently creates `MDBWAL04` segments (ADR-0120 §4).
     pub fn ontology_held(&self) -> bool {
         self.ontology_held
     }

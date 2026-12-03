@@ -1,4 +1,5 @@
-//! Opt in to bounded, rooted local LOAD CSV on an in-memory database.
+//! Opt in to bounded, rooted local LOAD CSV on an in-memory database. Remote
+//! (http) sources are a separate capability: see `load_csv_remote`.
 //! Run: cargo run -p relate --example load_csv
 
 use relate::{Database, OpenOptions, Value};

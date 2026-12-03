@@ -12,7 +12,9 @@ use relate_model::wire::NotificationKind;
 /// `OPTIONAL CALL { … }` over a body with no `RETURN` is a unit subquery:
 /// the `OPTIONAL` adds nothing, so 03N62 fires — in both the scoped and the
 /// unscoped spelling. Without `OPTIONAL` it stays silent, and a body that
-/// projects columns is never a unit subquery.
+/// projects columns is never a unit subquery (a result-returning call may
+/// no longer conclude the statement, REL8-2594, so the projecting control
+/// carries its own `RETURN`).
 #[test]
 fn redundant_optional_subquery_fires_only_for_a_unit_body() {
     let mut conn = connection();
@@ -38,7 +40,7 @@ fn redundant_optional_subquery_fires_only_for_a_unit_body() {
     ));
 
     let projects = conn
-        .query("EXPLAIN OPTIONAL CALL () { CREATE(:A) RETURN 1 AS x }")
+        .query("EXPLAIN OPTIONAL CALL () { CREATE(:A) RETURN 1 AS x } RETURN x")
         .unwrap();
     assert!(!has_notification(
         &projects,

@@ -522,70 +522,50 @@ fn fail_closed_rules() {
     assert!(err.to_string().contains("share the key value"), "{err}");
 }
 
+/// Checkpoints a one-node `Source` graph carrying `properties` and
+/// returns the refusal text.
+fn checkpoint_refusal(properties: Arc<PropertyMap>) -> String {
+    let store = crate::memory_store_with_codec(SnapshotCodecKind::Markdown).unwrap();
+    let graph = Graph::default();
+    graph
+        .load_checkpoint_node(Node {
+            id: 1,
+            labels: Arc::new(vec!["Source".into()]),
+            properties,
+        })
+        .unwrap();
+    graph.set_next_node_id(2);
+    graph.set_commit_ts(1);
+    crate::checkpoint(&store, &graph, None)
+        .unwrap_err()
+        .to_string()
+}
+
 #[test]
 fn key_choice_refusals_name_the_committed_ontology_file() {
-    // The three refusals that fire on the choice of key property
-    // carry the one remedy suffix (REL8-1997): the committed ontology
-    // file declares per-label keys, so a bad learned-or-inferred key
-    // is fixable by declaration — the error says how, never only what
-    // the vault requires. The wording rides the ontology module's
-    // file-name spellings, so the assertion pins that same phrase.
-    let store = crate::memory_store_with_codec(SnapshotCodecKind::Markdown).unwrap();
-    let remedy = "committed ontology file (ontology.yaml or ontology.json)";
-
-    // Missing key property: no string property at all, so the
-    // inference falls to the default 'name' the node does not carry.
-    let graph = Graph::default();
-    graph
-        .load_checkpoint_node(Node {
-            id: 1,
-            labels: Arc::new(vec!["Source".into()]),
-            properties: no_props(),
-        })
-        .unwrap();
-    graph.set_next_node_id(2);
-    graph.set_commit_ts(1);
-    let err = crate::checkpoint(&store, &graph, None).unwrap_err();
-    assert!(err.to_string().contains("has no 'name' property"), "{err}");
-    assert!(err.to_string().contains(remedy), "{err}");
-
-    // Non-string key value: the default 'name' is an integer.
-    let graph = Graph::default();
-    graph
-        .load_checkpoint_node(Node {
-            id: 1,
-            labels: Arc::new(vec!["Source".into()]),
-            properties: props(&[("name", int(42))]),
-        })
-        .unwrap();
-    graph.set_next_node_id(2);
-    graph.set_commit_ts(1);
-    let err = crate::checkpoint(&store, &graph, None).unwrap_err();
-    assert!(
-        err.to_string()
-            .contains("key property 'name' must be a string"),
-        "{err}"
-    );
-    assert!(err.to_string().contains(remedy), "{err}");
-
-    // Empty key value: a string with no representable characters —
-    // the REL8-1922 report's exact refusal.
-    let graph = Graph::default();
-    graph
-        .load_checkpoint_node(Node {
-            id: 1,
-            labels: Arc::new(vec!["Source".into()]),
-            properties: props(&[("name", string(""))]),
-        })
-        .unwrap();
-    graph.set_next_node_id(2);
-    graph.set_commit_ts(1);
-    let err = crate::checkpoint(&store, &graph, None).unwrap_err();
-    assert!(
-        err.to_string().contains("no representable characters"),
-        "{err}"
-    );
-    assert!(err.to_string().contains(remedy), "{err}");
+    // The refusals that fire on the choice of key property carry the one
+    // remedy suffix (REL8-1997): the committed ontology file declares
+    // per-label keys, so a bad learned-or-inferred key is fixable by
+    // declaration. The expected suffix is the helper's own output.
+    let remedy = super::checkpoint::key_property_remedy("Source");
+    let cases: [(&str, Arc<PropertyMap>, &str); 3] = [
+        ("missing key property", no_props(), "has no 'name' property"),
+        (
+            "non-string key value",
+            props(&[("name", int(42))]),
+            "key property 'name' must be a string",
+        ),
+        (
+            "empty key value",
+            props(&[("name", string(""))]),
+            "no representable characters",
+        ),
+    ];
+    for (case, properties, lead) in cases {
+        let err = checkpoint_refusal(properties);
+        assert!(err.contains(lead), "{case}: {err}");
+        assert!(err.ends_with(&remedy), "{case}: {err}");
+    }
 }
 
 #[test]
@@ -702,6 +682,7 @@ mod legacy_adoption;
 mod normalization;
 mod ontology_file;
 mod sidecar_bound;
+mod uuid_durability;
 mod vault_read;
 
 #[cfg(unix)]

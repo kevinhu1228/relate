@@ -11,9 +11,9 @@ title: "CALL { … } IN TRANSACTIONS: the body renders as plan children and PROF
 REFERENCES:
   - "[[adr/0669-in-transactions-batch-pass]]"
   - "[[adr/0660-clause-consumer-batch-stream-contract]]"
-  - "[[adr/0344-query-plan-nodes]]"
-  - "[[adr/0345-plan-wire-form]]"
-  - "[[adr/0210-per-batch-commits]]"
+  - "[[adr/0344-query-plan-node-tree-and-per-operator-metrics]]"
+  - "[[adr/0345-plan-surface-alignment-cli-bolt-http]]"
+  - "[[adr/0210-call-in-transactions-batching]]"
 ---
 
 # ADR-0681: `CALL { … } IN TRANSACTIONS` — the body renders as plan children and PROFILE reports the batch facts

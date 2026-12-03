@@ -36,6 +36,7 @@ pub mod test_opts;
 mod tests;
 mod token_budget;
 mod token_changes;
+mod typed_value;
 
 use std::path::PathBuf;
 use std::str::FromStr;
@@ -45,7 +46,8 @@ use std::thread::JoinHandle;
 use std::time::Duration;
 
 pub use plan_node::{
-    ChildRole, ClauseMetrics, FusedChild, FusedChildMetrics, PlanArtifacts, PlanNode, PlanWarning,
+    ChildRole, ClauseMetrics, FusedChild, FusedChildMetrics, PlanArtifacts, PlanEstimate, PlanNode,
+    PlanWarning,
 };
 pub use relate_core::{
     node_element_id, parse_node_element_id, parse_rel_element_id, rel_element_id,
@@ -59,9 +61,10 @@ pub use binding::{
     binding_error_metadata, execute_wire, params_from_json, params_from_map, params_from_map_with,
     params_from_value, plain_param_value, plan_wire_json, query_result_to_cypher_rows,
     query_result_to_wire, query_stats_to_wire, run_script_wire, timing_stamp_ms,
+    INTERNAL_ERROR_KIND,
 };
 pub use clone::CloneOptions;
-pub use connection::{Connection, Executed, ExecutionFailure, StreamEvent};
+pub use connection::{AccessMode, Connection, Executed, ExecutionFailure, StreamEvent};
 pub use relate_core::deadline::{
     Limit as StatementLimit, TimeoutPolicy, DEFAULT_STATEMENT_TIMEOUT_SECS,
 };
@@ -103,14 +106,16 @@ pub use relate_core::{PreviewFeature, PreviewFeatures};
 /// exit-code classifier, Python and the C ABI derive from, never a second
 /// table.
 pub use relate_error::{
-    client_message, error_info, log_internal_original, ErrorInfo, ErrorStage, INTERNAL_ERROR_INFO,
-    INTERNAL_MESSAGE,
+    client_message, embedded_message, error_info, log_internal_original, ErrorInfo, ErrorStage,
+    INTERNAL_ERROR_INFO, INTERNAL_MESSAGE,
 };
 pub use relate_executor::{
-    BatchFlow, FrontierCounters, FrontierDecline, FrontierDeclineReason, FrontierRunDecline,
-    InTxBatches, KernelRung, MemoCounters, PatternEngine, PhaseTimes, Procedure, PullKind,
-    QueryStats, StartReason, StatementEffect, StoreReads, WalkStart,
+    BatchFlow, CsvRemote, ExpandIntoCounters, FrontierCounters, FrontierDecline,
+    FrontierDeclineReason, FrontierRunDecline, InTxBatches, KernelRung, MemoCounters,
+    PatternEngine, PhaseTimes, Procedure, PullKind, QueryStats, RemoteFailure, StartReason,
+    StatementEffect, StoreReads, VectorScanCounters, WalkStart,
 };
+pub use typed_value::{typed_param_value, typed_response_value, TypedValueError};
 // Research-only (speed-of-light kernels), quarantined behind the
 // non-default `research` cargo feature (ADR-0476): this re-export and the
 // `sol_graph` method on `Database` below compile only under it.
@@ -152,7 +157,7 @@ pub use relate_executor::REARRIVAL_WORK_BUDGET;
 /// shares.
 pub use relate_model::wire::{
     notification_to_neo4j_json, notification_to_wire_json, notifications_to_wire_json,
-    Notification, NotificationCategory, NotificationKind, NotificationSeverity,
+    EstimateProvenance, Notification, NotificationCategory, NotificationKind, NotificationSeverity,
 };
 pub use relate_planner::QueryType;
 // LABS-1120: the plan-cache outcome rides the result header — the one
@@ -381,6 +386,16 @@ pub struct OpenOptions {
     /// the opt-in on any other build fails the open closed naming the
     /// feature, never silently ignored.
     pub vortex_store: bool,
+    /// The typed preview-feature opt-in (ADR-0719): an already-resolved
+    /// set — each surface parses its own spelling once, at its own
+    /// boundary, with [`PreviewFeatures::parse_named`] (the CLI's
+    /// `--preview`, the wasm and Python parameters), so a bad name
+    /// refuses where it was written. Unioned at open with the
+    /// `RELATE_PREVIEW` variable and the store-committed `relate.yaml`
+    /// `preview:` list — additive only, never a removal. The embedder's
+    /// choice, and the only source a wasm host has. The default,
+    /// [`PreviewFeatures::none`], opts into nothing.
+    pub preview: PreviewFeatures,
     /// Snapshot codec for an empty URI (ADR-0050). `None` uses
     /// `RELATE_SNAPSHOT_FORMAT` or the build's default,
     /// [`SnapshotCodecKind::default`] (Parquet with the `parquet` feature,
@@ -402,6 +417,20 @@ pub struct OpenOptions {
     /// Maximum bytes read per CSV source. `None` defaults to 8 MiB; valid
     /// overrides are 1 through 64 MiB. Does not enable file access by itself.
     pub load_csv_max_bytes: Option<u64>,
+    /// The `host:port` a serving surface advertises for this store
+    /// (ADR-0729): the bound address of the Bolt or HTTP listener the
+    /// store is opened for, reported as the `address` column of `SHOW
+    /// DATABASES`. `None` — the default, and the embedded engine — reports
+    /// a null `address`. Installed once on the store-level bundle at open.
+    pub advertised_address: Option<String>,
+    /// The host's fetcher for http(s) `LOAD CSV` sources (ADR-0723). `None`
+    /// — the default — denies every http(s) source with a message saying
+    /// remote sources are not enabled; no environment variable supplies a
+    /// fetcher. The fetcher is read under the same
+    /// `load_csv_max_bytes` limit as a local file, and setting it enables
+    /// neither local files nor anything else: it is independent of
+    /// `load_csv_dir`.
+    pub load_csv_remote: Option<Arc<dyn CsvRemote>>,
     /// How many threads the open's load phase may use: the snapshot decode,
     /// the adjacency rebuild, and a follower's gap reload. `None` uses
     /// `RELATE_LOAD_THREADS`, then the machine's available parallelism.

@@ -9,6 +9,10 @@ $RelateToolsDir = Split-Path -Parent $MyInvocation.MyCommand.Definition
 # CLI (ADR-0594). The package version is the release tag without its `v`,
 # so the template serves every release.
 $RelateAsset = 'relate-windows-amd64.exe'
+
+# The installed binary's file name in the tools directory (install.ps1's
+# $RelateBinName; Install-RelateBinary below is the shared swap).
+$RelateBinName = 'relate.exe'
 $RelateReleaseUrl = 'https://github.com/relatedb/relate/releases/download'
 
 # Install provenance (ADR-0659): the marker beside the real binary - never
@@ -215,6 +219,13 @@ function Get-RelateFileSha256 {
     }
 }
 
+# A certificate thumbprint in the form Windows reports: uppercase hex without
+# spaces. The one normalization for the pinned value and the signer's.
+function ConvertTo-RelateThumbprint {
+    param([string] $Thumbprint)
+    return ($Thumbprint -replace ' ', '').ToUpperInvariant()
+}
+
 # The pinned Authenticode signer thumbprint, normalized to the form Windows
 # reports (uppercase hex without spaces), or a refusal when the package
 # carries no pin - a package that pins nothing installs nothing.
@@ -227,7 +238,7 @@ function Get-RelatePinnedThumbprint {
         Stop-RelateChocolateyInstall ("the package pins no Authenticode signer thumbprint " +
             "($RelateThumbprintFile is missing or empty); installing nothing")
     }
-    return ($thumbprint -replace ' ', '').ToUpperInvariant()
+    return ConvertTo-RelateThumbprint $thumbprint
 }
 
 # The downloaded binary must carry a valid Authenticode signature (ADR-0594)
@@ -241,62 +252,121 @@ function Assert-RelateAuthenticodeSignature {
             "(status: $($signature.Status), $($signature.StatusMessage)); installing nothing")
     }
     $expected = Get-RelatePinnedThumbprint
-    $actual = ($signature.SignerCertificate.Thumbprint -replace ' ', '').ToUpperInvariant()
+    $actual = ConvertTo-RelateThumbprint $signature.SignerCertificate.Thumbprint
     if ($actual -ne $expected) {
         Stop-RelateChocolateyInstall ("$RelateAsset is signed by certificate $actual, " +
             "not the pinned signer $expected; installing nothing")
     }
 }
 
+# Download the release's binary into $WorkDir and return its path only once
+# it has passed the whole fail-closed chain: the SSHSIG-verified checksum
+# set, the signed version binding, the entry hash and the Authenticode pin.
+# The caller installs it; a refusal throws and nothing is returned.
+function Get-RelateChocolateyVerifiedBinary {
+    param([string] $Keygen, [string] $WorkDir, [string] $Tag)
+    $ReleaseUrl = "$RelateReleaseUrl/$Tag"
+    # The signed checksum set (ADR-0115) is the one publication gate: its
+    # signature is verified against the pinned key before it is read, so
+    # the expected binary hash is authenticated, not whatever the network
+    # served, and a published set with no entry for the binary refuses.
+    $sumsPath = Join-Path $WorkDir 'SHA256SUMS'
+    $sigPath = Join-Path $WorkDir 'SHA256SUMS.sig'
+    # These two cannot carry a -Checksum (the set is the source of every
+    # checksum); the pinned-key signature check below authenticates them.
+    Invoke-WebRequest -UseBasicParsing -Uri "$ReleaseUrl/SHA256SUMS" -OutFile $sumsPath
+    Invoke-WebRequest -UseBasicParsing -Uri "$ReleaseUrl/SHA256SUMS.sig" -OutFile $sigPath
+    Assert-RelateManifestSignature -Keygen $Keygen -WorkDir $WorkDir -SigPath $sigPath -SumsPath $sumsPath -Tag $Tag
+    $sums = [Text.Encoding]::UTF8.GetString([IO.File]::ReadAllBytes($sumsPath))
+    Assert-RelateManifestVersion -Sums $sums -Tag $Tag
+    $expected = Get-RelateSumsEntry -Sums $sums -Asset $RelateAsset -Tag $Tag
+
+    # Download inside the staging directory, not into the package
+    # directory: the binary only lands there once it has matched the
+    # authenticated set and its signature.
+    $downloadPath = Join-Path $WorkDir $RelateAsset
+    # -Checksum is the signed-set entry, so Chocolatey itself refuses a
+    # mismatching download; the explicit compare below stays as the
+    # authored refusal.
+    Get-ChocolateyWebFile -PackageName 'relate' -FileFullPath $downloadPath -Url "$ReleaseUrl/$RelateAsset" `
+        -Checksum $expected -ChecksumType 'sha256' | Out-Null
+    $actual = Get-RelateFileSha256 -Path $downloadPath
+    if ($actual -ine $expected) {
+        Stop-RelateChocolateyInstall ("checksum verification failed for $RelateAsset " +
+            "(signed SHA256SUMS $expected, downloaded $actual); installing nothing")
+    }
+    Assert-RelateAuthenticodeSignature -Path $downloadPath
+    return $downloadPath
+}
+
+# Stage the verified binary inside the install directory (same volume) and
+# move it into place, so the final path never holds a partial binary. A
+# running relate.exe cannot be overwritten or deleted on Windows but can be
+# renamed, so an existing binary is first retired to a unique .old- name; if
+# the new binary cannot take its place, the old one is moved back, and if even
+# that fails the error names where the old binary was kept. Retired binaries
+# still running are removed by a later install.
+function Install-RelateBinary {
+    param([string] $Source, [string] $InstallDir)
+    New-Item -ItemType Directory -Force -Path $InstallDir | Out-Null
+    $target = Join-Path $InstallDir $RelateBinName
+    $staged = Join-Path $InstallDir (".$RelateBinName." + [Guid]::NewGuid().ToString('N') + '.tmp')
+    try {
+        [IO.File]::Copy($Source, $staged)
+        $retired = $null
+        if (Test-Path -LiteralPath $target) {
+            $retired = "$target.old-" + [Guid]::NewGuid().ToString('N')
+            [IO.File]::Move($target, $retired)
+        }
+        try {
+            [IO.File]::Move($staged, $target)
+        } catch {
+            $failure = $_
+            if ($retired) {
+                try {
+                    [IO.File]::Move($retired, $target)
+                } catch {
+                    Stop-RelateChocolateyInstall ("could not move the new $RelateBinName into place ($($failure.Exception.Message)) " +
+                        "nor restore the previous one ($($_.Exception.Message)); the previous binary is at $retired")
+                }
+            }
+            throw $failure
+        }
+    } finally {
+        if (Test-Path -LiteralPath $staged) {
+            Remove-Item -LiteralPath $staged -Force -ErrorAction SilentlyContinue
+        }
+    }
+    Get-ChildItem -LiteralPath $InstallDir -Filter "$RelateBinName.old-*" -Force -ErrorAction SilentlyContinue |
+        ForEach-Object { Remove-Item -LiteralPath $_.FullName -Force -ErrorAction SilentlyContinue }
+    return $target
+}
+
 function Install-RelateChocolatey {
     $tag = Get-RelateReleaseTag $env:ChocolateyPackageVersion
-    $releaseUrl = "$RelateReleaseUrl/$tag"
-    $exePath = Join-Path $RelateToolsDir 'relate.exe'
+    $exePath = Join-Path $RelateToolsDir $RelateBinName
 
     $keygen = Resolve-RelateSshKeygen
 
     # One fresh staging directory per install, under %TEMP%: the signed
     # checksum set and the binary are downloaded there, never to a path a
     # stale file from an earlier install could satisfy, and the directory is
-    # removed once the verified binary has moved into the package's tools
-    # directory.
+    # removed once the verified binary has been installed into the package's
+    # tools directory.
     $staging = Join-Path $env:TEMP ('relate-' + [Guid]::NewGuid().ToString('N'))
     New-Item -ItemType Directory -Path $staging | Out-Null
     try {
-        # The signed checksum set (ADR-0115) is the one publication gate: its
-        # signature is verified against the pinned key before it is read, so
-        # the expected binary hash is authenticated, not whatever the network
-        # served, and a published set with no entry for the binary refuses.
-        $sumsPath = Join-Path $staging 'SHA256SUMS'
-        $sigPath = Join-Path $staging 'SHA256SUMS.sig'
-        Get-ChocolateyWebFile -PackageName 'relate-sums' -FileFullPath $sumsPath -Url "$releaseUrl/SHA256SUMS"
-        Get-ChocolateyWebFile -PackageName 'relate-sums-sig' -FileFullPath $sigPath -Url "$releaseUrl/SHA256SUMS.sig"
-        Assert-RelateManifestSignature -Keygen $keygen -WorkDir $staging -SigPath $sigPath -SumsPath $sumsPath -Tag $tag
-        $sums = [Text.Encoding]::UTF8.GetString([IO.File]::ReadAllBytes($sumsPath))
-        Assert-RelateManifestVersion -Sums $sums -Tag $tag
-        $expected = Get-RelateSumsEntry -Sums $sums -Asset $RelateAsset -Tag $tag
-
-        # Download inside the staging directory, not into the package
-        # directory: the binary only lands there once it has matched the
-        # authenticated set and its signature.
-        $downloadPath = Join-Path $staging $RelateAsset
-        Get-ChocolateyWebFile -PackageName 'relate' -FileFullPath $downloadPath -Url "$releaseUrl/$RelateAsset"
-        $actual = Get-RelateFileSha256 -Path $downloadPath
-        if ($actual -ine $expected) {
-            Stop-RelateChocolateyInstall ("checksum verification failed for $RelateAsset " +
-                "(signed SHA256SUMS $expected, downloaded $actual); installing nothing")
-        }
-        Assert-RelateAuthenticodeSignature -Path $downloadPath
-
-        Move-Item -LiteralPath $downloadPath -Destination $exePath -Force
+        $downloadPath = Get-RelateChocolateyVerifiedBinary -Keygen $keygen -WorkDir $staging -Tag $tag
+        # The provenance marker lands before the binary does, so a failure
+        # between the two can never leave a binary with no marker.
+        [IO.File]::WriteAllText(
+            (Join-Path $RelateToolsDir $RelatePackageMarker),
+            '{"manager":"chocolatey","upgrade":"choco upgrade relate"}'
+        )
+        Install-RelateBinary -Source $downloadPath -InstallDir $RelateToolsDir | Out-Null
     } finally {
         Remove-Item -LiteralPath $staging -Recurse -Force -ErrorAction SilentlyContinue
     }
-
-    [IO.File]::WriteAllText(
-        (Join-Path $RelateToolsDir $RelatePackageMarker),
-        '{"manager":"chocolatey","upgrade":"choco upgrade relate"}'
-    )
 
     # Expose the real binary on PATH through Chocolatey's shim directory.
     Install-BinFile -Name 'relate' -Path $exePath

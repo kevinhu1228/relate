@@ -83,8 +83,8 @@ pub(super) fn parse_duration_pattern(value: &str, pattern: &str) -> Result<Tempo
     if pos != value.len() {
         return Err(mismatch());
     }
-    let (months, days, nanos) = tiers.finish()?;
+    let f = tiers.finish()?;
     // One assembly seam for every duration producer (main's shape, #612);
     // the pattern is exact text, so the strict stored-model bound applies.
-    Temporal::duration_checked_exact(months, days, nanos)
+    f.to_temporal_exact()
 }

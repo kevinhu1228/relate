@@ -22,14 +22,20 @@ use relate_names::SmallName;
 
 use crate::{Expr, LabelExpr, MapProjectionItem};
 
+mod qpp;
 mod vars;
 
 // The name-collection family's one path out of the private `vars`
 // module: the crate re-export in `lib.rs` reads these names from here,
 // so the public spelling (`relate_ir::expr_vars` &c.) never changed.
+pub use qpp::{
+    each_element_binding_name, each_group_binding_name, path_defers_qpp_predicates,
+    qpp_predicate_split, qpp_predicates, QppPredicateSplit,
+};
 pub use vars::{
     all_vars_satisfy, correlated_reads, exists_outer_vars, expr_row_vars, expr_vars,
     label_expr_vars, map_projection_shorthand_names, path_pattern_vars, references_any,
+    single_var_of,
 };
 
 impl Expr {
@@ -434,10 +440,30 @@ impl Expr {
     /// payload classification ([`bearing`](Expr::bearing)), so walkers
     /// that must refuse or specially handle these variants consult this
     /// predicate — or the payload itself — instead of re-listing the
-    /// variants. The `scope_bearing_variants_match_children_skip_set`
-    /// test keeps it aligned with `children()`'s skip set.
+    /// variants. The
+    /// `scope_bearing_variants_read_the_graph_and_match_children_skip_set`
+    /// test keeps it aligned with `children()`'s skip set and with
+    /// [`reads_graph`](Self::reads_graph)'s reads answer.
     pub fn is_scope_bearing(&self) -> bool {
         self.bearing().is_some()
+    }
+
+    /// Whether evaluating the expression reads the graph: a pattern
+    /// predicate, an expression `shortestPath`, an
+    /// `EXISTS`/`COUNT`/`COLLECT` subquery — a pattern comprehension
+    /// included, lowering to `COLLECT` on the way here. The published
+    /// name of the reads answer, so consumers asking "does this read
+    /// the graph?" call this predicate instead of the scope fact; the
+    /// answer is today exactly the scope-bearing classification
+    /// ([`is_scope_bearing`](Self::is_scope_bearing) — the payload set
+    /// [`bearing`](Expr::bearing) unifies, the one home of the variant
+    /// list), so this predicate delegates rather than re-listing the
+    /// variants: it is the one place a future scope-bearing variant
+    /// that does *not* read the graph diverges. The
+    /// `scope_bearing_variants_read_the_graph_and_match_children_skip_set`
+    /// test pins today's agreement.
+    pub fn reads_graph(&self) -> bool {
+        self.is_scope_bearing()
     }
 
     /// Whether the variant binds its own identifiers (a comprehension's or
@@ -677,6 +703,137 @@ pub fn walk_scope_children<'a>(expr: &'a Expr, f: &mut impl FnMut(&'a Expr, Chil
             other.each_child(&mut |child| f(child, ChildScope::Enclosing));
         }
     }
+}
+
+/// Rebuild `expr` with every direct child mapped through `f`, handing `f` each
+/// child's [`ChildScope`] — the rebuild counterpart of [`walk_scope_children`]
+/// and the scope-aware counterpart of [`Expr::map_children`].
+///
+/// For every identifier-binding variant ([`Expr::binds_identifiers`]), the
+/// source/initial children receive [`ChildScope::Enclosing`] and the
+/// per-element body children receive [`ChildScope::Element`] with that
+/// variant's bound identifiers. All other variants delegate to
+/// [`Expr::map_children`] with [`ChildScope::Enclosing`].
+pub fn try_map_scope_children<E>(
+    expr: &Expr,
+    f: &mut impl FnMut(&Expr, ChildScope) -> std::result::Result<Expr, E>,
+) -> std::result::Result<Expr, E> {
+    Ok(match expr {
+        Expr::ListComp {
+            ident,
+            list,
+            predicate,
+            projection,
+        } => {
+            let list = Box::new(f(list, ChildScope::Enclosing)?);
+            let bound = vec![ident.clone()];
+            let predicate = predicate
+                .as_deref()
+                .map(|p| f(p, ChildScope::Element(bound.clone())).map(Box::new))
+                .transpose()?;
+            let projection = Box::new(f(projection, ChildScope::Element(bound))?);
+            Expr::ListComp {
+                ident: ident.clone(),
+                list,
+                predicate,
+                projection,
+            }
+        }
+        Expr::MapComp {
+            key_ident,
+            value_ident,
+            source,
+            predicate,
+            key_expr,
+            value_expr,
+        } => {
+            let source = Box::new(f(source, ChildScope::Enclosing)?);
+            let mut bound = Vec::new();
+            if let Some(key_ident) = key_ident {
+                bound.push(key_ident.clone());
+            }
+            bound.push(value_ident.clone());
+            let predicate = predicate
+                .as_deref()
+                .map(|p| f(p, ChildScope::Element(bound.clone())).map(Box::new))
+                .transpose()?;
+            let key_expr = Box::new(f(key_expr, ChildScope::Element(bound.clone()))?);
+            let value_expr = Box::new(f(value_expr, ChildScope::Element(bound))?);
+            Expr::MapComp {
+                key_ident: key_ident.clone(),
+                value_ident: value_ident.clone(),
+                source,
+                predicate,
+                key_expr,
+                value_expr,
+            }
+        }
+        Expr::Quantifier {
+            kind,
+            ident,
+            list,
+            predicate,
+        } => {
+            let list = Box::new(f(list, ChildScope::Enclosing)?);
+            let predicate = Box::new(f(predicate, ChildScope::Element(vec![ident.clone()]))?);
+            Expr::Quantifier {
+                kind: *kind,
+                ident: ident.clone(),
+                list,
+                predicate,
+            }
+        }
+        Expr::Reduce {
+            accumulator,
+            initial,
+            ident,
+            list,
+            expression,
+        } => {
+            let initial = Box::new(f(initial, ChildScope::Enclosing)?);
+            let list = Box::new(f(list, ChildScope::Enclosing)?);
+            let expression = Box::new(f(
+                expression,
+                ChildScope::Element(vec![accumulator.clone(), ident.clone()]),
+            )?);
+            Expr::Reduce {
+                accumulator: accumulator.clone(),
+                initial,
+                ident: ident.clone(),
+                list,
+                expression,
+            }
+        }
+        Expr::AllReduce {
+            accumulator,
+            initial,
+            ident,
+            list,
+            expression,
+            predicate,
+        } => {
+            let initial = Box::new(f(initial, ChildScope::Enclosing)?);
+            let list = Box::new(f(list, ChildScope::Enclosing)?);
+            let bound = vec![accumulator.clone(), ident.clone()];
+            let expression = Box::new(f(expression, ChildScope::Element(bound.clone()))?);
+            let predicate = Box::new(f(predicate, ChildScope::Element(bound))?);
+            Expr::AllReduce {
+                accumulator: accumulator.clone(),
+                initial,
+                ident: ident.clone(),
+                list,
+                expression,
+                predicate,
+            }
+        }
+        other => {
+            debug_assert!(
+                !other.binds_identifiers(),
+                "identifier-binding variant missing a try_map_scope_children arm: {other:?}"
+            );
+            other.map_children(&mut |child| f(child, ChildScope::Enclosing))?
+        }
+    })
 }
 
 /// The one enumeration of a label expression's dynamic (`$(…)`) child

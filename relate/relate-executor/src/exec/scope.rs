@@ -162,6 +162,9 @@ pub(crate) fn for_each_pattern_bound_name(pattern: &PathPattern, sink: &mut impl
     for name in pattern.path_names() {
         name.with_str(|text| sink(text));
     }
+    if let Some(name) = pattern.length_variable.as_deref() {
+        name.with_str(|text| sink(text));
+    }
     for node in &pattern.nodes {
         if let Some(variable) = &node.variable {
             variable.with_str(|text| sink(text));

@@ -4,7 +4,8 @@ area: surface
 date: 2026-09-27
 deciders: CypherLite maintainers
 name: 0117-namespace-selection-apis-and-bolt
-status: accepted
+status: superseded
+status_note: by [ADR-0146](./0146-unknown-namespace-selection-is-graph-not-found.md) and [ADR-0307](./0307-bolt-failure-carries-neo4j-status-codes.md)
 tags:
   - bolt
   - namespaces

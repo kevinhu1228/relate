@@ -263,6 +263,13 @@ pub(crate) fn reload(shared: &Shared) -> Result<()> {
             wal,
             ontology,
             committed,
+            // ADR-0719: the reload's load re-read the config for the
+            // locator (the discovery above consumed it); the preview
+            // declaration is deliberately not re-consulted — the
+            // dialect set is the open's own, carried frozen on the
+            // services bundle, so a config edit mid-follow changes
+            // the next open, never this session.
+            config: _,
         },
         peak,
     ) = crate::open::open_store_scoped(
@@ -297,24 +304,22 @@ pub(crate) fn reload(shared: &Shared) -> Result<()> {
     // the committed state follows it — installed when the file is
     // present, cleared when the reload read none — so the flag always
     // mirrors the store the handle serves.
-    if let Some(relate_storage::CommittedSchema {
-        graph_type,
-        indexes,
-        ..
-    }) = &committed
-    {
-        crate::committed::apply_facts(&graph, graph_type, indexes)?;
+    // ADR-0719's re-cut, the reload arm: the document half decides
+    // over the open's own resolved set — carried frozen on the services
+    // bundle, never re-resolved by a reload.
+    let committed =
+        committed.map(|committed| crate::committed::resolve(committed, shared.graph.preview()));
+    if let Some(committed) = &committed {
+        committed.apply_facts(&graph)?;
     }
-    shared.install_reloaded(&publication, graph, wal, ontology)?;
+    // The reloaded document state is decided before the swap and
+    // installed with the WAL's segment magic by the one paired installer.
+    let installed = crate::committed::installed_document(committed.as_ref(), ontology);
+    shared.install_reloaded(&publication, graph, wal, installed)?;
     shared
         .open_peak_transient_bytes
         .store(peak, std::sync::atomic::Ordering::Relaxed);
-    match committed {
-        Some(relate_storage::CommittedSchema { document, .. }) => {
-            crate::ontology::install_state(shared, document);
-        }
-        None => crate::ontology::clear_state(shared),
-    }
+    crate::ontology::set_committed_source(shared, committed.is_some());
     // Count before the write unlock. A query that then observes the new
     // graph happens-after this increment.
     #[cfg(test)]

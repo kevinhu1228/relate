@@ -1,10 +1,11 @@
 import Foundation
 
-/// The typed error shape every C ABI v2 failure carries (ADR-0502 §2) —
-/// classified by the engine's own single table, so the client never
-/// classifies an error itself. Branch on `code` / `stage`, retry on
-/// `retryable`, never on `message` text. A pure model: the channel's JSON
-/// decode lives at the boundary (CABI.swift's `engineError`).
+/// The typed error shape every C ABI v2 failure carries (ADR-0502 §2,
+/// ADR-0745) — classified by the engine's own single tables, so the
+/// client never classifies an error itself. Branch on `code` / `stage`
+/// / `kind`, retry on `retryable`, never on `message` text. A pure
+/// model: the channel's JSON decode lives at the boundary (CABI.swift's
+/// `engineError`).
 public struct EngineError: Sendable, Hashable {
     /// The Neo4j status code (`Neo.<Classification>.<Category>.<Title>`),
     /// passed through unchanged so a `code`-based classifier reaches the
@@ -13,25 +14,32 @@ public struct EngineError: Sendable, Hashable {
     /// The GQLSTATUS (five characters).
     public let gqlStatus: String
     /// Where the failure happened: `compile` (parse/plan), `runtime`
-    /// (execution) or `internal` — a failure the engine never saw: a NULL
-    /// or poisoned handle, a caught panic, an argument that failed to
-    /// decode, a params-builder refusal.
+    /// (execution) or `internal` — the engine's internal class (storage,
+    /// locked, IO and engine-internal failures, whose messages name the
+    /// store the caller supplied, ADR-0745) or a failure the engine never
+    /// saw: a NULL or poisoned handle, a caught panic, an argument that
+    /// failed to decode, a params-builder refusal.
     public let stage: Stage
     /// The drivers' transient test: `true` exactly when re-running the same
     /// work may succeed (today the write-write conflict and the retryable
     /// workspace cap).
     public let retryable: Bool
+    /// The machine-readable binding kind (ADR-0745) — `"StorageError"`,
+    /// `"SyntaxError"`, `"WriteConflict"` — the failure class to branch
+    /// on without parsing the message.
+    public let kind: String
     public let message: String
 
     public enum Stage: String, Sendable, Hashable {
         case compile, runtime, `internal`
     }
 
-    init(code: String, gqlStatus: String, stage: Stage, retryable: Bool, message: String) {
+    init(code: String, gqlStatus: String, stage: Stage, retryable: Bool, kind: String, message: String) {
         self.code = code
         self.gqlStatus = gqlStatus
         self.stage = stage
         self.retryable = retryable
+        self.kind = kind
         self.message = message
     }
 }

@@ -11,12 +11,12 @@ use relate_parser::{Clause, Expr, ReturnItem, Statement};
 
 use super::super::ambiguity::{is_ambiguous_aggregation, GroupingKeys};
 use super::super::{
-    ambiguous_aggregation_error, is_direct_aggregation, is_projected_item, star_sliced_names,
-    ProjectionParts,
+    ambiguous_aggregation_error, is_direct_aggregation, is_projected_item, ProjectionParts,
 };
 use super::{projection_mode, ProjectionMode};
 use crate::ast::collect::{
     check_names_allowed, clause_introduced_names, collect_expr_variables, expr_child_reaches_scope,
+    projected_names,
 };
 use crate::ast::stmt_ref::StmtRef;
 use crate::ast::tree::{unparen, walk_expr_with, walk_statement_tree, SubqueryDescent};
@@ -48,7 +48,13 @@ pub(in crate::validate::aggregation) fn check_projection_subclauses(
     {
         return Ok(());
     }
-    let projected = post_projection_names(parts, scope);
+    // The projected row's column names, resolved once for both subclauses:
+    // the canonical `projected_names` projection — a `*` item carries the
+    // incoming scope through and every explicit item lands (pre-star items
+    // included, exactly as the engine projects them), so `WITH *, min(1)
+    // AS m WHERE p IS NOT NULL` keeps `p` visible after the projection
+    // (verified live Neo4j 2026.09).
+    let projected = projected_names(parts.items, scope);
     let restatable = post_projection_restatable(parts, projected, scope, grouping_key_exprs);
     // The ambiguity model still owns the mixed aggregation policy
     // (ADR-0198, ADR-0453); the visibility rule owns which names the
@@ -109,17 +115,6 @@ fn post_projection_restatable<'a>(
         incoming: scope,
         keys: parts.group_by.is_some().then_some(grouping_key_exprs),
     }
-}
-
-/// The projected row's column names both modes share: the star-aware
-/// projection ([`star_sliced_names`]) — a `*` item carries the *incoming*
-/// scope through, so `WITH *, min(1) AS m WHERE p IS NOT NULL` keeps `p`
-/// visible after the projection (verified live Neo4j 2026.09).
-fn post_projection_names(
-    parts: &ProjectionParts,
-    scope: &IdentHashSet<SmallName>,
-) -> IdentHashSet<SmallName> {
-    star_sliced_names(parts.items, scope)
 }
 
 /// The one post-projection subclause visibility rule, shared by ORDER BY and
@@ -593,6 +588,53 @@ mod tests {
         assert_undefined(
             "UNWIND [1] AS x WITH x AS a WITH DISTINCT a.p AS w WHERE a.q > 0 RETURN w",
         );
+    }
+
+    // A `*` item carries every incoming binding through a DISTINCT
+    // projection — CALL-procedure yields, MERGE pattern variables, and
+    // `CALL { }` subquery exports included, exactly like MATCH/UNWIND
+    // bindings — so the projection's WHERE and ORDER BY may name them
+    // (live Neo4j 2026.11 accepts every shape here; the scope fold used
+    // to drop these clause kinds, and the WHERE rejected the binding as
+    // undefined).
+    #[test]
+    fn distinct_star_carries_procedure_yields_and_merge_variables() {
+        for query in [
+            "CALL db.labels() YIELD label \
+             WITH DISTINCT * WHERE label = 'City' RETURN count(*) AS c",
+            "CALL db.labels() YIELD label AS p1 \
+             WITH DISTINCT *, 1 AS w WHERE p1 <> 'x' RETURN count(*) AS c",
+            "CALL db.labels() YIELD label AS p1 \
+             WITH DISTINCT * ORDER BY p1 WHERE p1 = 'City' RETURN count(*) AS c",
+            "CALL db.labels() YIELD label \
+             WITH DISTINCT * ORDER BY label RETURN label",
+            "MERGE (n:Person) WITH DISTINCT * WHERE n.name = 'Alice' RETURN count(*) AS c",
+            // The `CALL { }` twin: a subquery's exports join the scope
+            // the `*` item carries through — naked and scope-clause form
+            // alike.
+            "CALL { WITH 1 AS a RETURN a AS x } \
+             WITH DISTINCT * WHERE x > 0 RETURN count(*) AS c",
+            "WITH 1 AS a CALL (a) { RETURN a AS x } \
+             WITH DISTINCT * WHERE x > 0 RETURN count(*) AS c",
+            // A pre-star item is a projected column exactly like a
+            // post-star one (the engine projects both), so the
+            // subclauses may name it.
+            "UNWIND [1, 2] AS p \
+             WITH DISTINCT 9 AS q, * ORDER BY q WHERE q = 9 RETURN count(*) AS c",
+        ] {
+            assert_accepted(query);
+        }
+        // The restriction itself is unchanged: a yield, MERGE variable, or
+        // subquery export the DISTINCT projection does not carry stays
+        // inaccessible to its WHERE.
+        for query in [
+            "CALL db.labels() YIELD label WITH DISTINCT 1 AS x WHERE label = 'City' RETURN x",
+            "MERGE (n:Person) WITH DISTINCT 1 AS x WHERE n.name = 'Alice' RETURN x",
+            "CALL { WITH 1 AS a RETURN a AS x } \
+             WITH DISTINCT 1 AS y WHERE x > 0 RETURN y",
+        ] {
+            assert_undefined(query);
+        }
     }
 
     // LABS-1615: redundant parens around a DISTINCT projection item — or

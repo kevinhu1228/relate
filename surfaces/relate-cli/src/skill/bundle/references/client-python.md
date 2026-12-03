@@ -37,6 +37,10 @@ The cursor adds the Neo4j driver's `single()`,
 resolved namespace, query type, bookmark, timings, notifications, plan)
 and `graph()`.
 
+Each `plan` node carries `estimated_rows` and `estimate_provenance`
+(`measured`, `sampled`, `statistic` or `defaulted`; ADR-0708) — a `defaulted` estimate is
+the planner's guess, not a measurement.
+
 A `plan` tree for a seek-started `MATCH` nests display-only fused children
 (ADR-0622): ordinary `children` entries, never executed operators, with no
 rows/time/memory of their own (the parent's totals stand). A batched
@@ -47,7 +51,10 @@ they are not executed operators either and carry no metrics of their own.
 A PROFILE operator's `actual` carries a `memo` dict — `probes`, `hits`,
 `inserts`, `refused`, `bytes`, `disabled_count` (and `kinds` on the root) —
 only when an expression memo was probed on it (ADR-0654); `bytes` is the
-memo tables' allocation, never part of `memory_bytes`.
+memo tables' allocation, never part of `memory_bytes`. A vector `SEARCH`'s
+scan operator carries `vector_scan` — `{matrix, value_scan}` — saying which
+path served it (`value_scan: 1` means the packed matrix declined, ADR-0705);
+`expand_into` and `hash_join` appear the same way, only when that operator ran.
 
 ## Gotchas
 
@@ -75,10 +82,14 @@ memo tables' allocation, never part of `memory_bytes`.
 - **Experimental Vortex store (ADR-0703)** — set
   `os.environ["RELATE_PREVIEW"] = "vortex-store"` before the **first**
   open: the variable is process-global, so every `relate.connect` /
-  `relate.Database` in the process attaches the store. Needs a build with
-  the `vortex-store` feature enabled (a default build fails the open
-  closed naming the feature); there is no per-open Python switch yet.
-  Answers, the dialect and the checkpoint format are unchanged.
+  `relate.Database` in the process attaches the store. The per-open
+  alternative is the `preview=` keyword (ADR-0719) —
+  `relate.Database(path, preview="vortex-store")` — the same grammar,
+  unioned at that one open with the variable and the store's
+  `relate.yaml` `preview:` list; it survives `reset()`. Needs a build
+  with the `vortex-store` feature enabled (a default build fails the
+  open closed naming the feature). Answers, the dialect and the
+  checkpoint format are unchanged.
 - **Dicts are always maps** — pass `relate.Point(srid, x, y)` for a
   point; a missing `$param` fails the statement, never binds `null`.
 - **Library skill in the wheel** — `relate/.agents/skills/relate/SKILL.md`
@@ -87,3 +98,4 @@ memo tables' allocation, never part of `memory_bytes`.
 Full contract: `docs/api/python/spec.md` (parameters, returned values,
 error classification, bookmarks, threading).
 - **Statement timeout (ADR-0692):** `conn.statement_timeout = seconds` bounds each statement on the connection (`None`/`0` clears; the default is none). A statement past it raises `OperationalError` (`query timed out after …`); the connection stays usable.
+- **Memory charge (ADR-0042):** `conn.memory_usage()` returns `relate.MemoryUsage(used, limit)` — the logical graph+index bytes the `RELATE_LOGICAL_GRAPH_SIZE_LIMIT` cap is enforced on (a vector is `16 + 2|4|8·dim`), not RSS; `limit` is `None` when unlimited.

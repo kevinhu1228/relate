@@ -38,8 +38,32 @@ fn yaml_error(message: impl Into<String>) -> Error {
 ///
 /// Empty input is the empty mapping (a node file without frontmatter
 /// content). Fails closed on anything the restricted grammar above does
-/// not admit.
+/// not admit — a document of comments only included.
 pub fn parse_yaml_value(text: &str) -> Result<serde_json::Value> {
+    match parse_yaml_document(text)? {
+        YamlDocument::Value(value) => Ok(value),
+        YamlDocument::Blank => Ok(serde_json::Value::Object(Default::default())),
+        YamlDocument::CommentsOnly => Err(yaml_error("no YAML value in document")),
+    }
+}
+
+/// What one YAML document holds — the grammar's own answer, so a caller
+/// maps it once instead of re-inspecting the input text.
+#[derive(Debug, PartialEq)]
+pub enum YamlDocument {
+    /// A value — the document declares something.
+    Value(serde_json::Value),
+    /// Nothing at all: empty or whitespace.
+    Blank,
+    /// Comments and whitespace only, no value.
+    CommentsOnly,
+}
+
+/// Parse a single YAML document into [`YamlDocument`] — for a caller
+/// whose format gives "declares nothing" a meaning (the store config's
+/// clear spelling, ADR-0719). Fails closed on anything the restricted
+/// grammar does not admit.
+pub fn parse_yaml_document(text: &str) -> Result<YamlDocument> {
     let mut parser = Parser::new_from_str(text);
     let mut stack: Vec<Frame> = vec![Frame::Root];
     let mut documents = 0usize;
@@ -158,10 +182,10 @@ pub fn parse_yaml_value(text: &str) -> Result<serde_json::Value> {
             // restores the sorted order all consumers had before that
             // feature made the file's spelling survive the parse.
             value.sort_all_objects();
-            Ok(value)
+            Ok(YamlDocument::Value(value))
         }
-        None if text.trim().is_empty() => Ok(serde_json::Value::Object(Default::default())),
-        None => Err(yaml_error("no YAML value in document")),
+        None if text.trim().is_empty() => Ok(YamlDocument::Blank),
+        None => Ok(YamlDocument::CommentsOnly),
     }
 }
 
@@ -349,6 +373,27 @@ pub fn split_frontmatter(text: &str) -> (Option<&str>, &str) {
     (None, text)
 }
 
+/// The one split-and-parse boundary (ADR-0406 §6, as amended by
+/// ADR-0746): split the file, parse a present frontmatter block, and
+/// refuse one that does not parse — the error names `file` and carries
+/// the parser's message with its line, the same fail-closed shape as
+/// the key-mismatch refusal. Every caller crosses here — the storage
+/// codec's load and the text entry point
+/// ([`crate::parse_node_doc`]) — never re-spelling the wrap; a file
+/// with no frontmatter block parses as `None` (the body-only file, a
+/// shape of the grammar, not a failure).
+pub fn parse_frontmatter<'a>(
+    text: &'a str,
+    file: &str,
+) -> Result<(Option<serde_json::Value>, &'a str)> {
+    let (yaml, body) = split_frontmatter(text);
+    let root = yaml
+        .map(parse_yaml_value)
+        .transpose()
+        .map_err(|e| crate::vault_error(format!("{file}: {e}")))?;
+    Ok((root, body))
+}
+
 /// Re-join frontmatter YAML and body into file text (the inverse of
 /// [`split_frontmatter`]).
 pub(crate) fn join_frontmatter(yaml: &str, body: &str) -> String {
@@ -424,25 +469,31 @@ fn emit_sequence(items: &[serde_json::Value], indent: usize, out: &mut String) {
         out.push_str("- ");
         match nested(item) {
             Nested::Mapping(inner) => {
-                let mut block = String::new();
-                emit_mapping(inner.iter(), indent + 2, &mut block);
-                out.push_str(inline_after_marker(&block, indent + 2));
+                push_inline_block(out, |block| emit_mapping(inner.iter(), indent + 2, block));
             }
             Nested::Sequence(inner) => {
-                let mut block = String::new();
-                emit_sequence(inner, indent + 2, &mut block);
-                out.push_str(inline_after_marker(&block, indent + 2));
+                push_inline_block(out, |block| emit_sequence(inner, indent + 2, block));
             }
             Nested::Flow => write_scalar(out, &emit_scalar(item), indent + 2),
         }
     }
 }
 
+/// Emit a nested block with `emit` and place it after the `- ` marker
+/// already in `out` — the one render-then-inline step both nested arms
+/// of a sequence item share.
+fn push_inline_block(out: &mut String, emit: impl FnOnce(&mut String)) {
+    let mut block = String::new();
+    emit(&mut block);
+    out.push_str(inline_after_marker(&block));
+}
+
 /// Place a nested block's first line inline after the `- ` marker: the
-/// block was emitted fully padded at `indent`, so exactly the first
-/// line's pad is sliced away (every emitted line begins with it).
-fn inline_after_marker(block: &str, indent: usize) -> &str {
-    block[indent..].trim_start_matches(' ')
+/// block was emitted fully padded, so the first line's pad is the
+/// leading run of spaces (an emitted key or marker never begins with
+/// one).
+fn inline_after_marker(block: &str) -> &str {
+    block.trim_start_matches(' ')
 }
 
 /// Write one scalar's text, indenting a block scalar's continuation
@@ -504,7 +555,7 @@ const BLOCK_SCALAR_THRESHOLD: usize = 80;
 /// A mapping key's spelling: plain when safe, double-quoted otherwise —
 /// never the `|-` block form, which is invalid in key position (a
 /// checkpoint that wrote one would produce a file the next open
-/// demotes to raw passthrough, silently losing the node).
+/// refuses, naming the file and line — ADR-0746).
 fn emit_key(text: &str) -> String {
     if is_plain_safe(text) {
         text.to_string()

@@ -88,6 +88,18 @@ pub(crate) fn exec_write_uncommitted(g: &Graph, cypher: &str) -> QueryResult {
     exec_write(g, &write_scratch(g), cypher).unwrap()
 }
 
+/// The write path's one expect-error extraction (REL8-2596 round 2,
+/// stellar F-1-1): [`exec_write`] on a fresh scratch, the typed
+/// [`Error`](relate_core::Error) out — a caller that needs the rendering
+/// stringifies it; a caller that needs the variant (the write-target
+/// class test) matches on it. Never a second local closure.
+pub(crate) fn expect_write_error(g: &Graph, cypher: &str) -> relate_core::Error {
+    match exec_write(g, &write_scratch(g), cypher) {
+        Err(error) => error,
+        Ok(_) => panic!("{cypher}: the query errors, but it succeeded"),
+    }
+}
+
 /// [`super::profiled`] through the write-capable entry: the path a
 /// write-*routed* statement (LOAD CSV, ADR-0332) PROFILEs on — the same
 /// clause records, the statement's own routing, and a scratch dropped

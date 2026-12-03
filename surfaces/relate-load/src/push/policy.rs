@@ -7,6 +7,8 @@ use std::collections::BTreeMap;
 
 use relate::Value;
 
+use super::wire::PROPS_FIELD;
+
 /// One entity's update policy (ADR-0401 §3).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum UpdatePolicy {
@@ -48,15 +50,18 @@ impl UpdatePolicy {
     /// The policy's own SET item for variable `v`, without the keyword —
     /// the policy's whole say in the clause: which assignment it picks.
     /// Statement text (the `SET` keyword, the joining, any other items)
-    /// is assembled where it belongs, in statement.rs.
+    /// is assembled where it belongs, in statement.rs. The `row.props`
+    /// read is the row contract's one field-name spelling
+    /// ([`PROPS_FIELD`](super::plan::PROPS_FIELD)), shared with the row
+    /// body builder.
     pub(crate) fn set_item(self, v: &str) -> String {
         match self {
-            UpdatePolicy::Add => format!("{v} += row.props"),
+            UpdatePolicy::Add => format!("{v} += row.{PROPS_FIELD}"),
             // `=` for both: `replace` overwrites the property map, and
             // `skip` only ever carries to-create rows, where `=` on an
             // empty node states outright that nothing existing is
             // touched.
-            UpdatePolicy::Replace | UpdatePolicy::Skip => format!("{v} = row.props"),
+            UpdatePolicy::Replace | UpdatePolicy::Skip => format!("{v} = row.{PROPS_FIELD}"),
         }
     }
 }

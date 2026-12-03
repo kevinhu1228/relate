@@ -21,7 +21,8 @@ use std::time::Duration;
 
 use relate::{Connection, Database, OpenOptions, Value};
 use relate_storage::{
-    is_bundle_path, read_to_vec, SnapshotCodecKind, Vfs, LOCK_MARKER, MAGIC, ROOT_ROLE, WAL_ROLE,
+    is_bundle_path, read_to_vec, SnapshotCodecKind, Vfs, LEGACY_LOCK_MARKER, LEGACY_ROOT_ROLE,
+    LEGACY_WAL_ROLE, LOCK_MARKER, MAGIC, ROOT_ROLE, WAL_ROLE,
 };
 use relate_test_support::vfs_walk::walk_vfs;
 
@@ -198,12 +199,17 @@ fn run_golden(store: &GoldenStore) {
     copy_fixture(&fixture, &working);
 
     // A bundle locks the host file itself; only a Native directory carries
-    // marker files.
+    // marker files. The frozen fixtures keep their historical bytes —
+    // the pre-rename marker spelling and role bytes (ADR-0738); the
+    // first writable open below adopts them, pinned after the open.
     if !is_bundle_path(&working) {
-        assert_eq!(std::fs::read(working.join(LOCK_MARKER)).unwrap(), ROOT_ROLE);
         assert_eq!(
-            std::fs::read(working.join("wal").join(LOCK_MARKER)).unwrap(),
-            WAL_ROLE
+            std::fs::read(working.join(LEGACY_LOCK_MARKER)).unwrap(),
+            LEGACY_ROOT_ROLE
+        );
+        assert_eq!(
+            std::fs::read(working.join("wal").join(LEGACY_LOCK_MARKER)).unwrap(),
+            LEGACY_WAL_ROLE
         );
         let mut tmp_files = Vec::new();
         collect_tmp_files(&working, &mut tmp_files);
@@ -212,7 +218,8 @@ fn run_golden(store: &GoldenStore) {
 
     let vfs = store_vfs(&working);
     let checkpoint_lsn = manifest_checkpoint_lsn(&*vfs);
-    let scan = scan_wal(&*vfs, checkpoint_lsn);
+    // The untouched fixture copy: every segment is a pre-ADR-0735 MDBWAL01.
+    let scan = scan_wal(&*vfs, checkpoint_lsn, &[b"MDBWAL01"]);
     assert!(scan.segments > 0, "fixture must carry a WAL tail");
     assert!(
         scan.tail_records > 0,
@@ -257,12 +264,26 @@ fn run_golden(store: &GoldenStore) {
         db.checkpoint().unwrap();
     }
 
+    // ADR-0738: the first writable open adopted the frozen fixtures'
+    // legacy markers — renamed in place, the typed roles retyped,
+    // nothing left at the legacy spelling. (Bundle fixtures carry no
+    // markers.)
+    if !is_bundle_path(&working) {
+        assert_eq!(std::fs::read(working.join(LOCK_MARKER)).unwrap(), ROOT_ROLE);
+        assert_eq!(
+            std::fs::read(working.join("wal").join(LOCK_MARKER)).unwrap(),
+            WAL_ROLE
+        );
+        assert!(!working.join(LEGACY_LOCK_MARKER).exists());
+        assert!(!working.join("wal").join(LEGACY_LOCK_MARKER).exists());
+    }
+
     // LABS-132: re-checkpointing a golden store is byte-stable.
     assert_recheckpoint_byte_stable(&working, store);
 
     // The first checkpoint upgraded the legacy golden to the wide
-    // encoding (ADR-0553) — one re-encode, then steady; the WAL stays
-    // MDBWAL01.
+    // encoding (ADR-0553) — one re-encode, then steady; the fixture's WAL
+    // segment stays MDBWAL01 and new segments take the current magic.
     let vfs = store_vfs(&working);
     let manifest = read_to_vec(&*vfs, "manifest.json").unwrap();
     let manifest: serde_json::Value = serde_json::from_slice(&manifest).unwrap();
@@ -279,13 +300,13 @@ fn run_golden(store: &GoldenStore) {
     // load).
     let theater = match store.codec {
         SnapshotCodecKind::Parquet => {
-            assert_eq!(manifest["format_version"], 5);
+            assert_eq!(manifest["format_version"], 7);
             manifest["theater"].clone()
         }
         SnapshotCodecKind::Json => {
             let graph = read_to_vec(&*vfs, "graph.json").unwrap();
             let graph: serde_json::Value = serde_json::from_slice(&graph).unwrap();
-            assert_eq!(graph["value_encoding"], 2);
+            assert_eq!(graph["value_encoding"], 4);
             assert!(
                 graph.get("ontology").is_none(),
                 "{} graph.json carries no ontology field: {graph}",
@@ -320,7 +341,10 @@ fn run_golden(store: &GoldenStore) {
         .collect();
     names.sort();
     assert_eq!(names, ["neo4j", "system", "system_ontologies"]);
-    let scan = scan_wal(&*vfs, u64::MAX);
+    // After the open: the fixture's own segment keeps MDBWAL01 (WAL segments
+    // are never rewritten); a segment the open created carries the current
+    // magic.
+    let scan = scan_wal(&*vfs, u64::MAX, &[b"MDBWAL01", MAGIC]);
     assert!(scan.segments > 0);
     drop(vfs);
 
@@ -676,7 +700,7 @@ struct WalScan {
 
 /// Read every WAL segment by hand: 8-byte magic, then `crc32-le + len-le +
 /// JSON payload` frames. Every frame must pass its CRC and parse as JSON.
-fn scan_wal(vfs: &dyn Vfs, checkpoint_lsn: u64) -> WalScan {
+fn scan_wal(vfs: &dyn Vfs, checkpoint_lsn: u64, magics: &[&[u8; 8]]) -> WalScan {
     let segments = wal_segments(vfs);
     let mut scan = WalScan {
         segments: segments.len(),
@@ -685,8 +709,8 @@ fn scan_wal(vfs: &dyn Vfs, checkpoint_lsn: u64) -> WalScan {
     };
     for (name, bytes) in &segments {
         assert!(
-            bytes.len() >= 8 && &bytes[..8] == MAGIC,
-            "WAL segment {name} does not start with MDBWAL01"
+            bytes.len() >= 8 && magics.iter().any(|m| &bytes[..8] == *m),
+            "WAL segment {name} does not start with one of the expected magics {magics:?}"
         );
         let mut offset = 8;
         while offset < bytes.len() {

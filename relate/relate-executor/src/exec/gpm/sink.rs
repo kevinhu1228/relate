@@ -17,8 +17,8 @@ use relate_core::Result;
 
 use crate::ctx::ExecCtx;
 use crate::exec::pattern_policies::{MatchTail, Matched};
-use crate::exec::pushdown::{MatchCap, Residual};
-use crate::exec::rider::{PathProbe, Rider};
+use crate::exec::pushdown::{residual_ok, MatchCap, Residual};
+use crate::exec::rider::{PathProbe, Rider, StreamRiderFn};
 use crate::row::Row;
 use crate::UsedSet;
 
@@ -61,6 +61,9 @@ enum SinkKind<'r, 'a> {
     Fold {
         fold: &'r mut dyn FnMut(Row) -> Result<()>,
     },
+    /// Streaming consumer receiving each residual-passing `(Row, UsedSet)`
+    /// without materializing an intermediate buffer; returning `true` halts.
+    Stream { sink: StreamRiderFn<'r> },
 }
 
 impl<'r, 'a> MatchedSink<'r, 'a> {
@@ -88,6 +91,7 @@ impl<'r, 'a> MatchedSink<'r, 'a> {
                 },
                 collect_halt,
             ),
+            Some(Rider::Stream(sink)) => (SinkKind::Stream { sink: &mut **sink }, collect_halt),
             None => (
                 SinkKind::Collect {
                     tail,
@@ -166,6 +170,11 @@ impl<'r, 'a> MatchedSink<'r, 'a> {
                 }
             }
             SinkKind::Fold { fold } => fold(row)?,
+            SinkKind::Stream { sink } => {
+                if residual_ok(ctx.graph, &row, ctx.params, residual)? && sink(row, used())? {
+                    self.halt.set(true);
+                }
+            }
         }
         Ok(())
     }

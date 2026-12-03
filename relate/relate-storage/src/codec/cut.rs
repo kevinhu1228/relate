@@ -97,6 +97,14 @@ pub struct CheckpointCut<'a> {
     ontology: Option<String>,
     lsn: u64,
     snapshot_ts: u64,
+    /// The rewrite policy this checkpoint's trigger classified (ADR-0643):
+    /// the dump's one per-checkpoint mode — only the Parquet writer reads
+    /// it, but it rides the cut so the shared `CheckpointDump` fn type
+    /// carries exactly the cut and nothing beside it. Dead in a build
+    /// without that codec (the cut API stays uniform; the rkyv/vortex
+    /// object constants' precedent).
+    #[cfg_attr(not(parquet_codec), allow(dead_code))]
+    rewrite: Rewrite,
 }
 
 impl<'a> CheckpointCut<'a> {
@@ -110,6 +118,7 @@ impl<'a> CheckpointCut<'a> {
         lsn: u64,
         snapshot_ts: u64,
         ontology: Option<&str>,
+        rewrite: Rewrite,
     ) -> Result<Self> {
         Ok(Self {
             graph,
@@ -117,11 +126,20 @@ impl<'a> CheckpointCut<'a> {
             ontology: ontology.map(str::to_owned),
             lsn,
             snapshot_ts,
+            rewrite,
         })
     }
 
     pub(crate) fn lsn(&self) -> u64 {
         self.lsn
+    }
+
+    /// The rewrite policy this checkpoint's trigger classified — the
+    /// Parquet writer's per-checkpoint mode (its one reader; the cut API
+    /// stays uniform across builds).
+    #[cfg_attr(not(parquet_codec), allow(dead_code))]
+    pub(crate) fn rewrite(&self) -> Rewrite {
+        self.rewrite
     }
 
     pub(crate) fn snapshot_ts(&self) -> u64 {
@@ -148,7 +166,7 @@ impl<'a> CheckpointCut<'a> {
     /// poisoned lock, an encoder expect) must restore the marks too, or the
     /// next checkpoint republishes the stale parts for those ids and its
     /// recycle deletes the WAL records that could have replayed the rows.
-    pub(crate) fn dump_with_marks(&self, dump: impl FnOnce() -> Result<()>) -> Result<()> {
+    pub(crate) fn dump_with_marks<T>(&self, dump: impl FnOnce() -> Result<T>) -> Result<T> {
         let mut restore = DirtyRestore {
             cut: self,
             armed: true,
@@ -246,6 +264,8 @@ mod tests {
     use relate_engine_api::{
         CheckpointDirty, CheckpointDirtyMarks, CheckpointTheater, GraphExport, TheaterData,
     };
+
+    use super::Rewrite;
 
     use super::{CheckpointCut, CheckpointImage};
 
@@ -353,9 +373,11 @@ mod tests {
     #[test]
     fn an_unwinding_dump_still_hands_the_dirty_marks_back() {
         let graph = TestGraph::new(false);
-        let cut = CheckpointCut::take(&graph, 1, 1, None).expect("the cut freezes");
+        let cut =
+            CheckpointCut::take(&graph, 1, 1, None, Rewrite::Coalesce).expect("the cut freezes");
         let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let _ = cut.dump_with_marks(|| panic!("the dump blew up"));
+            let _: Result<crate::version::PublishedMarker> =
+                cut.dump_with_marks(|| panic!("the dump blew up"));
         }));
         assert!(unwound.is_err(), "the dump's panic propagates");
         assert_eq!(

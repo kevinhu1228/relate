@@ -32,7 +32,8 @@ MANUAL_MARKER = re.compile(r"^TOOLS=", re.M)
 QUICK_PREFILTER = re.compile(r"Quick is a PRE-FILTER, never a gate")
 QUICK_FULL_ROUND_MANDATORY = re.compile(
     r"the full round \(carried ledger \+ expansion \+ shards\) "
-    r"is still mandatory before every push"
+    r"is still mandatory before the push that opens a PR\. Once the PR "
+    r"is open, skip local rounds: CI's round reviews every push"
 )
 # The mode-choice comparison, same words on both docs surfaces (SKILL.md
 # full version, AGENTS.md one line) — an agent chooses modes by it. The
@@ -140,7 +141,7 @@ class TestLocalRoundEntry(unittest.TestCase):
                     text,
                     QUICK_FULL_ROUND_MANDATORY,
                     f"{label}: the full round must be stated as still "
-                    "mandatory before every push",
+                    "mandatory before the push that opens a PR",
                 )
 
     def test_prep_local_cites_the_step0_scope_rule(self):
@@ -175,9 +176,15 @@ class TestLocalRoundEntry(unittest.TestCase):
         )
         self.assertRegex(
             text,
-            r"the mandatory pre-push gate, not optional",
+            r"the mandatory pre-PR gate, not optional",
             "AGENTS.md: the full local round must stay the mandatory "
-            "pre-push gate",
+            "gate before the push that opens a PR",
+        )
+        self.assertRegex(
+            unwrapped(text),
+            r"Once the PR is open, skip local stellar rounds",
+            "AGENTS.md: once a PR is open, CI's round reviews every push "
+            "and local rounds are skipped",
         )
 
     def test_comparison_sentence_on_both_docs_surfaces(self):

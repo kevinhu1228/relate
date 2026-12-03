@@ -4,7 +4,7 @@ area: engine
 date: 2026-08-31
 deciders: MemoryDB maintainers
 name: 0026-eager-residual-match-predicates
-status: proposed
+status: accepted
 tags:
   - pattern-matching
 title: Residual MATCH predicates apply when their variables bind

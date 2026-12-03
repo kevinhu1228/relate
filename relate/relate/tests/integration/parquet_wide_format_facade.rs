@@ -32,7 +32,7 @@ fn a_plain_open_writes_the_wide_encoding_and_the_manifest_keeps_it_wide() {
     drop((conn, db));
     assert_eq!(
         manifest_version(&dir),
-        5,
+        7,
         "the Parquet codec publishes the wide manifest with no flag"
     );
 
@@ -46,5 +46,5 @@ fn a_plain_open_writes_the_wide_encoding_and_the_manifest_keeps_it_wide() {
     assert_eq!(rows.rows.len(), 2);
     db.checkpoint().unwrap();
     drop((conn, db));
-    assert_eq!(manifest_version(&dir), 5, "a wide store stays wide");
+    assert_eq!(manifest_version(&dir), 7, "a wide store stays wide");
 }

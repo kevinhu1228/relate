@@ -374,7 +374,7 @@ pub fn load_into_database(
 mod tests {
     use super::*;
     use crate::extract::{SubgraphNode, SubgraphRel};
-    use crate::typed_value::decode_value;
+    use relate::typed_response_value;
     use serde_json::{json, Value as Json};
 
     /// A property map from a typed JSON object, decoded through the same
@@ -388,7 +388,7 @@ mod tests {
             .map(|(key, value)| {
                 (
                     key.clone(),
-                    decode_value(value).unwrap_or_else(|e| panic!("property {key:?}: {e}")),
+                    typed_response_value(value).unwrap_or_else(|e| panic!("property {key:?}: {e}")),
                 )
             })
             .collect()

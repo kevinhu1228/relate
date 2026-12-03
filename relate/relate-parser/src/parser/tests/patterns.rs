@@ -235,6 +235,85 @@ fn test_expression_comparisons_survive_the_spaced_head_acceptance() {
 }
 
 #[test]
+fn test_parenthesised_operand_before_subtraction_is_not_a_pattern() {
+    // A `-` after a parenthesised operand starts a relationship only when
+    // a relationship can continue past it (`[`, `-`, `->`): otherwise it
+    // is a subtraction over the parenthesised operand, never a broken
+    // relationship pattern.
+    for (q, op) in [
+        ("WITH 5 AS l2 RETURN (l2) - 3 AS c", "-"),
+        ("WITH 5 AS l2 RETURN (l2) - (3) AS c", "-"),
+        ("WITH 5 AS l2, 1 AS m RETURN (l2) - (avg(m)) AS c", "-"),
+        ("WITH 5 AS l2 RETURN ((l2)) - (3) AS c", "-"),
+        ("WITH 5 AS l2 RETURN (l2) + (3) AS c", "+"),
+        ("MATCH (n) RETURN (n.x) - 1 AS c", "-"),
+    ] {
+        let expr = return_expr(&parse_ok(q)).clone();
+        let Expr::Binary(b) = expr else {
+            panic!("{q}: expected a binary arithmetic expression, got {expr:?}");
+        };
+        assert_eq!(b.op, op, "{q}");
+        assert!(
+            matches!(b.left, Expr::Paren(_)),
+            "{q}: left operand {:?}",
+            b.left
+        );
+    }
+}
+
+#[test]
+fn test_list_element_before_subtraction_is_not_a_pattern_comprehension() {
+    // The `[` gate shares the node-pattern probe: `[(l2) - 3]` is a list
+    // holding a subtraction, not a pattern comprehension.
+    let q = "WITH 5 AS l2 RETURN [(l2) - 3] AS c";
+    let stmt = parse_ok(q);
+    let Expr::List(elements) = return_expr(&stmt) else {
+        panic!("{q}: expected a list literal, got {:?}", return_expr(&stmt));
+    };
+    let [Expr::Binary(b)] = elements.as_slice() else {
+        panic!("{q}: expected one subtraction element, got {elements:?}");
+    };
+    assert_eq!(b.op, "-", "{q}");
+    assert!(
+        matches!(b.left, Expr::Paren(_)),
+        "{q}: left operand {:?}",
+        b.left
+    );
+}
+
+#[test]
+fn test_relationship_continuations_after_a_parenthesised_node_stay_patterns() {
+    // Every relationship spelling still reads as a pattern in expression
+    // position: the pattern predicate after WHERE and the pattern
+    // comprehension after `[`.
+    for rel in [
+        "-->",
+        "<--",
+        "--",
+        "<-->",
+        "-[:R]->",
+        "<-[:R]-",
+        "-[r]-",
+        "-[*1..2]->",
+    ] {
+        let q = format!("MATCH (a), (b) WHERE (a){rel}(b) RETURN a");
+        let stmt = parse_ok(&q);
+        let where_expr = &match_clause(&stmt).where_expr;
+        assert!(
+            matches!(where_expr, Some(Expr::PatternPredicate(_))),
+            "{q}: expected a pattern predicate, got {where_expr:?}"
+        );
+        let q = format!("MATCH (a) RETURN [(a){rel}(m) | m.x] AS xs");
+        let stmt = parse_ok(&q);
+        assert!(
+            matches!(return_expr(&stmt), Expr::PatternComprehension(_)),
+            "{q}: expected a pattern comprehension, got {:?}",
+            return_expr(&stmt)
+        );
+    }
+}
+
+#[test]
 fn test_parse_where() {
     let stmt = parse("MATCH (n) WHERE n.age > 30 RETURN n").unwrap();
     match &stmt.clauses[0] {

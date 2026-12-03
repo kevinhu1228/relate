@@ -271,7 +271,7 @@ module.exports = function createValueCodec(lib) {
   const V = {
     NULL: 0, BOOL: 1, INT: 2, FLOAT: 3, STRING: 4, NODE: 5, RELATIONSHIP: 6,
     PATH: 7, LIST: 8, MAP: 9, POINT: 10, DATE: 11, TIME: 12, LOCAL_TIME: 13,
-    DATETIME: 14, LOCAL_DATETIME: 15, DURATION: 16, VECTOR: 17,
+    DATETIME: 14, LOCAL_DATETIME: 15, DURATION: 16, VECTOR: 17, UUID: 18,
   };
 
   /// The decoder calls accessors only after the switch proved the kind, but
@@ -470,6 +470,11 @@ module.exports = function createValueCodec(lib) {
       }
       case V.VECTOR:
         return decodeVector(v);
+      case V.UUID:
+        // ADR-0747: the string accessor serves the canonical hyphenated
+        // text. JavaScript has no stdlib UUID type, so the text is the
+        // value — the kind discriminates it from a STRING.
+        return readString(v);
       default:
         // A later, additive ABI: defined and reportable, never a crash or a
         // silent null.

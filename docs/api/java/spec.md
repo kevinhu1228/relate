@@ -52,6 +52,7 @@ family per kind, no JSON. Every Cypher kind hydrates into a Java value:
 | `INTEGER` | `Long` (the full int64 range, exactly — `RETURN 9007199254740993` hydrates as that `Long`) |
 | `FLOAT` | `Double` (NaN/±Inf as themselves) |
 | `STRING` | `String` (interior `\u0000` survives: the pointer+length read) |
+| `UUID` | `java.util.UUID` (ADR-0747: the walker's kind 18; `relate_value_string` serves the canonical hyphenated text) |
 | node | `Node` record — `elementId`, `id` (`long`), `labels` (`List<String>`), `properties` (`Map<String,Object>`, engine order) |
 | relationship | `Relationship` record — `elementId`, `id`, `startElementId`, `startId`, `endElementId`, `endId`, `type`, `properties` |
 | path | `Path` record — `elements` alternating node, relationship, …, node |
@@ -111,8 +112,17 @@ the client never sniffs message text:
 | `DatabaseException` | `Neo.DatabaseError.*`, including the boundary's `internal` stage (a poisoned handle, a caught panic, an undecodable argument) |
 | `RelateException` (base) | a code outside the Neo4j classifications, or a client-side failure (native loading, a malformed ABI payload) — `getCode()` is then null |
 
-All four carry `getCode()`, `getGqlStatus()`, `getStage()` and
-`isRetryable()`. `getStage()` returns the closed enum
+All four carry `getCode()`, `getGqlStatus()`, `getStage()`,
+`isRetryable()` and `getKind()`. `getKind()` is the machine-readable
+binding kind (ADR-0745) — `"StorageError"`, `"SyntaxError"`,
+`"WriteConflict"` — the failure class to branch on without parsing the
+message; `getMessage()` is the engine's own text for every engine error but
+the engine-internal variant,
+including the internal stage's storage, locked and IO messages, which
+name the store the caller itself supplied (ADR-0745; the fixed
+`"internal error"` text appears for the engine-internal variant and a
+caught panic).
+`getStage()` returns the closed enum
 `RelateException.Stage` — `Stage.COMPILE` (a parse or plan failure),
 `Stage.RUNTIME` (an execution failure) or `Stage.INTERNAL` (a failure the
 engine never saw: a poisoned handle, a caught panic, an undecodable
@@ -219,9 +229,13 @@ JVM:
 1. `RELATE_LIB`, when set and non-empty, is passed to JNA unchanged.
    A **development escape hatch** for a self-built library — not a
    deployment mechanism.
-2. Otherwise the bundled resource for the running platform is extracted
+2. On the Android runtime (`java.vm.vendor` is `The Android Project`),
+   the library name `relate_ffi` is returned and JNA resolves
+   `librelate_ffi.so` from the APK's native directory (ADR-0750). Android
+   is detected from the runtime; it is not a bundled-platform row.
+3. Otherwise the bundled resource for the running platform is extracted
    and loaded by absolute path.
-3. Otherwise the first database call fails with a loud `RelateException`
+4. Otherwise the first database call fails with a loud `RelateException`
    (the library resolves lazily, so the exception reaches every caller
    unwrapped, not just the first — no `ExceptionInInitializerError`):
 
@@ -332,6 +346,33 @@ from step 2. `quay.io/jbangdev/jbang-action` does not work for this: it
 runs linux/amd64 with a pre-17 JDK and cannot read the Java 17 class
 files.)
 
+## Android (ADR-0750)
+
+`ai.relatedb:relate-android` is an AAR built from the same Java sources
+and classes as the JVM jars (never a fork). It carries
+`jni/arm64-v8a/librelate_ffi.so` (devices) and `jni/x86_64/librelate_ffi.so`
+(emulators), a manifest with `minSdkVersion` 26, and depends on JNA's
+`aar` artifact and Jackson. 32-bit ABIs are not shipped.
+
+- **Loading.** On the Android runtime (`java.vm.vendor` is
+  `The Android Project`) the loader returns the library name `relate_ffi`
+  and JNA resolves it from the APK's native directory; nothing is
+  extracted and no cache directory is used. `RELATE_LIB` still wins when
+  set.
+- **16 KB pages.** Every shipped library's `PT_LOAD` segments are 16 KB
+  aligned (asserted per release leg by `scripts/check_elf_alignment.py`);
+  apps need Android Gradle Plugin 8.5.1 or newer, which page-aligns
+  the packaged libraries for 16 KB devices.
+- **Usage.** `implementation("ai.relatedb:relate-android:<version>")`, then
+  the same `Database` API as on the JVM (`examples/BundledNative.java` is
+  the emulator smoke, run by the `Android` workflow).
+- **Build.** `scripts/build-android.sh <triple>` (`aarch64-linux-android`
+  or `x86_64-linux-android`; pinned NDK, `ANDROID_API` default 26, needs
+  cargo-ndk) builds and strips one library; `scripts/android-aar.sh
+  assemble --natives DIR --out DIR` zips the AAR and
+  `publish --out DIR [--dry-run]` signs and uploads it to Maven Central.
+  Env: `ANDROID_NDK_HOME`, `ANDROID_HOME`, `NDK_VERSION`, `ANDROID_API`.
+
 ## Result metadata (ADR-0285)
 
 Every `Result` carries two plan-time stamps, read from the C ABI while the
@@ -383,7 +424,12 @@ tolerated, LABS-836); `PlanActual` models every key of the wire `actual` object:
 `String`), `memo` (nullable `PlanMemo`, ADR-0654: `probes`, `hits`,
 `inserts`, `refused`, `bytes` — the memo tables' allocation, never part of
 `memoryBytes` — `disabledCount`, and `kinds`, a `List<String>` on the root
-only; null when no memo was probed on the operator), `start` and `kernel` (`PlanKernel`: `rung`, `hops` — a `Long`, present for the chain
+only; null when no memo was probed on the operator), `vectorScan`
+(nullable `PlanVectorScan`, ADR-0705: `matrix`, `valueScan` — the vector
+scans by the path that served each), `expandInto` (nullable
+`PlanExpandInto`: `probes`, `reversed`), `hashJoin` (nullable
+`PlanHashJoin`: `buildRows`, `probeRows`, `semiMaskRejected`; each null when
+that operator did not run on the node), `start` and `kernel` (`PlanKernel`: `rung`, `hops` — a `Long`, present for the chain
 rung only and null otherwise; nullable).
 
 ## Query notifications (ADR-0363)

@@ -1,12 +1,15 @@
-//! The endpoint-resolution concern's tests (ADR-0667): relationship
-//! endpoints resolve by label (a node reference to the node's
-//! identifying label, a label-only target a plain label reference),
-//! the three endpoint failures name the relationship and the end, and
-//! the entry failures — a type-less relationship, a node without an
+//! The endpoint-resolution concern's tests (ADR-0667, on the published
+//! model since ADR-0744 §4): relationship endpoints resolve by label (a
+//! node reference to the node's identifying label, a label-only target
+//! a plain label reference), the three endpoint failures name the
+//! relationship and the end, and the entry failures — a node without an
 //! identifying label, a type declared by several entries — fail or
-//! report in the mapper's exact words. The declaration policy's own
-//! tests (restatements, the multi-pair verdict) live in
-//! `relationships.rs`.
+//! report in the mapper's exact words. A type-less relationship entry
+//! no longer reaches the converter (the published schema and the
+//! library's decode both require the member); the empty-string
+//! spelling is the one form that does, and it fails here. The
+//! declaration policy's own tests (restatements, the multi-pair
+//! verdict) live in `relationships.rs`.
 
 use super::*;
 
@@ -40,7 +43,11 @@ fn endpoints_resolve_by_label() {
     );
 }
 
-/// The three endpoint failures, in the mapper's exact words.
+/// The endpoint failures, in the mapper's exact words. An endpoint
+/// naming no node entry is refused earlier — the library's core
+/// validation flags it at the parse (ADR-0744 §4 adopts the core set) —
+/// so the converter's remaining endpoint failures are the mislabeled
+/// reference and the bare endpoint.
 #[test]
 fn endpoint_failures_name_the_relationship_and_end() {
     let cases: &[(&str, &str)] = &[
@@ -52,16 +59,12 @@ fn endpoint_failures_name_the_relationship_and_end() {
             "Ontology relationship 'mislabeled' references 'from' node 'A' with label \
              'Wrong', which the node does not have.",
         ),
-        // An endpoint naming no node entry.
-        (
-            r#""unknown":{"type":"R","from":{"node":"Missing"},"to":{"node":"A"}}"#,
-            "Ontology relationship 'unknown' references unknown 'from' node 'Missing'.",
-        ),
         // An endpoint with neither a node nor a label (empty, or
         // whitespace-only spellings of either).
         (
             r#""bare":{"type":"R","from":{},"to":{"node":"A"}}"#,
-            "Ontology relationship 'bare' references unknown 'from' node ''.",
+            "Ontology relationship 'bare' has a 'from' target naming neither a node nor \
+             a label; a target names a node or a label",
         ),
     ];
     for (entry, message) in cases {
@@ -77,19 +80,51 @@ fn endpoint_failures_name_the_relationship_and_end() {
              "relationships":{"R":{"type":"R","from":{"node":" "},"to":{"node":"A"}}}"#);
     let err = to_graph_type_body(&whitespace).expect_err("a whitespace node is absent");
     assert!(
-        err.to_string()
-            .contains("Ontology relationship 'R' references unknown 'from' node ''."),
+        err.to_string().contains(
+            "Ontology relationship 'R' has a 'from' target naming neither a node \
+                       nor a label; a target names a node or a label"
+        ),
         "{err}"
     );
+
+    // The unknown node entry: the core validation's own refusal, at the
+    // parse, naming the relationship and the node id.
+    let err = crate::parse_ontology_document(
+        r#"{"schema":"https://neo4j.com/docs/ontology-graph-spec/1.1.0/schema.json","version":"1","id":"t","nodes":{"A":{"label":"A"}},"relationships":{"unknown":{"type":"R","from":{"node":"Missing"},"to":{"node":"A"}}}}"#.as_bytes(),
+    )
+    .expect_err("an unknown endpoint node is refused at the parse");
+    let text = err.to_string();
+    assert!(
+        text.contains("Missing node with id 'Missing' for relationship 'unknown'"),
+        "{text}"
+    );
+    assert!(text.contains("/relationships/unknown/from/node"), "{text}");
 }
 
-/// A relationship entry without a type, a node without an identifying
-/// label, and a type declared by several relationship entries.
+/// A relationship entry without a `type` member is refused before the
+/// converter — the published schema requires it (ADR-0744 §4 supersedes
+/// ADR-0667's apply-time relaxation) — while the empty-string spelling
+/// reaches the converter and fails there naming the entry. A node
+/// without an identifying label and a type declared by several
+/// relationship entries keep their converter verdicts.
 #[test]
-fn the_three_entry_failures_and_the_duplicated_type() {
+fn the_entry_failures_and_the_duplicated_type() {
+    // The missing member: the schema's required check refuses the
+    // parse, naming the entry and the member.
+    let err = crate::parse_ontology_document(
+        r#"{"schema":"https://neo4j.com/docs/ontology-graph-spec/1.1.0/schema.json","version":"1","id":"t","nodes":{"A":{"label":"A"}},"relationships":{"R":{"from":{"node":"A"},"to":{"node":"A"}}}}"#.as_bytes(),
+    )
+    .expect_err("a type-less relationship entry is refused at the parse");
+    let text = err.to_string();
+    assert!(
+        text.contains("\"type\" is a required property") && text.contains("/relationships/R"),
+        "{text}"
+    );
+
+    // The empty-string spelling decodes and fails at the converter.
     let typeless = doc(r#","nodes":{"A":{"label":"A"}},
-        "relationships":{"R":{"from":{"node":"A"},"to":{"node":"A"}}}"#);
-    let err = to_graph_type_body(&typeless).expect_err("a type-less relationship fails");
+        "relationships":{"R":{"type":"","from":{"node":"A"},"to":{"node":"A"}}}"#);
+    let err = to_graph_type_body(&typeless).expect_err("an empty-string type fails");
     assert!(
         err.to_string()
             .contains("Ontology relationship 'R' has no type."),

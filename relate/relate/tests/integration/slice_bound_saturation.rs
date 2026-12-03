@@ -5,9 +5,13 @@
 //! `NumberOutOfRange` ADR-0175's 2026.09 `asIntExact` image raised. An
 //! oversized start selects nothing, an oversized end keeps the whole
 //! sequence, and the negative spellings read as before-the-start. The
-//! neighbors keep their rejections: a float *literal* bound fails at
-//! plan time, and `substring()` / `left()` / `right()` and list indexing
-//! stay in the `integer_argument_error_classes` suite.
+//! string rows ride a row-decided operand (`head(['hello', 'x'])`): a
+//! statically-known string literal under a range subscript is the
+//! compile-time list requirement now (`compile_time_error_classes`), so
+//! only a runtime-typed value still reaches the string share of the
+//! helper. The neighbors keep their rejections: a float *literal* bound
+//! fails at plan time, and `substring()` / `left()` / `right()` and list
+//! indexing stay in the `integer_argument_error_classes` suite.
 
 use crate::common;
 
@@ -38,10 +42,16 @@ fn dynamic_slice_bounds_saturate_instead_of_erroring() {
         ("RETURN [1,2,3][..head([-1.0/0.0, 'x'])] AS v", &empty_list),
         ("RETURN [1,2,3][head([-1.0/0.0, 'x'])..] AS v", &whole_list),
         ("RETURN [1,2,3][..head([9.3e18, 'x'])] AS v", &whole_list),
-        // The string share of the one helper saturates identically.
-        ("RETURN 'hello'[head([1.0/0.0, 'x'])..] AS v", &empty_string),
+        // The string share of the one helper saturates identically — under
+        // a row-decided operand, the only spelling that still reaches the
+        // runtime string slice (a string *literal* operand rejects at
+        // compile time now).
         (
-            "RETURN 'hello'[head([-1.0/0.0, 'x'])..] AS v",
+            "WITH head(['hello', 'x']) AS s RETURN s[head([1.0/0.0, 'x'])..] AS v",
+            &empty_string,
+        ),
+        (
+            "WITH head(['hello', 'x']) AS s RETURN s[head([-1.0/0.0, 'x'])..] AS v",
             &whole_string,
         ),
     ] {

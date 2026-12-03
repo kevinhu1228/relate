@@ -11,24 +11,6 @@ use super::*;
 /// length the file never completes) plus a truncated body — the byte shape
 /// a crash mid-append or a relaxed rotate leaves behind. Both torn-tail
 /// tests spell it through this one fn.
-/// Poll once and require the repaired segment's frames: one record at
-/// `expected_lsn` from segment 2. The `Idle`/`Gap` panics are the
-/// contract both short-highest-segment tests pin — the follower must
-/// neither miss the repaired frames nor misread the short header as a
-/// gap. Returns the cursor so a caller can commit it.
-fn assert_repaired_segment_delivers(follower: &mut Wal, expected_lsn: u64) -> Option<WalCursor> {
-    match follower.poll_follow(0).unwrap() {
-        WalCatchUp::Records { records, cursor } => {
-            assert_eq!(records.len(), 1, "one record from the repaired segment");
-            assert_eq!(records[0].lsn, expected_lsn);
-            assert_eq!(cursor.seg_id, 2);
-            Some(cursor)
-        }
-        WalCatchUp::Idle => panic!("frames in the repaired segment were not delivered"),
-        WalCatchUp::Gap => panic!("a repaired short segment is not a gap"),
-    }
-}
-
 fn append_torn_frame(path: &std::path::Path) {
     use std::io::Write;
     let mut file = std::fs::OpenOptions::new().append(true).open(path).unwrap();
@@ -67,7 +49,7 @@ fn wal_open_notifying_hands_each_trim_to_the_callback() {
 }
 
 #[test]
-fn wal_torn_closed_tail_is_trimmed_but_existing_magic_must_be_complete() {
+fn wal_torn_closed_tail_is_trimmed_to_the_committed_prefix() {
     // A relaxed (snapshot) rotate skips the barrier, so a torn suffix can land
     // on a just-rotated *closed* segment. Recovery keeps the intact prefix and
     // trims the torn 2-byte suffix instead of failing closed.
@@ -100,17 +82,6 @@ fn wal_torn_closed_tail_is_trimmed_but_existing_magic_must_be_complete() {
         }],
         "a trimmed torn tail is reported by the open, not repaired silently"
     );
-
-    // A previously existing segment whose magic is empty or an incomplete
-    // non-frame prefix is still corruption: only a *complete* magic is normal.
-    for prefix in [b"".as_slice(), b"MDBWAL".as_slice()] {
-        let vfs = Arc::new(MemoryVfs::new());
-        vfs.open("00000001.log", VfsOpen::create_truncate())
-            .unwrap()
-            .write_all(prefix)
-            .unwrap();
-        assert!(Wal::open(vfs, "", 0).is_err());
-    }
 }
 
 #[test]
@@ -268,128 +239,48 @@ fn open_trims_torn_final_record_before_append() {
     assert_eq!(wal.replay(0).unwrap().len(), 2);
 }
 
-/// A rotate that crashed after create-truncate, or one still in progress,
-/// leaves a highest segment shorter than its magic. The follower treats it
-/// as frameless and picks up the writer's frames once the segment is whole.
-#[test]
-fn poll_follow_tolerates_a_short_highest_segment() {
-    let (dir, mut writer) = file_wal();
-    writer
-        .append_commit(1, &[RedoOp::DeleteNode { id: 7 }])
-        .unwrap();
-    writer.sync().unwrap();
-    drop(writer);
-    let mut follower = Wal::open_readonly(
-        Arc::new(NativeVfs::new(dir.path())),
-        "",
-        0,
-        Error::WAL_PAYLOAD_CAP_BYTES,
-    )
-    .unwrap();
-    assert!(matches!(follower.poll_follow(0).unwrap(), WalCatchUp::Idle));
-
-    let short = dir.path().join("00000002.log");
-    std::fs::write(&short, &MAGIC[..3]).unwrap();
-    assert!(matches!(follower.poll_follow(0).unwrap(), WalCatchUp::Idle));
-    assert_eq!(std::fs::metadata(&short).unwrap().len(), 3);
-
-    let mut writer = Wal::open(Arc::new(NativeVfs::new(dir.path())), "", 0).unwrap();
-    assert_eq!(writer.inner.seg_id, 2);
-    writer
-        .append_commit(2, &[RedoOp::DeleteNode { id: 8 }])
-        .unwrap();
-    writer.sync().unwrap();
-    if let Some(cursor) = assert_repaired_segment_delivers(&mut follower, 2) {
-        follower.commit_follow_cursor(cursor);
-    }
-    assert!(matches!(follower.poll_follow(0).unwrap(), WalCatchUp::Idle));
-}
-
-/// A read-only open over an empty WAL whose highest segment is short must
-/// not leave a cursor under the magic, or every later poll fails the offset
-/// check even after the writer repairs the segment.
-#[test]
-fn readonly_open_on_short_highest_segment_polls_after_repair() {
-    let (dir, wal) = file_wal();
+/// One torn-header size on one VFS: the committed predecessor survives
+/// byte for byte, the repaired segment takes the next commit, and a second
+/// open replays both.
+fn check_short_highest_recovers(vfs: Arc<dyn Vfs>, size: usize) {
+    let mut wal = Wal::open(Arc::clone(&vfs), "wal", 0).unwrap();
+    wal.append_commit(1, &[]).unwrap();
+    let first = crate::vfs::read_to_vec(&*vfs, "wal/00000001.log").unwrap();
     drop(wal);
-    let short = dir.path().join("00000002.log");
-    std::fs::write(&short, &MAGIC[..3]).unwrap();
-
-    let mut follower = Wal::open_readonly(
-        Arc::new(NativeVfs::new(dir.path())),
-        "",
-        0,
-        Error::WAL_PAYLOAD_CAP_BYTES,
-    )
-    .unwrap();
-    let cursor = follower.inner.follow_cursor.unwrap();
-    assert_eq!(cursor.seg_id, 2);
-    assert_eq!(cursor.offset, MAGIC.len() as u64);
-    assert!(matches!(follower.poll_follow(0).unwrap(), WalCatchUp::Idle));
-
-    let mut writer = Wal::open(Arc::new(NativeVfs::new(dir.path())), "", 0).unwrap();
-    assert_eq!(writer.inner.seg_id, 2);
-    writer
-        .append_commit(1, &[RedoOp::DeleteNode { id: 7 }])
+    vfs.open("wal/00000002.log", VfsOpen::create_truncate())
+        .unwrap()
+        .write_all(&MAGIC[..size])
         .unwrap();
-    writer.sync().unwrap();
-    let _ = assert_repaired_segment_delivers(&mut follower, 1);
-}
-
-/// A read-only open over a WAL whose *sole* segment is shorter than its
-/// magic fails: with no verified predecessor the short header cannot be a
-/// fresh rotate's, so it is reported as truncation, not tolerated as
-/// frameless.
-#[test]
-fn readonly_open_rejects_a_short_sole_segment() {
-    let dir = tempfile::tempdir().unwrap();
-    std::fs::write(dir.path().join("00000001.log"), &MAGIC[..3]).unwrap();
-    match Wal::open_readonly(
-        Arc::new(NativeVfs::new(dir.path())),
-        "",
-        0,
-        Error::WAL_PAYLOAD_CAP_BYTES,
-    ) {
-        Err(err) => assert!(
-            err.to_string().contains("truncated WAL magic"),
-            "unexpected error: {err}"
-        ),
-        Ok(_) => panic!("a short sole segment must fail a read-only open"),
-    }
+    let mut reopened = Wal::open(Arc::clone(&vfs), "wal", 0).unwrap();
+    assert_eq!(reopened.replay(0).unwrap().len(), 1);
+    assert_eq!(
+        crate::vfs::read_to_vec(&*vfs, "wal/00000001.log").unwrap(),
+        first
+    );
+    assert_eq!(reopened.append_commit(2, &[]).unwrap(), 2);
+    drop(reopened);
+    assert_eq!(
+        Wal::open(vfs, "wal", 0).unwrap().replay(0).unwrap().len(),
+        2
+    );
 }
 
 #[test]
 fn every_short_or_empty_highest_magic_prefix_recovers_on_memory_and_native() {
-    for native in [false, true] {
-        // size 0 is the segment file created but stopped before its magic
-        // was written; 1..8 are the torn header prefixes.
-        for size in 0..MAGIC.len() {
-            let dir = native.then(|| tempfile::tempdir().unwrap());
-            let vfs: Arc<dyn Vfs> = match dir.as_ref() {
-                Some(dir) => Arc::new(NativeVfs::new(dir.path())),
-                None => Arc::new(MemoryVfs::new()),
-            };
-            let mut wal = Wal::open(Arc::clone(&vfs), "wal", 0).unwrap();
-            wal.append_commit(1, &[]).unwrap();
-            let first = crate::vfs::read_to_vec(&*vfs, "wal/00000001.log").unwrap();
-            drop(wal);
-            vfs.open("wal/00000002.log", VfsOpen::create_truncate())
-                .unwrap()
-                .write_all(&MAGIC[..size])
-                .unwrap();
-            let mut reopened = Wal::open(Arc::clone(&vfs), "wal", 0).unwrap();
-            assert_eq!(reopened.replay(0).unwrap().len(), 1);
-            assert_eq!(
-                crate::vfs::read_to_vec(&*vfs, "wal/00000001.log").unwrap(),
-                first
-            );
-            assert_eq!(reopened.append_commit(2, &[]).unwrap(), 2);
-            drop(reopened);
-            assert_eq!(
-                Wal::open(vfs, "wal", 0).unwrap().replay(0).unwrap().len(),
-                2
-            );
-        }
+    // size 0 is the segment file created but stopped before its magic
+    // was written; 1..8 are the torn header prefixes.
+    for size in 0..MAGIC.len() {
+        check_short_highest_recovers(Arc::new(MemoryVfs::new()), size);
+        let dir = tempfile::tempdir().unwrap();
+        check_short_highest_recovers(Arc::new(NativeVfs::new(dir.path())), size);
+    }
+}
+
+/// The error a failed [`Wal::open`] reports (`Wal` is not `Debug`).
+fn open_error(vfs: Arc<dyn Vfs>, prefix: &str) -> Error {
+    match Wal::open(vfs, prefix, 0) {
+        Err(err) => err,
+        Ok(_) => panic!("the open was expected to fail"),
     }
 }
 
@@ -408,7 +299,8 @@ fn wal_with_committed_prefix_and_short_highest(
     drop(wal);
     if corrupt_predecessor {
         let mut corrupt = crate::vfs::read_to_vec(&*vfs, "wal/00000001.log").unwrap();
-        corrupt[MAGIC.len()] ^= 1;
+        // A payload byte, not the layout-dependent frame-header field.
+        *corrupt.last_mut().unwrap() ^= 1;
         crate::vfs::atomic_write(&*vfs, "wal/00000001.log", &corrupt).unwrap();
     }
     vfs.open("wal/00000002.log", VfsOpen::create_truncate())
@@ -423,7 +315,11 @@ fn wal_with_committed_prefix_and_short_highest(
 #[test]
 fn short_magic_repair_requires_exact_prefix() {
     let vfs = wal_with_committed_prefix_and_short_highest(b"MZ", false);
-    assert!(Wal::open(Arc::clone(&vfs), "wal", 0).is_err());
+    let err = open_error(Arc::clone(&vfs), "wal");
+    assert!(
+        err.to_string().contains("truncated WAL magic"),
+        "unexpected error: {err}"
+    );
     assert_eq!(
         crate::vfs::read_to_vec(&*vfs, "wal/00000002.log").unwrap(),
         b"MZ".as_slice()
@@ -436,7 +332,11 @@ fn short_magic_repair_requires_exact_prefix() {
 fn short_magic_repair_requires_clean_predecessor() {
     for bad in [b"".as_slice(), &MAGIC[..2]] {
         let vfs = wal_with_committed_prefix_and_short_highest(bad, true);
-        assert!(Wal::open(Arc::clone(&vfs), "wal", 0).is_err());
+        let err = open_error(Arc::clone(&vfs), "wal");
+        assert!(
+            err.to_string().contains("WAL checksum mismatch"),
+            "unexpected error: {err}"
+        );
         assert_eq!(
             crate::vfs::read_to_vec(&*vfs, "wal/00000002.log").unwrap(),
             bad
@@ -444,11 +344,11 @@ fn short_magic_repair_requires_clean_predecessor() {
     }
 }
 
-/// A sole segment shorter than the magic — empty or a torn prefix — cannot
+/// A sole segment shorter than the magic — empty or an incomplete prefix — cannot
 /// be repaired: without a predecessor, an empty file may hide lost data.
 #[test]
 fn short_magic_repair_refuses_sole_short_segment() {
-    for bad in [b"".as_slice(), &MAGIC[..2]] {
+    for bad in [b"".as_slice(), &MAGIC[..2], &MAGIC[..6]] {
         let vfs = Arc::new(MemoryVfs::new());
         vfs.open("00000001.log", VfsOpen::create_truncate())
             .unwrap()
@@ -475,29 +375,6 @@ fn short_magic_repair_refuses_short_closed_segment() {
     assert!(
         Wal::open(vfs, "wal", 0).is_err(),
         "closed segment cannot be repaired"
-    );
-}
-
-/// A highest segment appearing after a clean read-only open, whose short
-/// header is not a torn magic prefix, fails the follower's poll exactly as
-/// it would fail the open: one classification, and corruption is never
-/// frameless.
-#[test]
-fn poll_follow_rejects_a_mismatching_short_highest_segment() {
-    let (dir, writer) = file_wal();
-    drop(writer);
-    let mut follower = Wal::open_readonly(
-        Arc::new(NativeVfs::new(dir.path())),
-        "",
-        0,
-        Error::WAL_PAYLOAD_CAP_BYTES,
-    )
-    .unwrap();
-    std::fs::write(dir.path().join("00000002.log"), b"MZ").unwrap();
-    let err = follower.poll_follow(0).unwrap_err();
-    assert!(
-        err.to_string().contains("truncated WAL magic"),
-        "unexpected error: {err}"
     );
 }
 

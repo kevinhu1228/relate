@@ -4,7 +4,8 @@ area: cypher
 date: 2026-10-06
 deciders: CypherLite maintainers
 name: 0168-non-finite-and-out-of-range-conversions
-status: accepted
+status: superseded
+status_note: by [ADR-0175](./0175-list-and-string-form-conversions.md) and [ADR-0559](./0559-runtime-argument-value-error-variant.md)
 tags:
   - conformance
   - functions

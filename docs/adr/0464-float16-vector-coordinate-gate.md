@@ -10,6 +10,7 @@ tags:
 title: FLOAT16/BFLOAT16 vector coordinate types gate behind a preview row
 REFERENCES:
   - "[[adr/0371-preview-feature-gating]]"
+  - "[[adr/0756-hidden-preview-rows]]"
 ---
 
 # ADR-0464: FLOAT16/BFLOAT16 vector coordinate types gate behind a preview row
@@ -96,3 +97,10 @@ on per store through `CYPHERLITE_PREVIEW`.
  asks for `SyntaxError`. [ADR-0371](./0371-preview-feature-gating.md) makes the authored error a semantic
   error on purpose; the harness-side class expectation is the harness's to
   adjust, not the engine's to bend.
+
+## Later references
+
+- [ADR-0756](./0756-hidden-preview-rows.md) hides this row: its scope name resolves
+  through no preview source, and a FLOAT16/BFLOAT16 use fails closed with
+  the row's own authored sentence instead of the opt-in error. The gate,
+  the detector and the enabled path stay for a later reopening.

@@ -290,19 +290,24 @@ func TestParamsNonFiniteFloats(t *testing.T) {
 	}
 }
 
-// The typed putters' refusals stay typed, never a silent map: a Vector
-// carrying neither or both coordinate slices is refused in the client —
-// the dtype alone cannot pick a putter for it — and what the engine
-// validates (an srid that is no point() coordinate system) comes back as
-// a typed *Error.
+// The typed putters' refusals stay typed, never a silent map: what the
+// engine validates (an srid that is no point() coordinate system) comes
+// back as a typed *Error. A vector's family is its Go type, so a vector
+// with a nil coordinate slice binds as the zero-dimension vector the
+// walker decodes — there is no neither/both shape to refuse.
 func TestParamsTypedRefusals(t *testing.T) {
 	conn := openConn(t)
-	for _, v := range []relate.Vector{
-		{DType: "FLOAT"},
-		{DType: "INTEGER", Ints: []int64{1}, Floats: []float64{1}},
+	for _, v := range []any{
+		relate.FloatVector{DType: "FLOAT32"},
+		relate.IntVector{DType: "INTEGER"},
 	} {
-		requireParamRefusal(t, conn, "malformed vector", "RETURN $v AS v",
-			map[string]any{"v": v}, "exactly one coordinate slice")
+		res, err := conn.QueryParams("RETURN $v AS v", map[string]any{"v": v})
+		if err != nil {
+			t.Fatalf("%#v must bind as a zero-dimension vector: %v", v, err)
+		}
+		if got := res.Rows[0][0]; got == nil {
+			t.Fatalf("%#v: echoed null", v)
+		}
 	}
 	// What the engine validates comes back as a typed *Error, never a
 	// silent map.

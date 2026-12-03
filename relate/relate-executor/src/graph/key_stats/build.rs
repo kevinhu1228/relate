@@ -2,14 +2,12 @@
 //! accumulators, then a publish under the budget.
 
 use std::collections::HashMap;
-use std::sync::Arc;
 
 use relate_core::Value;
 use relate_planner::KeyStats;
 
 use super::accum::Accum;
-use super::gate::{admission, Admission, KeyClass};
-use super::sketch::identity_hash;
+use super::gate::{gated, KeyClass};
 use super::{Phase, STALE_DIVISOR};
 use crate::graph::Graph;
 use crate::hash_seed::FxBuildHasher;
@@ -51,11 +49,7 @@ impl LabelScan {
     /// counted as declined, or, for a key past the scan's cap, skipped (the
     /// key is never published, so no figure about it exists to be wrong).
     pub(super) fn observe(&mut self, key: u32, value: &Value) {
-        let admission = admission(value);
-        let Some(hash) = (admission != Admission::Declined)
-            .then(|| identity_hash(value))
-            .flatten()
-        else {
+        let Some((class, hash)) = gated(value) else {
             *self.declined.entry(key).or_default() += 1;
             return;
         };
@@ -65,7 +59,7 @@ impl LabelScan {
         self.accums
             .entry(key)
             .or_insert_with(Accum::new)
-            .observe(value, admission, hash);
+            .observe(value, class, hash);
     }
 
     /// The finished statistics, keys that are mostly declined dropped:
@@ -157,14 +151,7 @@ impl Graph {
         // published (evicting another label's keys to make room, if need be).
         let mut changed = false;
         for (key, class, stats) in finished {
-            let bytes = super::approx_bytes(&stats);
-            if let Some(evicted) = ledger.admit((label, key), bytes, class) {
-                for victim in evicted {
-                    state.published.remove(&victim);
-                }
-                state.published.insert((label, key), Arc::new(stats));
-                changed = true;
-            }
+            changed |= ledger.publish(&state.published, (label, key), class, stats);
         }
         drop(ledger);
         label_state.stale_after = stale_after;

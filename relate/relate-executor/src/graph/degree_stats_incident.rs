@@ -257,6 +257,15 @@ impl Graph {
                 let (start_set, end_set) = inc.self_loop_sets(mutated_labels, &own_out, &own_in);
                 charge += Self::charge_pair_cross(pairs, start_set, inc.type_id, end_set, delta);
             }
+            for inc in far_incidents.iter().chain(&self_loops) {
+                Self::bump_side_label_counts(
+                    &mut stats.rel,
+                    inc.type_id,
+                    inc.is_out(),
+                    mutated_labels,
+                    delta,
+                );
+            }
             charge
         });
     }

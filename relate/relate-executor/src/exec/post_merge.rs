@@ -11,6 +11,7 @@ use relate_core::{Result, Value};
 use relate_ir::Expr;
 
 use super::classification::WhereMode;
+use crate::csv::carry_position_keys;
 use crate::distinct_set::DistinctSet;
 use crate::eval::eval;
 use crate::eval::{filter_rows_where_clause, plain_where_holds};
@@ -743,8 +744,12 @@ fn output_rows(
     let names = RowNames::new(&class.out_names);
     let mut out: Vec<Row> = Vec::with_capacity(merged.len());
     for mut row in merged {
+        // The `LOAD CSV` position columns ride past the declared columns
+        // (ADR-0731), so `linenumber()`/`file()` answer after a `WITH`.
         let values = take_declared_columns(&mut row, &class.out_names, Missing::Error)?;
-        out.push(Row::from_names(&names, values));
+        let mut built = Row::from_names(&names, values);
+        carry_position_keys(&row, &mut built);
+        out.push(built);
     }
     remeasure_rows(charge, &out)?;
     Ok(out)

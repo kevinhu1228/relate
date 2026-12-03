@@ -4,7 +4,8 @@ area: infra
 date: 2026-09-18
 deciders: CypherLite / MemoryDB merge
 name: 0061-ci-host-loadtest-baselines
-status: accepted
+status: superseded
+status_note: by [ADR-0070](./0070-docker-baseline-loadtest-environment.md)
 tags:
   - ci
   - loadtest

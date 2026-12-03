@@ -418,7 +418,7 @@ mod tests {
             // resolve the endpoint through the same graph-level lookup the
             // entity builtins use (`ExecGraph::node_value`).
             let exec_graph = ExecGraph::read(&graph);
-            let Value::Node(start_node) = exec_graph.node_value(rel.start) else {
+            let Value::Node(start_node) = exec_graph.node_value(rel.start).unwrap() else {
                 panic!("start node {} resolves via node_value", rel.start);
             };
             assert_eq!(start_node.id, rel.start);

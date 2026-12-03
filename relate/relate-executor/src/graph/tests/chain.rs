@@ -8,7 +8,9 @@ pub(super) fn props(n: i64) -> BTreeMap<String, Value> {
 }
 
 fn node_n(g: &Graph, id: NodeId, ts: u64) -> Option<Value> {
-    g.node_at(id, ts).map(|n| n.properties["n"].clone())
+    g.node_at(id, ts)
+        .unwrap()
+        .map(|n| n.properties["n"].clone())
 }
 
 fn node_versions(g: &Graph, id: NodeId) -> Vec<(u64, u64)> {
@@ -37,7 +39,7 @@ fn committed_node() -> (Graph, NodeId) {
 
 fn set_n(g: &Graph, id: NodeId, n: i64) {
     g.begin_write().unwrap();
-    g.set_property_node(id, "n", Value::Int(n));
+    g.set_property_node(id, "n", Value::Int(n)).unwrap();
     g.commit_write();
 }
 
@@ -58,11 +60,11 @@ fn create_only_rows_are_inline_and_miss_earlier_pins() {
     g.commit_write();
     assert!(node_inline(&g, c));
     assert!(
-        g.node_at(c, 1).is_none(),
+        g.node_at(c, 1).unwrap().is_none(),
         "a pin before the create misses it"
     );
-    assert!(g.node_at(c, 2).is_some());
-    assert!(g.node_at(a, 0).is_none());
+    assert!(g.node_at(c, 2).unwrap().is_some());
+    assert!(g.node_at(a, 0).unwrap().is_none());
     assert_eq!(g.used_bytes(), g.accounted_bytes());
 }
 
@@ -74,7 +76,7 @@ fn first_update_spills_and_each_pin_reads_its_version() {
     assert_eq!(g.used_bytes(), g.accounted_bytes());
 
     g.begin_write().unwrap();
-    g.set_property_node(id, "n", Value::Int(3));
+    g.set_property_node(id, "n", Value::Int(3)).unwrap();
     assert_eq!(node_versions(&g, id), [(1, 2), (2, 3), (3, 0)]);
     // The successor is not published: the committed read still sees N(2).
     assert_eq!(node_n(&g, id, g.commit_ts()), Some(Value::Int(2)));
@@ -92,8 +94,8 @@ fn sets_in_one_write_reuse_one_version() {
     let g = Graph::default();
     g.begin_write().unwrap();
     let id = g.create_node(vec!["A".into()], props(1)).unwrap();
-    g.set_property_node(id, "n", Value::Int(2));
-    g.set_property_node(id, "m", Value::Int(3));
+    g.set_property_node(id, "n", Value::Int(2)).unwrap();
+    g.set_property_node(id, "m", Value::Int(3)).unwrap();
     g.commit_write();
     assert!(
         node_inline(&g, id),
@@ -101,9 +103,9 @@ fn sets_in_one_write_reuse_one_version() {
     );
 
     g.begin_write().unwrap();
-    g.set_property_node(id, "n", Value::Int(4));
-    g.set_property_node(id, "m", Value::Int(5));
-    g.add_labels(id, &["B".into()]);
+    g.set_property_node(id, "n", Value::Int(4)).unwrap();
+    g.set_property_node(id, "m", Value::Int(5)).unwrap();
+    g.add_labels(id, &["B".into()]).unwrap();
     g.commit_write();
     assert_eq!(node_versions(&g, id), [(1, 2), (2, 0)]);
     assert_eq!(g.used_bytes(), g.accounted_bytes());
@@ -126,7 +128,7 @@ fn abort_of_the_creating_write_removes_the_slot() {
 fn abort_of_the_spilling_write_restores_the_inline_row() {
     let (g, id) = committed_node();
     g.begin_write().unwrap();
-    g.set_property_node(id, "n", Value::Int(2));
+    g.set_property_node(id, "n", Value::Int(2)).unwrap();
     assert!(!node_inline(&g, id));
     g.abort_write();
     assert!(node_inline(&g, id));
@@ -140,7 +142,7 @@ fn abort_of_a_later_version_pops_it_and_folds_a_lone_survivor() {
     let (g, id) = committed_node();
     set_n(&g, id, 2);
     g.begin_write().unwrap();
-    g.set_property_node(id, "n", Value::Int(3));
+    g.set_property_node(id, "n", Value::Int(3)).unwrap();
     g.abort_write();
     assert_eq!(node_versions(&g, id), [(1, 2), (2, 0)]);
 
@@ -148,7 +150,7 @@ fn abort_of_a_later_version_pops_it_and_folds_a_lone_survivor() {
     g.gc_versions();
     assert!(node_inline(&g, id));
     g.begin_write().unwrap();
-    g.set_property_node(id, "n", Value::Int(4));
+    g.set_property_node(id, "n", Value::Int(4)).unwrap();
     g.abort_write();
     assert!(node_inline(&g, id));
     assert_eq!(node_versions(&g, id), [(2, 0)]);
@@ -215,7 +217,7 @@ fn inline_slot_charges_no_version_list_or_xmax() {
 pub(super) fn step_matches_charge(g: &Graph, ops: Vec<RedoOp>, spill: bool) {
     let ops_dbg = format!("{ops:?}");
     let before = g.used_bytes();
-    let estimate = g.estimate_redo_delta(&ops);
+    let estimate = g.estimate_redo_delta(&ops).unwrap();
     g.apply_redo(ops, g.commit_ts() + 1).unwrap();
     assert_eq!(g.used_bytes(), g.accounted_bytes());
     assert_eq!(

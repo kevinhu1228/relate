@@ -23,11 +23,11 @@ fn node_deleted_from_overlapping_parts_stays_deleted() {
     add_legacy_part(&store, &mut legacy, &graph, ts, 4..8, [5]);
 
     let opened = assert_reopens_as(&store, &graph);
-    assert!(opened.node(5).is_some());
+    assert!(opened.node(5).unwrap().is_some());
     opened.begin_write().unwrap();
     opened.delete_node(5, false).unwrap();
     let ts = apply_commit(&opened);
-    assert!(opened.node(5).is_none());
+    assert!(opened.node(5).unwrap().is_none());
     checkpoint_at(&store, &opened, 0, ts, MAX_FILE).unwrap();
 
     // The heal holds no copy of node 5, so the store reopens without it.

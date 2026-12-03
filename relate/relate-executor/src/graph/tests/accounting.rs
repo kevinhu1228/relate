@@ -22,7 +22,8 @@ fn used_bytes_matches_live_walk_after_mutate_and_delete() {
     assert!(g.used_bytes() > 0);
 
     g.begin_write().unwrap();
-    g.set_property_node(a, "name", Value::String("x".into()));
+    g.set_property_node(a, "name", Value::String("x".into()))
+        .unwrap();
     g.commit_write();
     assert_eq!(g.used_bytes(), g.accounted_bytes());
 
@@ -63,7 +64,7 @@ fn other_rel_that_gains_triple_keys_stays_on_the_floor() {
         },
     ];
     let before = g.used_bytes();
-    let estimate = g.estimate_redo_delta(&same_batch).total;
+    let estimate = g.estimate_redo_delta(&same_batch).unwrap().total;
     g.apply_redo(same_batch, g.commit_ts() + 1).unwrap();
     assert_eq!(g.used_bytes(), g.accounted_bytes());
     assert_eq!(g.used_bytes() as i64 - before as i64, estimate);
@@ -74,7 +75,7 @@ fn other_rel_that_gains_triple_keys_stays_on_the_floor() {
         key: "note".into(),
         value: Value::String("x".into()),
     }];
-    let estimate = g.estimate_redo_delta(&set_again).total;
+    let estimate = g.estimate_redo_delta(&set_again).unwrap().total;
     g.apply_redo(set_again, g.commit_ts() + 1).unwrap();
     assert_eq!(g.used_bytes(), g.accounted_bytes());
     assert_eq!(g.used_bytes() as i64 - before as i64, estimate);
@@ -92,7 +93,7 @@ fn other_rel_that_gains_triple_keys_stays_on_the_floor() {
         properties: relate_core::PropertyMap::share(triple),
     }];
     let before = g.used_bytes();
-    let estimate = g.estimate_redo_delta(&created).total;
+    let estimate = g.estimate_redo_delta(&created).unwrap().total;
     g.apply_redo(created, g.commit_ts() + 1).unwrap();
     assert_eq!(g.used_bytes(), g.accounted_bytes());
     assert_eq!(g.used_bytes() as i64 - before as i64, estimate);
@@ -114,18 +115,22 @@ fn seeded_mate_gain(g: &Graph, crossing: &[RedoOp], mate: &[RedoOp]) -> (i64, i6
     // Each estimate derives its own ADR-0439 term — the walk's own
     // protocol: a caller holding a seed supplies the term for the batch it
     // prices, never a foreign batch's.
-    let (_, advanced) = g.estimate_redo_delta_with_constraint_growth(
-        crossing,
-        g.estimate_constraint_key_entry_growth(crossing),
-        seed,
-    );
-    let (seeded, _) = g.estimate_redo_delta_with_constraint_growth(
-        mate,
-        g.estimate_constraint_key_entry_growth(mate),
-        advanced,
-    );
+    let (_, advanced) = g
+        .estimate_redo_delta_with_constraint_growth(
+            crossing,
+            g.estimate_constraint_key_entry_growth(crossing),
+            seed,
+        )
+        .unwrap();
+    let (seeded, _) = g
+        .estimate_redo_delta_with_constraint_growth(
+            mate,
+            g.estimate_constraint_key_entry_growth(mate),
+            advanced,
+        )
+        .unwrap();
     // The single-record entry point, which seeds from the committed spans.
-    let fresh = g.estimate_redo_delta(mate);
+    let fresh = g.estimate_redo_delta(mate).unwrap();
     assert!(
         seeded.total > 0,
         "the mate still pays its own record: seeding removes the rung re-charge, nothing else"
@@ -274,7 +279,7 @@ fn estimate_redo_delta_includes_stats_entry_growth() {
         properties: relate_core::PropertyMap::share(BTreeMap::new()),
     }];
     let before = g.used_bytes();
-    let estimate = g.estimate_redo_delta(&rel).total;
+    let estimate = g.estimate_redo_delta(&rel).unwrap().total;
     g.apply_redo(rel, g.commit_ts() + 1).unwrap();
     assert_eq!(g.used_bytes(), g.accounted_bytes());
     assert_eq!(g.used_bytes() as i64 - before as i64, estimate);
@@ -290,7 +295,7 @@ fn estimate_redo_delta_includes_stats_entry_growth() {
         properties: relate_core::PropertyMap::share(BTreeMap::new()),
     }];
     let before = g.used_bytes();
-    let estimate = g.estimate_redo_delta(&node).total;
+    let estimate = g.estimate_redo_delta(&node).unwrap().total;
     g.apply_redo(node, g.commit_ts() + 1).unwrap();
     assert_eq!(g.used_bytes(), g.accounted_bytes());
     assert_eq!(g.used_bytes() as i64 - before as i64, estimate);
@@ -343,7 +348,7 @@ fn estimate_redo_delta_is_exact_for_ddl_mixed_with_writes() {
             properties: relate_core::PropertyMap::share(title("Middlemarch")),
         },
     ];
-    let estimate = g.estimate_redo_delta(&ops).total;
+    let estimate = g.estimate_redo_delta(&ops).unwrap().total;
     g.apply_redo(ops, g.commit_ts() + 1).unwrap();
     assert_eq!(g.used_bytes(), g.accounted_bytes());
     assert_eq!(g.used_bytes() as i64 - before as i64, estimate);

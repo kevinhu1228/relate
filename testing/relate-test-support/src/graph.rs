@@ -39,7 +39,7 @@ pub fn signature(graph: &Graph) -> String {
     let ts = graph.commit_ts();
     let mut rows = Vec::new();
     for id in graph.all_node_ids_at(ts) {
-        let n = graph.node_at(id, ts).unwrap();
+        let n = graph.node_at(id, ts).unwrap().unwrap();
         let mut labels = n.labels.as_ref().clone();
         labels.sort();
         let props = prop_text(&n.properties);

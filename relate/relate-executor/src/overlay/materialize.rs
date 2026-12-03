@@ -11,7 +11,7 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use relate_core::{Path, Value};
+use relate_core::{Path, Result, Value};
 
 use super::ExecGraph;
 
@@ -36,24 +36,24 @@ impl MaterializeCache {
         &mut self,
         payload: &Arc<T>,
         v: &Value,
-        walk: impl FnOnce(&mut Self) -> Option<Value>,
-    ) -> Option<Value> {
+        walk: impl FnOnce(&mut Self) -> Result<Option<Value>>,
+    ) -> Result<Option<Value>> {
         let key = Arc::as_ptr(payload).cast::<()>();
         let shared = Arc::strong_count(payload) > 1;
         if shared {
             if let Some((_, out)) = self.seen.get(&key) {
-                return out.clone();
+                return Ok(out.clone());
             }
         }
         #[cfg(test)]
         {
             self.walked += 1;
         }
-        let out = walk(self);
+        let out = walk(self)?;
         if shared {
             self.seen.insert(key, (v.clone(), out.clone()));
         }
-        out
+        Ok(out)
     }
 
     /// List and map payloads whose children this cache walked.
@@ -68,23 +68,27 @@ impl ExecGraph<'_> {
     /// payload at most once per `cache`. Lists and maps that hold no entity
     /// come back as the same shared payload (ADR-0170); only containers that
     /// hold an entity are rebuilt.
-    pub(crate) fn materialize_cached(&self, v: Value, cache: &mut MaterializeCache) -> Value {
-        self.refreshed(&v, cache).unwrap_or(v)
+    pub(crate) fn materialize_cached(
+        &self,
+        v: Value,
+        cache: &mut MaterializeCache,
+    ) -> Result<Value> {
+        Ok(self.refreshed(&v, cache)?.unwrap_or(v))
     }
 
     /// Copy-on-write refresh of `v`: `None` when nothing beneath `v` needs
     /// refreshing, so the caller keeps `v` and its shared payload; otherwise
     /// the rebuilt value.
-    fn refreshed(&self, v: &Value, cache: &mut MaterializeCache) -> Option<Value> {
-        match v {
-            Value::Node(n) => self.node(n.id).map(Value::from_node),
+    fn refreshed(&self, v: &Value, cache: &mut MaterializeCache) -> Result<Option<Value>> {
+        Ok(match v {
+            Value::Node(n) => self.node(n.id)?.map(Value::from_node),
             Value::Relationship(r) => self.rel(r.id).map(Value::from_relationship),
             Value::Path(p) => Some(Value::from_path(Path {
                 nodes: p
                     .nodes
                     .iter()
-                    .map(|n| self.node(n.id).unwrap_or_else(|| n.clone()))
-                    .collect(),
+                    .map(|n| Ok(self.node(n.id)?.unwrap_or_else(|| n.clone())))
+                    .collect::<Result<_>>()?,
                 rels: p
                     .rels
                     .iter()
@@ -92,13 +96,15 @@ impl ExecGraph<'_> {
                     .collect(),
             })),
             Value::List(xs) => cache.memo(xs, v, |cache| {
-                self.refreshed_values(xs.iter(), cache)
-                    .map(|ys| Value::List(ys.into()))
-            }),
+                Ok(self
+                    .refreshed_values(xs.iter(), cache)?
+                    .map(|ys| Value::List(ys.into())))
+            })?,
             Value::Map(m) => cache.memo(m, v, |cache| {
-                self.refreshed_values(m.values(), cache)
-                    .map(|ys| Value::Map(Arc::new(m.keys().cloned().zip(ys).collect())))
-            }),
+                Ok(self
+                    .refreshed_values(m.values(), cache)?
+                    .map(|ys| Value::Map(Arc::new(m.keys().cloned().zip(ys).collect()))))
+            })?,
             Value::Null
             | Value::Bool(_)
             | Value::Int(_)
@@ -109,7 +115,7 @@ impl ExecGraph<'_> {
             | Value::Point(_)
             | Value::Uuid(_)
             | Value::Vector { .. } => None,
-        }
+        })
     }
 
     /// Copy-on-write refresh of a container's children: `None` when no child
@@ -119,10 +125,10 @@ impl ExecGraph<'_> {
         &self,
         values: impl ExactSizeIterator<Item = &'v Value> + Clone,
         cache: &mut MaterializeCache,
-    ) -> Option<Vec<Value>> {
+    ) -> Result<Option<Vec<Value>>> {
         let mut out: Option<Vec<Value>> = None;
         for (i, x) in values.clone().enumerate() {
-            let fresh = self.refreshed(x, cache);
+            let fresh = self.refreshed(x, cache)?;
             if fresh.is_some() && out.is_none() {
                 let mut ys = Vec::with_capacity(values.len());
                 ys.extend(values.clone().take(i).cloned());
@@ -132,6 +138,6 @@ impl ExecGraph<'_> {
                 ys.push(fresh.unwrap_or_else(|| x.clone()));
             }
         }
-        out
+        Ok(out)
     }
 }

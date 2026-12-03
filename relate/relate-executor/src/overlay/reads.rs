@@ -152,9 +152,9 @@ impl ExecGraph<'_> {
         ScratchAnswer::Snapshot
     }
 
-    pub fn node(&self, id: NodeId) -> Option<Node> {
+    pub fn node(&self, id: NodeId) -> Result<Option<Node>> {
         self.node_prologue(id, |n| Some(n.clone()))
-            .resolve(None, || self.base.node_at(id, self.snapshot_ts()))
+            .resolve_result(None, || self.base.node_at(id, self.snapshot_ts()))
     }
 
     /// Existence check without materializing the node. The profiled hot path
@@ -448,9 +448,9 @@ impl ExecGraph<'_> {
             .resolve(None, || self.base.rel_prop_at(id, self.snapshot_ts(), key))
     }
 
-    pub fn node_prop_keys(&self, id: NodeId) -> Vec<String> {
+    pub fn node_prop_keys(&self, id: NodeId) -> Result<Vec<String>> {
         self.node_prologue(id, |n| n.properties.keys().cloned().collect())
-            .resolve(Vec::new(), || {
+            .resolve_result(Vec::new(), || {
                 self.base.node_prop_keys_at(id, self.snapshot_ts())
             })
     }

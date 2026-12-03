@@ -80,8 +80,10 @@ fn two_part_store_on() -> Graph {
 /// one row and a delete of another.
 fn write_and_delete(graph: &Graph) {
     graph.begin_write().unwrap();
-    graph.set_property_node(1, "k", Value::Int(999));
-    graph.set_property_node(1, "name", Value::String(Arc::from("written")));
+    graph.set_property_node(1, "k", Value::Int(999)).unwrap();
+    graph
+        .set_property_node(1, "name", Value::String(Arc::from("written")))
+        .unwrap();
     graph.delete_node(6, false).unwrap();
     graph.commit_write();
 }
@@ -164,7 +166,7 @@ fn delta_seal_older_timestamp_still_sees_the_pre_write_value() {
     assert_eq!(before, Some(Value::Int(2)));
 
     graph.begin_write().unwrap();
-    graph.set_property_node(2, "k", Value::Int(99));
+    graph.set_property_node(2, "k", Value::Int(99)).unwrap();
     graph.commit_write();
     let ts = graph.commit_ts();
     graph.gc_versions();
@@ -203,8 +205,10 @@ fn delta_seal_aborted_write_leaves_base_and_delta_unchanged() {
     let ts = graph.commit_ts();
     let before = graph.column_source_group_values(0, "k", 0).unwrap();
     graph.begin_write().unwrap();
-    graph.set_property_node(1, "k", Value::Int(88));
-    graph.set_property_node(1, "name", Value::String(Arc::from("ghost")));
+    graph.set_property_node(1, "k", Value::Int(88)).unwrap();
+    graph
+        .set_property_node(1, "name", Value::String(Arc::from("ghost")))
+        .unwrap();
     graph.abort_write();
 
     assert_eq!(
@@ -231,8 +235,8 @@ fn delta_seal_crash_midway_keeps_every_row_consistent() {
     let base = graph.commit_ts();
 
     graph.begin_write().unwrap();
-    graph.set_property_node(1, "k", Value::Int(999));
-    graph.set_property_node(5, "k", Value::Int(555));
+    graph.set_property_node(1, "k", Value::Int(999)).unwrap();
+    graph.set_property_node(5, "k", Value::Int(555)).unwrap();
     graph.commit_write();
     let ts = graph.commit_ts();
     assert_eq!(graph.column_source_delta_rows(), 2);
@@ -284,7 +288,9 @@ fn delta_seal_concurrent_reader_sees_a_consistent_snapshot() {
     let graph = Arc::new(store_on(2048, 4));
     graph.begin_write().unwrap();
     for id in 0..2048 {
-        graph.set_property_node(id, "k", Value::Int(1000 + id));
+        graph
+            .set_property_node(id, "k", Value::Int(1000 + id))
+            .unwrap();
     }
     graph.commit_write();
     let ts = graph.commit_ts();

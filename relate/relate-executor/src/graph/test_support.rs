@@ -263,7 +263,7 @@ pub(crate) fn live_rows(g: &Graph, ts: u64) -> (Vec<Node>, Vec<Relationship>) {
     let nodes = g
         .all_node_ids_at(ts)
         .into_iter()
-        .map(|id| g.node_at(id, ts).unwrap())
+        .map(|id| g.node_at(id, ts).unwrap().unwrap())
         .collect();
     let rels = g
         .all_rel_ids_at(ts)

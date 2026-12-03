@@ -68,10 +68,10 @@ impl Graph {
                     self.drop_pull_identity(PullKind::Rel, id);
                 }
                 RedoOp::SetNodeProp { id, key, value } => {
-                    self.set_property_node(id, &key, value);
+                    self.set_property_node(id, &key, value)?;
                 }
                 RedoOp::RemoveNodeProp { id, key } => {
-                    self.set_property_node(id, &key, Value::Null);
+                    self.set_property_node(id, &key, Value::Null)?;
                 }
                 RedoOp::SetRelProp { id, key, value } => {
                     self.set_property_rel(id, &key, value);
@@ -80,10 +80,10 @@ impl Graph {
                     self.set_property_rel(id, &key, Value::Null);
                 }
                 RedoOp::AddLabels { id, labels } => {
-                    self.add_labels(id, &labels);
+                    self.add_labels(id, &labels)?;
                 }
                 RedoOp::RemoveLabels { id, labels } => {
-                    self.remove_labels(id, &labels);
+                    self.remove_labels(id, &labels)?;
                 }
                 RedoOp::CreateIndex {
                     name,

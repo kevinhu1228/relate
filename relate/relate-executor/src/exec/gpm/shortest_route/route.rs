@@ -501,7 +501,7 @@ impl<'a> Route<'a> {
         e: NodeId,
         trail: &[RelId],
         srow: &Row,
-    ) -> Option<Row> {
+    ) -> Result<Option<Row>> {
         let graph = self.ctx.graph;
         let mut row = srow.clone();
         if let Some(name) = &self.shape.rel.variable {
@@ -511,10 +511,10 @@ impl<'a> Route<'a> {
             row.insert(name.to_string(), bind_rel_stub_list(graph, trail));
         }
         if let Some(inner) = &self.shape.qpp_inner {
-            bind_qpp_inner(&mut row, graph, inner, s, trail);
+            bind_qpp_inner(&mut row, graph, inner, s, trail)?;
         }
         if !gpm_bind_node(graph, self.shape.end, e, &mut row) {
-            return None;
+            return Ok(None);
         }
         // the one path-name binding spelling — the path is built inside
         // the lazy value builder, so an anonymous pattern (no path
@@ -524,9 +524,9 @@ impl<'a> Route<'a> {
         // against the one input row.
         let rung = memoized_path_rung(&self.path_rung, &row, self.path);
         bind_path_names(&mut row, self.path, &rung, || {
-            Value::from_path(path_from_trail(graph, s, trail))
-        });
-        Some(row)
+            Ok(Value::from_path(path_from_trail(graph, s, trail)?))
+        })?;
+        Ok(Some(row))
     }
 
     /// Bind one selected trail and push it onto the result — the one
@@ -549,7 +549,7 @@ impl<'a> Route<'a> {
         out: &mut MatchedSink<'_, '_>,
     ) -> Result<bool> {
         self.ctx.graph.cancel_tick()?;
-        let Some(row) = self.bind_trail(s, e, trail, srow) else {
+        let Some(row) = self.bind_trail(s, e, trail, srow)? else {
             return Ok(false);
         };
         if let Some(filter) = &self.filters.path {
@@ -657,11 +657,11 @@ fn bind_qpp_inner(
     inner: &QppInner<'_>,
     s: NodeId,
     trail: &[RelId],
-) {
+) -> Result<()> {
     if inner.head.pattern.variable.is_none() && inner.tail.pattern.variable.is_none() {
-        return;
+        return Ok(());
     }
-    let path = path_from_trail(graph, s, trail);
+    let path = path_from_trail(graph, s, trail)?;
     let node_vals: Vec<Value> = path
         .nodes
         .into_iter()
@@ -678,6 +678,7 @@ fn bind_qpp_inner(
             row.insert(var.to_string(), Value::List(slice.to_vec().into()));
         }
     }
+    Ok(())
 }
 
 /// Evaluate a 1-hop QPP inner node pattern (labels, property map, and optional

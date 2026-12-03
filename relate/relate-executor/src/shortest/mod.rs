@@ -253,12 +253,16 @@ fn unique_rels(trail: &[RelId]) -> bool {
 /// every relationship it names and every node it touches is present and
 /// the trail is contiguous. A miss breaks that same-view invariant and
 /// panics rather than silently dropping a trail element.
-pub(crate) fn path_from_trail(graph: &ExecGraph<'_>, start: NodeId, trail: &[RelId]) -> Path {
+pub(crate) fn path_from_trail(
+    graph: &ExecGraph<'_>,
+    start: NodeId,
+    trail: &[RelId],
+) -> Result<Path> {
     let mut nodes = Vec::new();
     let mut rels = Vec::new();
     nodes.push(
         graph
-            .node(start)
+            .node(start)?
             .expect("path_from_trail: start node of the search's own view"),
     );
     let mut cur = start;
@@ -274,10 +278,10 @@ pub(crate) fn path_from_trail(graph: &ExecGraph<'_>, start: NodeId, trail: &[Rel
         rels.push(rel);
         nodes.push(
             graph
-                .node(next)
+                .node(next)?
                 .expect("path_from_trail: trail node of the search's own view"),
         );
         cur = next;
     }
-    Path { nodes, rels }
+    Ok(Path { nodes, rels })
 }

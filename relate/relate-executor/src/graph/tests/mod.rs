@@ -426,7 +426,7 @@ fn redo_preflight_catalog_duplicates_and_bad_options_are_atomic() {
         assert_eq!(g.commit_ts(), 1);
         assert_eq!((g.next_node_id(), g.next_rel_id()), (1, 0));
         assert_eq!(g.all_node_ids(), vec![0]);
-        assert_eq!(g.node(0).unwrap().properties["p"], Value::Int(7));
+        assert_eq!(g.node(0).unwrap().unwrap().properties["p"], Value::Int(7));
         assert!(g.named_indexes().is_empty());
         assert!(g.named_constraints().is_empty());
         assert!(g.theater.lock().unwrap().index_details.is_empty());
@@ -672,9 +672,9 @@ fn concurrent_last_id_has_exactly_one_winner_per_entity_kind() {
     }));
     assert_eq!(graph.next_node_id(), i64::MAX);
     assert_eq!(graph.next_rel_id(), i64::MAX);
-    assert!(graph.node(i64::MAX - 1).is_some());
+    assert!(graph.node(i64::MAX - 1).unwrap().is_some());
     assert!(graph.rel(i64::MAX - 1).is_some());
-    assert!(graph.node(i64::MAX).is_none());
+    assert!(graph.node(i64::MAX).unwrap().is_none());
     assert!(graph.rel(i64::MAX).is_none());
 }
 
@@ -707,7 +707,7 @@ fn node_labels_at_matches_node_at_labels() {
     let ts = g.commit_ts();
 
     let mut a_labels = g.node_labels_at(a, ts).unwrap();
-    let mut expected = (*g.node_at(a, ts).unwrap().labels).clone();
+    let mut expected = (*g.node_at(a, ts).unwrap().unwrap().labels).clone();
     a_labels.sort();
     expected.sort();
     assert_eq!(a_labels, expected);
@@ -901,8 +901,10 @@ fn string_index_dirty_catchup_after_writes() {
             BTreeMap::from([("name".into(), Value::String("needle-c".into()))]),
         )
         .unwrap();
-    g.set_property_node(b, "name", Value::String("needle-b".into()));
-    g.set_property_node(a, "name", Value::String("gone".into()));
+    g.set_property_node(b, "name", Value::String("needle-b".into()))
+        .unwrap();
+    g.set_property_node(a, "name", Value::String("gone".into()))
+        .unwrap();
     g.commit_write();
     let (grams, dirty) = g.gram_pair_state("C", "name").unwrap();
     assert!(grams > 0);
@@ -945,7 +947,7 @@ fn string_index_add_labels_catchup() {
         .unwrap();
     assert!(ids.is_empty());
     g.begin_write().unwrap();
-    g.add_labels(a, &["B".into()]);
+    g.add_labels(a, &["B".into()]).unwrap();
     g.commit_write();
     let ids = g
         .lookup_string_contains_at(&["B".into()], "name", "needle", g.commit_ts())
@@ -957,7 +959,7 @@ fn string_index_add_labels_catchup() {
     );
     // REMOVE LABEL leaves a stale posting; the residual check filters it.
     g.begin_write().unwrap();
-    g.remove_labels(a, &["B".into()]);
+    g.remove_labels(a, &["B".into()]).unwrap();
     g.commit_write();
     let ids = g
         .lookup_string_contains_at(&["B".into()], "name", "needle", g.commit_ts())
@@ -982,7 +984,8 @@ fn string_index_serves_pre_build_snapshot() {
     let pin = g.pin_now().unwrap();
     let old_ts = pin.ts();
     g.begin_write().unwrap();
-    g.set_property_node(a, "name", Value::String("renamed".into()));
+    g.set_property_node(a, "name", Value::String("renamed".into()))
+        .unwrap();
     g.commit_write();
     // The index is built after the overwrite and still posts every version,
     // so the pinned snapshot matches the old string.
@@ -1222,7 +1225,7 @@ fn write_set_conflicts_on_later_set() {
     let g = Graph::default();
     g.begin_write().unwrap();
     let id = g.create_node(vec!["A".into()], BTreeMap::new()).unwrap();
-    g.set_property_node(id, "n", Value::Int(0));
+    g.set_property_node(id, "n", Value::Int(0)).unwrap();
     commit_via_replay(&g);
 
     let set = vec![RedoOp::SetNodeProp {
@@ -1314,8 +1317,8 @@ fn apply_does_not_change_pinned_snapshot() {
     reader.join().unwrap();
     assert_eq!(g.all_node_ids_at(pin).len(), 200);
     assert_eq!(g.live_node_count(), 201);
-    assert!(g.node_at(extra, g.commit_ts()).is_some());
-    assert!(g.node_at(extra, pin).is_none());
+    assert!(g.node_at(extra, g.commit_ts()).unwrap().is_some());
+    assert!(g.node_at(extra, pin).unwrap().is_none());
 }
 
 #[test]
@@ -1332,21 +1335,21 @@ fn gc_drops_superseded_version_after_pin_releases() {
 
     let pin = g.pin_now().unwrap();
     g.begin_write().unwrap();
-    g.set_property_node(id, "n", Value::Int(2));
+    g.set_property_node(id, "n", Value::Int(2)).unwrap();
     commit_via_replay(&g);
 
     g.gc_versions();
     assert_eq!(
-        g.node_at(id, pin.ts()).unwrap().properties["n"],
+        g.node_at(id, pin.ts()).unwrap().unwrap().properties["n"],
         Value::Int(1)
     );
     assert_eq!(
-        g.node_at(id, g.commit_ts()).unwrap().properties["n"],
+        g.node_at(id, g.commit_ts()).unwrap().unwrap().properties["n"],
         Value::Int(2)
     );
     drop(pin);
     g.gc_versions();
-    assert!(g.node_at(id, 1).is_none());
+    assert!(g.node_at(id, 1).unwrap().is_none());
     let found = g
         .lookup_nodes_at(
             &["A".into()],
@@ -1432,7 +1435,7 @@ fn concurrent_pins_survive_gc() {
             let pin = g.pin_now().unwrap();
             barrier.wait();
             assert_eq!(
-                g.node_at(id, pin.ts()).unwrap().properties["n"],
+                g.node_at(id, pin.ts()).unwrap().unwrap().properties["n"],
                 Value::Int(1)
             );
             barrier.wait();
@@ -1441,11 +1444,11 @@ fn concurrent_pins_survive_gc() {
     }
     barrier.wait();
     g.begin_write().unwrap();
-    g.set_property_node(id, "n", Value::Int(2));
+    g.set_property_node(id, "n", Value::Int(2)).unwrap();
     commit_via_replay(&g);
     g.gc_versions();
     assert_eq!(
-        g.node_at(id, held.ts()).unwrap().properties["n"],
+        g.node_at(id, held.ts()).unwrap().unwrap().properties["n"],
         Value::Int(1)
     );
     barrier.wait();
@@ -1455,10 +1458,10 @@ fn concurrent_pins_survive_gc() {
     }
     g.gc_versions();
     assert_eq!(
-        g.node_at(id, g.commit_ts()).unwrap().properties["n"],
+        g.node_at(id, g.commit_ts()).unwrap().unwrap().properties["n"],
         Value::Int(2)
     );
-    assert!(g.node_at(id, 1).is_none());
+    assert!(g.node_at(id, 1).unwrap().is_none());
 }
 
 #[test]
@@ -1478,7 +1481,7 @@ fn gc_removes_deleted_node_from_label_index() {
         .lookup_nodes_at(&["A".into()], &BTreeMap::new(), g.commit_ts())
         .unwrap();
     assert_eq!(found, vec![keep]);
-    assert!(g.node_at(gone, g.commit_ts()).is_none());
+    assert!(g.node_at(gone, g.commit_ts()).unwrap().is_none());
 }
 
 #[test]

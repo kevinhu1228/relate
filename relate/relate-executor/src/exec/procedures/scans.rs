@@ -248,17 +248,15 @@ pub(crate) fn fulltext_call_source<'a>(
         // procedure's own, classified before scanning.
         let scan = fulltext::resolve_analyzers(s.ctx.graph, &s.index_name, query_analyzer)?;
         entity_kind_mismatch(s.kind, scan.detail.entity_kind(), "fulltext")?;
-        Ok(
-            // The procedure scans carry no SEARCH clause, so no
-            // inner-WHERE filters ride the ranking (ADR-0678's gate is
-            // the clause's); the survivors materialize through the one
-            // ranked composition (exec::candidates) with the procedure's
-            // own kind, already checked against the index's.
-            ranked_candidates(
-                s.ctx.graph,
-                s.kind,
-                fulltext::search(&corpora, s.ctx.graph, scan, query, window.0, window.1, &[])?,
-            ),
+        // The procedure scans carry no SEARCH clause, so no
+        // inner-WHERE filters ride the ranking (ADR-0678's gate is
+        // the clause's); the survivors materialize through the one
+        // ranked composition (exec::candidates) with the procedure's
+        // own kind, already checked against the index's.
+        ranked_candidates(
+            s.ctx.graph,
+            s.kind,
+            fulltext::search(&corpora, s.ctx.graph, scan, query, window.0, window.1, &[])?,
         )
     })
 }

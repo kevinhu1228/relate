@@ -773,7 +773,8 @@ fn set_string_moves_contains_postings() {
             &BTreeMap::from([("name".into(), Value::String("old-token".into()))]),
         )
         .unwrap()[0];
-    g.set_property_node(id, "name", Value::String("new-token".into()));
+    g.set_property_node(id, "name", Value::String("new-token".into()))
+        .unwrap();
     g.commit_write();
     assert!(
         exec_cypher(&g, "MATCH (p:P) WHERE p.name CONTAINS 'old' RETURN p")

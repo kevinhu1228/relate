@@ -5,7 +5,7 @@
 
 use std::sync::Arc;
 
-use relate_core::Value;
+use relate_core::{Result, Value};
 use relate_ir::PathPattern;
 
 use crate::overlay::ExecGraph;
@@ -28,7 +28,7 @@ pub(crate) fn bind_named_path(
     path: &PathPattern,
     row: &mut Row,
     rung: &RowRung,
-) {
+) -> Result<()> {
     // The classic walker's terminal binder — a thin call over the one
     // orchestration skeleton both walkers share (`bind_reconstructed_path`,
     // pattern_walk/binds.rs) with the classic walker's three deliberate
@@ -59,8 +59,12 @@ pub(crate) fn bind_named_path(
             {
                 nodes.push((**n).clone());
             }
+            Ok(())
         },
-        |i, row, tail| fill_end_node(path, i, row, tail),
+        |i, row, tail| {
+            fill_end_node(path, i, row, tail);
+            Ok(())
+        },
         |row, nodes| {
             if nodes.is_empty() {
                 if let Some(n) = path
@@ -72,8 +76,9 @@ pub(crate) fn bind_named_path(
                     nodes.push((**n).clone());
                 }
             }
+            Ok(())
         },
-    );
+    )
 }
 
 /// The empty-chunk hook [`bind_named_path`] rides: a chunk that matched

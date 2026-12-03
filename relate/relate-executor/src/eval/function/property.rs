@@ -38,7 +38,7 @@ pub(super) fn property_exists(
     Ok(match element {
         Value::Node(node) => Value::Bool(
             graph
-                .node(node.id)
+                .node(node.id)?
                 .and_then(|node| node.properties.get(property.as_str()).cloned())
                 .is_some_and(|value| !value.is_null()),
         ),

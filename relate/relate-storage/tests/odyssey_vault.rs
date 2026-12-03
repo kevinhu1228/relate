@@ -230,7 +230,7 @@ fn node_by(graph: &relate_executor::Graph, key: &str, value: &str) -> relate_cor
     graph
         .all_node_ids_at(u64::MAX)
         .into_iter()
-        .map(|id| graph.node_at(id, u64::MAX).unwrap())
+        .map(|id| graph.node_at(id, u64::MAX).unwrap().unwrap())
         .find(|node| prop(node, key).as_deref() == Some(value))
         .unwrap_or_else(|| panic!("the vault holds {key}={value}"))
 }

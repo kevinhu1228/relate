@@ -22,19 +22,19 @@ fn remove_labels_no_op_shapes_push_no_version_and_no_wal_row() {
     g.begin_write().unwrap();
     // Interned elsewhere, not carried: the request resolves, the effect
     // does not — no version push, no WAL row.
-    g.remove_labels(a, &["Foo".into()]);
+    g.remove_labels(a, &["Foo".into()]).unwrap();
     assert_eq!(g.node_chain_len(a), chain);
     // The empty request: the same single early exit.
-    g.remove_labels(a, &[]);
+    g.remove_labels(a, &[]).unwrap();
     assert_eq!(g.node_chain_len(a), chain);
     // A name never interned at all: ditto.
-    g.remove_labels(a, &["Ghost".into()]);
+    g.remove_labels(a, &["Ghost".into()]).unwrap();
     assert_eq!(g.node_chain_len(a), chain);
     assert!(g.pending_redo.lock().unwrap().is_empty());
 
     // The effect still lands: a carried label pushes its version and its
     // effect-recording WAL row.
-    g.remove_labels(a, &["A".into()]);
+    g.remove_labels(a, &["A".into()]).unwrap();
     assert_eq!(g.node_chain_len(a), chain + 1);
     assert_eq!(
         g.pending_redo.lock().unwrap().clone(),
@@ -45,7 +45,7 @@ fn remove_labels_no_op_shapes_push_no_version_and_no_wal_row() {
 
     // A missing node: the same no trace, no panic.
     g.begin_write().unwrap();
-    g.remove_labels(9999, &["Foo".into()]);
+    g.remove_labels(9999, &["Foo".into()]).unwrap();
     assert!(g.pending_redo.lock().unwrap().is_empty());
     g.commit_write();
 }

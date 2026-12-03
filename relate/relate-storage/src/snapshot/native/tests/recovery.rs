@@ -46,22 +46,22 @@ fn failed_checkpoint_keeps_old_parts(
     }
     let restored = load_with_wal::<relate_executor::Graph>(&target, &wal).unwrap();
     assert_eq!(
-        restored.node(0).unwrap().properties["x"],
+        restored.node(0).unwrap().unwrap().properties["x"],
         relate_core::Value::Int(7)
     );
     assert_eq!(
-        restored.node(300_000).unwrap().properties["x"],
+        restored.node(300_000).unwrap().unwrap().properties["x"],
         relate_core::Value::Int(8)
     );
     drop((target, wal));
     let reopened = reopen();
     let (restored, wal) = open_store::<relate_executor::Graph>(&reopened).unwrap();
     assert_eq!(
-        restored.node(0).unwrap().properties["x"],
+        restored.node(0).unwrap().unwrap().properties["x"],
         relate_core::Value::Int(7)
     );
     assert_eq!(
-        restored.node(300_000).unwrap().properties["x"],
+        restored.node(300_000).unwrap().unwrap().properties["x"],
         relate_core::Value::Int(8)
     );
     assert!(wal.lsn > old.checkpoint_lsn);
@@ -116,13 +116,18 @@ fn manifest_sync_ambiguity_retains_visible_parts_and_wal_for(
     assert_eq!(graph_state(&load(&store).unwrap()), new_state);
     assert_eq!(graph_state(&restored), new_state);
     assert_eq!(
-        restored.node(0).unwrap().properties["x"],
+        restored.node(0).unwrap().unwrap().properties["x"],
         relate_core::Value::Int(7)
     );
     put_manifest(&store, &old);
     let old_graph = load(&store).unwrap();
     assert_eq!(graph_state(&old_graph), old_state);
-    assert!(!old_graph.node(0).unwrap().properties.contains_key("x"));
+    assert!(!old_graph
+        .node(0)
+        .unwrap()
+        .unwrap()
+        .properties
+        .contains_key("x"));
     assert_eq!(
         graph_state(&load_with_wal::<relate_executor::Graph>(&store, &wal).unwrap()),
         new_state

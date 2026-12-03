@@ -85,16 +85,18 @@ fn reader_write_set_copies_the_promoted_row_store_on_and_store_off() {
         let id = 1;
         let (k, name) = promoted(&graph, id, base);
         graph.begin_write().unwrap();
-        graph.set_property_node(id, "other", Value::Int(999));
+        graph
+            .set_property_node(id, "other", Value::Int(999))
+            .unwrap();
         graph.commit_write();
         let ts = graph.commit_ts();
         assert!(ts > base, "the write installed a newer version");
         assert_eq!(promoted(&graph, id, ts), (k.clone(), name.clone()));
-        let node = graph.node_at(id, ts).expect("a visible node");
+        let node = graph.node_at(id, ts).unwrap().expect("a visible node");
         assert_eq!(node.properties.get("other"), Some(&Value::Int(999)));
         assert_eq!(node.properties.get("k"), Some(&k));
         assert_eq!(node.properties.get("name"), Some(&name));
-        let keys = graph.node_prop_keys_at(id, ts);
+        let keys = graph.node_prop_keys_at(id, ts).unwrap();
         for key in PROMOTED.into_iter().chain(["other"]) {
             assert!(
                 keys.iter().any(|present| present == key),
@@ -126,7 +128,7 @@ fn reader_write_remove_drops_a_promoted_key_store_on_and_store_off() {
         let id = 2;
         let (k, _) = promoted(&graph, id, base);
         graph.begin_write().unwrap();
-        graph.set_property_node(id, "k", Value::Null);
+        graph.set_property_node(id, "k", Value::Null).unwrap();
         graph.commit_write();
         let ts = graph.commit_ts();
         assert_eq!(
@@ -137,6 +139,7 @@ fn reader_write_remove_drops_a_promoted_key_store_on_and_store_off() {
         assert_eq!(
             graph
                 .node_at(id, ts)
+                .unwrap()
                 .expect("a visible node")
                 .properties
                 .get("k"),
@@ -144,7 +147,11 @@ fn reader_write_remove_drops_a_promoted_key_store_on_and_store_off() {
             "the materialized row agrees"
         );
         assert!(
-            !graph.node_prop_keys_at(id, ts).iter().any(|key| key == "k"),
+            !graph
+                .node_prop_keys_at(id, ts)
+                .unwrap()
+                .iter()
+                .any(|key| key == "k"),
             "the key set agrees"
         );
         // The older snapshot still sees the base row.
@@ -164,12 +171,12 @@ fn reader_write_delete_hides_the_row_store_on_and_store_off() {
         graph.delete_node(id, false).unwrap();
         graph.commit_write();
         let ts = graph.commit_ts();
-        assert_eq!(graph.node_at(id, ts), None, "the node is gone");
+        assert_eq!(graph.node_at(id, ts).unwrap(), None, "the node is gone");
         assert_eq!(graph.node_prop_at(id, ts, "k").unwrap(), None);
-        assert!(graph.node_prop_keys_at(id, ts).is_empty());
+        assert!(graph.node_prop_keys_at(id, ts).unwrap().is_empty());
         // The older snapshot still sees the base row.
         assert_eq!(graph.node_prop_at(id, base, "k").unwrap(), Some(k));
-        assert!(graph.node_at(id, base).is_some());
+        assert!(graph.node_at(id, base).unwrap().is_some());
     }
 }
 
@@ -181,15 +188,23 @@ fn reader_write_abort_leaves_the_base_row_store_on_and_store_off() {
     for graph in both(4) {
         let base = graph.commit_ts();
         let id = 1;
-        let before = graph.node_at(id, base).expect("a visible node").properties;
+        let before = graph
+            .node_at(id, base)
+            .unwrap()
+            .expect("a visible node")
+            .properties;
         let (k, name) = promoted(&graph, id, base);
         graph.begin_write().unwrap();
-        graph.set_property_node(id, "other", Value::Int(1));
-        graph.set_property_node(id, "k", Value::Null);
+        graph.set_property_node(id, "other", Value::Int(1)).unwrap();
+        graph.set_property_node(id, "k", Value::Null).unwrap();
         graph.abort_write();
         assert_eq!(graph.commit_ts(), base, "an abort publishes nothing");
         assert_eq!(
-            graph.node_at(id, base).expect("a visible node").properties,
+            graph
+                .node_at(id, base)
+                .unwrap()
+                .expect("a visible node")
+                .properties,
             before,
             "the base row is unchanged"
         );
@@ -206,8 +221,10 @@ fn reader_write_mvcc_older_timestamp_serves_the_base_row_store_on_and_store_off(
         let id = 2;
         let (k, name) = promoted(&graph, id, base);
         graph.begin_write().unwrap();
-        graph.set_property_node(id, "k", Value::Int(99));
-        graph.set_property_node(id, "name", Value::String(Arc::from("written")));
+        graph.set_property_node(id, "k", Value::Int(99)).unwrap();
+        graph
+            .set_property_node(id, "name", Value::String(Arc::from("written")))
+            .unwrap();
         graph.commit_write();
         let ts = graph.commit_ts();
         // The older snapshot still answers the base row from both tiers.
@@ -245,14 +262,14 @@ fn reader_write_overlay_resolves_live_then_base_store_on() {
         Some(k.clone()),
         "the base tier"
     );
-    view.set_property_node(id, "other", Value::Int(1));
+    view.set_property_node(id, "other", Value::Int(1)).unwrap();
     assert_eq!(
         view.node_prop(id, "k").unwrap(),
         Some(k.clone()),
         "the live tier's copy keeps the promoted row"
     );
     assert_eq!(view.node_prop(id, "name").unwrap(), Some(name.clone()));
-    view.set_property_node(id, "k", Value::Null);
+    view.set_property_node(id, "k", Value::Null).unwrap();
     assert_eq!(
         view.node_prop(id, "k").unwrap(),
         None,

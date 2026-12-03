@@ -474,8 +474,8 @@ impl Graph {
         Ok(None)
     }
 
-    pub(crate) fn merge_promoted_node(&self, _id: NodeId, _xmin: u64, node: Node) -> Node {
-        node
+    pub(crate) fn merge_promoted_node(&self, _id: NodeId, _xmin: u64, node: Node) -> Result<Node> {
+        Ok(node)
     }
 
     pub(crate) fn push_promoted_keys(
@@ -483,16 +483,16 @@ impl Graph {
         _id: NodeId,
         _xmin: u64,
         keys: Vec<String>,
-    ) -> Vec<String> {
-        keys
+    ) -> Result<Vec<String>> {
+        Ok(keys)
     }
 
     pub(crate) fn merge_promoted_live(
         &self,
         _id: NodeId,
         live: crate::store::LiveNode,
-    ) -> crate::store::LiveNode {
-        live
+    ) -> Result<crate::store::LiveNode> {
+        Ok(live)
     }
 
     pub(crate) fn stream_source_rows(&self, _visit: &mut impl FnMut(&StreamedGroup<'_>)) -> bool {
@@ -807,15 +807,20 @@ impl Graph {
         *self.stats.lock().unwrap() = QueryStats::default();
     }
 
-    pub fn node_at(&self, id: NodeId, ts: u64) -> Option<Node> {
-        let vers = self.nodes.get(&id)?;
-        let ver = visible_version(&vers, ts)?;
+    pub fn node_at(&self, id: NodeId, ts: u64) -> Result<Option<Node>> {
+        let Some(vers) = self.nodes.get(&id) else {
+            return Ok(None);
+        };
+        let Some(ver) = visible_version(&vers, ts) else {
+            return Ok(None);
+        };
         let node = ver.live.to_node(id, &self.interner);
         // ADR-0734 points 7-8: a restored version's materialized row merges
         // the promoted keys the loader left to the column source with the
         // residual compact record, so `to_node` / export / the checkpoint
-        // writer see the full row.
-        Some(self.merge_promoted_node(id, ver.xmin, node))
+        // writer see the full row. A decode failure is a typed storage error
+        // — after the drop no compact record answers the key.
+        Ok(Some(self.merge_promoted_node(id, ver.xmin, node)?))
     }
 
     /// Label-only view of a node — no property-map materialization (ADR-0033).
@@ -880,15 +885,16 @@ impl Graph {
         })
     }
 
-    pub fn node_prop_keys_at(&self, id: NodeId, ts: u64) -> Vec<String> {
+    pub fn node_prop_keys_at(&self, id: NodeId, ts: u64) -> Result<Vec<String>> {
         let Some(vers) = self.nodes.get(&id) else {
-            return Vec::new();
+            return Ok(Vec::new());
         };
         let Some(ver) = visible_version(&vers, ts) else {
-            return Vec::new();
+            return Ok(Vec::new());
         };
         // ADR-0734 points 7-8: a restored row's key set includes every
-        // promoted key the column source holds.
+        // promoted key the column source holds. A decode failure is a typed
+        // storage error — after the drop no compact record answers the key.
         self.push_promoted_keys(id, ver.xmin, ver.live.props.keys_as_strings(&self.interner))
     }
 
@@ -907,7 +913,7 @@ impl Graph {
             .is_some_and(|vers| visible_version(&vers, ts).is_some())
     }
 
-    pub fn node(&self, id: NodeId) -> Option<Node> {
+    pub fn node(&self, id: NodeId) -> Result<Option<Node>> {
         self.node_at(id, self.read_ts())
     }
 

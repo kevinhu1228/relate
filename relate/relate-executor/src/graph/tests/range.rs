@@ -62,7 +62,7 @@ fn the_pair_answers_again_once_an_unpostable_value_is_superseded() {
     // Supersede it: the next read drains the dirty mark and the live value
     // alone decides the trust mark — the aggregate answers again.
     g.begin_write().unwrap();
-    g.set_property_node(node, "x", Value::Int(5));
+    g.set_property_node(node, "x", Value::Int(5)).unwrap();
     g.commit_write();
     assert_eq!(
         g.range_extremum_at("N", "x", Extremum::Min, g.commit_ts()),

@@ -154,7 +154,11 @@ impl GraphExport for InMemoryQueryEngine {
     fn all_rel_ids_at(&self, ts: u64) -> Vec<relate_core::RelId> {
         Graph::all_rel_ids_at(&self.graph, ts)
     }
-    fn node_at(&self, id: relate_core::NodeId, ts: u64) -> Option<relate_core::Node> {
+    fn node_at(
+        &self,
+        id: relate_core::NodeId,
+        ts: u64,
+    ) -> relate_core::Result<Option<relate_core::Node>> {
         Graph::node_at(&self.graph, id, ts)
     }
     fn rel_at(&self, id: relate_core::RelId, ts: u64) -> Option<relate_core::Relationship> {

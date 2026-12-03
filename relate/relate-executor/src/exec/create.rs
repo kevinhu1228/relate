@@ -45,8 +45,8 @@ pub(crate) fn create_patterns(
         if let Some(name) = &p.variable {
             let nodes: Vec<_> = node_ids
                 .iter()
-                .map(|id| graph.node(*id).expect("node just created by this CREATE"))
-                .collect();
+                .map(|id| Ok(graph.node(*id)?.expect("node just created by this CREATE")))
+                .collect::<Result<_>>()?;
             let rels: Vec<_> = rel_ids
                 .iter()
                 .map(|id| graph.rel(*id).expect("rel just created by this CREATE"))
@@ -314,9 +314,9 @@ pub(crate) fn create_or_bind_node(
             });
         };
         let id = node.id;
-        graph.add_labels(id, &labels);
-        graph.merge_properties_node(id, &props);
-        row.insert(variable.to_string(), graph.node_value(id));
+        graph.add_labels(id, &labels)?;
+        graph.merge_properties_node(id, &props)?;
+        row.insert(variable.to_string(), graph.node_value(id)?);
         return Ok(id);
     }
     let id = graph.create_node(labels, props)?;
@@ -324,7 +324,7 @@ pub(crate) fn create_or_bind_node(
         .variable
         .clone()
         .unwrap_or_else(|| SmallName::from_name(&anon_name(graph)));
-    row.insert(name.to_string(), graph.node_value(id));
+    row.insert(name.to_string(), graph.node_value(id)?);
     Ok(id)
 }
 

@@ -73,12 +73,12 @@ enum KeyTy {
 /// not count toward the denominator.
 pub(super) fn derive_columns(
     ids: &[i64],
-    mut props_of: impl FnMut(i64) -> Option<Arc<PropertyMap>>,
-) -> Vec<(String, ColumnType)> {
+    mut props_of: impl FnMut(i64) -> Result<Option<Arc<PropertyMap>>>,
+) -> Result<Vec<(String, ColumnType)>> {
     let mut rows = 0u64;
     let mut stats: BTreeMap<String, KeyStat> = BTreeMap::new();
     for &id in ids {
-        let Some(props) = props_of(id) else {
+        let Some(props) = props_of(id)? else {
             continue;
         };
         rows += 1;
@@ -97,7 +97,7 @@ pub(super) fn derive_columns(
             };
         }
     }
-    stats
+    Ok(stats
         .into_iter()
         .filter_map(|(key, stat)| match stat.ty {
             // A key over the byte bound stays in the residual column: its
@@ -110,7 +110,7 @@ pub(super) fn derive_columns(
             }
             _ => None,
         })
-        .collect()
+        .collect())
 }
 
 /// Prefix every promoted column name carries, so a property key can never

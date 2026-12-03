@@ -246,7 +246,7 @@ mod tests {
         load_part(load_nodes, &copied, &bytes).unwrap();
         for id in ids {
             assert_eq!(
-                copied.node_at(id, 1).is_some(),
+                copied.node_at(id, 1).unwrap().is_some(),
                 [2, 3, 70, 150, 199].contains(&id)
             );
         }

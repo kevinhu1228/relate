@@ -77,7 +77,7 @@ fn reader_export_materialization_merges_every_promoted_key() {
     for (id, (age, name, ok)) in rows.iter().enumerate() {
         let id = id as i64;
         // The `to_node` materialization carries every promoted key …
-        let node = g.node_at(id, ts).expect("a visible node");
+        let node = g.node_at(id, ts).unwrap().expect("a visible node");
         assert_eq!(node.properties.get("age"), Some(&Value::Int(*age)));
         assert_eq!(
             node.properties.get("name"),
@@ -91,7 +91,9 @@ fn reader_export_materialization_merges_every_promoted_key() {
             "node {id} keeps its residual key"
         );
         // The graph-export wrapper the storage writer reads is the same read.
-        let exported = GraphExport::node_at(&g, id, ts).expect("a visible node");
+        let exported = GraphExport::node_at(&g, id, ts)
+            .unwrap()
+            .expect("a visible node");
         assert_eq!(exported.properties, node.properties);
     }
 }
@@ -102,7 +104,7 @@ fn reader_export_prop_keys_and_point_reads_serve_every_promoted_key() {
     let ts = g.commit_ts();
     for (id, (age, name, ok)) in rows.iter().enumerate() {
         let id = id as i64;
-        let keys = g.node_prop_keys_at(id, ts);
+        let keys = g.node_prop_keys_at(id, ts).unwrap();
         for key in PROMOTED.into_iter().chain(["other"]) {
             assert!(
                 keys.iter().any(|present| present == key),

@@ -121,10 +121,11 @@ impl Graph {
     /// order — a caller holding a seed (the group admission walk) instead
     /// passes its own term to [`Graph::estimate_redo_delta_with_constraint_growth`].
     #[doc(hidden)]
-    pub fn estimate_redo_delta(&self, ops: &[RedoOp]) -> crate::memory::RedoDelta {
+    pub fn estimate_redo_delta(&self, ops: &[RedoOp]) -> Result<crate::memory::RedoDelta> {
         let growth = self.estimate_constraint_key_entry_growth(ops);
-        self.estimate_redo_delta_with_constraint_growth(ops, growth, self.dense_spans())
-            .0
+        Ok(self
+            .estimate_redo_delta_with_constraint_growth(ops, growth, self.dense_spans())?
+            .0)
     }
 
     /// [`Graph::estimate_redo_delta`] with the constraint-key entry-growth
@@ -143,7 +144,7 @@ impl Graph {
         ops: &[RedoOp],
         constraint_growth: i64,
         spans: crate::memory::DenseSpans,
-    ) -> (crate::memory::RedoDelta, crate::memory::DenseSpans) {
+    ) -> Result<(crate::memory::RedoDelta, crate::memory::DenseSpans)> {
         let before = self.index_charge();
         let after = self.charge_after_ops(ops);
         let (
@@ -163,7 +164,7 @@ impl Graph {
             |s| crate::memory::chain_bytes(s, rel_version_stride()),
             spans,
             &after,
-        );
+        )?;
         let (adj, adj_spans) = self.estimate_adj_delta(ops, &spans);
         delta += adj.refusable + adj.spill;
         spill += adj.spill;
@@ -189,7 +190,7 @@ impl Graph {
                 }
             });
         }
-        (
+        Ok((
             crate::memory::RedoDelta {
                 total: delta,
                 spill,
@@ -206,7 +207,7 @@ impl Graph {
                 sealed_out: adj_spans.sealed_out,
                 sealed_in: adj_spans.sealed_in,
             },
-        )
+        ))
     }
 
     fn estimate_intern_delta(&self, ops: &[RedoOp]) -> i64 {
@@ -348,8 +349,10 @@ impl Graph {
         id: NodeId,
         before: Option<&Node>,
         before_shape: ChainShape,
-    ) {
-        let after = self.node(id);
+    ) -> Result<()> {
+        // The edit installed a written version, so this read never consults
+        // the column source — `?` is the type's honesty, not a live error.
+        let after = self.node(id)?;
         let after_shape = self.node_chain_shape(id);
         if after_shape != before_shape {
             let charge = self.index_charge();
@@ -363,5 +366,6 @@ impl Graph {
         } else {
             self.charge_node_swap(before, after.as_ref());
         }
+        Ok(())
     }
 }

@@ -77,7 +77,7 @@ mod tests {
 
         let g = Graph::default();
         let graph = ExecGraph::read(&g);
-        let Value::Node(node) = graph.node_value(id) else {
+        let Value::Node(node) = graph.node_value(id).unwrap() else {
             panic!("expected virtual node, got non-node")
         };
         assert!(matches!(

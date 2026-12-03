@@ -34,7 +34,7 @@ impl GraphExport for Graph {
     fn all_rel_ids_at(&self, ts: u64) -> Vec<RelId> {
         Graph::all_rel_ids_at(self, ts)
     }
-    fn node_at(&self, id: NodeId, ts: u64) -> Option<Node> {
+    fn node_at(&self, id: NodeId, ts: u64) -> Result<Option<Node>> {
         Graph::node_at(self, id, ts)
     }
     fn rel_at(&self, id: RelId, ts: u64) -> Option<Relationship> {

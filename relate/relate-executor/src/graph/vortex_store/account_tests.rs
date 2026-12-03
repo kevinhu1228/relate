@@ -122,7 +122,7 @@ fn reader_account_recount_counts_the_store_charge_once() {
     let ts = on.commit_ts();
     let _ = on.node_prop_at(1, ts, PROMOTED).expect("a promoted read");
     on.begin_write().unwrap();
-    on.set_property_node(1, "other", Value::Int(-1));
+    on.set_property_node(1, "other", Value::Int(-1)).unwrap();
     on.commit_write();
     on.recompute_used();
     assert_eq!(on.used_bytes(), on.accounted_bytes());
@@ -137,8 +137,8 @@ fn reader_account_limit_refusals_match_store_off() {
     let off = store_off(rows);
     let on = store_on(rows, 256, true);
     let ops = set_promoted(3);
-    let off_growth = off.estimate_redo_delta(&ops).refusable();
-    let on_growth = on.estimate_redo_delta(&ops).refusable();
+    let off_growth = off.estimate_redo_delta(&ops).unwrap().refusable();
+    let on_growth = on.estimate_redo_delta(&ops).unwrap().refusable();
     assert!(off_growth > 0, "the write is priced as growth store-off");
     // The threshold above the live size is the same priced growth on both
     // arms: the write copies the materialized row either way.

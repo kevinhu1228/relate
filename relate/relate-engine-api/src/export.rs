@@ -21,7 +21,11 @@ pub trait GraphExport {
     fn checkpoint_dirty(&self) -> CheckpointDirty;
     fn all_node_ids_at(&self, ts: u64) -> Vec<NodeId>;
     fn all_rel_ids_at(&self, ts: u64) -> Vec<RelId>;
-    fn node_at(&self, id: NodeId, ts: u64) -> Option<Node>;
+    /// A node materialized at `ts`. Fallible: a store-on restore leaves the
+    /// promoted properties to the column source, so a store decode failure
+    /// is a typed storage error — there is no compact record left to answer
+    /// the key (ADR-0734 point 8).
+    fn node_at(&self, id: NodeId, ts: u64) -> Result<Option<Node>>;
     fn rel_at(&self, id: RelId, ts: u64) -> Option<Relationship>;
     fn node_checkpoint_bytes(&self, id: NodeId, ts: u64) -> Result<Option<u64>>;
     fn rel_checkpoint_bytes(&self, id: RelId, ts: u64) -> Result<Option<u64>>;

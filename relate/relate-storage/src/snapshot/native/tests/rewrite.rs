@@ -81,7 +81,7 @@ fn checkpoint_rewrite_rewrites_only_the_dirty_part_and_reopens_both_ways() {
     // One committed write in the low window; the checkpoint's dump rewrites
     // that part and the seal folds the delta row into its own chunks.
     graph.begin_write().unwrap();
-    graph.set_property_node(0, "k", Value::Int(3));
+    graph.set_property_node(0, "k", Value::Int(3)).unwrap();
     graph.commit_write();
     let ts = graph.commit_ts();
     graph.gc_versions();
@@ -125,6 +125,7 @@ fn checkpoint_rewrite_rewrites_only_the_dirty_part_and_reopens_both_ways() {
     for (id, k) in [(0, 3), (1, 2), (300_000, 3), (300_001, 4)] {
         let properties = &reopened_on
             .node_at(id, ts)
+            .unwrap()
             .unwrap_or_else(|| panic!("node {id} reopens"))
             .properties;
         assert_eq!(properties.get("k"), Some(&Value::Int(k)), "node {id}");

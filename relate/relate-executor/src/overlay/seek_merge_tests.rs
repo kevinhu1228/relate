@@ -60,8 +60,8 @@ fn prop_ix_seek_sees_set_and_added_label_after_the_pair_is_built() {
     let labels = ["A".to_string()];
     let props = BTreeMap::from([("x".to_string(), Value::Int(2))]);
     assert_eq!(view.lookup_nodes(&labels, &props), Some(vec![]));
-    view.set_property_node(a, "x", Value::Int(2));
-    view.add_labels(b, &labels);
+    view.set_property_node(a, "x", Value::Int(2)).unwrap();
+    view.add_labels(b, &labels).unwrap();
     assert_eq!(view.lookup_nodes(&labels, &props), Some(vec![a, b]));
 }
 
@@ -167,7 +167,7 @@ fn a_keyed_lookup_finds_statement_creates_through_the_scratch_index() {
     assert_eq!(view.lookup_nodes(&ab, &k1), Some(vec![a]));
     // A value moved away after the pair was built: the stale posting
     // stays in the index, the re-verify filters it out.
-    view.set_property_node(only_a, "k", Value::Int(2));
+    view.set_property_node(only_a, "k", Value::Int(2)).unwrap();
     assert_eq!(view.lookup_nodes(&a_label, &k1), Some(vec![a]));
     let k2 = BTreeMap::from([("k".to_string(), Value::Int(2))]);
     assert_eq!(view.lookup_nodes(&a_label, &k2), Some(vec![only_a]));

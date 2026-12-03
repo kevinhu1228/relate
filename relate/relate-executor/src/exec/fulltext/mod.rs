@@ -123,7 +123,7 @@ pub(crate) fn index_candidates(
         graph,
         kind,
         search(corpora, graph, scan, query, 0, window, &prepared)?,
-    );
+    )?;
     Ok((kind, candidates))
 }
 
@@ -244,7 +244,7 @@ fn rank(
     if clauses.is_empty() {
         return Ok(Vec::new());
     }
-    let corpus = memo.corpus(graph, &detail, analyzers.index);
+    let corpus = memo.corpus(graph, &detail, analyzers.index)?;
     let (docs, stats) = (&corpus.docs, &corpus.stats);
     // Fuzzy clauses expand against each field's vocabulary once per scan.
     let clauses: Vec<ResolvedClause<'_>> = clauses

@@ -103,21 +103,22 @@ fn grouped_label_aggregates_follow_every_label_set_mutation() {
     // Label add moves the node between sets; REMOVE then ADD changes the
     // label ORDER (labels(n)[0] differs) with the same label set.
     g.begin_write().unwrap();
-    g.add_labels(lone_b, &["Z".to_string()]);
-    g.remove_labels(bc, &["B".to_string()]);
+    g.add_labels(lone_b, &["Z".to_string()]).unwrap();
+    g.remove_labels(bc, &["B".to_string()]).unwrap();
     g.commit_write();
     assert_matches_scan(&g, "after label add and remove");
     g.begin_write().unwrap();
-    g.add_labels(bc, &["B".to_string()]);
+    g.add_labels(bc, &["B".to_string()]).unwrap();
     g.commit_write();
     assert_matches_scan(&g, "after the order-changing re-add");
 
     // A node losing every label becomes the unlabeled set; a request that
     // changes nothing leaves the counts alone.
     g.begin_write().unwrap();
-    g.remove_labels(ab, &["A".to_string(), "B".to_string()]);
-    g.add_labels(lone_b, &["Z".to_string()]);
-    g.remove_labels(lone_b, &["Nope".to_string()]);
+    g.remove_labels(ab, &["A".to_string(), "B".to_string()])
+        .unwrap();
+    g.add_labels(lone_b, &["Z".to_string()]).unwrap();
+    g.remove_labels(lone_b, &["Nope".to_string()]).unwrap();
     g.commit_write();
     assert_matches_scan(&g, "after emptying a node");
 
@@ -142,7 +143,7 @@ fn an_aborted_write_leaves_the_label_sets_untouched() {
     g.commit_write();
     g.begin_write().unwrap();
     node(&g, &["A", "B"]);
-    g.add_labels(b, &["A".to_string()]);
+    g.add_labels(b, &["A".to_string()]).unwrap();
     g.abort_write();
     assert_matches_scan(&g, "after abort");
     let view = ExecGraph::read(&g);

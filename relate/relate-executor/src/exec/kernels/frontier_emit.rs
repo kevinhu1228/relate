@@ -337,7 +337,7 @@ impl<'a> Emission<'a> {
         if !self.in_bounds(chain) {
             return Ok(Admitted::Unproven);
         }
-        let records = self.chain_records(chain);
+        let records = self.chain_records(chain)?;
         if !self.mode_allows(&records) {
             return Ok(Admitted::Unproven);
         }
@@ -518,18 +518,19 @@ impl<'a> Emission<'a> {
     /// values the projection's stub refresh would produce), read once
     /// per witness by the mode check and the row binding alike, never
     /// twice.
-    fn chain_records(&self, chain: &Chain) -> ChainRecords {
-        ChainRecords {
+    fn chain_records(&self, chain: &Chain) -> Result<ChainRecords> {
+        Ok(ChainRecords {
             nodes: chain
                 .nodes
                 .iter()
                 .map(|&id| {
-                    self.ctx
+                    Ok(self
+                        .ctx
                         .graph
-                        .node(id)
-                        .expect("a chain node is live under the view that walked it")
+                        .node(id)?
+                        .expect("a chain node is live under the view that walked it"))
                 })
-                .collect(),
+                .collect::<Result<_>>()?,
             rels: chain
                 .rels
                 .iter()
@@ -540,7 +541,7 @@ impl<'a> Emission<'a> {
                         .expect("a chain rel is live under the view that walked it")
                 })
                 .collect(),
-        }
+        })
     }
 
     /// Bind one witness chain to its row — every binding the DFS's
@@ -600,11 +601,11 @@ impl<'a> Emission<'a> {
         // against the one entering row.
         let rung = memoized_path_rung(&self.path_rung, &row, self.contract.pattern);
         bind_path_names(&mut row, self.contract.pattern, &rung, || {
-            Value::from_path(Path {
+            Ok(Value::from_path(Path {
                 nodes: nodes.clone(),
                 rels: rels.clone(),
-            })
-        });
+            }))
+        })?;
         Ok((row, chain.rels.iter().copied().collect()))
     }
 }

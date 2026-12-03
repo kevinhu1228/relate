@@ -485,7 +485,7 @@ fn the_join_streams_a_fan_out_independent_of_the_hub_index() {
             .map(|i| {
                 let hub = built.nodes[i % hubs];
                 (
-                    Row::from_names(&names, vec![view.node_value(hub)]),
+                    Row::from_names(&names, vec![view.node_value(hub).unwrap()]),
                     UsedSet::default(),
                 )
             })

@@ -467,19 +467,19 @@ impl Graph {
         id: NodeId,
         xmin: u64,
         mut node: relate_core::Node,
-    ) -> relate_core::Node {
+    ) -> Result<relate_core::Node> {
         if xmin != super::restore::RESTORED_XMIN {
-            return node;
+            return Ok(node);
         }
         for key in self.promoted_keys() {
             if node.properties.contains_key(key) {
                 continue;
             }
-            if let Some(value) = self.promoted_value(id, key) {
+            if let Some(value) = self.promoted_point(id, key)? {
                 std::sync::Arc::make_mut(&mut node.properties).insert(key.to_string(), value);
             }
         }
-        node
+        Ok(node)
     }
 
     /// Push every promoted key the source holds a value for onto a restored
@@ -490,19 +490,19 @@ impl Graph {
         id: NodeId,
         xmin: u64,
         mut keys: Vec<String>,
-    ) -> Vec<String> {
+    ) -> Result<Vec<String>> {
         if xmin != super::restore::RESTORED_XMIN {
-            return keys;
+            return Ok(keys);
         }
         for key in self.promoted_keys() {
             if keys.iter().any(|present| present == &**key) {
                 continue;
             }
-            if self.promoted_value(id, key).is_some() {
+            if self.promoted_point(id, key)?.is_some() {
                 keys.push(key.to_string());
             }
         }
-        keys
+        Ok(keys)
     }
 
     /// Merge the source's promoted keys into a copy-on-write live record
@@ -514,7 +514,7 @@ impl Graph {
         &self,
         id: NodeId,
         mut live: crate::store::LiveNode,
-    ) -> crate::store::LiveNode {
+    ) -> Result<crate::store::LiveNode> {
         for key in self.promoted_keys() {
             // Attach interns every promoted key name, so a source key
             // always has its id.
@@ -525,21 +525,11 @@ impl Graph {
             if live.props.get(kid).is_some() {
                 continue;
             }
-            if let Some(value) = self.promoted_value(id, key) {
+            if let Some(value) = self.promoted_point(id, key)? {
                 live.props.set(kid, value);
             }
         }
-        live
-    }
-
-    /// The materialization-side promoted read. A whole-node read
-    /// (`to_node` / export / the checkpoint writer) answers from the compact
-    /// record and this merge; a decode failure answers the key absent rather
-    /// than aborting the whole-node read, because the query *value* reads
-    /// (`node_prop_at`, the batched read) are the paths ADR-0734 point 8
-    /// requires to surface the typed storage error.
-    fn promoted_value(&self, id: NodeId, key: &str) -> Option<Value> {
-        self.promoted_point(id, key).ok().flatten()
+        Ok(live)
     }
 
     /// Fold the committed delta rows into rewritten base chunks at the

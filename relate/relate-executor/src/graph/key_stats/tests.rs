@@ -539,7 +539,7 @@ fn the_build_holds_no_store_lock_between_chunks() {
         std::thread::scope(|s| {
             s.spawn(|| {
                 g.begin_write().unwrap();
-                g.set_property_node(first, "k", Value::Int(-1));
+                g.set_property_node(first, "k", Value::Int(-1)).unwrap();
                 g.commit_write();
                 done.send(()).unwrap();
             });

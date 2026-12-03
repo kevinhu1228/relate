@@ -138,8 +138,8 @@ fn run_case(backend: &str) {
         measure(|| load_with_wal::<relate_executor::Graph>(&store, &wal).unwrap());
     assert_eq!(graph.live_node_count(), FRAMES);
     assert_eq!(graph.commit_ts(), FRAMES as u64);
-    assert!(graph.node((FRAMES - 1) as i64).is_some());
-    assert!(graph.node(FRAMES as i64 + 1).is_none());
+    assert!(graph.node((FRAMES - 1) as i64).unwrap().is_some());
+    assert!(graph.node(FRAMES as i64 + 1).unwrap().is_none());
     assert!(
         loaded.peak.saturating_sub(loaded.after) < TRANSIENT_BUDGET,
         "{backend} load_with_wal retained a temporary record Vec: {loaded:?}"

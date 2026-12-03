@@ -441,10 +441,11 @@ fn corrupt_derived_entity_type_is_unpriceable_before_preflight_and_rejected_by_i
             enforced_label: None,
         },
     };
-    assert!(graph.estimate_redo_delta(&[classifiable]).total > 0);
+    assert!(graph.estimate_redo_delta(&[classifiable]).unwrap().total > 0);
     assert_eq!(
         graph
             .estimate_redo_delta(std::slice::from_ref(&corrupt))
+            .unwrap()
             .total,
         0
     );

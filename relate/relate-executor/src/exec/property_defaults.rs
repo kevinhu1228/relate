@@ -216,7 +216,7 @@ fn apply_node_defaults(
             )));
         };
         let value = eval_lowered_default(graph, lowered_expr(lowered, &default.value)?)?;
-        graph.set_property_node(node, property, value);
+        graph.set_property_node(node, property, value)?;
     }
     Ok(())
 }

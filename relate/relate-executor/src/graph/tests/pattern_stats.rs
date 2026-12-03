@@ -339,13 +339,13 @@ fn degree_tail_follows_label_mutation() {
     assert_eq!(g.pattern_degree_tail("Hub", "R"), None); // never written
 
     g.begin_write().unwrap();
-    g.add_labels(src, &["Hub".into()]);
+    g.add_labels(src, &["Hub".into()]).unwrap();
     g.commit_write();
     // The added label inherits the buckets at once — the invariant.
     assert_eq!(g.pattern_degree_tail("Hub", "R"), Some(8));
 
     g.begin_write().unwrap();
-    g.remove_labels(src, &["Hub".into()]);
+    g.remove_labels(src, &["Hub".into()]).unwrap();
     g.commit_write();
     // The removed label no longer owns them.
     assert_eq!(g.pattern_degree_tail("Hub", "R"), None);
@@ -401,14 +401,14 @@ fn pair_counts_follow_label_mutations_both_sides() {
 
     // Start-side addition: A gains "A2"; its rel counts under A2 too.
     g.begin_write().unwrap();
-    g.add_labels(a, &["A2".into()]);
+    g.add_labels(a, &["A2".into()]).unwrap();
     g.commit_write();
     assert_eq!(g.pattern_pair_rows("A", "R", "B"), Some(1));
     assert_eq!(g.pattern_pair_rows("A2", "R", "B"), Some(1));
 
     // End-side addition: B gains "B2"; every rel into B counts under B2.
     g.begin_write().unwrap();
-    g.add_labels(b, &["B2".into()]);
+    g.add_labels(b, &["B2".into()]).unwrap();
     g.commit_write();
     assert_eq!(g.pattern_pair_rows("A", "R", "B2"), Some(1));
     assert_eq!(g.pattern_pair_rows("A2", "R", "B2"), Some(1));
@@ -416,8 +416,8 @@ fn pair_counts_follow_label_mutations_both_sides() {
 
     // Removals: the actually-removed labels lose their contributions.
     g.begin_write().unwrap();
-    g.remove_labels(a, &["A2".into()]);
-    g.remove_labels(b, &["B2".into()]);
+    g.remove_labels(a, &["A2".into()]).unwrap();
+    g.remove_labels(b, &["B2".into()]).unwrap();
     g.commit_write();
     assert_eq!(g.pattern_pair_rows("A2", "R", "B"), None);
     assert_eq!(g.pattern_pair_rows("A", "R", "B2"), None);
@@ -442,7 +442,7 @@ fn pair_counts_include_sealed_hops_after_a_fold() {
     assert_eq!(g.pattern_pair_rows("N", "T", "N"), Some(floor as u64));
 
     g.begin_write().unwrap();
-    g.add_labels(a, &["A2".into()]);
+    g.add_labels(a, &["A2".into()]).unwrap();
     g.commit_write();
     assert_eq!(g.pattern_pair_rows("N", "T", "N"), Some(floor as u64));
     assert_eq!(g.pattern_pair_rows("A2", "T", "N"), Some(floor as u64));
@@ -477,14 +477,14 @@ fn pair_counts_see_in_batch_rels_on_label_mutation() {
     let b = g.create_node(vec!["B".into()], BTreeMap::new()).unwrap();
     g.create_rel(a, b, "R".into(), BTreeMap::new()).unwrap();
     // Same batch, no commit between: the label lands after the rel.
-    g.add_labels(a, &["A2".into()]);
+    g.add_labels(a, &["A2".into()]).unwrap();
     g.commit_write();
     assert_eq!(g.pattern_pair_rows("A2", "R", "B"), Some(1));
     // The far side too: the end node's added label inherits the
     // in-batch rel.
     g.begin_write().unwrap();
     g.create_rel(a, b, "R2".into(), BTreeMap::new()).unwrap();
-    g.add_labels(b, &["B2".into()]);
+    g.add_labels(b, &["B2".into()]).unwrap();
     g.commit_write();
     assert_eq!(g.pattern_pair_rows("A", "R2", "B2"), Some(1));
     assert_eq!(g.pattern_pair_rows("A2", "R2", "B2"), Some(1));
@@ -616,7 +616,7 @@ fn pair_counts_charge_the_self_loop_diagonal_exactly_once() {
     // Add: the diagonal gains exactly one charge (not two — the rel rides
     // both adjacency sides), and the cross-pass key lands at 2.
     g.begin_write().unwrap();
-    g.add_labels(a, &["A2".into()]);
+    g.add_labels(a, &["A2".into()]).unwrap();
     g.commit_write();
     // Far pass: mutated [A2] × far [A] -> (A2, R, A).
     // Self-loop out pass: [A2] × (live ∪ mutated) = [A, A2] ->
@@ -632,7 +632,7 @@ fn pair_counts_charge_the_self_loop_diagonal_exactly_once() {
     // map), the collision key drains through both passes' charges, and
     // the untouched (A, R, A) survives.
     g.begin_write().unwrap();
-    g.remove_labels(a, &["A2".into()]);
+    g.remove_labels(a, &["A2".into()]).unwrap();
     g.commit_write();
     assert_eq!(g.pattern_pair_rows("A", "R", "A"), Some(2));
     assert_eq!(g.pattern_pair_rows("A2", "R", "A"), None);

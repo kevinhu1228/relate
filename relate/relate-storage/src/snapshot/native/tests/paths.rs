@@ -41,7 +41,7 @@ fn mixed_fixed_name_v3_and_generation_paths_reopen_and_sweep_only_orphans() {
     let restored = load_with_wal::<relate_executor::Graph>(&store, &wal).unwrap();
     assert_eq!(restored.live_node_count(), 2);
     assert_eq!(
-        restored.node(300_000).unwrap().properties["x"],
+        restored.node(300_000).unwrap().unwrap().properties["x"],
         relate_core::Value::Int(8)
     );
     sweep_orphans(&store).unwrap();

@@ -2,7 +2,7 @@
 //! the value materializers, the wholesale id enumerators, and the
 //! source-scoped pull identity (ADR-0080).
 
-use relate_core::{NodeId, RelId, Value};
+use relate_core::{NodeId, RelId, Result, Value};
 
 use crate::redo::PullKind;
 
@@ -42,8 +42,8 @@ fn visible_ids<Live>(map: &IdVec<Chain<Live>>, ts: u64) -> Vec<i64> {
 }
 
 impl Graph {
-    pub fn node_value(&self, id: NodeId) -> Value {
-        self.node(id).map(Value::from_node).unwrap_or(Value::Null)
+    pub fn node_value(&self, id: NodeId) -> Result<Value> {
+        Ok(self.node(id)?.map(Value::from_node).unwrap_or(Value::Null))
     }
 
     pub fn rel_value(&self, id: RelId) -> Value {

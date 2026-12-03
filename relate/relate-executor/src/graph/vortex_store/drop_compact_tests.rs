@@ -8,6 +8,7 @@
 use std::collections::BTreeMap;
 
 use relate_core::{Error, Value};
+use relate_engine_api::GraphExport;
 use relate_names::{NamedToken, SmallName, Token};
 
 use crate::graph::Graph;
@@ -63,6 +64,47 @@ fn drop_compact_decode_error_is_a_storage_error_on_the_point_read() {
     let ts = graph.commit_ts();
     let error = with_column_decode_fault(|| graph.node_prop_at(0, ts, "k"))
         .expect_err("a corrupt chunk is a hard error on the point read, never absent");
+    assert!(matches!(error, Error::Storage(_)), "{error}");
+    assert!(error.to_string().contains("corrupt chunk"), "{error}");
+}
+
+/// The whole-node materialization — `node_at`, the read export and the
+/// checkpoint writer take — is the same hard error: after the drop the
+/// promoted keys exist only in the column source, so a corrupt chunk must
+/// surface as a typed storage error, never a node with the keys silently
+/// missing.
+#[test]
+fn drop_compact_decode_error_is_a_storage_error_on_the_node_read() {
+    let graph = store_on(16);
+    let ts = graph.commit_ts();
+    let error = with_column_decode_fault(|| graph.node_at(0, ts))
+        .expect_err("a corrupt chunk is a hard error on the whole-node read");
+    assert!(matches!(error, Error::Storage(_)), "{error}");
+    assert!(error.to_string().contains("corrupt chunk"), "{error}");
+}
+
+/// The [`GraphExport::node_at`] surface the checkpoint writer and export read
+/// is the same hard error, never a node whose promoted keys answer absent.
+#[test]
+fn drop_compact_decode_error_is_a_storage_error_on_the_export_read() {
+    let graph = store_on(16);
+    let ts = graph.commit_ts();
+    let error = with_column_decode_fault(|| GraphExport::node_at(&graph, 0, ts))
+        .expect_err("a corrupt chunk is a hard error on the export read");
+    assert!(matches!(error, Error::Storage(_)), "{error}");
+    assert!(error.to_string().contains("corrupt chunk"), "{error}");
+}
+
+/// A write's copy-on-write merges the promoted row from the source before
+/// the edit; a decode failure there is a hard error too — the write must not
+/// tombstone a promoted key it could not read.
+#[test]
+fn drop_compact_decode_error_is_a_storage_error_on_the_write_copy() {
+    let graph = store_on(16);
+    graph.begin_write().unwrap();
+    let error = with_column_decode_fault(|| graph.cow_node(0))
+        .expect_err("a corrupt chunk is a hard error on the write copy");
+    graph.abort_write();
     assert!(matches!(error, Error::Storage(_)), "{error}");
     assert!(error.to_string().contains("corrupt chunk"), "{error}");
 }

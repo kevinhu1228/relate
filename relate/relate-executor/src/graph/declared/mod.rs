@@ -453,7 +453,7 @@ mod tests {
             let mut ids: Vec<_> = [kept, dead, unlabeled, failing]
                 .into_iter()
                 .filter(|id| {
-                    g.node_at(*id, ts).is_some_and(|n| {
+                    g.node_at(*id, ts).unwrap().is_some_and(|n| {
                         Graph::node_matches(&n, &labels, &BTreeMap::new())
                             && n.properties
                                 .get("x")

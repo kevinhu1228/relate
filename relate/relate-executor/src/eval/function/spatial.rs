@@ -62,11 +62,13 @@ mod tests {
         let graph = ExecGraph::read(&g);
 
         let point_of = |v: Value| bi_point(&graph, "point", vec![v]).unwrap();
-        let Value::Point(p) = point_of(Value::from_node(graph.node(geo_id).unwrap())) else {
+        let Value::Point(p) = point_of(Value::from_node(graph.node(geo_id).unwrap().unwrap()))
+        else {
             panic!("expected point")
         };
         assert_eq!((p.srid, p.x, p.y, p.z), (4326, 18.0686, 59.3293, None));
-        let Value::Point(p) = point_of(Value::from_node(graph.node(cart_id).unwrap())) else {
+        let Value::Point(p) = point_of(Value::from_node(graph.node(cart_id).unwrap().unwrap()))
+        else {
             panic!("expected point")
         };
         assert_eq!((p.srid, p.x, p.y, p.z), (7203, 1.0, 2.0, None));

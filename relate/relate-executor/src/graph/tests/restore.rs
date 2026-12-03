@@ -209,7 +209,7 @@ fn restoring_a_node_twice_keeps_one_version_of_the_later_row() {
     // bare load (this test's shape) supplies it the same way.
     g.rebuild_indexes();
     assert_eq!(g.nodes.get(&3).unwrap().len(), 1);
-    let node = g.node(3).unwrap();
+    let node = g.node(3).unwrap().unwrap();
     assert_eq!(node.labels.as_slice(), ["New".to_string()].as_slice());
     assert_eq!(
         node.properties,
@@ -222,7 +222,7 @@ fn restoring_a_node_twice_keeps_one_version_of_the_later_row() {
     g.begin_write().unwrap();
     g.delete_node(3, false).unwrap();
     g.commit_write();
-    assert!(g.node(3).is_none());
+    assert!(g.node(3).unwrap().is_none());
     assert!(g.all_node_ids().is_empty());
 }
 
@@ -309,7 +309,7 @@ fn restore_during_an_open_write_is_a_storage_error() {
     assert!(g.rels.is_empty() && !g.nodes.contains_key(&7));
     assert_eq!(g.nodes.get(&written).unwrap().len(), 1);
     assert_eq!(
-        g.node(written).unwrap().labels.as_slice(),
+        g.node(written).unwrap().unwrap().labels.as_slice(),
         ["W".to_string()].as_slice()
     );
     g.commit_write();
@@ -334,7 +334,7 @@ fn restore_over_a_committed_single_version_write_is_refused() {
     ));
     assert_eq!(g.nodes.get(&written).unwrap().len(), 1);
     assert_eq!(
-        g.node(written).unwrap().labels.as_slice(),
+        g.node(written).unwrap().unwrap().labels.as_slice(),
         ["W".to_string()].as_slice()
     );
 }
@@ -347,7 +347,8 @@ fn restore_over_a_committed_write_is_a_storage_error() {
     g.set_commit_ts(1);
     g.finish_restore();
     g.begin_write().unwrap();
-    g.set_property_node(0, "name", Value::String("second".into()));
+    g.set_property_node(0, "name", Value::String("second".into()))
+        .unwrap();
     g.commit_write();
     assert_eq!(g.nodes.get(&0).unwrap().len(), 2);
 
@@ -357,7 +358,7 @@ fn restore_over_a_committed_write_is_a_storage_error() {
     ));
     assert_eq!(g.nodes.get(&0).unwrap().len(), 2);
     assert_eq!(
-        g.node(0).unwrap().properties,
+        g.node(0).unwrap().unwrap().properties,
         restored_node(0, "N", "second").properties
     );
 }

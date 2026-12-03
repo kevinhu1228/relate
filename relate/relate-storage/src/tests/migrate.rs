@@ -214,7 +214,7 @@ fn open_migrates_legacy_json_value_encoding_then_takes_zero_hops() {
         );
         assert_eq!(graph.live_node_count(), 1);
         assert_eq!(
-            graph.node(1).unwrap().properties["name"],
+            graph.node(1).unwrap().unwrap().properties["name"],
             relate_core::Value::String("Ada".into())
         );
         let rewritten: serde_json::Value =
@@ -327,7 +327,7 @@ fn crash_between_payload_write_and_manifest_publish_remigrates_identically() {
             ))
         );
         assert_eq!(graph.live_node_count(), 2, "checkpoint row plus WAL tail");
-        assert!(graph.node(0).is_some() && graph.node(1).is_some());
+        assert!(graph.node(0).unwrap().is_some() && graph.node(1).unwrap().is_some());
         assert_eq!(
             on_disk_manifest(&target).format_version,
             crate::version::manifest::WIDE_VERSION

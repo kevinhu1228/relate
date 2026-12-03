@@ -54,7 +54,7 @@ pub(in crate::exec) fn exec_conditional(
         // The row's element bindings were captured by the previous stage;
         // a predecessor's branch may have relabelled or changed them since,
         // so the predicate and the body read them again from the graph.
-        refresh_rows(graph, std::slice::from_mut(&mut row));
+        refresh_rows(graph, std::slice::from_mut(&mut row))?;
         let Some((index, query)) = taken_branch(graph, &row, branches, params)? else {
             continue;
         };

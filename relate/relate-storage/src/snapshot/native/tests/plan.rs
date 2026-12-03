@@ -228,7 +228,9 @@ fn halves_of_a_halved_file_stay_apart() {
     for (half, id) in [(0, 1), (1, 6)] {
         let before = manifest(&store).node_parts;
         graph.begin_write().unwrap();
-        graph.set_property_node(id, "text", Value::String(noise(&mut seed, 2000).into()));
+        graph
+            .set_property_node(id, "text", Value::String(noise(&mut seed, 2000).into()))
+            .unwrap();
         let ts = apply_commit(&graph);
         assert_eq!(decoded(ts).unwrap(), target);
         let (watched, opens) = watch_opens(&store);

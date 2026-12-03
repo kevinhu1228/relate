@@ -46,17 +46,21 @@ fn dirty_window_skips_unchanged_shard() {
     let high_bytes = snapshot::get_object(&store, &high.path).unwrap();
 
     g.begin_write().unwrap();
-    g.set_property_node(0, "x", relate_core::Value::Int(1));
+    g.set_property_node(0, "x", relate_core::Value::Int(1))
+        .unwrap();
     let ts = commit_open_write(&g, &mut wal);
     snapshot::native::checkpoint_at_with_bytes(&store, &g, wal.lsn, ts, 1, None).unwrap();
     let high_bytes2 = snapshot::get_object(&store, &high.path).unwrap();
     assert_eq!(high_bytes, high_bytes2);
     let loaded = load::<relate_executor::Graph>(&store).unwrap();
     assert_eq!(
-        loaded.node(0).unwrap().properties["x"],
+        loaded.node(0).unwrap().unwrap().properties["x"],
         relate_core::Value::Int(1)
     );
-    assert_eq!(loaded.node(300_000).unwrap().labels.as_slice(), ["B"]);
+    assert_eq!(
+        loaded.node(300_000).unwrap().unwrap().labels.as_slice(),
+        ["B"]
+    );
 }
 
 #[test]

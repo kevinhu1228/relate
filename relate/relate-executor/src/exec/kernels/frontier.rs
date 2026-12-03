@@ -752,7 +752,7 @@ impl RunGuards<'_, '_> {
             let node = self
                 .ctx
                 .graph
-                .node(node)
+                .node(node)?
                 .expect("a walked node is live under the view that walked it");
             row.insert(name.clone(), Value::from_node(node));
         }

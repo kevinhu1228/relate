@@ -302,7 +302,7 @@ pub(crate) fn encode_wide_rows<W: Write + Send + OutputLimit>(
         Kind::Rel => encode_live(
             writer,
             ids,
-            |id| graph.rel_at(id, ts),
+            |id| Ok(graph.rel_at(id, ts)),
             |rows| wide::rel_wide_batch(columns, rows),
         ),
     }
@@ -311,13 +311,13 @@ pub(crate) fn encode_wide_rows<W: Write + Send + OutputLimit>(
 fn encode_live<T, W: Write + Send + OutputLimit>(
     writer: &mut ShardWriter<W>,
     ids: &[i64],
-    mut fetch: impl FnMut(i64) -> Option<T>,
+    mut fetch: impl FnMut(i64) -> Result<Option<T>>,
     batch: impl Fn(&[T]) -> Result<RecordBatch>,
 ) -> std::result::Result<usize, ShardError> {
     let mut rows = 0;
     let mut chunk = Vec::new();
     for &id in ids {
-        let Some(row) = fetch(id) else {
+        let Some(row) = fetch(id)? else {
             continue;
         };
         if chunk.len() == ROW_GROUP_CAP {

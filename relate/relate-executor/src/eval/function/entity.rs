@@ -192,14 +192,14 @@ pub(super) fn bi_type(_graph: &ExecGraph<'_>, _n: &str, vals: Vec<Value>) -> Res
 }
 pub(super) fn bi_startnode(graph: &ExecGraph<'_>, _n: &str, vals: Vec<Value>) -> Result<Value> {
     Ok(match vals.first() {
-        Some(Value::Relationship(r)) => graph.node_value(r.start),
+        Some(Value::Relationship(r)) => graph.node_value(r.start)?,
         Some(Value::Null) | None => Value::Null,
         _ => return Err(Error::ty("startNode() needs a relationship")),
     })
 }
 pub(super) fn bi_endnode(graph: &ExecGraph<'_>, _n: &str, vals: Vec<Value>) -> Result<Value> {
     Ok(match vals.first() {
-        Some(Value::Relationship(r)) => graph.node_value(r.end),
+        Some(Value::Relationship(r)) => graph.node_value(r.end)?,
         Some(Value::Null) | None => Value::Null,
         _ => return Err(Error::ty("endNode() needs a relationship")),
     })
@@ -221,7 +221,7 @@ pub(in crate::eval) fn entity_backing_map(
         Value::Node(n) => (
             n.id,
             &n.properties,
-            graph.node(n.id).map(|fresh| fresh.properties),
+            graph.node(n.id)?.map(|fresh| fresh.properties),
             "node",
         ),
         Value::Relationship(r) => (

@@ -646,7 +646,7 @@ pub(crate) fn try_frontier_exists(
                 return Ok(true);
             };
             let mut row = Row::new();
-            bind_boundary(&mut row, ctx, &contract, seed, endpoint);
+            bind_boundary(&mut row, ctx, &contract, seed, endpoint)?;
             Ok(!eval(ctx.graph, &row, counted, ctx.params)?.is_null())
         },
     )?;
@@ -824,7 +824,7 @@ fn emit_endpoint_row(
     out_retained: &mut RetainedTotal,
 ) -> Result<()> {
     let mut row = entering.clone();
-    bind_boundary(&mut row, ctx, contract, seed, endpoint);
+    bind_boundary(&mut row, ctx, contract, seed, endpoint)?;
     emit_reduced_row(ctx, row, reduce, out, out_retained)
 }
 
@@ -868,7 +868,7 @@ fn bind_boundary(
     contract: &FrontierContract<'_>,
     seed: NodeId,
     endpoint: NodeId,
-) {
+) -> Result<()> {
     for (name, id) in [
         (contract.start.pattern.variable.as_ref(), seed),
         (contract.target.pattern.variable.as_ref(), endpoint),
@@ -876,9 +876,10 @@ fn bind_boundary(
         if let Some(name) = name {
             let node = ctx
                 .graph
-                .node(id)
+                .node(id)?
                 .expect("a walked node is live under the view that walked it");
             row.insert(name.to_string(), Value::from_node(node));
         }
     }
+    Ok(())
 }

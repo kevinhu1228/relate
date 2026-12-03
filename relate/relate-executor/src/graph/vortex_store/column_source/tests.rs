@@ -616,7 +616,7 @@ fn columnar_read_overlay_write_and_delete_shadow_the_source() {
     // absent after a delete.
     let scratch = crate::exec::test_support::write_scratch(&g);
     let view = ExecGraph::write(&g, &scratch);
-    view.set_property_node(id, "k", Value::Int(99));
+    view.set_property_node(id, "k", Value::Int(99)).unwrap();
     let mut written = vec![None];
     view.node_prop_batch(&[id], &key, &mut written).unwrap();
     assert_eq!(

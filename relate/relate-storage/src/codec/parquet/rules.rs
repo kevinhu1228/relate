@@ -166,7 +166,9 @@ mod tests {
         ] {
             let graph = Graph::default();
             load_nodes(&graph, bytes, Origin::Monolith).unwrap();
-            assert!(graph.node_at(0, 1).is_some() && graph.node_at(1, 1).is_some());
+            assert!(
+                graph.node_at(0, 1).unwrap().is_some() && graph.node_at(1, 1).unwrap().is_some()
+            );
         }
     }
 
@@ -190,7 +192,7 @@ mod tests {
         let bytes = write_bare_table(vec![4, 7]).unwrap();
         let graph = Graph::default();
         load_nodes(&graph, bytes.clone(), Origin::Part(4..8)).unwrap();
-        assert!(graph.node_at(4, 1).is_some() && graph.node_at(7, 1).is_some());
+        assert!(graph.node_at(4, 1).unwrap().is_some() && graph.node_at(7, 1).unwrap().is_some());
         copy(bytes, 4..8, &[4, 7]).unwrap();
     }
 

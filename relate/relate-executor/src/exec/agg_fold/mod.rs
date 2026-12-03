@@ -131,7 +131,7 @@ pub(crate) fn finish_folded_rows(
         sort_rows_by_parked_keys(&keys, &mut out, None)?;
         unpark_order_keys(&keys, &mut out);
     }
-    Ok(folded_return(graph, page(out, bounds), output.items))
+    folded_return(graph, page(out, bounds), output.items)
 }
 
 /// One projection item's rank within its half: `Key(i)` reads the fold's
@@ -186,19 +186,23 @@ pub(crate) struct FoldedReturn {
     pub consumed_after: usize,
 }
 
-fn folded_return(graph: &ExecGraph<'_>, rows: Vec<Row>, items: &[Projection]) -> FoldedReturn {
-    FoldedReturn {
-        result: result_from_projected(graph, rows.clone(), items),
+fn folded_return(
+    graph: &ExecGraph<'_>,
+    rows: Vec<Row>,
+    items: &[Projection],
+) -> Result<FoldedReturn> {
+    Ok(FoldedReturn {
+        result: result_from_projected(graph, rows.clone(), items)?,
         rows,
         consumed_after: 1,
-    }
+    })
 }
 
 pub(crate) fn result_from_projected(
     graph: &ExecGraph<'_>,
     rows: Vec<Row>,
     items: &[Projection],
-) -> QueryResult {
+) -> Result<QueryResult> {
     let columns: Vec<String> = items
         .iter()
         .enumerate()
@@ -211,8 +215,8 @@ pub(crate) fn result_from_projected(
             columns
                 .iter()
                 .map(|c| graph.materialize_cached(result_column(r, c).clone(), &mut cache))
-                .collect()
+                .collect::<Result<Vec<_>>>()
         })
-        .collect();
-    QueryResult::intermediate(columns, data, graph.stats())
+        .collect::<Result<Vec<_>>>()?;
+    Ok(QueryResult::intermediate(columns, data, graph.stats()))
 }

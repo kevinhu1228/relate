@@ -163,7 +163,7 @@ pub(crate) fn pattern_node_ok(
     let want = pattern_match_props(graph, row, np.properties.as_ref(), &np.prop_keys, params)?;
     // the wanted entries only, read key by key from the store
     Ok(props_all_match(&want, |key| {
-        graph.node_prop_resolved(id, key)
+        graph.node_prop_resolved(id, key).ok().flatten()
     }))
 }
 

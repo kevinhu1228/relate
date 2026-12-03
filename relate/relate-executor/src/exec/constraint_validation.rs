@@ -464,7 +464,7 @@ impl<'c> ConstraintCheck<'c> {
                 return Visit::Fail(node_label_error(&self.def.label, enforced));
             }
         }
-        self.check_values(self.values_or_null(|key| graph.node_prop(id, key)))
+        self.check_values(self.values_or_null(|key| graph.node_prop(id, key).ok().flatten()))
     }
 
     fn visit_rel(
@@ -617,7 +617,7 @@ impl<'c> ConstraintCheck<'c> {
             Target::Node { .. } => {
                 graph.node_has_label(y, &self.def.label) == Some(true)
                     && self
-                        .complete_values(|key| graph.node_prop(y, key))
+                        .complete_values(|key| graph.node_prop(y, key).ok().flatten())
                         .is_some_and(|candidate| tuples_equal(values, &candidate))
             }
             Target::Rel { .. } => {

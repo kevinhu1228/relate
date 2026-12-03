@@ -52,3 +52,17 @@ fn drop_compact_decode_error_is_a_storage_error_not_an_absent_value() {
         "the failed read answered no value"
     );
 }
+
+/// The point read — `node_prop_at`, the single-key arm `prop_for_version`
+/// serves — is the same hard error: after the drop the promoted key lives
+/// only in the column source, so a corrupt chunk must return a typed
+/// storage error, never `None` (an absent value).
+#[test]
+fn drop_compact_decode_error_is_a_storage_error_on_the_point_read() {
+    let graph = store_on(16);
+    let ts = graph.commit_ts();
+    let error = with_column_decode_fault(|| graph.node_prop_at(0, ts, "k"))
+        .expect_err("a corrupt chunk is a hard error on the point read, never absent");
+    assert!(matches!(error, Error::Storage(_)), "{error}");
+    assert!(error.to_string().contains("corrupt chunk"), "{error}");
+}

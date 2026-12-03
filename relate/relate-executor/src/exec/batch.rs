@@ -370,7 +370,7 @@ fn scan_column(graph: &ExecGraph<'_>, key: &NamedToken, batch: &[NodeId]) -> Res
     }
     let mut values: Vec<Value> = Vec::with_capacity(batch.len());
     for &id in batch {
-        values.push(graph.node_prop_resolved(id, key).unwrap_or(Value::Null));
+        values.push(graph.node_prop_resolved(id, key)?.unwrap_or(Value::Null));
     }
     Ok(Column::from_values(&values))
 }

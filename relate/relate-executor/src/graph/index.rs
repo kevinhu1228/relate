@@ -768,12 +768,16 @@ impl Graph {
                 // profile-hot `to_map` path, ADR-0033), and the visible
                 // version's read stays inside the one `nodes` guard it
                 // borrows. `prop_for_version` serves a restored version's
-                // promoted keys from the column source (ADR-0734 point 8).
+                // promoted keys from the column source (ADR-0734 point 8);
+                // a cost estimate treats a decode failure as no match.
                 self.nodes.get(id).is_some_and(|vers| {
                     visible_version(&vers, ts).is_some_and(|ver| {
-                        self.prop_for_version(**id, &ver, kid).is_some_and(|value| {
-                            value.as_string().is_some_and(|s| s.contains(needle))
-                        })
+                        self.prop_for_version(**id, &ver, kid)
+                            .ok()
+                            .flatten()
+                            .is_some_and(|value| {
+                                value.as_string().is_some_and(|s| s.contains(needle))
+                            })
                     })
                 })
             })

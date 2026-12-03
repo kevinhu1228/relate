@@ -186,7 +186,7 @@ impl Graph {
         uncovered.extend(unserved);
         if let Some(kid) = kid {
             for index in uncovered {
-                out[index] = self.node_prop_row(ids[index], ts, kid);
+                out[index] = self.node_prop_row(ids[index], ts, kid)?;
             }
         }
         Ok(true)
@@ -421,18 +421,22 @@ impl Graph {
     }
 
     /// A restored value for one property key, read through the attached
-    /// column source and charged to the memory counter. `None` when the key
-    /// is not promoted, no source is attached, or the source holds no value
-    /// for `id`.
-    fn promoted_point(&self, id: NodeId, key: &str) -> Option<Value> {
-        let source = self.column_source.get()?;
+    /// column source and charged to the memory counter. `Ok(None)` when the
+    /// key is not promoted, no source is attached, or the source holds no
+    /// value for `id`; a decode failure is the typed storage error it is
+    /// (ADR-0734 point 8) — after the drop there is no compact record left
+    /// to answer the key, so a decode failure silently answered absent is a
+    /// lost value.
+    fn promoted_point(&self, id: NodeId, key: &str) -> Result<Option<Value>> {
+        let Some(source) = self.column_source.get() else {
+            return Ok(None);
+        };
         if !source.holds_key(key) {
-            return None;
+            return Ok(None);
         }
         let mut out = [None];
-        let read =
-            self.with_column_source_charge(source, || source.read_into(&[id], key, &mut out));
-        read.ok().and_then(|_| out[0].clone())
+        self.with_column_source_charge(source, || source.read_into(&[id], key, &mut out))?;
+        Ok(out[0].clone())
     }
 
     /// [`Self::promoted_point`] for one restored version: a version born at
@@ -441,9 +445,14 @@ impl Graph {
     /// created carries its full row in the compact records, a delete
     /// included, so it never reads the source (a deleted promoted key must
     /// not resurrect).
-    pub(crate) fn promoted_restored_value(&self, id: NodeId, kid: u32, xmin: u64) -> Option<Value> {
+    pub(crate) fn promoted_restored_value(
+        &self,
+        id: NodeId,
+        kid: u32,
+        xmin: u64,
+    ) -> Result<Option<Value>> {
         if xmin != super::restore::RESTORED_XMIN {
-            return None;
+            return Ok(None);
         }
         self.promoted_point(id, &self.interner.get(kid))
     }
@@ -451,7 +460,8 @@ impl Graph {
     /// Merge the source's promoted keys into a materialized node read of a
     /// restored version — the `to_node` / export / checkpoint-writer path.
     /// A key the compact record already carries keeps its value: the record
-    /// is the written row's authority, the source fills what it left out.
+    /// is the written row's authority, the source fills what it left out
+    /// ([`Self::promoted_value`]).
     pub(crate) fn merge_promoted_node(
         &self,
         id: NodeId,
@@ -465,7 +475,7 @@ impl Graph {
             if node.properties.contains_key(key) {
                 continue;
             }
-            if let Some(value) = self.promoted_point(id, key) {
+            if let Some(value) = self.promoted_value(id, key) {
                 std::sync::Arc::make_mut(&mut node.properties).insert(key.to_string(), value);
             }
         }
@@ -488,7 +498,7 @@ impl Graph {
             if keys.iter().any(|present| present == &**key) {
                 continue;
             }
-            if self.promoted_point(id, key).is_some() {
+            if self.promoted_value(id, key).is_some() {
                 keys.push(key.to_string());
             }
         }
@@ -515,11 +525,21 @@ impl Graph {
             if live.props.get(kid).is_some() {
                 continue;
             }
-            if let Some(value) = self.promoted_point(id, key) {
+            if let Some(value) = self.promoted_value(id, key) {
                 live.props.set(kid, value);
             }
         }
         live
+    }
+
+    /// The materialization-side promoted read. A whole-node read
+    /// (`to_node` / export / the checkpoint writer) answers from the compact
+    /// record and this merge; a decode failure answers the key absent rather
+    /// than aborting the whole-node read, because the query *value* reads
+    /// (`node_prop_at`, the batched read) are the paths ADR-0734 point 8
+    /// requires to surface the typed storage error.
+    fn promoted_value(&self, id: NodeId, key: &str) -> Option<Value> {
+        self.promoted_point(id, key).ok().flatten()
     }
 
     /// Fold the committed delta rows into rewritten base chunks at the

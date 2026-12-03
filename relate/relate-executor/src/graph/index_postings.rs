@@ -529,7 +529,7 @@ impl Graph {
                 // ADR-0734 point 8: a restored version's promoted key is the
                 // column source's, so the (label, key) build posts it. A
                 // version any write created carries its own full row.
-                if let Some(val) = self.promoted_restored_value(id, kid, v.xmin) {
+                if let Ok(Some(val)) = self.promoted_restored_value(id, kid, v.xmin) {
                     f(&val, PairVersion::at(idx, live_at));
                 }
             }

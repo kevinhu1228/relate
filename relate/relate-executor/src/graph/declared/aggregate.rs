@@ -31,7 +31,10 @@ impl Graph {
         if !self.node_carries_label_at(id, lid, ts) {
             return None;
         }
-        self.node_prop_id_at(id, ts, kid).filter(still_keyed)
+        self.node_prop_id_at(id, ts, kid)
+            .ok()
+            .flatten()
+            .filter(still_keyed)
     }
 
     /// Whether `(lid, kid)` has a declared range index; when it does its

@@ -12,7 +12,7 @@
 
 use std::sync::{Arc, OnceLock};
 
-use relate_core::{NodeId, Value};
+use relate_core::{NodeId, Result, Value};
 
 use super::*;
 
@@ -28,25 +28,33 @@ pub enum PropFold {
 
 /// The property-read contract the executor's read boundary dispatches to.
 pub trait PropStore: Send + Sync + std::fmt::Debug {
-    /// Point read: the value of `kid` on `id`, visible at `ts`. `None` is
-    /// a miss, not a final answer: the compact records answer every
+    /// Point read: the value of `kid` on `id`, visible at `ts`. `Ok(None)`
+    /// is a miss, not a final answer: the compact records answer every
     /// store miss (the store is additive — its worst case is the default
-    /// engine's every case).
-    fn point(&self, ts: u64, id: NodeId, kid: u32) -> Option<Value>;
+    /// engine's every case). A decode failure is the typed storage error
+    /// it is (ADR-0734 point 8).
+    fn point(&self, ts: u64, id: NodeId, kid: u32) -> Result<Option<Value>>;
 
     /// Batched point read: the values of `kid` on `ids`, visible at `ts`,
     /// written position-wise into `out`.
     ///
     /// The default implementation loops [`Self::point`] into `out`.
-    fn point_batch(&self, ts: u64, ids: &[NodeId], kid: u32, out: &mut [Option<Value>]) {
+    fn point_batch(
+        &self,
+        ts: u64,
+        ids: &[NodeId],
+        kid: u32,
+        out: &mut [Option<Value>],
+    ) -> Result<()> {
         assert_eq!(
             ids.len(),
             out.len(),
             "ids and out lengths must match for point_batch"
         );
         for (i, &id) in ids.iter().enumerate() {
-            out[i] = self.point(ts, id, kid);
+            out[i] = self.point(ts, id, kid)?;
         }
+        Ok(())
     }
 
     /// Whether the store carries a column for interned key `kid`. A store
@@ -108,11 +116,13 @@ impl Graph {
         ts: u64,
         id: NodeId,
         kid: u32,
-    ) -> Option<Value> {
-        store
-            .filter(|store| store.carries(kid))
-            .and_then(|store| store.point(ts, id, kid))
-            .or_else(|| self.node_prop_row(id, ts, kid))
+    ) -> Result<Option<Value>> {
+        if let Some(store) = store.filter(|store| store.carries(kid)) {
+            if let Some(value) = store.point(ts, id, kid)? {
+                return Ok(Some(value));
+            }
+        }
+        self.node_prop_row(id, ts, kid)
     }
 
     pub(crate) fn point_batch_through(
@@ -122,30 +132,31 @@ impl Graph {
         ids: &[NodeId],
         kid: u32,
         out: &mut [Option<Value>],
-    ) {
+    ) -> Result<()> {
         assert_eq!(
             ids.len(),
             out.len(),
             "ids and out lengths must match for point_batch_through"
         );
         if let Some(store) = store.filter(|store| store.carries(kid)) {
-            store.point_batch(ts, ids, kid, out);
+            store.point_batch(ts, ids, kid, out)?;
             for (i, &id) in ids.iter().enumerate() {
                 if out[i].is_none() {
-                    out[i] = self.node_prop_row(id, ts, kid);
+                    out[i] = self.node_prop_row(id, ts, kid)?;
                 }
             }
         } else {
             for (i, &id) in ids.iter().enumerate() {
-                out[i] = self.node_prop_row(id, ts, kid);
+                out[i] = self.node_prop_row(id, ts, kid)?;
             }
         }
+        Ok(())
     }
 }
 
 /// The default store: the compact live records in the MVCC version chains.
 impl PropStore for Graph {
-    fn point(&self, ts: u64, id: NodeId, kid: u32) -> Option<Value> {
+    fn point(&self, ts: u64, id: NodeId, kid: u32) -> Result<Option<Value>> {
         self.point_through(
             self.serving_store(ts).map(|store| store.as_ref()),
             ts,
@@ -154,14 +165,20 @@ impl PropStore for Graph {
         )
     }
 
-    fn point_batch(&self, ts: u64, ids: &[NodeId], kid: u32, out: &mut [Option<Value>]) {
+    fn point_batch(
+        &self,
+        ts: u64,
+        ids: &[NodeId],
+        kid: u32,
+        out: &mut [Option<Value>],
+    ) -> Result<()> {
         self.point_batch_through(
             self.serving_store(ts).map(|store| store.as_ref()),
             ts,
             ids,
             kid,
             out,
-        );
+        )
     }
 
     // The compact records carry every interned key and answer every
@@ -281,9 +298,13 @@ impl Graph {
     /// when the resolved store declines a key. A restored version whose
     /// record no longer holds a promoted key reads it from the column
     /// source (ADR-0734 point 8).
-    pub(crate) fn node_prop_row(&self, id: NodeId, ts: u64, kid: u32) -> Option<Value> {
-        let vers = self.nodes.get(&id)?;
-        let ver = visible_version(&vers, ts)?;
+    pub(crate) fn node_prop_row(&self, id: NodeId, ts: u64, kid: u32) -> Result<Option<Value>> {
+        let Some(vers) = self.nodes.get(&id) else {
+            return Ok(None);
+        };
+        let Some(ver) = visible_version(&vers, ts) else {
+            return Ok(None);
+        };
         self.prop_for_version(id, &ver, kid)
     }
 
@@ -300,14 +321,11 @@ impl Graph {
         id: NodeId,
         ver: &super::chain::VerRef<'_, crate::store::LiveNode>,
         kid: u32,
-    ) -> Option<Value> {
+    ) -> Result<Option<Value>> {
         if let Some(value) = ver.live.prop_by_id(kid) {
-            return Some(value);
+            return Ok(Some(value));
         }
-        if let Some(value) = self.promoted_restored_value(id, kid, ver.xmin) {
-            return Some(value);
-        }
-        None
+        self.promoted_restored_value(id, kid, ver.xmin)
     }
 
     /// Hand every attached tier the rows this commit changed — the

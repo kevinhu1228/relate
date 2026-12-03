@@ -375,6 +375,8 @@ impl Graph {
                 return false;
             };
             self.prop_for_version(id, ver, kid)
+                .ok()
+                .flatten()
                 .is_some_and(|have| have.eq_non_null(value))
         })
     }
@@ -451,6 +453,8 @@ impl Graph {
                         ver.live.has_labels(&lids)
                             && self
                                 .prop_for_version(*id, &ver, kid)
+                                .ok()
+                                .flatten()
                                 .is_some_and(|value| pred(&value))
                     })
                 })

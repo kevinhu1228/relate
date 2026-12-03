@@ -728,8 +728,8 @@ fn loader_drops_every_promoted_key_from_the_compact_records() {
         );
         for key in ["age", "score", "ok", "name"] {
             assert_eq!(
-                on.node_prop_at(id, 1, key),
-                off_graph.node_prop_at(id, 1, key),
+                on.node_prop_at(id, 1, key).unwrap(),
+                off_graph.node_prop_at(id, 1, key).unwrap(),
                 "node {id} point-reads {key} from the source"
             );
         }

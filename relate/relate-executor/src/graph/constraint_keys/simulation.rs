@@ -374,7 +374,7 @@ impl ConstraintKeyScope {
                 Some(KeyView::Node {
                     labels,
                     props: project_owned(&self.node_keys, |kid| {
-                        graph.prop_for_version(id, &live, kid)
+                        graph.prop_for_version(id, &live, kid).ok().flatten()
                     }),
                 })
             }

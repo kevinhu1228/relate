@@ -470,8 +470,8 @@ impl Graph {
         _id: NodeId,
         _kid: u32,
         _xmin: u64,
-    ) -> Option<Value> {
-        None
+    ) -> Result<Option<Value>> {
+        Ok(None)
     }
 
     pub(crate) fn merge_promoted_node(&self, _id: NodeId, _xmin: u64, node: Node) -> Node {
@@ -867,10 +867,11 @@ impl Graph {
             .and_then(|vers| visible_version(&vers, ts).map(|v| v.live.stub(id)))
     }
 
-    pub fn node_prop_at(&self, id: NodeId, ts: u64, key: &str) -> Option<Value> {
-        self.interner
-            .get_id(key)
-            .and_then(|kid| self.node_prop_id_at(id, ts, kid))
+    pub fn node_prop_at(&self, id: NodeId, ts: u64, key: &str) -> Result<Option<Value>> {
+        let Some(kid) = self.interner.get_id(key) else {
+            return Ok(None);
+        };
+        self.node_prop_id_at(id, ts, kid)
     }
 
     pub fn rel_prop_at(&self, id: RelId, ts: u64, key: &str) -> Option<Value> {

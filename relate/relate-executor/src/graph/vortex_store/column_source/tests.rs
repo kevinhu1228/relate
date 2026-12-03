@@ -489,7 +489,7 @@ pub(super) fn source_from_graph_keys(
                     key,
                     slice
                         .iter()
-                        .map(|&id| g.node_prop_at(id, ts, key))
+                        .map(|&id| g.node_prop_at(id, ts, key).unwrap())
                         .collect(),
                 )
             })
@@ -549,7 +549,7 @@ fn columnar_read_batch_matches_the_compact_records_over_two_gapped_parts() {
         for (index, &id) in chunk.iter().enumerate() {
             assert_eq!(
                 out[index],
-                g.node_prop_at(id, ts, "k"),
+                g.node_prop_at(id, ts, "k").unwrap(),
                 "id {id} at position {index}"
             );
             compared += 1;
@@ -586,7 +586,7 @@ fn columnar_read_batch_scatters_an_unsorted_string_column() {
     view.node_prop_batch(&ids, &key, &mut out).unwrap();
     let want: Vec<Option<Value>> = ids
         .iter()
-        .map(|&id| g.node_prop_at(id, ts, "name"))
+        .map(|&id| g.node_prop_at(id, ts, "name").unwrap())
         .collect();
     assert_eq!(out, want);
     assert_eq!(out[1], out[3], "the repeated id answers the same value");
@@ -610,7 +610,7 @@ fn columnar_read_overlay_write_and_delete_shadow_the_source() {
     ExecGraph::read_at(&g, ts)
         .node_prop_batch(&[id], &key, &mut out)
         .unwrap();
-    assert_eq!(out[0], g.node_prop_at(id, ts, "k"));
+    assert_eq!(out[0], g.node_prop_at(id, ts, "k").unwrap());
 
     // A write view's scratch shadows the base tier: the written value, then
     // absent after a delete.

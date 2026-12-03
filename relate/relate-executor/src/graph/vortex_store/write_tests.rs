@@ -64,8 +64,14 @@ fn both(rows: i64) -> [Graph; 2] {
 }
 
 fn promoted(g: &Graph, id: NodeId, ts: u64) -> (Value, Value) {
-    let k = g.node_prop_at(id, ts, "k").expect("a promoted int");
-    let name = g.node_prop_at(id, ts, "name").expect("a promoted string");
+    let k = g
+        .node_prop_at(id, ts, "k")
+        .expect("a promoted int")
+        .expect("present");
+    let name = g
+        .node_prop_at(id, ts, "name")
+        .expect("a promoted string")
+        .expect("present");
     (k, name)
 }
 
@@ -123,7 +129,11 @@ fn reader_write_remove_drops_a_promoted_key_store_on_and_store_off() {
         graph.set_property_node(id, "k", Value::Null);
         graph.commit_write();
         let ts = graph.commit_ts();
-        assert_eq!(graph.node_prop_at(id, ts, "k"), None, "the delete sticks");
+        assert_eq!(
+            graph.node_prop_at(id, ts, "k").unwrap(),
+            None,
+            "the delete sticks"
+        );
         assert_eq!(
             graph
                 .node_at(id, ts)
@@ -138,7 +148,7 @@ fn reader_write_remove_drops_a_promoted_key_store_on_and_store_off() {
             "the key set agrees"
         );
         // The older snapshot still sees the base row.
-        assert_eq!(graph.node_prop_at(id, base, "k"), Some(k));
+        assert_eq!(graph.node_prop_at(id, base, "k").unwrap(), Some(k));
     }
 }
 
@@ -155,10 +165,10 @@ fn reader_write_delete_hides_the_row_store_on_and_store_off() {
         graph.commit_write();
         let ts = graph.commit_ts();
         assert_eq!(graph.node_at(id, ts), None, "the node is gone");
-        assert_eq!(graph.node_prop_at(id, ts, "k"), None);
+        assert_eq!(graph.node_prop_at(id, ts, "k").unwrap(), None);
         assert!(graph.node_prop_keys_at(id, ts).is_empty());
         // The older snapshot still sees the base row.
-        assert_eq!(graph.node_prop_at(id, base, "k"), Some(k));
+        assert_eq!(graph.node_prop_at(id, base, "k").unwrap(), Some(k));
         assert!(graph.node_at(id, base).is_some());
     }
 }
@@ -207,7 +217,7 @@ fn reader_write_mvcc_older_timestamp_serves_the_base_row_store_on_and_store_off(
             "the base row at the older timestamp"
         );
         assert_eq!(
-            graph.node_prop_at(id, base, "other"),
+            graph.node_prop_at(id, base, "other").unwrap(),
             Some(Value::Int(id * 7))
         );
         // The newer one answers the written row.
@@ -230,17 +240,21 @@ fn reader_write_overlay_resolves_live_then_base_store_on() {
     let scratch = write_scratch(&graph);
     let view = ExecGraph::write(&graph, &scratch);
 
-    assert_eq!(view.node_prop(id, "k"), Some(k.clone()), "the base tier");
+    assert_eq!(
+        view.node_prop(id, "k").unwrap(),
+        Some(k.clone()),
+        "the base tier"
+    );
     view.set_property_node(id, "other", Value::Int(1));
     assert_eq!(
-        view.node_prop(id, "k"),
+        view.node_prop(id, "k").unwrap(),
         Some(k.clone()),
         "the live tier's copy keeps the promoted row"
     );
-    assert_eq!(view.node_prop(id, "name"), Some(name.clone()));
+    assert_eq!(view.node_prop(id, "name").unwrap(), Some(name.clone()));
     view.set_property_node(id, "k", Value::Null);
     assert_eq!(
-        view.node_prop(id, "k"),
+        view.node_prop(id, "k").unwrap(),
         None,
         "the live tier shadows the base"
     );

@@ -236,7 +236,7 @@ fn expect_enumerated_node(graph: &ExecGraph<'_>, id: NodeId) {
 /// vanished from the read snapshot is an invariant violation, as
 /// [`index_population`]'s record read treats it.
 pub(crate) fn enumerated_node_prop(graph: &ExecGraph<'_>, id: NodeId, key: &str) -> Option<Value> {
-    let value = graph.node_prop(id, key);
+    let value = graph.node_prop(id, key).ok().flatten();
     if value.is_none() {
         expect_enumerated_node(graph, id);
     }
@@ -601,7 +601,7 @@ impl ReadView<'_> {
     fn prop(&self, graph: &ExecGraph<'_>, id: NodeId, key: &NamedToken) -> Option<Value> {
         match self {
             Self::Tombstone(node) => key.0.with_str(|text| node.properties.get(text).cloned()),
-            Self::Store => graph.node_prop_resolved(id, key),
+            Self::Store => graph.node_prop_resolved(id, key).ok().flatten(),
         }
     }
 }

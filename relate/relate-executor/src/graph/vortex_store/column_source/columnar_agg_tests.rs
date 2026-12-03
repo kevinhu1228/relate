@@ -241,7 +241,7 @@ fn columnar_agg_mixed_part_residual_matches_store_off() {
             "k",
             ids[..mid]
                 .iter()
-                .map(|&id| g.node_prop_at(id, ts, "k"))
+                .map(|&id| g.node_prop_at(id, ts, "k").unwrap())
                 .collect(),
         )],
         4,

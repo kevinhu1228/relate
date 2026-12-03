@@ -1521,7 +1521,7 @@ fn stub_has_no_props_prop_lookup_does() {
     let stub = g.node_stub_at(id, g.commit_ts()).unwrap();
     assert!(stub.properties.is_empty());
     assert_eq!(
-        g.node_prop_at(id, g.commit_ts(), "name"),
+        g.node_prop_at(id, g.commit_ts(), "name").unwrap(),
         Some(Value::String("Ada".into()))
     );
 }

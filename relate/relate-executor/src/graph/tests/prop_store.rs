@@ -4,7 +4,7 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use relate_core::{NodeId, Value};
+use relate_core::{NodeId, Result, Value};
 
 use super::super::{Graph, PropStore, PublishedRow};
 
@@ -14,8 +14,8 @@ use super::super::{Graph, PropStore, PublishedRow};
 struct OneKey(u32);
 
 impl PropStore for OneKey {
-    fn point(&self, _ts: u64, _id: NodeId, _kid: u32) -> Option<Value> {
-        None
+    fn point(&self, _ts: u64, _id: NodeId, _kid: u32) -> Result<Option<Value>> {
+        Ok(None)
     }
 
     fn carries(&self, kid: u32) -> bool {
@@ -53,12 +53,15 @@ fn default_store_answers_point_through_the_trait() {
     let store: &dyn PropStore = &graph;
 
     // point, and the public read path that dispatches into it
-    assert_eq!(store.point(ts, ann, age), Some(Value::Int(30)));
-    assert_eq!(store.point(ts, bare, age), None);
-    assert_eq!(graph.node_prop_at(ann, ts, "age"), Some(Value::Int(30)));
+    assert_eq!(store.point(ts, ann, age).unwrap(), Some(Value::Int(30)));
+    assert_eq!(store.point(ts, bare, age).unwrap(), None);
     assert_eq!(
-        graph.node_prop_id_at(ann, ts, age),
-        store.point(ts, ann, age)
+        graph.node_prop_at(ann, ts, "age").unwrap(),
+        Some(Value::Int(30))
+    );
+    assert_eq!(
+        graph.node_prop_id_at(ann, ts, age).unwrap(),
+        store.point(ts, ann, age).unwrap()
     );
 }
 

@@ -198,7 +198,10 @@ impl KeySpec {
         for &kid in self.property_ids.iter() {
             let value = match node.props.get(kid) {
                 Some(value) => value.clone(),
-                None => graph.promoted_restored_value(id, kid, xmin?)?,
+                None => graph
+                    .promoted_restored_value(id, kid, xmin?)
+                    .ok()
+                    .flatten()?,
             };
             values.push(Some(value));
         }

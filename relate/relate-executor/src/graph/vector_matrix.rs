@@ -306,7 +306,7 @@ impl Graph {
         if !live.labels.contains(&lid) {
             return Packed::Skip;
         }
-        match self.prop_for_version(id, &version, kid) {
+        match self.prop_for_version(id, &version, kid).ok().flatten() {
             Some(value) => pack_value(&value, dim),
             None => Packed::Skip,
         }

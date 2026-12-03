@@ -111,13 +111,22 @@ fn reader_export_prop_keys_and_point_reads_serve_every_promoted_key() {
         }
         // Every promoted key point-reads from the source; the residual key
         // stays on the compact record.
-        assert_eq!(g.node_prop_at(id, ts, "age"), Some(Value::Int(*age)));
         assert_eq!(
-            g.node_prop_at(id, ts, "name"),
+            g.node_prop_at(id, ts, "age").unwrap(),
+            Some(Value::Int(*age))
+        );
+        assert_eq!(
+            g.node_prop_at(id, ts, "name").unwrap(),
             Some(Value::String(Arc::from(name.as_str())))
         );
-        assert_eq!(g.node_prop_at(id, ts, "ok"), Some(Value::Bool(*ok)));
-        assert_eq!(g.node_prop_at(id, ts, "other"), Some(Value::Int(id * 7)));
+        assert_eq!(
+            g.node_prop_at(id, ts, "ok").unwrap(),
+            Some(Value::Bool(*ok))
+        );
+        assert_eq!(
+            g.node_prop_at(id, ts, "other").unwrap(),
+            Some(Value::Int(id * 7))
+        );
     }
 }
 

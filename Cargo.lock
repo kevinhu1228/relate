@@ -3633,7 +3633,7 @@ name = "relate-markdown"
 version = "1.5.1"
 dependencies = [
  "relate-core",
- "saphyr-parser",
+ "saphyr-parser 0.4.1",
  "serde_json",
  "unicode-normalization",
 ]
@@ -3682,7 +3682,7 @@ dependencies = [
  "relate-names",
  "relate-parser",
  "saphyr",
- "saphyr-parser",
+ "saphyr-parser 0.4.1",
  "serde",
  "serde_json",
  "thiserror",
@@ -4107,15 +4107,25 @@ checksum = "04ccdd2c7c9c47150213f912ca8d0c44e6ee16bf203487199f07e506b0aec0f6"
 dependencies = [
  "hashlink",
  "ordered-float",
- "saphyr-parser",
+ "saphyr-parser 0.2.2",
  "thiserror",
 ]
 
 [[package]]
 name = "saphyr-parser"
-version = "0.2.1"
+version = "0.2.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9b76a6d2c15f6fe77217c21796e39cd406ddc5f192d5c8a2a1ddecb672abedcd"
+checksum = "6c6220586c3dacac54bfddec87af86ddb31862d29666e7e35cf4baf70a25d387"
+dependencies = [
+ "arraydeque",
+ "thiserror",
+]
+
+[[package]]
+name = "saphyr-parser"
+version = "0.4.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8af5472a0fd13242ab1e30a2ae6290d5b875a095dd17b21c26d01d556cf766bd"
 dependencies = [
  "arraydeque",
  "thiserror",

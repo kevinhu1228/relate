@@ -142,7 +142,7 @@ quick-xml = "0.37"
 saphyr = { version = "0.2", default-features = false }
 # The event-stream parser saphyr builds on (same crate release): used
 # directly for the ontology depth screen.
-saphyr-parser = { version = "0.2", default-features = false }
+saphyr-parser = { version = "0.4", default-features = false }
 # The published Ontology Graph Spec document engine (ADR-0744 §4, the
 # R6 record): the decode/validate/encode semantics the database's own
 # ontology procedures run. Pure safe Rust on serde/indexmap; the

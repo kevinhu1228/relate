@@ -436,7 +436,6 @@ preview_feature_registry! {
          row's own sentence.",
         "float16-coordinate-types",
         [GateSite::AstDetector(DetectorKind::Float16)],
-        hidden("the FLOAT16/BFLOAT16 vector coordinate types are not supported"),
     ),
     (
         ChronologicalComparisons,

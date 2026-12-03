@@ -164,7 +164,10 @@ impl crate::procedure_registry::RowProducer {
 fn tx_get_metadata_rows() -> Vec<BTreeMap<String, Value>> {
     vec![BTreeMap::from([(
         "metadata".into(),
-        Value::Map(BTreeMap::from([("source".into(), Value::String("cip230".into()))]).into()),
+        Value::map(BTreeMap::from([(
+            "source".into(),
+            Value::String("cip230".into()),
+        )])),
     )])]
 }
 

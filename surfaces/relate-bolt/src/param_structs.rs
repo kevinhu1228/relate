@@ -116,7 +116,7 @@ impl Pack {
                 Value::List(out.into())
             }
             Pack::Map(m) => {
-                let mut map = std::collections::BTreeMap::new();
+                let mut map = relate::ValueMap::new();
                 for (k, v) in m {
                     let ks = k.string_map_key(path)?;
                     path.push(PathSeg::Key(ks));
@@ -124,7 +124,7 @@ impl Pack {
                     path.pop();
                     map.insert(ks.to_string(), value?);
                 }
-                Value::Map(map.into())
+                Value::map(map)
             }
             // ADR-0328: the statement-scoped engine byte array.
             Pack::Bytes(b) => Value::Bytes(b.as_slice().into()),

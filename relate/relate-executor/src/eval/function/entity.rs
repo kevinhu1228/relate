@@ -435,7 +435,7 @@ mod tests {
             bi_keys(&graph, "keys", vec![Value::Null]).unwrap(),
             Value::Null
         );
-        let map = Value::Map(BTreeMap::from([("a".to_string(), Value::Int(1))]).into());
+        let map = Value::map(BTreeMap::from([("a".to_string(), Value::Int(1))]));
         assert_eq!(
             bi_keys(&graph, "keys", vec![map]).unwrap(),
             key_list(["a".to_string()])

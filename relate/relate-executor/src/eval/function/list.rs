@@ -493,7 +493,7 @@ mod tests {
                 Value::Float(1.5),
                 Value::Bool(true),
                 Value::String("abc".into()),
-                Value::Map(std::collections::BTreeMap::new().into()),
+                Value::map(std::collections::BTreeMap::new()),
                 Value::vector(
                     relate_core::VectorCoordKind::Float64,
                     VectorCoords::from_f64(vec![1.0]),
@@ -522,7 +522,7 @@ mod tests {
         for bad in [
             Value::Int(1),
             Value::Bool(true),
-            Value::Map(std::collections::BTreeMap::new().into()),
+            Value::map(std::collections::BTreeMap::new()),
             Value::vector(
                 relate_core::VectorCoordKind::Float64,
                 VectorCoords::from_f64(vec![1.0]),
@@ -570,7 +570,7 @@ mod tests {
         );
 
         for bad in [
-            Value::Map(std::collections::BTreeMap::new().into()),
+            Value::map(std::collections::BTreeMap::new()),
             Value::Int(1),
             Value::Bool(true),
         ] {
@@ -772,15 +772,7 @@ mod tests {
         assert_one_argument_error(
             bi_isempty(&graph, "isEmpty", vec![ints(&[]), ints(&[])]).unwrap_err(),
         );
-        let map = |entries: &[(&str, Value)]| {
-            Value::Map(
-                entries
-                    .iter()
-                    .map(|(k, v)| ((*k).to_string(), v.clone()))
-                    .collect::<std::collections::BTreeMap<_, _>>()
-                    .into(),
-            )
-        };
+        let map = crate::test_support::value_map;
 
         assert_eq!(isempty(Value::Null), Value::Null);
         assert_eq!(isempty(ints(&[])), Value::Bool(true));

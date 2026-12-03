@@ -322,7 +322,7 @@ mod tests {
             &["l", "m"],
             vec![vec![
                 Value::List(vec![Value::Int(1), Value::String("a".into()), Value::Null].into()),
-                Value::Map(m.into()),
+                Value::map(m),
             ]],
         );
         assert!(compare(&got, &e).is_none());

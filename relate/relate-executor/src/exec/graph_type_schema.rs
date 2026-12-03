@@ -106,7 +106,7 @@ fn resolve_declaration_options(
             continue;
         };
         let map = parameter_map(params, &parameter, OPTIONS_NOT_A_MAP)?;
-        constraint.options = literal_options_form(map);
+        constraint.options = literal_options_form(&map);
     }
     Ok(())
 }

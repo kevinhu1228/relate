@@ -140,11 +140,11 @@ fn gen(r: &mut Rng, depth: u32) -> Value {
     }
     let n = r.below(4) as usize;
     match r.below(4) {
-        0 => Value::Map(Arc::new(
+        0 => Value::map(
             (0..n)
                 .map(|_| (format!("k{}", r.below(3)), gen(r, depth - 1)))
                 .collect::<BTreeMap<_, _>>(),
-        )),
+        ),
         // Homogeneous numeric lists exercise the packed path.
         1 => Value::List(Arc::new(
             (0..n).map(|_| Value::Int(r.below(3) as i64)).collect(),

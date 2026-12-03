@@ -133,7 +133,7 @@ enum Frame<'a> {
         out: Vec<CypherValue>,
     },
     Map {
-        entries: std::collections::btree_map::Iter<'a, String, Value>,
+        entries: crate::value::map::Iter<'a>,
         /// The key of the child being converted, stashed when it was
         /// handed out and consumed when its value is placed.
         pending: Option<String>,

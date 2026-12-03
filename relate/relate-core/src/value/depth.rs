@@ -8,7 +8,7 @@
 //! of a depth one.
 
 use std::cell::RefCell;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use super::{Node, PropertyMap, Relationship, Value};
@@ -89,7 +89,7 @@ pub(super) fn payload_key<T: ?Sized>(payload: &Arc<T>) -> PayloadKey {
 /// stays O(distinct payloads), never O(expanded edges).
 enum Children<'a> {
     Values(std::slice::Iter<'a, Value>),
-    MapValues(std::collections::btree_map::Values<'a, String, Value>),
+    MapValues(super::map::Values<'a>),
     PropValues(PropValues<'a>),
     Path {
         nodes: std::slice::Iter<'a, Node>,
@@ -528,8 +528,8 @@ impl Value {
     /// Build a map value, rejecting one that would nest deeper than
     /// [`MAX_VALUE_DEPTH`] (ADR-0462). The one constructor for a map the
     /// evaluator builds from dynamic expression results.
-    pub fn checked_map(values: BTreeMap<String, Value>) -> crate::Result<Value> {
-        let value = Value::Map(values.into());
+    pub fn checked_map(values: impl Into<super::ValueMap>) -> crate::Result<Value> {
+        let value = Value::map(values);
         value.check_depth()?;
         Ok(value)
     }

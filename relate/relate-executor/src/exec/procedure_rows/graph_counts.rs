@@ -70,7 +70,7 @@ fn constraint_entry(def: &relate_catalog::ConstraintDef, binding: &ConstraintBin
     if let Some(endpoint) = endpoint {
         entry.insert("endpointType".to_string(), Value::String(endpoint.into()));
     }
-    Value::Map(entry.into())
+    Value::map(entry)
 }
 
 /// One GRAPH COUNTS index entry: the index's `labels` (node) or
@@ -92,7 +92,7 @@ fn index_entry(
     let mut entry = BTreeMap::new();
     entry.insert(token_key.to_string(), string_list(facts.labels));
     entry.insert("properties".to_string(), string_list(facts.properties));
-    Value::Map(entry.into())
+    Value::map(entry)
 }
 
 /// One GRAPH COUNTS key-statistics entry (ADR-0696): the `(label, property)`
@@ -107,38 +107,32 @@ fn key_statistics_entry(published: &crate::graph::PublishedKeyStats) -> Value {
         .heavy
         .iter()
         .map(|h| {
-            Value::Map(
-                BTreeMap::from([
-                    ("value".to_string(), h.value.clone()),
-                    ("count".to_string(), count_value(h.count)),
-                ])
-                .into(),
-            )
+            Value::map(BTreeMap::from([
+                ("value".to_string(), h.value.clone()),
+                ("count".to_string(), count_value(h.count)),
+            ]))
         })
         .collect();
     let figure = |v: Option<Value>| v.unwrap_or(Value::Null);
-    Value::Map(
-        BTreeMap::from([
-            ("label".to_string(), Value::String(published.label.clone())),
-            (
-                "property".to_string(),
-                Value::String(published.property.clone()),
-            ),
-            (
-                "provenance".to_string(),
-                Value::String(stats.provenance.name().into()),
-            ),
-            ("count".to_string(), count_value(stats.count)),
-            ("declined".to_string(), count_value(stats.declined)),
-            ("distinct".to_string(), count_value(stats.distinct)),
-            ("min".to_string(), figure(stats.min.clone())),
-            ("max".to_string(), figure(stats.max.clone())),
-            ("sum".to_string(), figure(sum)),
-            ("mean".to_string(), figure(stats.mean().map(Value::Float))),
-            ("heavy".to_string(), Value::List(heavy.into())),
-        ])
-        .into(),
-    )
+    Value::map(BTreeMap::from([
+        ("label".to_string(), Value::String(published.label.clone())),
+        (
+            "property".to_string(),
+            Value::String(published.property.clone()),
+        ),
+        (
+            "provenance".to_string(),
+            Value::String(stats.provenance.name().into()),
+        ),
+        ("count".to_string(), count_value(stats.count)),
+        ("declined".to_string(), count_value(stats.declined)),
+        ("distinct".to_string(), count_value(stats.distinct)),
+        ("min".to_string(), figure(stats.min.clone())),
+        ("max".to_string(), figure(stats.max.clone())),
+        ("sum".to_string(), figure(sum)),
+        ("mean".to_string(), figure(stats.mean().map(Value::Float))),
+        ("heavy".to_string(), Value::List(heavy.into())),
+    ]))
 }
 
 /// A statistics counter as the integer a Cypher result carries. The
@@ -190,7 +184,7 @@ pub(crate) fn graph_counts_row(
     );
     Ok(BTreeMap::from([
         ("section".to_string(), Value::String(section.into())),
-        ("data".to_string(), Value::Map(data.into())),
+        ("data".to_string(), Value::map(data)),
     ]))
 }
 
@@ -230,7 +224,7 @@ mod tests {
     /// set is exactly `expected` — the one row-shape assertion both the
     /// single-entry corpus pins and the graph-type multi-entry test read.
     fn assert_entry(entries: &[Value], expected: &[(&str, Value)]) {
-        let matching: Vec<&BTreeMap<String, Value>> = entries
+        let matching: Vec<&relate_core::ValueMap> = entries
             .iter()
             .map(|value| match value {
                 Value::Map(entry) => &**entry,
@@ -239,7 +233,7 @@ mod tests {
             .filter(|entry| {
                 expected
                     .iter()
-                    .all(|(key, value)| entry.get(*key) == Some(value))
+                    .all(|(key, value)| entry.get(key) == Some(value))
             })
             .collect();
         assert_eq!(matching.len(), 1, "no unique entry for {expected:?}");

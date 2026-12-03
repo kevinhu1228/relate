@@ -555,10 +555,10 @@ mod tests {
         let config = |analyzer: Value| {
             BTreeMap::from([(
                 "indexConfig".to_string(),
-                Value::Map(std::sync::Arc::new(BTreeMap::from([(
+                Value::map(BTreeMap::from([(
                     crate::exec::ddl_options::KEY_FULLTEXT_ANALYZER.to_string(),
                     analyzer,
-                )]))),
+                )])),
             )])
         };
         assert_eq!(

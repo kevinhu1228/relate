@@ -2,8 +2,6 @@
 //! truncation cascade, and the extras map's field overrides. Extracted from
 //! `construct.rs` (ADR-0340).
 
-use std::collections::BTreeMap;
-
 use chrono::{
     Datelike, Duration as ChronoDur, NaiveDate, NaiveDateTime, NaiveTime, Timelike, Weekday,
 };
@@ -38,7 +36,7 @@ fn inherit_offset(value: &Temporal) -> ResolvedZone {
 }
 
 /// Apply the extras map's date fields to a truncated date.
-fn apply_date_extras(d: NaiveDate, m: &BTreeMap<String, Value>) -> Result<NaiveDate> {
+fn apply_date_extras(d: NaiveDate, m: &crate::value::ValueMap) -> Result<NaiveDate> {
     let mut out = d;
     if let Some(day) = map_int(m, "day")? {
         let day = u32::try_from(day).map_err(|_| Error::ty("invalid date"))?;
@@ -340,7 +338,7 @@ fn cannot_truncate_date_only(to: &'static str, value: &Temporal) -> Error {
 fn truncated_time(
     value: &Temporal,
     unit: TruncUnit,
-    extra: Option<&BTreeMap<String, Value>>,
+    extra: Option<&crate::value::ValueMap>,
 ) -> Result<NaiveTime> {
     let tm = time_of(value).ok_or_else(|| Error::ty("truncate time"))?;
     let mut tm = truncate_time(tm, unit);
@@ -355,7 +353,7 @@ fn truncated_time(
 fn truncate_to_local(
     value: &Temporal,
     unit: TruncUnit,
-    extra: Option<&BTreeMap<String, Value>>,
+    extra: Option<&crate::value::ValueMap>,
 ) -> Result<NaiveDateTime> {
     let dt = local_dt_of(value)?;
     let mut out = truncate_date(dt.date(), unit)?.and_time(truncate_time(dt.time(), unit));
@@ -375,7 +373,7 @@ fn truncate_to_local(
 fn apply_time_extras(
     tm: NaiveTime,
     unit: TruncUnit,
-    m: &BTreeMap<String, Value>,
+    m: &crate::value::ValueMap,
 ) -> Result<NaiveTime> {
     let (tm, m) = subsecond_merged(tm, unit, m)?;
     time_from_map_with_base(tm, &m)
@@ -393,8 +391,8 @@ fn apply_time_extras(
 fn subsecond_merged(
     tm: NaiveTime,
     unit: TruncUnit,
-    m: &BTreeMap<String, Value>,
-) -> Result<(NaiveTime, BTreeMap<String, Value>)> {
+    m: &crate::value::ValueMap,
+) -> Result<(NaiveTime, crate::value::ValueMap)> {
     let Some((groups, merged_keys)) = unit.merge_subsecond(tm, SubsecondGroups::from_map(m)?)
     else {
         return Ok((tm, m.clone()));
@@ -404,7 +402,7 @@ fn subsecond_merged(
         .expect("the merged subsecond groups stay inside a second");
     let mut filtered = m.clone();
     for key in merged_keys {
-        filtered.remove(*key);
+        filtered.remove(key);
     }
     Ok((merged, filtered))
 }
@@ -412,7 +410,7 @@ fn subsecond_merged(
 /// The zone a truncation result keeps: an explicit `timezone` in the extras
 /// map wins (resolved at `at`), otherwise the input value's own.
 fn resolve_offset(
-    extra: Option<&BTreeMap<String, Value>>,
+    extra: Option<&crate::value::ValueMap>,
     value: &Temporal,
     at: IanaAt,
 ) -> Result<ResolvedZone> {

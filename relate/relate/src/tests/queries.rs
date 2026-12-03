@@ -723,11 +723,11 @@ fn symbol_file(path: &str, names: &[&str]) -> Value {
         .map(|name| {
             let mut symbol = BTreeMap::new();
             symbol.insert("name".to_string(), Value::String((*name).into()));
-            Value::Map(symbol.into())
+            Value::map(symbol)
         })
         .collect();
     file.insert("symbols".to_string(), Value::List(symbols.into()));
-    Value::Map(file.into())
+    Value::map(file)
 }
 
 #[test]

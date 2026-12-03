@@ -31,7 +31,7 @@ fn depth_within_counts_container_levels() {
     // The map arm nests too.
     let mut m = BTreeMap::new();
     m.insert("a".to_string(), nested(MAX_VALUE_DEPTH));
-    let map = Value::Map(m.into());
+    let map = Value::map(m);
     assert!(!map.depth_within(MAX_VALUE_DEPTH));
     assert!(map.depth_within(MAX_VALUE_DEPTH + 1));
 }

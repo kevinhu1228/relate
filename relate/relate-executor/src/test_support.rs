@@ -24,7 +24,12 @@ pub(crate) fn map(entries: &[(&str, Value)]) -> BTreeMap<String, Value> {
 /// A `Value::Map` from `&str` pairs — [`map`]'s value form, so no test
 /// tree re-spells the wrap.
 pub(crate) fn value_map(entries: &[(&str, Value)]) -> Value {
-    Value::Map(map(entries).into())
+    Value::map(
+        entries
+            .iter()
+            .map(|(key, value)| (key.to_string(), value.clone()))
+            .collect::<relate_core::ValueMap>(),
+    )
 }
 
 /// A `Value::Int` -- the scalar shorthand the test modules share.

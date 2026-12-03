@@ -63,7 +63,7 @@ fn every_encodable_value_round_trips_through_the_decoder() {
     let mut map = BTreeMap::new();
     map.insert("a".to_string(), Value::Bool(false));
     map.insert("b".to_string(), Value::Float(1.5));
-    round_trips(Value::Map(map.into()));
+    round_trips(Value::map(map));
     for iso in [
         ("date", "2024-05-06"),
         ("localtime", "12:34:56"),
@@ -140,10 +140,7 @@ fn containers_carry_their_elements_dialect() {
     let mut mixed = BTreeMap::new();
     mixed.insert("v".to_string(), vector);
     mixed.insert("u".to_string(), uuid);
-    assert_eq!(
-        dialect(&Value::Map(mixed.into())),
-        TypedRequestVersion::V1_2
-    );
+    assert_eq!(dialect(&Value::map(mixed)), TypedRequestVersion::V1_2);
     assert_eq!(
         dialect(&Value::List(vec![].into())),
         TypedRequestVersion::V1_0
@@ -368,7 +365,7 @@ fn every_kind_encodes_to_the_query_api_dialect() {
             ]}),
         ),
         (
-            Value::Map(map.into()),
+            Value::map(map),
             serde_json::json!({"$type": "Map", "_value": {
                 "a": {"$type": "Boolean", "_value": false},
                 "b": {"$type": "Float", "_value": "1.5"}

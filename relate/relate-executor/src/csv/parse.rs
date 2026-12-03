@@ -2,8 +2,6 @@
 //! row-value construction. Pure functions over text — no filesystem or
 //! policy concerns (those live in [`super::policy`]).
 
-use std::collections::BTreeMap;
-
 use relate_core::{Error, Result, Value};
 
 /// The one RFC 4180 quote-state rule (issue #91) shared by
@@ -254,11 +252,10 @@ fn zip_with_header_nulls<'a>(
 /// rows keep their natural width, never padded or truncated.
 pub(crate) fn record_value(headers: Option<&[String]>, cells: Vec<String>) -> Value {
     match headers {
-        Some(headers) => Value::Map(
+        Some(headers) => Value::map(
             zip_with_header_nulls(headers, &cells)
                 .map(|(key, value)| (key.clone(), value))
-                .collect::<BTreeMap<_, _>>()
-                .into(),
+                .collect::<relate_core::ValueMap>(),
         ),
         None => Value::List(
             cells

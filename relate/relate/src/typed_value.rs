@@ -15,8 +15,6 @@
 //! (`relate-http`) both route here; the push encoder stays push-local
 //! (its refusal policies are push's own, ADR-0743's closing note).
 
-use std::collections::BTreeMap;
-
 use relate_core::temporal::{parse_stored_iso, TemporalKind};
 use relate_core::{pack_decoded_values, uuid_parse, VectorCoordKind};
 use relate_model::point::parse_ewkt;
@@ -270,12 +268,11 @@ fn fold_map(
     entries: &serde_json::Map<String, Json>,
     positional: fn(&Json) -> Result<Value, TypedValueError>,
 ) -> Result<Value, TypedValueError> {
-    Ok(Value::Map(
+    Ok(Value::map(
         entries
             .iter()
             .map(|(k, v)| Ok((k.clone(), positional(v)?)))
-            .collect::<Result<BTreeMap<_, _>, TypedValueError>>()?
-            .into(),
+            .collect::<Result<crate::ValueMap, TypedValueError>>()?,
     ))
 }
 

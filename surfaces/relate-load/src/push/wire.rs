@@ -262,7 +262,7 @@ pub(crate) fn encode_value(value: &Value) -> Result<(Json, TypedRequestVersion),
                 .collect::<Result<Vec<_>, LoadError>>()?;
             Ok(folded(WireTag::List, Json::Array, children))
         }
-        Value::Map(entries) => encode_map(entries, "map entry"),
+        Value::Map(entries) => encode_map(entries.iter(), "map entry"),
         Value::Temporal(t) => Ok(tagged(temporal_tag(t), Json::String(t.iso_string()))),
         Value::Point(p) => Ok(tagged(WireTag::Point, Json::String(point_ewkt(p)))),
         Value::Uuid(u) => Ok(tagged(
@@ -333,12 +333,11 @@ fn tagged(tag: WireTag, payload: Json) -> (Json, TypedRequestVersion) {
 /// ([`encode_props`]) consult, so the container envelope and its version
 /// fold are stated once. The failing entry's key rides the error,
 /// labeled by `context`.
-fn encode_map(
-    entries: &BTreeMap<String, Value>,
+fn encode_map<'a>(
+    entries: impl Iterator<Item = (&'a String, &'a Value)>,
     context: &str,
 ) -> Result<(Json, TypedRequestVersion), LoadError> {
     let children = entries
-        .iter()
         .map(|(key, value)| {
             encode_value(value)
                 .map(|(json, version)| ((key.clone(), json), version))
@@ -358,7 +357,7 @@ fn encode_map(
 pub(crate) fn encode_props(
     props: &BTreeMap<String, Value>,
 ) -> Result<(Json, TypedRequestVersion), LoadError> {
-    encode_map(props, "property")
+    encode_map(props.iter(), "property")
 }
 
 /// The row-map field name the wire carries one identity under — the one

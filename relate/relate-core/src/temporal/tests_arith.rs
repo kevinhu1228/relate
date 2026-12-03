@@ -14,29 +14,27 @@ use crate::Value;
 /// A `construct_duration` argument map from `(field, value)` pairs — the one
 /// spelling of the integer-field fixtures these tests share.
 fn dur_map(fields: &[(&str, i64)]) -> Value {
-    Value::Map(
+    Value::map(
         fields
             .iter()
             .map(|(key, value)| ((*key).into(), Value::Int(*value)))
-            .collect::<BTreeMap<_, _>>()
-            .into(),
+            .collect::<BTreeMap<_, _>>(),
     )
 }
 
 #[test]
 fn date_plus_fractional_duration() {
-    let date = construct_date(Some(&Value::Map(
+    let date = construct_date(Some(&Value::map(
         [
             ("year".into(), Value::Int(1984)),
             ("month".into(), Value::Int(10)),
             ("day".into(), Value::Int(11)),
         ]
         .into_iter()
-        .collect::<BTreeMap<_, _>>()
-        .into(),
+        .collect::<BTreeMap<_, _>>(),
     )))
     .unwrap();
-    let dur = construct_duration(Some(&Value::Map(
+    let dur = construct_duration(Some(&Value::map(
         [
             ("years".into(), Value::Float(12.5)),
             ("months".into(), Value::Float(5.5)),
@@ -47,8 +45,7 @@ fn date_plus_fractional_duration() {
             ("nanoseconds".into(), Value::Int(3)),
         ]
         .into_iter()
-        .collect::<BTreeMap<_, _>>()
-        .into(),
+        .collect::<BTreeMap<_, _>>(),
     )))
     .unwrap();
     assert_eq!(
@@ -71,15 +68,14 @@ fn date_plus_duration_months_and_neg_days() {
         ("seconds", 70),
     ])))
     .unwrap();
-    let date = construct_date(Some(&Value::Map(
+    let date = construct_date(Some(&Value::map(
         [
             ("year".into(), Value::Int(1984)),
             ("month".into(), Value::Int(10)),
             ("day".into(), Value::Int(11)),
         ]
         .into_iter()
-        .collect::<BTreeMap<_, _>>()
-        .into(),
+        .collect::<BTreeMap<_, _>>(),
     )))
     .unwrap();
     let sum = add_duration(&date, &d).unwrap();

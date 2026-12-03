@@ -58,7 +58,7 @@ fn map(entries: &[(&str, Value)]) -> Value {
         .iter()
         .map(|(k, v)| ((*k).to_string(), v.clone()))
         .collect();
-    Value::Map(Arc::new(map))
+    Value::map(map)
 }
 
 fn list(values: &[Value]) -> Value {

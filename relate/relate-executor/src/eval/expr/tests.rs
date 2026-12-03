@@ -237,7 +237,10 @@ fn slice_of_null_or_a_non_sequence() {
 fn a_map_indexed_by_a_non_string_key_composes_its_token_from_the_kind() {
     let g = crate::graph::Graph::default();
     let graph = ExecGraph::read(&g);
-    let map = Value::Map(std::collections::BTreeMap::from([("a".to_string(), int(1))]).into());
+    let map = Value::map(std::collections::BTreeMap::from([(
+        "a".to_string(),
+        int(1),
+    )]));
     assert_eq!(
         subscript(&graph, &map, int(0)).unwrap_err().to_string(),
         ty_err("MapElementAccessByNonString: map index must be a string")

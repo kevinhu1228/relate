@@ -87,7 +87,7 @@ fn self_row(graph: &ExecGraph<'_>, params: &BTreeMap<String, Value>, qctx: Query
         ("connectionId", Value::String("".into())),
         ("currentQueryStatus", Value::String("running".into())),
         ("metaData", Value::Map(Default::default())),
-        ("parameters", Value::Map(params.clone().into())),
+        ("parameters", Value::map(params.clone())),
     ]);
     let row: Row = relate_front::show_columns::full_transaction_columns()
         .into_iter()

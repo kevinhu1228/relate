@@ -106,7 +106,7 @@ pub use value::{
     bytes_logical_bytes, crosses_uuid, logical_bytes_within, logical_bytes_within_memo, next_depth,
     pack_decoded_values, point_component, point_to_string_text, str_logical_bytes, tagged_str,
     uuid_hyphenated, uuid_parse, value_depth_exceeded, ExpansionMemo, Node, Path, PointValue,
-    PropertyMap, Relationship, SharedDepthScope, TaggedStr, Value, VectorCoordKind,
+    PropertyMap, Relationship, SharedDepthScope, TaggedStr, Value, ValueMap, VectorCoordKind,
     MAX_VALUE_DEPTH,
 };
 

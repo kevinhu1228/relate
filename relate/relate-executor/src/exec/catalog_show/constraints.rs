@@ -327,14 +327,13 @@ mod tests {
             "options",
             |value| Some(value.clone()),
         );
-        let empty_config = relate_core::Value::Map(
+        let empty_config = relate_core::Value::map(
             [(
                 crate::exec::ddl_options::KEY_INDEX_CONFIG.to_string(),
                 relate_core::Value::Map(Default::default()),
             )]
             .into_iter()
-            .collect::<BTreeMap<_, _>>()
-            .into(),
+            .collect::<BTreeMap<_, _>>(),
         );
         // Catalog order is the name-keyed map's order: e1 before k1.
         assert_eq!(options, vec![relate_core::Value::Null, empty_config]);

@@ -192,7 +192,7 @@ fn truncation_subsecond_extras_merge_below_the_unit() {
 
 #[test]
 fn duration_component_table() {
-    let d = construct_duration(Some(&Value::Map(
+    let d = construct_duration(Some(&Value::map(
         [
             ("years".into(), Value::Int(1)),
             ("months".into(), Value::Int(4)),
@@ -203,8 +203,7 @@ fn duration_component_table() {
             ("nanoseconds".into(), Value::Int(111111111)),
         ]
         .into_iter()
-        .collect::<BTreeMap<_, _>>()
-        .into(),
+        .collect::<BTreeMap<_, _>>(),
     )))
     .unwrap();
     assert_eq!(d.component("years"), Ok(Value::Int(1)));
@@ -251,7 +250,7 @@ fn datetime_timezone_and_epoch_accessors() {
 
 #[test]
 fn datetime_tostring_roundtrip_equals() {
-    let d = construct_datetime(Some(&Value::Map(
+    let d = construct_datetime(Some(&Value::map(
         [
             ("year".into(), Value::Int(1984)),
             ("month".into(), Value::Int(10)),
@@ -263,8 +262,7 @@ fn datetime_tostring_roundtrip_equals() {
             ("timezone".into(), Value::String("+01:00".into())),
         ]
         .into_iter()
-        .collect::<BTreeMap<_, _>>()
-        .into(),
+        .collect::<BTreeMap<_, _>>(),
     )))
     .unwrap();
     assert_eq!(d.iso_string(), "1984-10-11T12:31:14.645876123+01:00");
@@ -319,22 +317,20 @@ fn full_seconds_string_always_emits_the_seconds_field() {
 
 #[test]
 fn truncate_week_day_of_week() {
-    let d = construct_date(Some(&Value::Map(
+    let d = construct_date(Some(&Value::map(
         [
             ("year".into(), Value::Int(1984)),
             ("month".into(), Value::Int(10)),
             ("day".into(), Value::Int(11)),
         ]
         .into_iter()
-        .collect::<BTreeMap<_, _>>()
-        .into(),
+        .collect::<BTreeMap<_, _>>(),
     )))
     .unwrap();
-    let extra = Value::Map(
+    let extra = Value::map(
         [("dayOfWeek".into(), Value::Int(2))]
             .into_iter()
-            .collect::<BTreeMap<_, _>>()
-            .into(),
+            .collect::<BTreeMap<_, _>>(),
     );
     let out = truncate(ClockKind::Date, "week", &d, Some(&extra)).unwrap();
     assert_eq!(out.iso_string(), "1984-10-09");

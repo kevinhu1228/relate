@@ -131,7 +131,7 @@ fn nested_numeric_equivalence_in_lists_and_maps() {
     m1.insert("a".to_string(), Value::List(vec![Value::Int(1)].into()));
     let mut m2 = BTreeMap::new();
     m2.insert("a".to_string(), Value::List(vec![Value::Float(1.0)].into()));
-    assert_eq!(key(Value::Map(m1.into())), key(Value::Map(m2.into())));
+    assert_eq!(key(Value::map(m1)), key(Value::map(m2)));
 }
 
 #[test]
@@ -142,7 +142,7 @@ fn map_key_order_does_not_matter() {
     let mut m2 = BTreeMap::new();
     m2.insert("b".to_string(), Value::Int(2));
     m2.insert("a".to_string(), Value::Int(1));
-    assert_eq!(key(Value::Map(m1.into())), key(Value::Map(m2.into())));
+    assert_eq!(key(Value::map(m1)), key(Value::map(m2)));
 }
 
 #[test]
@@ -339,7 +339,7 @@ fn property_index_rejects_nan_anywhere() {
     );
     let mut m = BTreeMap::new();
     m.insert("a".to_string(), nan());
-    assert_eq!(GroupKey::for_property_index(&Value::Map(m.into())), None);
+    assert_eq!(GroupKey::for_property_index(&Value::map(m)), None);
     let p = Value::Point(PointValue {
         srid: 7203,
         x: f64::NAN,
@@ -373,7 +373,7 @@ fn identity_narrower_than_eq_exactly_for_named_zone_datetimes() {
     )));
     let mut m = BTreeMap::new();
     m.insert("at".to_string(), zoned.clone());
-    assert!(identity_narrower_than_eq(&Value::Map(m.into())));
+    assert!(identity_narrower_than_eq(&Value::map(m)));
     // A packed VECTOR (ADR-0706) holds only finite numbers, so a
     // narrow-identity temporal can no longer nest inside one; the bare
     // and list nestings above keep the decline pinned.

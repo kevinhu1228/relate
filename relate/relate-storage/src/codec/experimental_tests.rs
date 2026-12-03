@@ -40,10 +40,10 @@ fn rich() -> Graph {
                 ),
                 (
                     "address",
-                    Value::Map(Arc::new(BTreeMap::from([(
+                    Value::map(BTreeMap::from([(
                         "city".to_owned(),
                         Value::String("London".into()),
-                    )]))),
+                    )])),
                 ),
             ]),
         })

@@ -35,10 +35,7 @@ fn assert_ok(query: &str, params: BTreeMap<String, Value>) -> relate::QueryResul
 }
 
 fn map_param() -> Value {
-    Value::Map(std::sync::Arc::new(BTreeMap::from([(
-        "x".to_string(),
-        Value::Int(1),
-    )])))
+    Value::map(BTreeMap::from([("x".to_string(), Value::Int(1))]))
 }
 
 #[test]

@@ -95,18 +95,15 @@ fn late_numeric_collections_preflight_before_encoding_and_split_reopen() {
 
     let rich = std::collections::BTreeMap::from([(
         "nested\"key".to_owned(),
-        Value::Map(
-            std::collections::BTreeMap::from([(
-                "numbers".to_owned(),
-                Value::List(
-                    (0..45)
-                        .map(|i| Value::Int(i64::MAX - i))
-                        .collect::<Vec<_>>()
-                        .into(),
-                ),
-            )])
-            .into(),
-        ),
+        Value::map(std::collections::BTreeMap::from([(
+            "numbers".to_owned(),
+            Value::List(
+                (0..45)
+                    .map(|i| Value::Int(i64::MAX - i))
+                    .collect::<Vec<_>>()
+                    .into(),
+            ),
+        )])),
     )]);
     let store = memory_store();
     let (vfs, prefix) = store.wal_vfs();

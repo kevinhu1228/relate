@@ -1,3 +1,4 @@
+#[cfg(test)]
 use std::collections::BTreeMap;
 use std::fmt;
 use std::ops::ControlFlow;
@@ -14,6 +15,7 @@ use crate::{NodeId, RelId};
 
 mod depth;
 mod json;
+pub(crate) mod map;
 mod ordering;
 mod point;
 mod pretty;
@@ -23,6 +25,7 @@ pub use depth::{
 };
 pub(crate) use depth::{descends, DEPTH_LIMIT_MARKER};
 pub use json::{pack_decoded_values, tagged_str, TaggedStr};
+pub use map::ValueMap;
 use point::point_display;
 pub use point::{point_component, point_to_string_text};
 pub use props::PropertyMap;
@@ -59,7 +62,7 @@ pub enum Value {
     Float(f64),
     String(Arc<str>),
     List(Arc<Vec<Value>>),
-    Map(Arc<BTreeMap<String, Value>>),
+    Map(Arc<ValueMap>),
     Node(Arc<Node>),
     Relationship(Arc<Relationship>),
     Path(Arc<Path>),
@@ -283,6 +286,12 @@ pub(crate) fn payload_logical_bytes(len: u64) -> u64 {
 }
 
 impl Value {
+    /// The one constructor for a map value: wraps `entries` (a
+    /// [`ValueMap`] or a `BTreeMap`) in its shared, fitted payload.
+    pub fn map(entries: impl Into<ValueMap>) -> Value {
+        Value::Map(Arc::new(entries.into()))
+    }
+
     /// The one way a `Vector` is built (ADR-0706) — the core twin of
     /// `CypherValue::vector`, sharing the one invariant spelling
     /// ([`VectorCoords::assert_conforms`]). No site constructs the

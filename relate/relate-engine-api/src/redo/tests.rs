@@ -19,9 +19,10 @@ fn sample_ops() -> Vec<RedoOp> {
             },
             options: props_json(&BTreeMap::from([(
                 "indexConfig".to_string(),
-                Value::Map(
-                    BTreeMap::from([("vector.dimensions".to_string(), Value::Int(1536))]).into(),
-                ),
+                Value::map(BTreeMap::from([(
+                    "vector.dimensions".to_string(),
+                    Value::Int(1536),
+                )])),
             )])),
         },
         RedoOp::PutGraphType {
@@ -408,13 +409,10 @@ fn golden_values() -> Vec<(&'static str, Value)> {
         ),
         (
             "nested_map",
-            Value::Map(
-                BTreeMap::from([(
-                    "a".to_string(),
-                    Value::Map(BTreeMap::from([("b".to_string(), Value::Int(1))]).into()),
-                )])
-                .into(),
-            ),
+            Value::map(BTreeMap::from([(
+                "a".to_string(),
+                Value::map(BTreeMap::from([("b".to_string(), Value::Int(1))])),
+            )])),
         ),
     ]
 }

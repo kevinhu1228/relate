@@ -1563,9 +1563,7 @@ fn apply_redo_catalog_index_detail_stores_the_typed_model() {
         detail: detail.clone(),
         options: redo::props_json(&BTreeMap::from([(
             "indexConfig".to_string(),
-            Value::Map(
-                BTreeMap::from([("vector.dimensions".to_string(), Value::Int(1536))]).into(),
-            ),
+            crate::test_support::value_map(&[("vector.dimensions", Value::Int(1536))]),
         )])),
     };
     g.apply_redo(vec![op], 1).unwrap();
@@ -1573,7 +1571,7 @@ fn apply_redo_catalog_index_detail_stores_the_typed_model() {
     assert_eq!(theater.index_details.get("vec_idx"), Some(&detail));
     assert_eq!(
         theater.index_options["vec_idx"]["indexConfig"],
-        Value::Map(BTreeMap::from([("vector.dimensions".to_string(), Value::Int(1536))]).into())
+        crate::test_support::value_map(&[("vector.dimensions", Value::Int(1536))])
     );
 }
 

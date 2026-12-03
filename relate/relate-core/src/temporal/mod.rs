@@ -616,10 +616,7 @@ pub(super) fn checked_lane(value: i128, operation: &str) -> crate::Result<i64> {
 /// canonical [`Value::as_temporal`]. The field *policy* never reads a source
 /// field through this — a present non-temporal value is a typed rejection
 /// there (`field_rules`), not an absent field.
-pub(super) fn map_temporal<'a>(
-    map: &'a std::collections::BTreeMap<String, Value>,
-    k: &str,
-) -> Option<&'a Temporal> {
+pub(super) fn map_temporal<'a>(map: &'a crate::value::ValueMap, k: &str) -> Option<&'a Temporal> {
     map.get(k).and_then(Value::as_temporal)
 }
 

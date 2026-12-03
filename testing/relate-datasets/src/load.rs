@@ -298,5 +298,5 @@ fn map<const N: usize>(pairs: [(&str, Value); N]) -> Value {
     for (k, v) in pairs {
         m.insert(k.to_string(), v);
     }
-    Value::Map(m.into())
+    Value::map(m)
 }

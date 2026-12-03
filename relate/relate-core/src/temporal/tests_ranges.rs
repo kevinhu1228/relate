@@ -260,11 +260,10 @@ fn truncate_out_of_range_errors_not_panics() {
                     ClockKind::Date,
                     "week",
                     &date,
-                    Some(&Value::Map(
+                    Some(&Value::map(
                         [("dayOfWeek".into(), Value::Int(9_000_000_000_000_000_000))]
                             .into_iter()
-                            .collect::<BTreeMap<_, _>>()
-                            .into(),
+                            .collect::<BTreeMap<_, _>>(),
                     )),
                 )
             }),
@@ -378,11 +377,10 @@ fn truncate_out_of_range_errors_not_panics() {
                     ClockKind::Date,
                     "day",
                     &date,
-                    Some(&Value::Map(
+                    Some(&Value::map(
                         [("day".into(), Value::Int(4_294_967_297))]
                             .into_iter()
-                            .collect::<BTreeMap<_, _>>()
-                            .into(),
+                            .collect::<BTreeMap<_, _>>(),
                     )),
                 )
             }),
@@ -432,39 +430,36 @@ fn construct_and_parse_out_of_range_errors_not_panics() {
         (
             "duration map huge years",
             Box::new(|| {
-                construct_duration(Some(&Value::Map(
+                construct_duration(Some(&Value::map(
                     [("years".into(), Value::Float(1e300))]
                         .into_iter()
-                        .collect::<BTreeMap<_, _>>()
-                        .into(),
+                        .collect::<BTreeMap<_, _>>(),
                 )))
             }),
         ),
         (
             "time map millisecond u32 overflow",
             Box::new(|| {
-                construct_time(Some(&Value::Map(
+                construct_time(Some(&Value::map(
                     [
                         ("hour".into(), Value::Int(1)),
                         ("millisecond".into(), Value::Int(5_000_000_000)),
                     ]
                     .into_iter()
-                    .collect::<BTreeMap<_, _>>()
-                    .into(),
+                    .collect::<BTreeMap<_, _>>(),
                 )))
             }),
         ),
         (
             "date map quarter u32 overflow",
             Box::new(|| {
-                construct_date(Some(&Value::Map(
+                construct_date(Some(&Value::map(
                     [
                         ("year".into(), Value::Int(2024)),
                         ("quarter".into(), Value::Int(2_000_000_000)),
                     ]
                     .into_iter()
-                    .collect::<BTreeMap<_, _>>()
-                    .into(),
+                    .collect::<BTreeMap<_, _>>(),
                 )))
             }),
         ),
@@ -475,29 +470,27 @@ fn construct_and_parse_out_of_range_errors_not_panics() {
         (
             "week date map i32-min year",
             Box::new(|| {
-                construct_date(Some(&Value::Map(
+                construct_date(Some(&Value::map(
                     [
                         ("year".into(), Value::Int(2_147_483_648)),
                         ("week".into(), Value::Int(1)),
                     ]
                     .into_iter()
-                    .collect::<BTreeMap<_, _>>()
-                    .into(),
+                    .collect::<BTreeMap<_, _>>(),
                 )))
             }),
         ),
         (
             "week date map i32-max year",
             Box::new(|| {
-                construct_date(Some(&Value::Map(
+                construct_date(Some(&Value::map(
                     [
                         ("year".into(), Value::Int(2_147_483_647)),
                         ("week".into(), Value::Int(52)),
                         ("dayOfWeek".into(), Value::Int(6)),
                     ]
                     .into_iter()
-                    .collect::<BTreeMap<_, _>>()
-                    .into(),
+                    .collect::<BTreeMap<_, _>>(),
                 )))
             }),
         ),
@@ -517,43 +510,40 @@ fn construct_and_parse_out_of_range_errors_not_panics() {
         (
             "date map year wraps into range",
             Box::new(|| {
-                construct_date(Some(&Value::Map(
+                construct_date(Some(&Value::map(
                     [("year".into(), Value::Int(4_294_967_297))]
                         .into_iter()
-                        .collect::<BTreeMap<_, _>>()
-                        .into(),
+                        .collect::<BTreeMap<_, _>>(),
                 )))
             }),
         ),
         (
             "date map month wraps into range",
             Box::new(|| {
-                construct_date(Some(&Value::Map(
+                construct_date(Some(&Value::map(
                     [
                         ("year".into(), Value::Int(2024)),
                         ("month".into(), Value::Int(4_294_967_297)),
                     ]
                     .into_iter()
-                    .collect::<BTreeMap<_, _>>()
-                    .into(),
+                    .collect::<BTreeMap<_, _>>(),
                 )))
             }),
         ),
         (
             "time map hour wraps into range",
             Box::new(|| {
-                construct_time(Some(&Value::Map(
+                construct_time(Some(&Value::map(
                     [("hour".into(), Value::Int(4_294_967_297))]
                         .into_iter()
-                        .collect::<BTreeMap<_, _>>()
-                        .into(),
+                        .collect::<BTreeMap<_, _>>(),
                 )))
             }),
         ),
         (
             "datetime map offset underflow at chrono min",
             Box::new(|| {
-                construct_datetime(Some(&Value::Map(
+                construct_datetime(Some(&Value::map(
                     [
                         ("year".into(), Value::Int(-262143)),
                         ("month".into(), Value::Int(1)),
@@ -561,8 +551,7 @@ fn construct_and_parse_out_of_range_errors_not_panics() {
                         ("timezone".into(), Value::String("+99:99".into())),
                     ]
                     .into_iter()
-                    .collect::<BTreeMap<_, _>>()
-                    .into(),
+                    .collect::<BTreeMap<_, _>>(),
                 )))
             }),
         ),
@@ -733,15 +722,14 @@ fn duration_in_seconds_spans_the_full_chrono_range() {
 #[test]
 fn day_of_week_outside_one_to_seven_is_a_typed_rejection() {
     let week_map = |dow: i64| {
-        construct_date(Some(&Value::Map(
+        construct_date(Some(&Value::map(
             [
                 ("year".into(), Value::Int(2024)),
                 ("week".into(), Value::Int(1)),
                 ("dayOfWeek".into(), Value::Int(dow)),
             ]
             .into_iter()
-            .collect::<BTreeMap<_, _>>()
-            .into(),
+            .collect::<BTreeMap<_, _>>(),
         )))
     };
     for rejected in [i64::MAX, i64::MIN, 0, -1, 8] {

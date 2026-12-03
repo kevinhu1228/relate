@@ -49,7 +49,7 @@ fn entries(g: &Graph) -> Vec<BTreeMap<String, Value>> {
     };
     list.iter()
         .map(|v| match v {
-            Value::Map(m) => (**m).clone(),
+            Value::Map(m) => BTreeMap::from((**m).clone()),
             other => panic!("entry is not a map: {other:?}"),
         })
         .collect()

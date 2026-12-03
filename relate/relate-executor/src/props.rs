@@ -196,7 +196,7 @@ pub(crate) fn drop_absent_properties(properties: &mut BTreeMap<String, Value>) {
 /// validated and normalized by [`prepare_property_value`], and a null
 /// entry is dropped or kept per the caller's [`NullPolicy`].
 pub(crate) fn admit_props(
-    map: BTreeMap<String, Value>,
+    map: impl IntoIterator<Item = (String, Value)>,
     nulls: NullPolicy,
 ) -> Result<BTreeMap<String, Value>> {
     let drop_nulls = nulls == NullPolicy::Drop;
@@ -304,7 +304,7 @@ mod tests {
             bytes_detail
         );
         assert_eq!(
-            check_property_value(&Value::Map(BTreeMap::new().into())).unwrap_err(),
+            check_property_value(&Value::map(BTreeMap::new())).unwrap_err(),
             Error::ty("InvalidPropertyType")
         );
     }

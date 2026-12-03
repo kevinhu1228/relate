@@ -27,7 +27,7 @@ fn assert_corrupt_snapshots_fail_open(store: &StoreTarget, reopened: &StoreTarge
             assert_eq!(map["__type"], Value::String("map".into()));
             assert_eq!(
                 map["value"],
-                Value::Map(BTreeMap::from([("x".into(), Value::Int(1))]).into())
+                Value::map(BTreeMap::from([("x".into(), Value::Int(1))]))
             );
             assert_eq!(
                 loaded.node(1).unwrap().properties["point"],
@@ -132,20 +132,17 @@ fn assert_geometry_snapshots_fail_open(store: &StoreTarget, reopened: &StoreTarg
         if legacy {
             assert_eq!(
                 loaded.node(2).unwrap().properties["payload"],
-                Value::Map(
-                    BTreeMap::from([("safe".into(), Value::List(vec![Value::Int(1)].into()))])
-                        .into()
-                )
+                Value::map(BTreeMap::from([(
+                    "safe".into(),
+                    Value::List(vec![Value::Int(1)].into())
+                )]))
             );
             assert_eq!(
                 loaded.rel(3).unwrap().properties["payload"],
-                Value::Map(
-                    BTreeMap::from([
-                        ("__type".into(), Value::String("custom".into())),
-                        ("items".into(), Value::List(vec![Value::Int(1)].into())),
-                    ])
-                    .into()
-                )
+                Value::map(BTreeMap::from([
+                    ("__type".into(), Value::String("custom".into())),
+                    ("items".into(), Value::List(vec![Value::Int(1)].into())),
+                ]))
             );
         } else {
             assert_eq!(

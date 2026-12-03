@@ -10,8 +10,6 @@
 //! own, and [`ClockMode::Realtime`] the wall clock at each call. An
 //! autocommit statement is its own transaction, so both read the one pin.
 
-use std::collections::BTreeMap;
-
 use chrono::{Local, NaiveDateTime, Offset, TimeZone, Utc};
 
 use crate::{Error, Result, Value};
@@ -330,7 +328,7 @@ pub(super) fn clock_temporal(
 /// The clock-reading map form: the current instant (statement clock) read
 /// in the map's `timezone`. A present but non-string timezone is
 /// [`offset_from_map`]'s typed rejection, never a silent UTC reading.
-pub(super) fn clock_from_map(kind: ClockKind, m: &BTreeMap<String, Value>) -> Result<Temporal> {
+pub(super) fn clock_from_map(kind: ClockKind, m: &crate::value::ValueMap) -> Result<Temporal> {
     let reading = clock_reading(ClockMode::Statement);
     let resolved = offset_from_map(m, IanaAt::Utc(reading.utc))?;
     clock_temporal(kind, reading.utc, resolved)

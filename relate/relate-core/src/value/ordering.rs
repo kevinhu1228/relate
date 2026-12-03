@@ -92,15 +92,12 @@ fn coord_order(a: Coord, b: Coord) -> Ordering {
 }
 
 /// The size-then-keys prefix both map comparators share: size first, then
-/// the sorted key lists element by element. Both operands are `BTreeMap`s,
-/// so iteration is already key order and equal lengths plus equal key lists
+/// the sorted key lists element by element. Both operands are value maps
+/// (either tier), so iteration is already key order and equal lengths plus equal key lists
 /// mean the same key set — only the values are left to the caller, and the
 /// three-valued [`compare_maps`] and the total [`order_maps`] differ in
 /// exactly that comparison.
-fn map_size_then_keys(
-    a: &std::collections::BTreeMap<String, Value>,
-    b: &std::collections::BTreeMap<String, Value>,
-) -> Ordering {
+fn map_size_then_keys(a: &super::ValueMap, b: &super::ValueMap) -> Ordering {
     a.len().cmp(&b.len()).then_with(|| {
         lexicographic(
             a.keys(),
@@ -114,11 +111,7 @@ fn map_size_then_keys(
 
 /// The map half of [`Value::compare`]: the shared size-then-keys prefix,
 /// then the values under those keys, three-valued.
-fn compare_maps(
-    a: &std::collections::BTreeMap<String, Value>,
-    b: &std::collections::BTreeMap<String, Value>,
-    depth: u32,
-) -> Option<Ordering> {
+fn compare_maps(a: &super::ValueMap, b: &super::ValueMap, depth: u32) -> Option<Ordering> {
     let by_shape = map_size_then_keys(a, b);
     if by_shape != Ordering::Equal {
         return Some(by_shape);
@@ -154,11 +147,7 @@ fn point_order(a: &PointValue, b: &PointValue) -> Ordering {
 /// every step recursive through the total order, so a null, a cross-type
 /// pair, a point or a NaN under a key orders instead of deciding equality.
 /// `depth` is the values' container level (the caller's + 1).
-fn order_maps(
-    a: &std::collections::BTreeMap<String, Value>,
-    b: &std::collections::BTreeMap<String, Value>,
-    depth: u32,
-) -> Ordering {
+fn order_maps(a: &super::ValueMap, b: &super::ValueMap, depth: u32) -> Ordering {
     map_size_then_keys(a, b).then_with(|| {
         lexicographic(
             a.values(),

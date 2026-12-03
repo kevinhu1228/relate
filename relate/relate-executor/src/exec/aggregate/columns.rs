@@ -283,13 +283,10 @@ mod tests {
         // is dropped before the settle, so the payloads the slots hold are
         // solely the group's.
         {
-            let row = group_with_vals(&[Value::Map(
-                BTreeMap::from([
-                    ("p".to_string(), Value::Int(1)),
-                    ("s".to_string(), Value::String("a held payload".into())),
-                ])
-                .into(),
-            )])
+            let row = group_with_vals(&[Value::map(BTreeMap::from([
+                ("p".to_string(), Value::Int(1)),
+                ("s".to_string(), Value::String("a held payload".into())),
+            ]))])
             .remove(0);
             table
                 .offer(0, &graph, &row, &params, &mut bill)
@@ -348,13 +345,10 @@ mod tests {
         let mut table = discover(&graph, [], calls.iter(), &params).expect("discovered");
         table.open_group();
         let mut bill = GroupBill::open(&graph).expect("a bill");
-        let ok = Value::Map(
-            BTreeMap::from([
-                ("p".to_string(), Value::Int(1)),
-                ("s".to_string(), Value::String("a held payload".into())),
-            ])
-            .into(),
-        );
+        let ok = Value::map(BTreeMap::from([
+            ("p".to_string(), Value::Int(1)),
+            ("s".to_string(), Value::String("a held payload".into())),
+        ]));
         // The production order the settle charge relies on: the offered row
         // is dropped before the settle, so the payload the fold holds is
         // solely the group's. The failing row is built apart and offered

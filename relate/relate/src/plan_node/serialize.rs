@@ -34,9 +34,7 @@ impl PlanNode {
     /// `EstimatedRows` is Neo4j-facing and never reaches the engine-form
     /// wire accessor (ADR-0345's strict integer contract).
     pub fn to_neo4j_value(&self, plan_text: &str) -> Value {
-        Value::Map(std::sync::Arc::new(
-            self.node_map(self.neo4j_args(plan_text)),
-        ))
+        Value::map(self.node_map(self.neo4j_args(plan_text)))
     }
 
     /// The root's args with the Neo4j-facing additions (ADR-0357), built
@@ -107,7 +105,7 @@ impl PlanNode {
     /// [`Self::ensure_plan_wire_budget`] first, so this recursive build
     /// never runs on a past-budget tree.
     pub fn to_value(&self) -> Value {
-        Value::Map(std::sync::Arc::new(self.node_map(self.base_args())))
+        Value::map(self.node_map(self.base_args()))
     }
 
     /// The tree's container depth in the plan-wire crossing's accounting
@@ -243,10 +241,7 @@ impl PlanNode {
                 plan_keys::OPERATOR_TYPE.to_string(),
                 Value::String(self.operator.as_str().into()),
             ),
-            (
-                plan_keys::ARGS.to_string(),
-                Value::Map(std::sync::Arc::new(args)),
-            ),
+            (plan_keys::ARGS.to_string(), Value::map(args)),
             (
                 plan_keys::IDENTIFIERS.to_string(),
                 Value::List(
@@ -310,7 +305,7 @@ fn warning_value(warning: &PlanWarning) -> Value {
             Value::String(index.into()),
         );
     }
-    Value::Map(std::sync::Arc::new(fields))
+    Value::map(fields)
 }
 
 #[cfg(test)]

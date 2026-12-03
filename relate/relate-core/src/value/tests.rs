@@ -8,12 +8,11 @@ use std::sync::Arc;
 #[test]
 fn to_display_string_matches_neo4j_2026_09() {
     let m = |pairs: &[(&str, Value)]| {
-        Value::Map(
+        Value::map(
             pairs
                 .iter()
                 .map(|(k, v)| ((*k).to_string(), v.clone()))
-                .collect::<BTreeMap<_, _>>()
-                .into(),
+                .collect::<BTreeMap<_, _>>(),
         )
     };
     let cases: Vec<(Value, &str)> = vec![
@@ -31,7 +30,7 @@ fn to_display_string_matches_neo4j_2026_09() {
             m(&[("z", Value::Int(1)), ("a", Value::Int(2))]),
             "{a: 2, z: 1}",
         ),
-        (Value::Map(BTreeMap::new().into()), "{}"),
+        (Value::map(BTreeMap::new()), "{}"),
         (Value::List(vec![].into()), "[]"),
         (
             Value::List(vec![Value::Int(1), Value::Null, Value::String("a".into())].into()),
@@ -188,7 +187,7 @@ fn to_display_string_quotes_special_names_and_sorts_labels() {
     assert_eq!(rel.to_display_string(), "[:`REL TYPE`]");
     // A map prints sorted, and only the keys outside the plain identifier
     // shape are backticked.
-    let map = Value::Map(
+    let map = Value::map(
         [
             ("first name".to_string(), Value::String("Alice".into())),
             ("123".to_string(), Value::String("digit key".into())),
@@ -196,8 +195,7 @@ fn to_display_string_quotes_special_names_and_sorts_labels() {
             ("z".to_string(), Value::Int(1)),
         ]
         .into_iter()
-        .collect::<BTreeMap<_, _>>()
-        .into(),
+        .collect::<BTreeMap<_, _>>(),
     );
     assert_eq!(
         map.to_display_string(),
@@ -269,7 +267,7 @@ fn clone_shares_arc_payloads() {
     };
     assert!(Arc::ptr_eq(a, b));
 
-    let map = Value::Map(BTreeMap::from([("k".to_string(), Value::Int(1))]).into());
+    let map = Value::map(BTreeMap::from([("k".to_string(), Value::Int(1))]));
     let (Value::Map(a), Value::Map(b)) = (&map, &map.clone()) else {
         panic!("clone changed the variant");
     };
@@ -391,7 +389,7 @@ fn logical_bytes_cases() -> Vec<(Value, u64)> {
             16 + 8 + 18,
         ),
         (
-            Value::Map(BTreeMap::from([("k".into(), Value::Int(1))]).into()),
+            Value::map(BTreeMap::from([("k".into(), Value::Int(1))])),
             16 + 17 + 8,
         ),
         (Value::from_node(node.clone()), 17 + 20 + 17),
@@ -512,10 +510,7 @@ fn list_map_three_valued_eq() {
     );
     let mut a = BTreeMap::new();
     a.insert("k".into(), Value::Null);
-    assert_eq!(
-        Value::Map(a.clone().into()).cypher_eq(&Value::Map(a.into())),
-        Value::Null
-    );
+    assert_eq!(Value::map(a.clone()).cypher_eq(&Value::map(a)), Value::Null);
 }
 
 #[test]
@@ -709,12 +704,11 @@ fn bytes_value_semantics() {
 #[test]
 fn maps_compare_by_size_then_sorted_keys_then_values() {
     let m = |pairs: &[(&str, Value)]| {
-        Value::Map(
+        Value::map(
             pairs
                 .iter()
                 .map(|(k, v)| ((*k).to_string(), v.clone()))
-                .collect::<BTreeMap<_, _>>()
-                .into(),
+                .collect::<BTreeMap<_, _>>(),
         )
     };
     assert_eq!(

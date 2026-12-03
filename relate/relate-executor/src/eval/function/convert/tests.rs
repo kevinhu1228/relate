@@ -273,7 +273,7 @@ fn to_string_renders_temporals_at_full_precision() {
         to_string_value(Some(&Value::Temporal(t.clone()))),
         Ok(Value::String(full.clone().into()))
     );
-    let nested = Value::Map(BTreeMap::from([("at".to_string(), Value::Temporal(t))]).into());
+    let nested = Value::map(BTreeMap::from([("at".to_string(), Value::Temporal(t))]));
     assert_eq!(
         to_string_value(Some(&nested)),
         Ok(Value::String(format!("{{at: {full}}}").into()))

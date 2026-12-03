@@ -551,13 +551,10 @@ fn an_unwound_parameter_projection_is_borrowed_at_every_depth() {
     let pad = "p".repeat(900);
     let rows: Vec<Value> = (0..300_000)
         .map(|i| {
-            Value::Map(
-                BTreeMap::from([(
-                    "name".to_string(),
-                    Value::String(format!("n{i}{pad}").into()),
-                )])
-                .into(),
-            )
+            Value::map(BTreeMap::from([(
+                "name".to_string(),
+                Value::String(format!("n{i}{pad}").into()),
+            )]))
         })
         .collect();
     let params = BTreeMap::from([("rows".to_string(), Value::List(rows.into()))]);
@@ -644,10 +641,7 @@ fn a_borrowed_map_parameters_keys_are_never_summed() {
     let entries: Vec<(String, Value)> = (0..1_000)
         .map(|i| (format!("k{i}{pad}"), Value::Int(i)))
         .collect();
-    let params = BTreeMap::from([(
-        "big".to_string(),
-        Value::Map(BTreeMap::from_iter(entries).into()),
-    )]);
+    let params = BTreeMap::from([("big".to_string(), Value::map(BTreeMap::from_iter(entries)))]);
     let g = Graph::default();
     crate::workspace::reset_note_ops();
     let result = crate::exec::test_support::try_exec_cypher_params(

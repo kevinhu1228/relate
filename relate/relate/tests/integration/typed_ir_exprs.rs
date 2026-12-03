@@ -6,8 +6,6 @@
 
 use crate::common;
 
-use std::collections::BTreeMap;
-
 use relate::Value;
 
 use common::connection;
@@ -113,15 +111,10 @@ fn map_projection_is_typed_and_checks_its_variables() {
         .unwrap();
     assert_eq!(
         result.rows,
-        vec![vec![Value::Map(
-            [
-                ("name".to_string(), Value::String("Alice".into())),
-                ("years".to_string(), Value::Int(33)),
-            ]
-            .into_iter()
-            .collect::<BTreeMap<_, _>>()
-            .into()
-        )]]
+        vec![vec![common::map(&[
+            ("name", Value::String("Alice".into())),
+            ("years", Value::Int(33)),
+        ])]]
     );
 
     // A bare-variable entry is a variable reference the binder must see.

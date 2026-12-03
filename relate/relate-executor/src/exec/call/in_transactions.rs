@@ -586,23 +586,18 @@ impl BatchOutcome {
             Self::Failed { id, error } => (true, false, Some(id.as_str()), Some(error.as_str())),
             Self::NeverStarted => (false, false, None, None),
         };
-        Value::Map(
-            BTreeMap::from([
-                ("started".into(), Value::Bool(started)),
-                ("committed".into(), Value::Bool(committed)),
-                (
-                    "transactionId".into(),
-                    id.map(|s| Value::String(s.into())).unwrap_or(Value::Null),
-                ),
-                (
-                    "errorMessage".into(),
-                    error
-                        .map(|s| Value::String(s.into()))
-                        .unwrap_or(Value::Null),
-                ),
-            ])
-            .into(),
-        )
+        Value::map(BTreeMap::from([
+            ("started".into(), Value::Bool(started)),
+            ("committed".into(), Value::Bool(committed)),
+            (
+                "transactionId".into(),
+                crate::exec::catalog::optional_string_cell(id),
+            ),
+            (
+                "errorMessage".into(),
+                crate::exec::catalog::optional_string_cell(error),
+            ),
+        ]))
     }
 }
 

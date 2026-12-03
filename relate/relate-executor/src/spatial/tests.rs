@@ -6,12 +6,10 @@
 
 use relate_core::{Error, PointValue, Result, Value};
 
-use crate::test_support::map;
-
 use super::{point_construct, point_distance, point_within_bbox, pythagoras, Srid};
 
 fn point(pairs: &[(&str, Value)]) -> Result<Value> {
-    point_construct(&[Value::Map(map(pairs).into())])
+    point_construct(&[crate::test_support::value_map(pairs)])
 }
 
 fn srid_xyz(v: &Value) -> (i32, f64, f64, Option<f64>) {

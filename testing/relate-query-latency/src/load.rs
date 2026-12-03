@@ -224,7 +224,7 @@ fn load_nodes(
                 props.insert(name.to_string(), v);
             }
         }
-        batch.push(Value::Map(props.into()));
+        batch.push(Value::map(props));
         total += 1;
         if batch.len() == BATCH_ROWS {
             flush(&mut batch, ids)?;
@@ -295,9 +295,9 @@ fn load_rels(
             if let Some(v) = prop_value(cell, ty, &what(name))? {
                 p.insert(name.to_string(), v);
             }
-            row.insert("p".to_string(), Value::Map(p.into()));
+            row.insert("p".to_string(), Value::map(p));
         }
-        batch.push(Value::Map(row.into()));
+        batch.push(Value::map(row));
         total += 1;
         if batch.len() == BATCH_ROWS {
             flush(&mut batch)?;

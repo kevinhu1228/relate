@@ -624,10 +624,7 @@ pub(super) fn offset_for_zone(z: &str, at: IanaAt) -> Result<ResolvedZone> {
 /// own states the `now()` it resolves the zone at. A missing field is the
 /// documented UTC default; a present but non-string value is a typed error,
 /// never a silent default.
-pub(super) fn offset_from_map(
-    m: &std::collections::BTreeMap<String, Value>,
-    at: IanaAt,
-) -> Result<ResolvedZone> {
+pub(super) fn offset_from_map(m: &crate::value::ValueMap, at: IanaAt) -> Result<ResolvedZone> {
     match m.get("timezone") {
         None => Ok(ResolvedZone::utc()),
         Some(Value::String(z)) => offset_for_zone(z, at),
@@ -651,7 +648,7 @@ struct SourceZone {
 /// offset only, `DateTime` contributes its offset plus zone, and any other
 /// value yields `None` (no inheritable source). [`apply_timezone`] resolves
 /// the zone at the local wall clock when the map names its own timezone.
-fn source_offset_zone(m: &std::collections::BTreeMap<String, Value>) -> Option<SourceZone> {
+fn source_offset_zone(m: &crate::value::ValueMap) -> Option<SourceZone> {
     for k in ["time", "datetime"] {
         if let Some(t) = map_temporal(m, k) {
             // Only a `datetime` field's stored offset is authoritative for a
@@ -696,7 +693,7 @@ pub(super) fn sub_offset(local: NaiveDateTime, offset: i32) -> Result<NaiveDateT
 /// so callers never thread it.
 pub(super) fn apply_timezone(
     local: NaiveDateTime,
-    m: &std::collections::BTreeMap<String, Value>,
+    m: &crate::value::ValueMap,
 ) -> Result<(NaiveDateTime, ResolvedZone)> {
     match source_offset_zone(m) {
         Some(src) => {
@@ -754,7 +751,7 @@ fn source_wall(source: &SourceZone, local: NaiveDateTime) -> Result<(NaiveDateTi
 /// it does in [`offset_for_zone`] (a tz-database name, not a numeric
 /// offset).
 pub(super) fn offset_from_map_local(
-    m: &std::collections::BTreeMap<String, Value>,
+    m: &crate::value::ValueMap,
     local: NaiveDateTime,
 ) -> Result<(NaiveDateTime, ResolvedZone)> {
     match m.get("timezone") {

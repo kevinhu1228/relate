@@ -247,7 +247,7 @@ mod class_tests {
             ("Str", Value::String("s".into()), General),
             ("Bytes", Value::Bytes(Arc::from(vec![1u8])), General),
             ("List", Value::List(vec![Value::Int(1)].into()), General),
-            ("Map", Value::Map(BTreeMap::new().into()), General),
+            ("Map", Value::map(BTreeMap::new()), General),
             ("Node", Value::from_node(node(7)), Word(WordTag::Node, 7)),
             (
                 "Rel",

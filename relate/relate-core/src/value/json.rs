@@ -140,15 +140,15 @@ impl Value {
                 let Some(next) = next_depth(depth) else {
                     return Err(too_deep());
                 };
-                let mut map = BTreeMap::new();
                 let o = obj
                     .get("v")
                     .and_then(|x| x.as_object())
                     .ok_or_else(|| malformed("\"map\" with an object \"v\""))?;
-                for (k, val) in o {
-                    map.insert(k.clone(), Value::from_json_tagged_at(val, next)?);
-                }
-                Value::Map(map.into())
+                Value::map(
+                    o.iter()
+                        .map(|(k, val)| Ok((k.clone(), Value::from_json_tagged_at(val, next)?)))
+                        .collect::<crate::Result<super::ValueMap>>()?,
+                )
             }
             "point" => {
                 let p = obj
@@ -339,11 +339,10 @@ impl Value {
                             // (an explicit `[]` stays the legitimate
                             // empty vector).
                             let Some(values) = o.get("values").and_then(|x| x.as_array()) else {
-                                return Value::Map(
+                                return Value::map(
                                     o.iter()
                                         .map(|(k, v)| (k.clone(), Value::from_json_plain(v)))
-                                        .collect::<BTreeMap<_, _>>()
-                                        .into(),
+                                        .collect::<crate::ValueMap>(),
                                 );
                             };
                             let values: Vec<Value> =
@@ -360,11 +359,11 @@ impl Value {
                     }
                     _ => {}
                 }
-                let mut m = BTreeMap::new();
-                for (k, val) in o {
-                    m.insert(k.clone(), Value::from_json_plain(val));
-                }
-                Value::Map(m.into())
+                Value::map(
+                    o.iter()
+                        .map(|(k, val)| (k.clone(), Value::from_json_plain(val)))
+                        .collect::<super::ValueMap>(),
+                )
             }
         }
     }
@@ -393,13 +392,11 @@ impl Value {
                     .collect::<Vec<_>>()
                     .into(),
             ),
-            serde_json::Value::Object(o) => {
-                let mut m = BTreeMap::new();
-                for (k, val) in o {
-                    m.insert(k.clone(), Value::from_json_scalars(val));
-                }
-                Value::Map(m.into())
-            }
+            serde_json::Value::Object(o) => Value::map(
+                o.iter()
+                    .map(|(k, val)| (k.clone(), Value::from_json_scalars(val)))
+                    .collect::<super::ValueMap>(),
+            ),
         }
     }
 }
@@ -531,7 +528,7 @@ impl serde::Serialize for TaggedListRef<'_> {
     }
 }
 
-struct TaggedMapRef<'a>(&'a BTreeMap<String, Value>);
+struct TaggedMapRef<'a>(&'a super::ValueMap);
 impl serde::Serialize for TaggedMapRef<'_> {
     fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
         use serde::ser::SerializeMap;

@@ -216,7 +216,7 @@ fn path_nested_in_list_in_map_encodes_identically_and_decodes() {
         "p".to_string(),
         relate::Value::List(vec![path.clone()].into()),
     );
-    let value = relate::Value::Map(map.into());
+    let value = relate::Value::map(map);
     let pack = Pack::from_mdb(&value, ValueCodec::plain_44()).unwrap();
     let Pack::Map(entries) = &pack else {
         panic!("root must be a map");

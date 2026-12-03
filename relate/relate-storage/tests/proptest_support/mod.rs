@@ -273,7 +273,7 @@ pub fn state_json(graph: &Graph) -> JsonValue {
             json!({
                 "id": n.id,
                 "labels": n.labels,
-                "props": Value::Map(std::sync::Arc::new((*n.properties).clone().into())).to_json_tagged(),
+                "props": Value::map((*n.properties).clone()).to_json_tagged(),
             })
         })
         .collect();
@@ -287,7 +287,7 @@ pub fn state_json(graph: &Graph) -> JsonValue {
                 "start": r.start,
                 "end": r.end,
                 "type": r.rel_type,
-                "props": Value::Map(std::sync::Arc::new((*r.properties).clone().into())).to_json_tagged(),
+                "props": Value::map((*r.properties).clone()).to_json_tagged(),
             })
         })
         .collect();
@@ -513,8 +513,7 @@ pub fn property_value() -> impl Strategy<Value = Value> {
     leaf.prop_recursive(2, 8, 3, |inner| {
         prop_oneof![
             prop::collection::vec(inner.clone(), 0..4).prop_map(|xs| Value::List(xs.into())),
-            prop::collection::btree_map(key(), inner.clone(), 0..4)
-                .prop_map(|m| Value::Map(m.into())),
+            prop::collection::btree_map(key(), inner.clone(), 0..4).prop_map(Value::map),
             vector_value(),
             temporal_value(),
             point_value(),

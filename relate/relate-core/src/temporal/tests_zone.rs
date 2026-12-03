@@ -61,7 +61,7 @@ fn zone_offset_at_dst_overlap_takes_earliest_offset() {
 #[test]
 fn construct_datetime_iana_gap_shifts_and_unknown_zone_errors() {
     let fields = |timezone: &str| {
-        Value::Map(
+        Value::map(
             [
                 ("year".into(), Value::Int(2021)),
                 ("month".into(), Value::Int(3)),
@@ -71,8 +71,7 @@ fn construct_datetime_iana_gap_shifts_and_unknown_zone_errors() {
                 ("timezone".into(), Value::String(timezone.into())),
             ]
             .into_iter()
-            .collect::<BTreeMap<_, _>>()
-            .into(),
+            .collect::<BTreeMap<_, _>>(),
         )
     };
     assert_eq!(
@@ -95,11 +94,10 @@ fn construct_datetime_iana_gap_shifts_and_unknown_zone_errors() {
 #[test]
 fn time_truncate_resolves_timezone_at_the_pinned_utc_instant() {
     let _clock = QueryClockGuard::pinned_at(naive_utc(2021, 10, 31, 1, 30, 0), 0);
-    let extra = Value::Map(
+    let extra = Value::map(
         [("timezone".into(), Value::String("Europe/Stockholm".into()))]
             .into_iter()
-            .collect::<BTreeMap<_, _>>()
-            .into(),
+            .collect::<BTreeMap<_, _>>(),
     );
     let value = Temporal::Time {
         time: NaiveTime::from_hms_opt(12, 31, 14).unwrap(),
@@ -687,7 +685,7 @@ fn zone_offset_at_utc_is_typed_and_unambiguous() {
 #[test]
 fn offset_from_map_distinguishes_missing_from_malformed_timezone() {
     let at = || IanaAt::Local(naive_utc(2021, 1, 1, 0, 0, 0));
-    let missing = BTreeMap::new();
+    let missing = crate::value::ValueMap::new();
     assert_eq!(
         offset_from_map(&missing, at()),
         Ok(ResolvedZone {
@@ -697,7 +695,7 @@ fn offset_from_map_distinguishes_missing_from_malformed_timezone() {
     );
     let malformed = [("timezone".into(), Value::Int(42))]
         .into_iter()
-        .collect::<BTreeMap<_, _>>();
+        .collect::<crate::value::ValueMap>();
     assert_eq!(
         offset_from_map(&malformed, at()),
         Err(Error::argument_error("timezone must be STRING"))

@@ -6,7 +6,6 @@
 //! holds the walk's two public front ends, the reverse crossing, and the
 //! temporal arm of the mapping.
 
-use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use chrono::{FixedOffset, TimeZone};
@@ -130,11 +129,10 @@ pub fn cypher_to_value(v: &CypherValue) -> Value {
         CypherValue::List(xs) => {
             Value::List(xs.iter().map(cypher_to_value).collect::<Vec<_>>().into())
         }
-        CypherValue::Map(m) => Value::Map(
+        CypherValue::Map(m) => Value::map(
             m.iter()
                 .map(|(k, v)| (k.clone(), cypher_to_value(v)))
-                .collect::<BTreeMap<_, _>>()
-                .into(),
+                .collect::<crate::ValueMap>(),
         ),
         CypherValue::Node {
             id,
@@ -372,6 +370,7 @@ fn civil_naive_date(year: i64, month: u32, day: u32) -> Option<chrono::NaiveDate
 mod tests {
     use super::*;
     use crate::Error;
+    use std::collections::BTreeMap;
     fn node(id: i64) -> Node {
         Node {
             id,

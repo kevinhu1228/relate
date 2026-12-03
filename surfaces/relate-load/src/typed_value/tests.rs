@@ -382,7 +382,7 @@ fn null_and_map_are_decoded_defensively() {
     assert_eq!(decode("Null", json!(null)).unwrap(), Value::Null);
     assert_eq!(
         decode("Map", json!({"a": {"$type": "Integer", "_value": "1"}})).unwrap(),
-        Value::Map(BTreeMap::from([("a".to_string(), Value::Int(1))]).into())
+        Value::map(BTreeMap::from([("a".to_string(), Value::Int(1))]))
     );
 }
 

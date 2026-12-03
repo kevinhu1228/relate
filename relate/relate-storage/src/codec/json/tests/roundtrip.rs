@@ -87,7 +87,10 @@ fn snapshot_header_selects_legacy_or_escaped_map_decoding() {
     assert_eq!(map["__type"], Value::String("map".into()));
     assert_eq!(
         map["value"],
-        Value::Map(std::collections::BTreeMap::from([("x".into(), Value::Int(1))]).into())
+        Value::map(std::collections::BTreeMap::from([(
+            "x".into(),
+            Value::Int(1)
+        )]))
     );
 
     let v2 = graph_from_data::<relate_executor::Graph>(snapshot(bytes, Some(2)), 2, None)

@@ -14,7 +14,7 @@
 //! so they use the id policy ([`IdMap`] / [`IdSet`], `hash_seed`); the
 //! meters read them for membership and counts, never for order.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{HashMap, HashSet};
 use std::mem::size_of;
 use std::sync::Arc;
 
@@ -199,7 +199,7 @@ fn unique_list(items: &Arc<Vec<Value>>) -> u64 {
 }
 
 #[inline]
-fn map_value_heap(entries: &BTreeMap<String, Value>) -> u64 {
+fn map_value_heap(entries: &relate_core::ValueMap) -> u64 {
     let mut bytes = 0;
     for (key, value) in entries {
         bytes += OVERHEAD_MAP_ENTRY;

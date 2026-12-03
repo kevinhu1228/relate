@@ -5,7 +5,6 @@
 //! beside the `result_*` walk's parent module.
 
 use std::collections::hash_map::Entry;
-use std::collections::BTreeMap;
 use std::mem::size_of;
 use std::sync::Arc;
 
@@ -80,7 +79,7 @@ pub(crate) fn reset_note_ops() {
 #[derive(Clone, Copy)]
 enum Expandable<'a> {
     Items(&'a Arc<Vec<Value>>),
-    Entries(&'a Arc<BTreeMap<String, Value>>),
+    Entries(&'a Arc<relate_core::ValueMap>),
     Node(&'a Node),
     Rel(&'a Relationship),
     Path(&'a relate_core::Path),
@@ -324,7 +323,7 @@ impl<'a> RowWalk<'a> {
 /// entry. Seam-counted: it runs only at charge time and only for
 /// row-owned maps, so a pin can assert a borrowed map's keys are never
 /// summed.
-fn map_key_figure(entries: &Arc<BTreeMap<String, Value>>) -> u64 {
+fn map_key_figure(entries: &Arc<relate_core::ValueMap>) -> u64 {
     #[cfg(test)]
     NOTE_OPS.with(|ops| ops.set(ops.get() + 1));
     entries

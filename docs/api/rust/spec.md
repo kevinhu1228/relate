@@ -492,7 +492,7 @@ offending element's element id). There is no privilege check
 
 ## `Value`
 
-`Null`, `Bool`, `Int(i64)`, `Float(f64)`, `String(Arc<str>)`, `List(Arc<Vec<Value>>)`, `Map(Arc<BTreeMap<String, Value>>)`, `Node`, `Relationship`, `Path`, `Temporal` (openCypher date/time/localtime/datetime/localdatetime/duration; ADR-0021), `Point`, `Uuid(u128)` (CIP-246), `Vector { coord: VectorCoordKind, coords: VectorCoords }` (packed per coordinate family — `Arc<[u16]>` binary16 / bfloat16 bit patterns for FLOAT16 / BFLOAT16 at two bytes per coordinate, `Arc<[f32]>` for FLOAT32, `Arc<[f64]>` for FLOAT, `Arc<[i64]>` for the integer kinds; ADR-0706, ADR-0736), `Bytes(Arc<[u8]>)`. Core `Value` has no `Geometry` variant.
+`Null`, `Bool`, `Int(i64)`, `Float(f64)`, `String(Arc<str>)`, `List(Arc<Vec<Value>>)`, `Map(Arc<ValueMap>)`, `Node`, `Relationship`, `Path`, `Temporal` (openCypher date/time/localtime/datetime/localdatetime/duration; ADR-0021), `Point`, `Uuid(u128)` (CIP-246), `Vector { coord: VectorCoordKind, coords: VectorCoords }` (packed per coordinate family — `Arc<[u16]>` binary16 / bfloat16 bit patterns for FLOAT16 / BFLOAT16 at two bytes per coordinate, `Arc<[f32]>` for FLOAT32, `Arc<[f64]>` for FLOAT, `Arc<[i64]>` for the integer kinds; ADR-0706, ADR-0736), `Bytes(Arc<[u8]>)`. Core `Value` has no `Geometry` variant.
 
 `Bytes` is a statement-scoped byte array ([ADR-0327](../../adr/0327-engine-statement-scoped-bytes-value.md)).
 No Cypher expression creates one: it enters as a parameter (`Value::Bytes`
@@ -541,14 +541,16 @@ first), so a clone never observes a change. `Value` stays
 `logical_bytes()` (ADR-0042) are unchanged. The change is breaking only for
 Rust code that constructs or destructures these four variants; the C ABI,
 Bolt, persisted WAL/JSON/Parquet bytes and `relate_model::CypherValue`
-are unchanged. There are no payload constructor or accessor helpers:
+are unchanged. There are no payload accessor helpers, and `Value::map` is the one map constructor:
 
-- **Construct** from an owned `String`/`&str`, `Vec` or `BTreeMap` with
-  `.into()` or `Arc::new(..)`.
-- **Read** through deref (`xs.iter()`, `xs.len()`, `m.get("k")`, `&**s`);
+- **Construct** from an owned `String`/`&str` or `Vec` with `.into()` or
+  `Arc::new(..)`; a map with `Value::map(entries)`, which takes a `ValueMap`
+  or a `BTreeMap<String, Value>`.
+- **Read** through deref (`xs.iter()`, `xs.len()`, `m.get("k")`, `&**s`); `ValueMap` mirrors the `BTreeMap` read API (`get`, `iter`,
+  `keys`, `values`, `len`, key-ordered iteration);
   existing methods keep their signatures (`as_string() -> Option<&str>`).
 - **Take an owned payload** with `Arc::unwrap_or_clone`: it moves the `Vec`
-  or `BTreeMap` out when the `Arc` is unique and copies it once otherwise.
+  or `ValueMap` out (`BTreeMap::from(map)` converts) when the `Arc` is unique and copies it once otherwise.
   `Arc<str>` has no `unwrap_or_clone`; borrow the `&str`, or call
   `String::from(&*s)` where an owned `String` is required.
 
@@ -559,7 +561,7 @@ use relate::Value;
 
 let name = Value::String("Alice".into());
 let tags = Value::List(vec![Value::Int(1), Value::Int(2)].into());
-let person = Value::Map(Arc::new(BTreeMap::from([("name".to_string(), name.clone())])));
+let person = Value::map(BTreeMap::from([("name".to_string(), name.clone())]));
 
 let copy = tags.clone(); // shares the Vec: one refcount increment
 if let Value::List(items) = copy {

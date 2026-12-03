@@ -83,11 +83,10 @@ fn stored_config(
     // defaults), and every failure folds onto the drift contract —
     // through the stored read's parse, whose one legacy fold keeps
     // indexes older builds created queryable.
-    let empty = BTreeMap::new();
     let config = index_config(options)
         .map_err(|_| invalid_index_option(index_name))?
-        .unwrap_or(&empty);
-    crate::vector_config::parse_stored_config(config).map_err(|_| invalid_index_option(index_name))
+        .unwrap_or_default();
+    crate::vector_config::parse_stored_config(&config).map_err(|_| invalid_index_option(index_name))
 }
 
 /// The catalog-descriptor phase: fetch the index detail and options,

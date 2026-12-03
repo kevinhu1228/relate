@@ -12,7 +12,6 @@
 use crate::common;
 
 use relate::{Database, Value};
-use std::collections::BTreeMap;
 
 use common::{connection, map, rows, run, text};
 
@@ -85,9 +84,7 @@ fn merged_map_key_order() {
     let r = c.query("RETURN {v: 9} + {b: 1} AS r").unwrap();
     assert_eq!(
         r.rows[0][0],
-        Value::Map(
-            BTreeMap::from([("b".into(), Value::Int(1)), ("v".into(), Value::Int(9)),]).into()
-        )
+        map(&[("b", Value::Int(1)), ("v", Value::Int(9))])
     );
 }
 

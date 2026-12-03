@@ -257,7 +257,7 @@ fn checkpoint_reload_drops_null_create_properties() {
             vec![],
             std::collections::BTreeMap::from([
                 ("d".to_string(), Value::String("_Va3eCl".into())),
-                ("jc".to_string(), Value::Map(Arc::new(nan_map))),
+                ("jc".to_string(), Value::map(nan_map)),
             ]),
         ),
         RedoOp::create_node(

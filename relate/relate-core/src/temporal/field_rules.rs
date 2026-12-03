@@ -12,8 +12,6 @@
 //! and source temporals it resolved, so presence is decided once rather than
 //! re-inferred by the reader.
 
-use std::collections::BTreeMap;
-
 use crate::{Error, Result, Value};
 
 use super::clock::ClockKind;
@@ -21,7 +19,7 @@ use super::Temporal;
 
 /// The component-field map type: the constructor maps, the epoch validator
 /// and the readers all spell this one map.
-pub(super) type Fields = BTreeMap<String, Value>;
+pub(super) type Fields = crate::value::ValueMap;
 
 /// The multi-spelling aliases of a component field, shared by every probe
 /// and read so the camelCase/lowercase pairs are never spelled twice. The
@@ -454,7 +452,7 @@ fn check_time_fields(m: &Fields, sources: &Sources<'_>) -> Result<()> {
 /// ([`check_day_of_week_value`]).
 fn check_day_of_week(m: &Fields) -> Result<()> {
     for key in DAY_OF_WEEK_KEYS {
-        if let Some(Value::Int(day)) = m.get(*key) {
+        if let Some(Value::Int(day)) = m.get(key) {
             check_day_of_week_value(*day)?;
         }
     }

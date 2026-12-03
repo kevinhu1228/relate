@@ -506,7 +506,7 @@ mod tests {
         // The whole value, not key presence: a non-empty config fails.
         let expected = std::collections::BTreeMap::from([(
             crate::exec::ddl_options::KEY_INDEX_CONFIG.to_string(),
-            relate_core::Value::Map(std::sync::Arc::new(std::collections::BTreeMap::new())),
+            relate_core::Value::map(std::collections::BTreeMap::new()),
         )]);
         assert_eq!(*options[row], expected);
     }

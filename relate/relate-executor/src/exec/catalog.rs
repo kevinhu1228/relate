@@ -261,8 +261,8 @@ fn project_columns_shadowing_sources(row: &mut Row, raw: &Row, pairs: &[(String,
             }
             row.insert(key.clone(), value.clone());
         }
-        row.insert(SOURCE_CELLS.into(), Value::Map(sources.into()));
-        row.insert(SOURCE_PREVIOUS.into(), Value::Map(previous.into()));
+        row.insert(SOURCE_CELLS.into(), Value::map(sources));
+        row.insert(SOURCE_PREVIOUS.into(), Value::map(previous));
     }
 }
 
@@ -506,8 +506,8 @@ pub(crate) fn optional_string_cell(value: Option<&str>) -> Value {
 pub(crate) fn options_cell(options: &BTreeMap<String, Value>) -> Value {
     let mut cell = options.clone();
     cell.entry(KEY_INDEX_CONFIG.to_string())
-        .or_insert_with(|| Value::Map(BTreeMap::new().into()));
-    Value::Map(cell.into())
+        .or_insert_with(|| Value::map(BTreeMap::new()));
+    Value::map(cell)
 }
 
 /// A schema rule row's `id` cell. Neo4j reports NULL for a rule that is not

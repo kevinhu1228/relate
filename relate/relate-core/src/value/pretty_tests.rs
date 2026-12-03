@@ -10,12 +10,11 @@ use std::sync::Arc;
 #[test]
 fn pretty_print_matches_neo4j_2026_10() {
     let m = |pairs: &[(&str, Value)]| {
-        Value::Map(
+        Value::map(
             pairs
                 .iter()
                 .map(|(k, v)| ((*k).to_string(), v.clone()))
-                .collect::<BTreeMap<_, _>>()
-                .into(),
+                .collect::<BTreeMap<_, _>>(),
         )
     };
     let bare_node = |id| {

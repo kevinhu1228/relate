@@ -60,6 +60,17 @@ impl PropertyMap {
         &self.entries
     }
 
+    /// Adopt sorted, unique entries, fitting the slot capacity.
+    pub(super) fn from_sorted(mut entries: Vec<(String, Value)>) -> Self {
+        fit_entries(&mut entries);
+        Self { entries }
+    }
+
+    /// The sorted entries, moved out.
+    pub(super) fn into_entries(self) -> Vec<(String, Value)> {
+        self.entries
+    }
+
     pub fn keys(&self) -> impl Iterator<Item = &String> {
         self.entries.iter().map(|(key, _)| key)
     }
@@ -176,7 +187,7 @@ pub fn reserved_slot_count(len: usize) -> usize {
     }
 }
 
-fn fit_entries(entries: &mut Vec<(String, Value)>) {
+pub(super) fn fit_entries(entries: &mut Vec<(String, Value)>) {
     let want = reserved_slot_count(entries.len());
     if entries.capacity() == want {
         return;

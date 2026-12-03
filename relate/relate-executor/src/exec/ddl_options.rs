@@ -39,12 +39,13 @@ pub(crate) const KEY_INDEX_CONFIG: &str = "indexConfig";
 pub(crate) const INDEX_CONFIG_NOT_A_MAP: &str = "Invalid input for 'indexConfig'. Expected a MAP.";
 
 /// One navigation of the `indexConfig` option — Map or absent, anything
-/// else is rejected at this boundary, never silently dropped. A borrow: the
-/// one mutating consumer (the vector CREATE defaults) clones at its point of
-/// mutation.
+/// else is rejected at this boundary, never silently dropped. Returns an
+/// owned `BTreeMap`: the tiered map value has no stable `&BTreeMap` to lend,
+/// so DDL option maps convert at the boundary (ADR-0767 decision 5) and the
+/// vector CREATE defaults mutate the owned copy.
 pub(crate) fn index_config(
     options: &BTreeMap<String, Value>,
-) -> Result<Option<&BTreeMap<String, Value>>> {
+) -> Result<Option<BTreeMap<String, Value>>> {
     Ok(index_config_or(options, &|_| {
         // ADR-0489: a rejected `indexConfig` value is the DDL argument
         // validator's failure (Neo4j `Neo.ClientError.General.
@@ -61,10 +62,10 @@ pub(crate) fn index_config(
 pub(crate) fn index_config_or<'a>(
     options: &'a BTreeMap<String, Value>,
     rejected: &dyn Fn(&Value) -> Error,
-) -> Result<Option<(&'a Value, &'a BTreeMap<String, Value>)>> {
+) -> Result<Option<(&'a Value, BTreeMap<String, Value>)>> {
     match options.get(KEY_INDEX_CONFIG) {
         None => Ok(None),
-        Some(value @ Value::Map(map)) => Ok(Some((value, map.as_ref()))),
+        Some(value @ Value::Map(map)) => Ok(Some((value, map.as_ref().clone().into()))),
         Some(value) => Err(rejected(value)),
     }
 }
@@ -128,13 +129,13 @@ fn ddl_option_key_policy() -> OptionKeyPolicy<'static> {
 /// validator's `ArgumentError` carrying the caller's text (ADR-0489). The
 /// schema DDL resolvers and the graph-type resolver share it, so no caller
 /// re-spells the two rejections.
-pub(crate) fn parameter_map<'a>(
-    params: &'a BTreeMap<String, Value>,
+pub(crate) fn parameter_map(
+    params: &BTreeMap<String, Value>,
     parameter: &str,
     not_a_map: &str,
-) -> Result<&'a BTreeMap<String, Value>> {
+) -> Result<BTreeMap<String, Value>> {
     match params.get(parameter) {
-        Some(Value::Map(map)) => Ok(map),
+        Some(Value::Map(map)) => Ok(map.as_ref().clone().into()),
         None => Err(Error::parameters_missing([parameter])),
         Some(_) => Err(Error::argument_error(not_a_map)),
     }
@@ -195,7 +196,7 @@ pub(crate) fn resolve_options(
             }
         }
         OptionsForm::Parameter(parameter) => {
-            options = parameter_map(params, parameter, not_a_map)?.clone();
+            options = parameter_map(params, parameter, not_a_map)?;
             // The resolved map has no value expressions, so its keys are
             // checked after resolution; that provenance is the argument
             // validator's class.
@@ -333,7 +334,7 @@ pub fn resolve_committed_index_options(
     flat: BTreeMap<String, Value>,
 ) -> Result<BTreeMap<String, Value>> {
     let mut options = BTreeMap::new();
-    options.insert(KEY_INDEX_CONFIG.to_string(), Value::Map(flat.into()));
+    options.insert(KEY_INDEX_CONFIG.to_string(), Value::map(flat));
     ConfigPolicy::for_kind(kind.into()).validate(&mut options)?;
     Ok(options)
 }
@@ -555,7 +556,7 @@ fn stored_setting<T>(
         ))
     };
     let config = index_config(options).map_err(|_| drift())?;
-    match config.and_then(|config| config.get(key)) {
+    match config.as_ref().and_then(|config| config.get(key)) {
         None => Ok(default),
         Some(value) => narrow(value).ok_or_else(drift),
     }
@@ -623,10 +624,10 @@ const FULLTEXT_FAMILY: ConfigFamily = ConfigFamily {
 /// schema's ([`crate::vector_config`]) — a root module this exec file
 /// imports downward, never the reverse (LABS-845).
 fn create_config(options: &BTreeMap<String, Value>) -> Result<Value> {
-    let mut config = index_config(options)?.cloned().unwrap_or_default();
+    let mut config = index_config(options)?.unwrap_or_default();
     let parsed = crate::vector_config::parse_config(&config)?;
     crate::vector_config::apply_defaults(&mut config, &parsed);
-    Ok(Value::Map(config.into()))
+    Ok(Value::map(config))
 }
 
 /// The per-kind `indexConfig` value policy: one variant per validation
@@ -677,19 +678,21 @@ impl ConfigPolicy {
     /// point.
     fn validate(&self, options: &mut BTreeMap<String, Value>) -> Result<()> {
         match self {
-            Self::Nothing { non_empty } => match index_config(options)? {
-                None => Ok(()),
-                Some(map) if map.is_empty() => Ok(()),
-                Some(_) => Err(Error::argument_error(*non_empty)),
-            },
+            Self::Nothing { non_empty } => {
+                if index_config(options)?.is_some_and(|map| !map.is_empty()) {
+                    Err(Error::argument_error(*non_empty))
+                } else {
+                    Ok(())
+                }
+            }
             Self::Family { family, kind } => {
                 // One navigation: validate the working map, then complete
                 // it with the kind's defaults.
-                let mut config = index_config(options)?.cloned().unwrap_or_default();
+                let mut config = index_config(options)?.unwrap_or_default();
                 validate_config_family(&config, family)?;
                 if let Some(defaults) = kind.default_config() {
                     defaults(&mut config);
-                    options.insert(KEY_INDEX_CONFIG.into(), Value::Map(config.into()));
+                    options.insert(KEY_INDEX_CONFIG.into(), Value::map(config));
                 }
                 Ok(())
             }

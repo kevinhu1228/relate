@@ -25,7 +25,7 @@ fn materialize_passes_entity_free_payloads_through() {
 
     let nested: Arc<Vec<Value>> = Arc::new(vec![
         Value::List(Arc::clone(&ns)),
-        Value::Map(Arc::new(BTreeMap::from([("x".into(), Value::Int(1))]))),
+        Value::map(BTreeMap::from([("x".into(), Value::Int(1))])),
     ]);
     let Value::List(out) = view.materialize_cached(
         Value::List(Arc::clone(&nested)),
@@ -35,7 +35,7 @@ fn materialize_passes_entity_free_payloads_through() {
     };
     assert!(Arc::ptr_eq(&out, &nested));
 
-    let m: Arc<BTreeMap<String, Value>> = Arc::new(BTreeMap::from([
+    let m: Arc<relate_core::ValueMap> = Arc::new(relate_core::ValueMap::from([
         ("ns".into(), Value::List(Arc::clone(&ns))),
         ("name".into(), Value::String("x".into())),
     ]));
@@ -79,7 +79,7 @@ fn materialize_rebuilds_only_entity_holding_containers() {
         properties: relate_core::PropertyMap::share(BTreeMap::from([("v".into(), Value::Int(1))])),
     });
     let ns: Arc<Vec<Value>> = Arc::new(vec![Value::Int(1), Value::Int(2)]);
-    let inner: Arc<BTreeMap<String, Value>> = Arc::new(BTreeMap::from([
+    let inner: Arc<relate_core::ValueMap> = Arc::new(relate_core::ValueMap::from([
         ("node".into(), stale.clone()),
         ("ns".into(), Value::List(Arc::clone(&ns))),
     ]));
@@ -129,7 +129,7 @@ fn materialize_walks_each_shared_payload_once_per_cache() {
     g.commit_write();
     let view = ExecGraph::read(&g);
     let ns: Arc<Vec<Value>> = Arc::new((0..1000).map(Value::Int).collect());
-    let m: Arc<BTreeMap<String, Value>> = Arc::new(BTreeMap::from([
+    let m: Arc<relate_core::ValueMap> = Arc::new(relate_core::ValueMap::from([
         ("ns".into(), Value::List(Arc::clone(&ns))),
         ("name".into(), Value::String("x".into())),
     ]));

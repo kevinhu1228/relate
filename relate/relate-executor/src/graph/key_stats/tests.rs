@@ -229,7 +229,7 @@ fn the_gate_admits_structured_values_and_short_strings_only() {
             Value::List(Arc::new(vec![Value::Int(1)])),
             Admission::Declined,
         ),
-        (Value::Map(Arc::new(BTreeMap::new())), Admission::Declined),
+        (Value::map(BTreeMap::new()), Admission::Declined),
     ];
     for (value, expected) in table {
         assert_eq!(admission(&value), expected, "{value:?}");

@@ -8,7 +8,6 @@
 //! names no kinds itself — [`camel_value_name`]'s exhaustive match is the
 //! one place a new `Value` variant must be named.
 
-use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use relate_core::{
@@ -28,7 +27,7 @@ pub(super) struct MapOperand<'v> {
 
 /// The admitted kinds, each carrying its typed payload.
 enum Kind<'v> {
-    Map(&'v Arc<BTreeMap<String, Value>>),
+    Map(&'v Arc<relate_core::ValueMap>),
     Node(&'v Node),
     Relationship(&'v Relationship),
 }
@@ -99,7 +98,7 @@ pub(super) struct BackingMap<'v>(Resolved<'v>);
 
 /// A map's own entries, or an entity's store entry.
 enum Resolved<'v> {
-    Own(&'v Arc<BTreeMap<String, Value>>),
+    Own(&'v Arc<relate_core::ValueMap>),
     Stored(Arc<PropertyMap>),
 }
 
@@ -118,7 +117,7 @@ impl BackingMap<'_> {
     pub(super) fn into_value(self) -> Value {
         match self.0 {
             Resolved::Own(map) => Value::Map(Arc::clone(map)),
-            Resolved::Stored(map) => Value::Map(BTreeMap::from((*map).clone()).into()),
+            Resolved::Stored(map) => Value::map(relate_core::ValueMap::from(&*map)),
         }
     }
 }

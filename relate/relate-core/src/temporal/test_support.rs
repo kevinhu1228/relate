@@ -46,12 +46,11 @@ pub(super) fn ref_time() -> Temporal {
 /// A `Value::Map` from `(key, value)` pairs — the one component-map builder
 /// the constructor and duration tests share.
 pub(super) fn component_map(entries: &[(&str, Value)]) -> Value {
-    Value::Map(
+    Value::map(
         entries
             .iter()
             .map(|(k, v)| ((*k).to_string(), v.clone()))
-            .collect::<BTreeMap<_, _>>()
-            .into(),
+            .collect::<BTreeMap<_, _>>(),
     )
 }
 

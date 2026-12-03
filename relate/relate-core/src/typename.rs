@@ -602,7 +602,7 @@ mod tests {
             (Value::Float(1.5), "Float"),
             (Value::String("s".into()), "String"),
             (Value::List(vec![Value::Int(1)].into()), "List"),
-            (Value::Map(BTreeMap::new().into()), "Map"),
+            (Value::map(BTreeMap::new()), "Map"),
             (node(), "Node"),
             (
                 Value::from_relationship(Relationship {

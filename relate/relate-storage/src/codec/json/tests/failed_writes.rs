@@ -13,13 +13,10 @@ fn assert_invalid_write_does_not_publish(store: &StoreTarget, reopened: &StoreTa
             labels: Arc::new(vec![]),
             properties: relate_core::PropertyMap::share(BTreeMap::from([(
                 "bad".into(),
-                Value::Map(
-                    BTreeMap::from([(
-                        "nested".into(),
-                        Value::List(vec![Value::Float(f64::NAN)].into()),
-                    )])
-                    .into(),
-                ),
+                Value::map(BTreeMap::from([(
+                    "nested".into(),
+                    Value::List(vec![Value::Float(f64::NAN)].into()),
+                )])),
             )])),
         })
         .unwrap();

@@ -438,7 +438,7 @@ fn set_map_source(
     let raw = match v {
         // By value: a uniquely-owned map Arc unwraps into the raw map
         // (zero-copy) instead of deep-cloning through a borrowed Value.
-        Value::Map(m) => Arc::unwrap_or_clone(m),
+        Value::Map(m) => BTreeMap::from(Arc::unwrap_or_clone(m)),
         Value::Null if rules.null_source_clears => BTreeMap::new(),
         Value::Null => return Err(not_a_map()),
         v => current_properties(graph, &v).ok_or_else(not_a_map)?,

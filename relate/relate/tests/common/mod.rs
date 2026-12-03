@@ -561,12 +561,11 @@ pub fn local_file_url(path: &std::path::Path) -> String {
 /// [`params`], shared by the DDL and value-operator tests that assert on
 /// map results or pass maps as parameters.
 pub fn map(entries: &[(&str, relate::Value)]) -> relate::Value {
-    relate::Value::Map(
+    relate::Value::map(
         entries
             .iter()
             .map(|(key, value)| ((*key).to_string(), value.clone()))
-            .collect::<BTreeMap<_, _>>()
-            .into(),
+            .collect::<relate::ValueMap>(),
     )
 }
 

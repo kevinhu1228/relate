@@ -310,7 +310,7 @@ impl<V: Clone + RetainedHeap> MemoTable for HashedValues<V> {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::{BTreeMap, HashSet};
+    use std::collections::HashSet;
     use std::sync::Arc;
 
     use super::super::memo::{Memo, MemoMeter, MemoPolicy};
@@ -324,14 +324,7 @@ mod tests {
         Value::List(Arc::new(items))
     }
 
-    fn map(entries: &[(&str, Value)]) -> Value {
-        Value::Map(Arc::new(
-            entries
-                .iter()
-                .map(|(k, v)| ((*k).to_string(), v.clone()))
-                .collect::<BTreeMap<_, _>>(),
-        ))
-    }
+    use crate::test_support::value_map as map;
 
     fn h(value: &Value) -> Hash128 {
         hash_value(value).expect("hashable")

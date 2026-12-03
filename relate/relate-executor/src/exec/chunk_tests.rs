@@ -190,10 +190,7 @@ fn heterogeneous_columns_degrade_to_the_fallback_without_coercion() {
 fn every_structural_variant_round_trips_through_the_fallback() {
     let variants = vec![
         Value::List(Arc::new(vec![Value::Int(1), Value::Null])),
-        Value::Map(Arc::new(BTreeMap::from([(
-            "k".to_string(),
-            Value::Bool(true),
-        )]))),
+        Value::map(BTreeMap::from([("k".to_string(), Value::Bool(true))])),
         Value::Node(Arc::new(node(7))),
         Value::Relationship(Arc::new(rel(3, 7, 9))),
         Value::Path(Arc::new(Path {

@@ -319,7 +319,7 @@ mod tests {
         let nullable = map(&[("options", Value::Null)]);
         assert!(rows_with_args(&graph, "db.schema.visualization", None, &nullable).is_empty());
         // A non-null options map keeps the whole-schema output.
-        let present = map(&[("options", Value::Map(BTreeMap::new().into()))]);
+        let present = map(&[("options", Value::map(BTreeMap::new()))]);
         assert_eq!(
             rows_with_args(&graph, "db.schema.visualization", None, &present).len(),
             1

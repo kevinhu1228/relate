@@ -63,14 +63,11 @@ pub(super) fn graph_with(
 }
 
 pub(super) fn graph_with_typed_and_user_maps() -> Graph {
-    let point_like_map = Value::Map(
-        BTreeMap::from([
-            ("__type".into(), Value::String("point".into())),
-            ("srid".into(), Value::Int(4326)),
-            ("x".into(), Value::Float(1.5)),
-        ])
-        .into(),
-    );
+    let point_like_map = Value::map(BTreeMap::from([
+        ("__type".into(), Value::String("point".into())),
+        ("srid".into(), Value::Int(4326)),
+        ("x".into(), Value::Float(1.5)),
+    ]));
     graph_with(
         spatial_and_vector_properties(),
         BTreeMap::from([(
@@ -79,21 +76,18 @@ pub(super) fn graph_with_typed_and_user_maps() -> Graph {
         )]),
         BTreeMap::from([(
             "payload".into(),
-            Value::Map(
-                BTreeMap::from([
-                    ("__type".into(), Value::String("custom".into())),
-                    ("nested".into(), Value::List(vec![point_like_map].into())),
-                    (
-                        "duration".into(),
-                        Value::Temporal(Temporal::Duration {
-                            months: 2,
-                            days: 3,
-                            nanos: 4_000_000_005,
-                        }),
-                    ),
-                ])
-                .into(),
-            ),
+            Value::map(BTreeMap::from([
+                ("__type".into(), Value::String("custom".into())),
+                ("nested".into(), Value::List(vec![point_like_map].into())),
+                (
+                    "duration".into(),
+                    Value::Temporal(Temporal::Duration {
+                        months: 2,
+                        days: 3,
+                        nanos: 4_000_000_005,
+                    }),
+                ),
+            ])),
         )]),
     )
 }
@@ -144,13 +138,10 @@ pub(super) fn graph_with_lossless_temporals() -> Graph {
         spatial_and_vector_properties(),
         BTreeMap::from([(
             "payload".into(),
-            Value::Map(
-                BTreeMap::from([(
-                    "items".into(),
-                    Value::List(vec![temporal("time", "01:02:03-01:30")].into()),
-                )])
-                .into(),
-            ),
+            Value::map(BTreeMap::from([(
+                "items".into(),
+                Value::List(vec![temporal("time", "01:02:03-01:30")].into()),
+            )])),
         )]),
     )
 }
@@ -160,15 +151,10 @@ pub(super) fn graph_with_invalid_temporal(value: Value, relationship: bool, nest
     let properties = if nested {
         BTreeMap::from([(
             "payload".into(),
-            Value::Map(
-                BTreeMap::from([(
-                    "items".into(),
-                    Value::List(
-                        vec![Value::Map(BTreeMap::from([("bad".into(), value)]).into())].into(),
-                    ),
-                )])
-                .into(),
-            ),
+            Value::map(BTreeMap::from([(
+                "items".into(),
+                Value::List(vec![Value::map(BTreeMap::from([("bad".into(), value)]))].into()),
+            )])),
         )])
     } else {
         BTreeMap::from([("bad".into(), value)])

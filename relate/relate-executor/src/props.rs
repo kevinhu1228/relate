@@ -11,29 +11,41 @@
 use std::collections::BTreeMap;
 
 use relate_core::{Error, Result, Value};
+
+use relate_core::temporal::TemporalKind;
 use relate_names::NamedToken;
 
 /// The `TypeError` detail for a byte array stored as a property (ADR-0327).
 const BYTES_PROPERTY_DETAIL: &str = "byte array values cannot be stored as node or \
      relationship properties; they live only inside a statement (parameter to result)";
 
+/// The `TypeError` detail for a point list holding more than one CRS (live
+/// Neo4j 2026.10, Query API probe 2026-11-27: any differing SRID pair —
+/// geographic vs cartesian, 2D vs 3D within a family — rejects).
+const MIXED_POINT_CRS_DETAIL: &str =
+    "Collections containing point values with different CRS can not be stored in properties.";
+
 /// Why a value cannot be stored as a property.
 pub(crate) enum PropertyInvalidity {
     /// A byte array (ADR-0327), directly or nested in a list at any depth.
     HoldsBytes,
+    /// A list of points holding more than one SRID.
+    MixedPointCrs,
     /// Any other non-storable shape.
     Other,
 }
 
 /// Check that `v` can be stored as a property value: `Ok`, the typed
 /// `TypeError` for a byte array (or a list holding one at any depth;
-/// ADR-0327), or the `InvalidPropertyType` type error for every other
-/// non-storable value. Null is storable and transparent: each caller
-/// applies its own [`NullPolicy`] at the one map walk, [`admit_props`].
+/// ADR-0327) or for a point list holding more than one CRS, or the
+/// `InvalidPropertyType` type error for every other non-storable value.
+/// Null is storable and transparent: each caller applies its own
+/// [`NullPolicy`] at the one map walk, [`admit_props`].
 pub(crate) fn check_property_value(v: &Value) -> Result<()> {
     match property_value_invalidity(v) {
         None => Ok(()),
         Some(PropertyInvalidity::HoldsBytes) => Err(Error::type_error(BYTES_PROPERTY_DETAIL)),
+        Some(PropertyInvalidity::MixedPointCrs) => Err(Error::type_error(MIXED_POINT_CRS_DETAIL)),
         Some(PropertyInvalidity::Other) => Err(Error::ty("InvalidPropertyType")),
     }
 }
@@ -70,7 +82,8 @@ fn coerce_mixed_numeric_list(v: Value) -> Value {
 
 /// The one property-value walk: `None` when `v` can be stored,
 /// `Some(HoldsBytes)` when a byte array appears anywhere inside it (a list
-/// nested at any depth included), `Some(Other)` for every other
+/// nested at any depth included), `Some(MixedPointCrs)` when a list of
+/// points holds more than one SRID, `Some(Other)` for every other
 /// non-storable shape. A list is storable when its items are one level of
 /// homogeneous scalar values; a null item (`[1, null]`), a nested list of
 /// scalars, or a mixed list is `Other` (Neo4j 22N39: a list holding null
@@ -85,7 +98,15 @@ pub(crate) fn property_value_invalidity(v: &Value) -> Option<PropertyInvalidity>
         // property-value vocabulary (ADR-0339).
         Value::Vector { .. } => None,
         Value::List(xs) => {
+            // The verdict is a property of the whole list, not of the
+            // first tripping item: a point-pair SRID clash only records,
+            // and the decision runs once after the scan (live 2026.10
+            // answers the mixed-CRS detail only for an all-points list —
+            // a list whose points clash and also holds another scalar is
+            // the generic rejection, whichever position each item sits
+            // in).
             let mut kind = None;
+            let mut mixed_crs = false;
             for item in xs.iter() {
                 // A null item makes the whole list unstorable (Neo4j 22N39),
                 // not transparent: `[1, null]` is not a property value.
@@ -94,20 +115,27 @@ pub(crate) fn property_value_invalidity(v: &Value) -> Option<PropertyInvalidity>
                 }
                 // A byte array anywhere inside the item is the byte-array
                 // verdict; otherwise the item must be a scalar of the
-                // list's one kind (integers and floats are one kind: the
-                // engine stores the list as all floats).
+                // list's one kind.
                 if bytes_within(item) {
                     return Some(PropertyInvalidity::HoldsBytes);
                 }
                 let Some(item_kind) = list_item_kind(item) else {
                     return Some(PropertyInvalidity::Other);
                 };
-                if kind.is_some_and(|expected| expected != item_kind) {
+                let Some(expected) = kind else {
+                    kind = Some(item_kind);
+                    continue;
+                };
+                if expected == item_kind {
+                    continue;
+                }
+                if expected.differing_point_pair(item_kind) {
+                    mixed_crs = true;
+                } else {
                     return Some(PropertyInvalidity::Other);
                 }
-                kind = Some(item_kind);
             }
-            None
+            mixed_crs.then_some(PropertyInvalidity::MixedPointCrs)
         }
         _ => Some(PropertyInvalidity::Other),
     }
@@ -134,24 +162,55 @@ fn bytes_within_at(v: &Value, depth: u32) -> bool {
 }
 
 /// The scalar kind of a storable list item; `None` for every non-scalar
-/// (a nested list, map, entity or byte array). `Int` and `Float` are one
-/// kind because storage coerces a mixed numeric list to floats.
+/// (a null item, a nested list, map, entity or byte array — the null
+/// verdict is the walk's, [`property_value_invalidity`]). The vocabulary
+/// is spelled one variant per `Value` scalar so a new scalar variant is a
+/// compile error here, and the two scalars whose Cypher type splits carry
+/// their partition in their kind: a point's SRID (a point list stores
+/// under one CRS — the group-key normalization's `Norm::Point { srid, .. }`
+/// shape) and a temporal's [`TemporalKind`] (one temporal type per list;
+/// live 2026.10 stores `[date(..), date(..)]` and rejects
+/// `[date(..), duration(..)]`). `Int` and `Float` are one kind because
+/// storage coerces a mixed numeric list to floats.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ListItemKind {
     Numeric,
-    Scalar(std::mem::Discriminant<Value>),
+    Point(i32),
+    Temporal(TemporalKind),
+    Bool,
+    String,
+    Uuid,
 }
 
+impl ListItemKind {
+    /// Whether this and `other` are two points of differing SRIDs — the
+    /// one clash the walk records and decides once over the whole list
+    /// (across CRS families or 2D/3D within one — live 2026.10). Equal
+    /// kinds never reach the question: the caller's fast path takes them.
+    fn differing_point_pair(self, other: Self) -> bool {
+        matches!((self, other), (Self::Point(a), Self::Point(b)) if a != b)
+    }
+}
+
+/// The exhaustive classifier: a new `Value` variant fails to compile here
+/// until it is classified (null keeps its single home in the walk — the
+/// `Value::Null` arm below is a non-scalar, not a verdict).
 fn list_item_kind(v: &Value) -> Option<ListItemKind> {
     match v {
-        Value::Null => None,
         Value::Int(_) | Value::Float(_) => Some(ListItemKind::Numeric),
-        Value::Bool(_)
-        | Value::String(_)
-        | Value::Temporal(_)
-        | Value::Point(_)
-        | Value::Uuid(_) => Some(ListItemKind::Scalar(std::mem::discriminant(v))),
-        _ => None,
+        Value::Point(p) => Some(ListItemKind::Point(p.srid)),
+        Value::Temporal(t) => Some(ListItemKind::Temporal(t.kind())),
+        Value::Bool(_) => Some(ListItemKind::Bool),
+        Value::String(_) => Some(ListItemKind::String),
+        Value::Uuid(_) => Some(ListItemKind::Uuid),
+        Value::Null
+        | Value::List(_)
+        | Value::Map(_)
+        | Value::Node(_)
+        | Value::Relationship(_)
+        | Value::Path(_)
+        | Value::Vector { .. }
+        | Value::Bytes(_) => None,
     }
 }
 
@@ -305,6 +364,91 @@ mod tests {
         );
         assert_eq!(
             check_property_value(&Value::Map(BTreeMap::new().into())).unwrap_err(),
+            Error::ty("InvalidPropertyType")
+        );
+    }
+
+    /// A point list stores under one SRID; any differing pair — across CRS
+    /// families or 2D/3D within one — is the typed rejection (live 2026.10:
+    /// "Collections containing point values with different CRS can not be
+    /// stored in properties."). A point beside a non-point is a mixed list,
+    /// not a mixed CRS, and the verdict is order-independent: a list whose
+    /// points clash and also holds another scalar is the generic rejection
+    /// whichever position each item sits in.
+    #[test]
+    fn property_value_invalidity_classifies_mixed_point_crs() {
+        let point = || Value::Point(PointValue::cartesian_2d(1.0, 2.0));
+        let other_point = || Value::Point(PointValue::wgs84_2d(1.0, 2.0));
+        let list = |xs: Vec<Value>| Value::List(xs.into());
+        let stores = || Ok(());
+        let mixed_crs = || Err(Error::type_error(MIXED_POINT_CRS_DETAIL));
+        let mixed_list = || Err(Error::ty("InvalidPropertyType"));
+        for (input, expected) in [
+            (
+                list(vec![
+                    point(),
+                    Value::Point(PointValue::cartesian_2d(3.0, 4.0)),
+                ]),
+                stores(),
+            ),
+            (list(vec![point(), other_point()]), mixed_crs()),
+            (
+                list(vec![
+                    point(),
+                    Value::Point(PointValue::cartesian_3d(1.0, 2.0, 3.0)),
+                ]),
+                mixed_crs(),
+            ),
+            (
+                list(vec![
+                    Value::Point(PointValue::wgs84_2d(1.0, 2.0)),
+                    Value::Point(PointValue::wgs84_3d(1.0, 2.0, 3.0)),
+                ]),
+                mixed_crs(),
+            ),
+            (list(vec![point(), Value::Int(1)]), mixed_list()),
+            (
+                list(vec![point(), other_point(), Value::Int(1)]),
+                mixed_list(),
+            ),
+            (
+                list(vec![Value::Int(1), point(), other_point()]),
+                mixed_list(),
+            ),
+            (
+                list(vec![point(), Value::Int(1), other_point()]),
+                mixed_list(),
+            ),
+        ] {
+            assert_eq!(check_property_value(&input), expected, "{input:?}");
+        }
+    }
+
+    /// One temporal type per list: the kind carries the [`TemporalKind`]
+    /// partition, so `[date(..), date(..)]` stores and
+    /// `[date(..), duration(..)]` is the generic mixed-list rejection
+    /// (live 2026.10: same-kind temporal lists store, every cross-kind
+    /// mix is the storage TypeError).
+    #[test]
+    fn property_value_temporal_lists_partition_by_kind() {
+        let date = || {
+            Value::Temporal(Temporal::CivilDate {
+                year: 2020,
+                month: 1,
+                day: 1,
+            })
+        };
+        let duration = || {
+            Value::Temporal(Temporal::Duration {
+                months: 1,
+                days: 0,
+                nanos: 0,
+            })
+        };
+        assert!(check_property_value(&Value::List(vec![date(), date()].into())).is_ok());
+        assert!(check_property_value(&Value::List(vec![duration(), duration()].into())).is_ok());
+        assert_eq!(
+            check_property_value(&Value::List(vec![date(), duration()].into())).unwrap_err(),
             Error::ty("InvalidPropertyType")
         );
     }

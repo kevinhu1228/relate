@@ -255,11 +255,11 @@ fn common_segments() -> Vec<CommonSegment> {
         usage: " [--vortex-store]",
         flags: &["--vortex-store"],
         rows: "  --vortex-store
-                       Attach the experimental Vortex columnar property
-                       store (ADR-0665/0703) at the serve open: every
-                       served surface reads through it, answers and the
-                       dialect unchanged. Needs the vortex-store build
-                       feature; the same opt-in is
+                       Attach the experimental Vortex row-group property
+                       store at the serve open: every served surface reads
+                       promoted node-property columns from row-group chunks;
+                       answers and the Cypher dialect are unchanged. Needs
+                       the vortex-store build feature; the same opt-in is
                        RELATE_PREVIEW=vortex-store"
             .to_string(),
     });

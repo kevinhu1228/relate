@@ -56,7 +56,11 @@ pub(crate) enum ConcludingScope {
 /// - `write_history` is the 42I25 fact behind the chain's first stage:
 ///   empty for a fresh statement and for a body (a subquery body's chain
 ///   starts fresh; an `IN TRANSACTIONS` subquery inside any body is the
-///   nested rejection's, never that rule's).
+///   nested rejection's, never that rule's);
+/// - `imports` is the chain's aggregation-import set, fixed at the seed
+///   and threaded unchanged through every later stage (empty for a
+///   planned statement, a body's declared or whole-row imports).
+///
 ///
 /// Every seed is built by a named constructor — the boundary convention
 /// the sibling `Scope` states — so no call site pairs the facts wrong:
@@ -152,10 +156,8 @@ impl StageSeed {
         Self {
             env,
             names,
-            excluded_imports: self.excluded_imports,
-            scope_clause: self.scope_clause,
             write_history: write_behind,
-            imports: self.imports,
+            ..self
         }
     }
 

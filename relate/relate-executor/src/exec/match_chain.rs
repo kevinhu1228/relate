@@ -334,19 +334,20 @@ fn stage_run<'a>(
 }
 
 /// The two classification slots one query part threads through its `MATCH`
-/// consumers. They are distinct cells on purpose: a bounded sink that claimed
-/// the aggregation fold's cell would make a later `MATCH`'s fold decline to
-/// the held path (the folding-consumer-stops-folding class), so each consumer
-/// owns the cell its plan borrows from. Bundling them keeps the pair from
-/// being passed swapped: there is one parameter, and each use names its field.
-/// `sink` is declared first so it drops before `agg`, as the two separate
-/// locals did.
+/// consumers. The dispatcher creates one per part (`run_clauses_mode`) and
+/// lends it to every `MATCH` arm; the chain only reads through it. They are
+/// distinct cells on purpose: both have the same type, so a bounded sink that
+/// claimed the aggregation fold's cell would make a later `MATCH`'s fold
+/// decline to the held path (the folding-consumer-stops-folding class). Each
+/// consumer owns the cell its plan borrows from, and bundling the pair keeps
+/// the two cells from trading places: there is one parameter, and each use
+/// names its field. Field order is not significant.
 #[derive(Default)]
 pub(crate) struct ClassSlots<'a> {
     /// The bounded sink's classification slot.
-    pub(crate) sink: OnceCell<ProjectionClass<'a>>,
+    sink: OnceCell<ProjectionClass<'a>>,
     /// The streamed-aggregation fold's classification slot.
-    pub(crate) agg: OnceCell<ProjectionClass<'a>>,
+    agg: OnceCell<ProjectionClass<'a>>,
 }
 
 /// Open the pipeline for the `MATCH` at `clauses[0]`: the stages that

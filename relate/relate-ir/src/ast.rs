@@ -505,14 +505,21 @@ pub fn var_prop(expr: &Expr) -> Option<(&SmallName, &SmallName)> {
     Some((v, key))
 }
 
+/// [`var_prop`] with the key's plan-resolved token beside the borrowed
+/// names: the one recognizer of a token-carrying `<var>.<key>`; the owned
+/// [`var_prop_named`] and the planner's order module derive from it.
+pub fn var_prop_token(expr: &Expr) -> Option<(&SmallName, &SmallName, relate_names::Token)> {
+    let Expr::Property { key_id, .. } = expr else {
+        return None;
+    };
+    var_prop(expr).map(|(var, key)| (var, key, *key_id))
+}
+
 /// [`var_prop`] with the key as the shared [`relate_names::NamedToken`]:
 /// the written name beside its plan-resolved token, for the executor reads
 /// that skip the by-name interner lookup.
 pub fn var_prop_named(expr: &Expr) -> Option<(&SmallName, relate_names::NamedToken)> {
-    let Expr::Property { key_id, .. } = expr else {
-        return None;
-    };
-    var_prop(expr).map(|(var, key)| (var, (key.clone(), *key_id)))
+    var_prop_token(expr).map(|(var, key, token)| (var, (key.clone(), token)))
 }
 
 /// The owned spelling of the `<var>.<key>` pair (filters and plan

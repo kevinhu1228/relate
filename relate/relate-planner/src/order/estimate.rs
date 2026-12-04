@@ -4,7 +4,7 @@
 //! derivation.
 
 use relate_ir::{
-    orient, pattern_prop_key, var_prop, walk_clauses, BinaryOp, Clause, Expr, NodePattern,
+    orient, pattern_prop_key, var_prop_token, walk_clauses, BinaryOp, Clause, Expr, NodePattern,
 };
 use relate_names::{NamedToken, SmallName, Token};
 
@@ -444,12 +444,13 @@ fn contains_hits<'a>(
     where_conjuncts
         .into_iter()
         .filter_map(|expr| contains_prop(expr, var))
-        .flat_map(|(prop, needle)| {
-            node.labels
-                .iter()
-                .map(move |label| (label, prop.clone(), needle))
+        .filter_map(|(prop, needle)| {
+            min_over_labels(
+                node,
+                |label| stats.contains_rows(label, &prop, needle),
+                |count| count.rows(),
+            )
         })
-        .filter_map(|(label, prop, needle)| stats.contains_rows(label, &prop, needle))
         .min_by_key(|count| count.rows())
         .map(|count| match count {
             ContainsCount::TextIndex(rows) => Estimate::Measured(u128::from(rows)),
@@ -595,11 +596,8 @@ fn each_conjunct<'a>(expr: &'a Expr, visit: &mut impl FnMut(&'a Expr)) {
 /// `var`. [`key_named`] and the selectivity pricing's `targeted_property`
 /// both derive from it.
 pub(super) fn var_key<'a>(expr: &'a Expr, var: &SmallName) -> Option<(&'a SmallName, Token)> {
-    let Expr::Property { key_id, .. } = expr else {
-        return None;
-    };
-    let (name, key) = var_prop(expr)?;
-    (name == var).then_some((key, *key_id))
+    let (name, key, token) = var_prop_token(expr)?;
+    (name == var).then_some((key, token))
 }
 
 /// `key_of` with the key beside its plan-resolved token.

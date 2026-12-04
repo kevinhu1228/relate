@@ -258,7 +258,7 @@ pub(crate) fn fulltext_call_source<'a>(
             ranked_candidates(
                 s.ctx.graph,
                 s.kind,
-                fulltext::search(&corpora, s.ctx.graph, scan, query, window.0, window.1, &[])?,
+                fulltext::search(&corpora, s.ctx.graph, &scan, query, window.0, window.1, &[])?,
             ),
         )
     })

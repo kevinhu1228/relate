@@ -178,6 +178,25 @@ fn id_set_ids(value: &Value, kind: EntityKind) -> Result<HashSet<i64>> {
     })
 }
 
+/// The filter gate of an enumerated entity: `true` with no filters (no
+/// read), otherwise the entity's record read once and gated. The node
+/// arm's own policy, stated once over both kinds for the scans whose
+/// population is ids — the vector node scan and the fulltext scan share
+/// it (the fulltext corpus keeps no per-document properties; the gate
+/// reads the record lazily, ADR-0705's placement).
+pub(crate) fn entity_filters_pass(
+    graph: &ExecGraph<'_>,
+    kind: EntityKind,
+    id: i64,
+    filters: &[PreparedSearchFilter<'_>],
+) -> Result<bool> {
+    if filters.is_empty() {
+        return Ok(true);
+    }
+    let properties = crate::exec::candidates::candidate_properties(graph, kind, id);
+    search_filter_passes(graph, id, &properties, filters)
+}
+
 /// The single-stage filter preparation: the index property membership
 /// check (the one catalog-dependent check — a VECTOR source's additional
 /// `WITH [...]` set is the single-stage filter's declared properties, so

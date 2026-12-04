@@ -37,7 +37,7 @@ mod access;
 pub(crate) use access::{NodeScanRange, DEFAULT_SCAN_CHUNK};
 mod accounting;
 #[cfg(any(test, feature = "test-hooks"))]
-mod build_counter;
+pub(crate) mod build_counter;
 #[cfg(test)]
 pub(crate) use build_counter::BuildCounter;
 mod engine_api;

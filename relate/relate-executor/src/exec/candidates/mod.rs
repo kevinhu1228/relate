@@ -16,7 +16,7 @@ use std::cmp::Reverse;
 use std::collections::{BTreeMap, BinaryHeap};
 use std::sync::Arc;
 
-use relate_core::{Error, Node, NodeId, PropertyMap, RelId, Result, Value};
+use relate_core::{Error, Node, NodeId, PropertyMap, RelId, Relationship, Result, Value};
 use relate_ir::{BinaryOp, Direction, Expr, NodePattern, RelPattern};
 use relate_model::EntityKind;
 use relate_names::{NamedToken, SmallName, Token};
@@ -190,6 +190,26 @@ pub(crate) fn resolve_search_index(
     Ok((detail, options))
 }
 
+/// The enumerated candidate's one kind→record fork, stated once: the
+/// node and relationship projectors both run through it, so the
+/// dispatch and its vanished-candidate invariant exist in one place for
+/// every reader — the materialization and the properties read below
+/// build on it, never each restating the branch.
+fn map_candidate<T>(
+    graph: &ExecGraph<'_>,
+    kind: EntityKind,
+    id: i64,
+    node: impl FnOnce(Node) -> T,
+    rel: impl FnOnce(Relationship) -> T,
+) -> T {
+    let candidate = if kind.is_relationship() {
+        graph.rel(id).map(rel)
+    } else {
+        graph.node(id).map(node)
+    };
+    expect_enumerated_candidate(candidate, id)
+}
+
 /// Materialize one scored survivor (stellar round 2, std-6): the id was
 /// just read from this same read-only graph, so a failed re-fetch is an
 /// invariant violation — a panic, not a silently short result set. The
@@ -197,12 +217,25 @@ pub(crate) fn resolve_search_index(
 /// std-6): both SEARCH paths (vector, fulltext) read it from here, not
 /// from the vector feature module.
 pub(crate) fn materialize_candidate(graph: &ExecGraph<'_>, kind: EntityKind, id: i64) -> Value {
-    let candidate = if kind.is_relationship() {
-        graph.rel(id).map(Value::from_relationship)
-    } else {
-        graph.node(id).map(Value::from_node)
-    };
-    expect_enumerated_candidate(candidate, id)
+    map_candidate(graph, kind, id, Value::from_node, Value::from_relationship)
+}
+
+/// The enumerated candidate's own properties — the read half of the
+/// shared scan contract beside [`materialize_candidate`]'s write half,
+/// so a scan gating its candidates by the inner WHERE reads the record
+/// through one home, the vector node scan and the fulltext scan alike.
+pub(crate) fn candidate_properties(
+    graph: &ExecGraph<'_>,
+    kind: EntityKind,
+    id: i64,
+) -> Arc<PropertyMap> {
+    map_candidate(
+        graph,
+        kind,
+        id,
+        |node| node.properties,
+        |rel| rel.properties,
+    )
 }
 
 /// The survivor materialization every ranked scan ends with: windowed

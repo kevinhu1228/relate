@@ -23,7 +23,14 @@ impl BuildCounter {
 
     /// Count one event.
     pub(crate) fn bump(&self) {
-        self.0.set(self.0.get() + 1);
+        self.bump_by(1);
+    }
+
+    /// Count `by` events at once — the batched count a seam whose one
+    /// event covers many counted things keeps (a scan's scored
+    /// documents).
+    pub(crate) fn bump_by(&self, by: u64) {
+        self.0.set(self.0.get() + by);
     }
 
     /// The count so far, resetting it to zero.

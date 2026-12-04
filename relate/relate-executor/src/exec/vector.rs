@@ -14,13 +14,13 @@ use relate_model::EntityKind;
 
 use crate::ctx::ExecCtx;
 use crate::exec::candidates::{
-    enumerated_node_prop, expect_enumerated_candidate, index_population, node_population_ids,
-    ranked_candidates, resolve_search_index, TopWindow,
+    enumerated_node_prop, index_population, node_population_ids, ranked_candidates,
+    resolve_search_index, TopWindow,
 };
 use crate::exec::count_vector_scan;
 use crate::exec::ddl_options::index_config;
 use crate::exec::search_filters::{
-    prepare_search_filters, search_filter_passes, PreparedSearchFilter,
+    entity_filters_pass, prepare_search_filters, search_filter_passes, PreparedSearchFilter,
 };
 use crate::metrics::VectorScanCounters;
 use crate::overlay::ExecGraph;
@@ -288,19 +288,17 @@ fn value_window(
     Ok(top)
 }
 
-/// The filter gate of an enumerated node: `true` with no filters (no read),
-/// otherwise the node's record read once for `search_filter_passes`. The
-/// node scan and the matrix scan share it.
+/// The filter gate of an enumerated node: `true` with no filters (no
+/// read), otherwise the node's record read once for
+/// `search_filter_passes` — the shared kind-aware gate
+/// (`entity_filters_pass`) named for this scan's own call sites, its
+/// node arm. The node scan and the matrix scan share it.
 fn node_filters_pass(
     graph: &ExecGraph<'_>,
     id: i64,
     filters: &[PreparedSearchFilter<'_>],
 ) -> Result<bool> {
-    if filters.is_empty() {
-        return Ok(true);
-    }
-    let node = expect_enumerated_candidate(graph.node(id), id);
-    search_filter_passes(graph, id, &node.properties, filters)
+    entity_filters_pass(graph, EntityKind::Node, id, filters)
 }
 
 /// The packed-matrix scan (ADR-0705): the same top-k window the `Value`

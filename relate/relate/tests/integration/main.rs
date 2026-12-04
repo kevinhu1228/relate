@@ -144,6 +144,7 @@ mod qpp_deferred_predicate;
 mod qpp_memo_equivalence;
 mod read_only;
 mod recovery_fails_closed;
+mod reduce_list_append;
 mod rel8_2030_value_ordering;
 mod rel8_2076_row_bound_rel_fold;
 mod rel8_2570_grouped_label_conjunction;

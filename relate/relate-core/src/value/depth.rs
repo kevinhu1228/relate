@@ -521,7 +521,23 @@ impl Value {
             values.iter().all(|v| v.depth_within(child_depth)),
             "checked_list_with_depth: an element is deeper than the claimed child_depth"
         );
-        Self::check_known_depth(child_level(child_depth))?;
+        Self::checked_list_at_level(values, child_level(child_depth))
+    }
+
+    /// **Evaluator-internal O(1) seam** (REL8-2699): build a list whose own
+    /// container level `depth` the caller derived from already-measured
+    /// parts (the running accumulator's tracked level and the appended
+    /// operand's), so growing a list one element at a time never re-walks
+    /// it. `depth` is the result's *own* container level — unlike
+    /// [`Value::checked_list_with_depth`], which takes the *child* depth and
+    /// delegates here. No debug walk of `values`: that walk is the O(n) the
+    /// seam exists to avoid.
+    ///
+    /// Invariant: callers derive `depth` from measured parts; the reduce
+    /// fold's append path (`append_list`) is the one non-delegating caller.
+    #[doc(hidden)]
+    pub fn checked_list_at_level(values: Vec<Value>, depth: u32) -> crate::Result<Value> {
+        Self::check_known_depth(depth)?;
         Ok(Value::List(values.into()))
     }
 

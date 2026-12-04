@@ -792,7 +792,7 @@ impl Graph {
         self.end_write(self.write_ts.load(Ordering::Acquire));
     }
 
-    pub fn abort_write(&self) {
+    pub fn abort_write(&self) -> Result<()> {
         let ts = self.write_ts.load(Ordering::Acquire);
         self.nodes.retain(|_, vers| vers.abort(ts));
         self.rels.retain(|_, vers| vers.abort(ts));
@@ -800,7 +800,7 @@ impl Graph {
         self.attached_store.clear();
         self.close_window();
         self.rebuild_adj();
-        self.rebuild_indexes();
+        self.rebuild_indexes()
     }
 
     pub fn reset_stats(&self) {

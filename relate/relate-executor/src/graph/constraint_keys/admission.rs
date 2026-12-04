@@ -202,7 +202,7 @@ impl<'g> ConstraintAdmission<'g> {
             match constraint_effect(op) {
                 ConstraintOp::Ddl(ddl) => installs.apply(ddl, &mut earlier)?,
                 ConstraintOp::Introduce(tuple_op) | ConstraintOp::Free(tuple_op) => {
-                    simulation.apply_tuple(tuple_op);
+                    simulation.apply_tuple(tuple_op)?;
                 }
                 ConstraintOp::Irrelevant => {}
             }
@@ -461,7 +461,7 @@ fn check_install(graph: &Graph, spec: &KeySpec, earlier: &[&[RedoOp]]) -> Result
     let mut simulation = SlotSimulation::new(graph, &scope);
     for ops in earlier {
         for op in *ops {
-            simulation.simulate_redo(op);
+            simulation.simulate_redo(op)?;
         }
     }
     // The candidate is the batch's only effective constraint: a net

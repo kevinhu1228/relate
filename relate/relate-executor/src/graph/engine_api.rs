@@ -113,7 +113,7 @@ impl GraphImport for Graph {
     fn apply_replayed_redo(&self, ops: Vec<RedoOp>, commit_ts: u64) -> Result<()> {
         Graph::apply_replayed_redo(self, ops, commit_ts)
     }
-    fn rebuild_indexes(&self) {
+    fn rebuild_indexes(&self) -> Result<()> {
         Graph::rebuild_indexes(self)
     }
     fn restore_graph_type_spec(&self, spec: Option<&str>) -> Result<()> {

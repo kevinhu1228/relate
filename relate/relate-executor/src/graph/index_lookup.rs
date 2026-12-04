@@ -38,27 +38,35 @@ pub(in crate::graph) struct RecheckWalk<'a, 'g> {
 }
 
 impl RecheckWalk<'_, '_> {
-    /// One examined candidate — the shared body; `Break` at the cap.
-    pub(in crate::graph) fn visit(&mut self, id: NodeId) -> ControlFlow<()> {
+    /// One examined candidate — the shared body; `Break` at the cap. A
+    /// promoted key's decode failure is the typed storage error it is
+    /// (ADR-0734 point 8), never a missed match.
+    pub(in crate::graph) fn visit(&mut self, id: NodeId) -> Result<ControlFlow<()>> {
         self.examined += 1;
         // The raw version's labels and values, never `node_at`: a store-on
         // re-check must not materialize a node's property map per candidate,
         // and `prop_for_version` serves a restored version's promoted keys
         // from the column source (ADR-0734 point 8).
-        let hit = self.graph.nodes.get(&id).is_some_and(|vers| {
-            visible_version(&vers, self.spec.ts).is_some_and(|ver| {
-                self.graph
-                    .matches_version(id, &ver, self.spec.labels, self.spec.props)
-            })
-        });
+        let hit = match self.graph.nodes.get(&id) {
+            Some(vers) => match visible_version(&vers, self.spec.ts) {
+                Some(ver) => {
+                    self.graph
+                        .matches_version(id, &ver, self.spec.labels, self.spec.props)?
+                }
+                None => false,
+            },
+            None => false,
+        };
         if hit {
             self.matched.push(id);
         }
-        if self.spec.cap.is_some_and(|cap| self.matched.len() > cap) {
-            ControlFlow::Break(())
-        } else {
-            ControlFlow::Continue(())
-        }
+        Ok(
+            if self.spec.cap.is_some_and(|cap| self.matched.len() > cap) {
+                ControlFlow::Break(())
+            } else {
+                ControlFlow::Continue(())
+            },
+        )
     }
 
     /// The closing half: count the reads, sort the hits.
@@ -93,7 +101,7 @@ impl Graph {
         &self,
         labels: &[String],
         props: &BTreeMap<String, Value>,
-    ) -> Option<Vec<NodeId>> {
+    ) -> Result<Option<Vec<NodeId>>> {
         self.lookup_nodes_at(labels, props, self.read_ts())
     }
 
@@ -106,7 +114,7 @@ impl Graph {
         labels: &[String],
         props: &BTreeMap<String, Value>,
         ts: u64,
-    ) -> Option<Vec<NodeId>> {
+    ) -> Result<Option<Vec<NodeId>>> {
         self.lookup_nodes_upto_at(labels, props, ts, None)
     }
 
@@ -123,7 +131,7 @@ impl Graph {
         props: &BTreeMap<String, Value>,
         ts: u64,
         cap: Option<usize>,
-    ) -> Option<Vec<NodeId>> {
+    ) -> Result<Option<Vec<NodeId>>> {
         // The label scan's hot shape — one label, no property equality —
         // is the one canonical label scan ([`node_ids_with_label_at`]):
         // the bucket's ids copied once under its guard, each probed for
@@ -131,7 +139,7 @@ impl Graph {
         // materialized (the profile-hot `node_at` path builds every
         // candidate's full property map just to check a label).
         if labels.len() == 1 && props.is_empty() {
-            return Some(self.node_ids_with_label_at(&labels[0], ts));
+            return Ok(Some(self.node_ids_with_label_at(&labels[0], ts)));
         }
         self.node_candidates(labels, props, ts, cap)
     }
@@ -156,7 +164,7 @@ impl Graph {
         values: &[Value],
         ts: u64,
         cap: usize,
-    ) -> Option<Vec<NodeId>> {
+    ) -> Result<Option<Vec<NodeId>>> {
         let probe = |value: &Value| BTreeMap::from([(key.to_string(), value.clone())]);
         // The one route decision the uncapped serve reads
         // ([`Graph::lookup_range_seek`]): the scan route does not serve.
@@ -164,7 +172,7 @@ impl Graph {
             self.values_equality_route(labels, key, values),
             EqualityRoute::Scan
         ) {
-            return None;
+            return Ok(None);
         }
         let mut found = std::collections::BTreeSet::new();
         for value in values
@@ -173,12 +181,15 @@ impl Graph {
         {
             // `None` is the keyed lookup's decline: propagated, so the
             // serve declines with it.
-            found.extend(self.lookup_nodes_upto_at(labels, &probe(value), ts, Some(cap))?);
+            let Some(ids) = self.lookup_nodes_upto_at(labels, &probe(value), ts, Some(cap))? else {
+                return Ok(None);
+            };
+            found.extend(ids);
             if found.len() > cap {
                 break;
             }
         }
-        Some(found.into_iter().collect())
+        Ok(Some(found.into_iter().collect()))
     }
 
     /// The ids posted under every label in `labels`: the label-index
@@ -209,9 +220,9 @@ impl Graph {
         props: &BTreeMap<String, Value>,
         ts: u64,
         cap: Option<usize>,
-    ) -> Option<Vec<NodeId>> {
+    ) -> Result<Option<Vec<NodeId>>> {
         if labels.is_empty() && props.is_empty() {
-            return None;
+            return Ok(None);
         }
         if !labels.is_empty() && props.is_empty() {
             // The label bucket intersection finished here: the id-based
@@ -238,7 +249,7 @@ impl Graph {
                 None => Vec::new(),
             };
             probed.sort_unstable();
-            return Some(probed);
+            return Ok(Some(probed));
         }
         // The props-non-empty shapes from here (the two guards above own
         // the empty-props ones). The route decides once (ADR-0614): a
@@ -248,10 +259,10 @@ impl Graph {
         let route = self.map_equality_route(labels, props);
         match route {
             EqualityRoute::Postings => {
-                return Some(self.equality_postings_upto(labels, props, ts, cap));
+                return Ok(Some(self.equality_postings_upto(labels, props, ts, cap)?));
             }
             EqualityRoute::Scan => {
-                return Some(self.scan_match(labels, props, ts, cap));
+                return Ok(Some(self.scan_match(labels, props, ts, cap)?));
             }
             // A declared RANGE pair covers every sought property: the
             // capped stream or the intersect loop below answers it.
@@ -261,18 +272,18 @@ impl Graph {
         // building every posting's id set; a vanished pair (a concurrent
         // `DROP INDEX`) falls to the scan below.
         if let Some(cap) = cap {
-            return match self.range_equality_upto(labels, props, ts, cap) {
-                Some(ids) => Some(ids),
-                None => Some(self.scan_match(labels, props, ts, Some(cap))),
+            return match self.range_equality_upto(labels, props, ts, cap)? {
+                Some(ids) => Ok(Some(ids)),
+                None => Ok(Some(self.scan_match(labels, props, ts, Some(cap))?)),
             };
         }
         let mut acc: Option<HashSet<NodeId>> = None;
         for (key, value) in props {
             if GroupKey::for_property_index(value).is_none() {
-                return Some(Vec::new());
+                return Ok(Some(Vec::new()));
             }
             let Some(kid) = self.interner.get_id(key) else {
-                return Some(Vec::new());
+                return Ok(Some(Vec::new()));
             };
             let mut next: Option<HashSet<NodeId>> = None;
             for label in labels {
@@ -282,8 +293,8 @@ impl Graph {
                 if !self.indexes.range_pairs.contains_key(&(lid, kid)) {
                     continue;
                 }
-                let Some(ids) = self.range_equality_ids(lid, kid, value) else {
-                    return Some(self.scan_match(labels, props, ts, cap));
+                let Some(ids) = self.range_equality_ids(lid, kid, value)? else {
+                    return Ok(Some(self.scan_match(labels, props, ts, cap)?));
                 };
                 intersect_acc(&mut next, ids);
             }
@@ -302,9 +313,9 @@ impl Graph {
         };
         let mut walk = self.recheck_walk(&spec);
         for id in acc.unwrap_or_default() {
-            let _ = walk.visit(id);
+            let _ = walk.visit(id)?;
         }
-        Some(walk.finish())
+        Ok(Some(walk.finish()))
     }
 
     /// Whether a keyed node lookup on `(labels, props)` is answered by
@@ -363,22 +374,25 @@ impl Graph {
         ver: &super::chain::VerRef<'_, crate::store::LiveNode>,
         labels: &[String],
         props: &BTreeMap<String, Value>,
-    ) -> bool {
+    ) -> Result<bool> {
         let Some(lids) = self.intern_labels(labels) else {
-            return false;
+            return Ok(false);
         };
         if !ver.live.has_labels(&lids) {
-            return false;
+            return Ok(false);
         }
-        props.iter().all(|(key, value)| {
+        for (key, value) in props {
             let Some(kid) = self.interner.get_id(key) else {
-                return false;
+                return Ok(false);
             };
-            self.prop_for_version(id, ver, kid)
-                .ok()
-                .flatten()
-                .is_some_and(|have| have.eq_non_null(value))
-        })
+            let matches = self
+                .prop_for_version(id, ver, kid)?
+                .is_some_and(|have| have.eq_non_null(value));
+            if !matches {
+                return Ok(false);
+            }
+        }
+        Ok(true)
     }
 
     /// Begin one equality re-check walk over `spec` — the shared
@@ -437,32 +451,35 @@ impl Graph {
         key: &str,
         ts: u64,
         pred: impl Fn(&Value) -> bool,
-    ) -> Vec<NodeId> {
+    ) -> Result<Vec<NodeId>> {
         // Every stored label and key was interned before its version
         // committed, so a pattern label or key the interner never saw is
         // carried by no node: nothing survives the re-check.
         let (Some(lids), Some(kid)) = (self.intern_labels(labels), self.interner.get_id(key))
         else {
-            return Vec::new();
+            return Ok(Vec::new());
         };
-        let mut ids: Vec<_> = acc
-            .into_iter()
-            .filter(|id| {
-                self.nodes.get(id).is_some_and(|vers| {
-                    visible_version(&vers, ts).is_some_and(|ver| {
-                        ver.live.has_labels(&lids)
-                            && self
-                                .prop_for_version(*id, &ver, kid)
-                                .ok()
-                                .flatten()
-                                .is_some_and(|value| pred(&value))
-                    })
-                })
-            })
-            .collect();
+        let mut ids: Vec<_> = Vec::new();
+        for id in acc {
+            let Some(vers) = self.nodes.get(&id) else {
+                continue;
+            };
+            let Some(ver) = visible_version(&vers, ts) else {
+                continue;
+            };
+            if !ver.live.has_labels(&lids) {
+                continue;
+            }
+            if self
+                .prop_for_version(id, &ver, kid)?
+                .is_some_and(|value| pred(&value))
+            {
+                ids.push(id);
+            }
+        }
         ids.sort_unstable();
         ids.dedup();
-        ids
+        Ok(ids)
     }
 
     /// Label scan (or a full scan when the pattern has no label) filtered by
@@ -477,7 +494,7 @@ impl Graph {
         props: &BTreeMap<String, Value>,
         ts: u64,
         cap: Option<usize>,
-    ) -> Vec<NodeId> {
+    ) -> Result<Vec<NodeId>> {
         // One probe per examined node: counted, so a scan that finds few
         // matches in a large bucket reports the reads it performed —
         // the shared walk body ([`Self::recheck_walk`]).
@@ -503,11 +520,11 @@ impl Graph {
                 .map_or_else(Vec::new, |lid| self.label_index_copy(lid, usize::MAX).0)
         };
         for id in ids {
-            if walk.visit(id).is_break() {
+            if walk.visit(id)?.is_break() {
                 break;
             }
         }
-        walk.finish()
+        Ok(walk.finish())
     }
 
     pub fn lookup_string_contains_at(
@@ -516,7 +533,7 @@ impl Graph {
         key: &str,
         needle: &str,
         ts: u64,
-    ) -> Option<Vec<NodeId>> {
+    ) -> Result<Option<Vec<NodeId>>> {
         self.lookup_text_contains(labels, key, needle, ts)
     }
 
@@ -528,7 +545,7 @@ impl Graph {
         key: &str,
         prefix: &str,
         ts: u64,
-    ) -> Option<Vec<NodeId>> {
+    ) -> Result<Option<Vec<NodeId>>> {
         self.lookup_text_prefix(labels, key, prefix, ts)
     }
 }

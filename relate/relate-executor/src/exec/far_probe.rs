@@ -205,7 +205,10 @@ impl FarProbe {
         // filters by membership only.
         let mut served: Option<ServedIds> = None;
         for seek in &node.seeks {
-            let Some(answer) = seek.serve(graph, &node.labels, None) else {
+            // A served answer is the probe's optimization: a column it
+            // cannot read leaves this seek unmeasured, and the scan that
+            // replaces it surfaces the typed storage error.
+            let Ok(Some(answer)) = seek.serve(graph, &node.labels, None) else {
                 continue;
             };
             #[cfg(test)]

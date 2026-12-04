@@ -30,7 +30,7 @@ fn props(i: i64) -> BTreeMap<String, Value> {
 /// The store-off arm of this population, its indexes built.
 fn store_off(rows: i64) -> Graph {
     let graph = off_fixture(rows, props);
-    graph.rebuild_indexes();
+    graph.rebuild_indexes().unwrap();
     graph
 }
 
@@ -48,7 +48,7 @@ fn store_on(rows: i64, group_rows: usize, drop_promoted: bool) -> Graph {
         vec![(PROMOTED, ints(cells))],
         drop_promoted,
     );
-    graph.rebuild_indexes();
+    graph.rebuild_indexes().unwrap();
     graph
 }
 

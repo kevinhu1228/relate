@@ -240,7 +240,7 @@ impl GraphImport for InMemoryQueryEngine {
     fn apply_replayed_redo(&self, ops: Vec<RedoOp>, commit_ts: u64) -> Result<()> {
         Graph::apply_replayed_redo(&self.graph, ops, commit_ts)
     }
-    fn rebuild_indexes(&self) {
+    fn rebuild_indexes(&self) -> Result<()> {
         Graph::rebuild_indexes(&self.graph)
     }
     fn restore_graph_type_spec(&self, spec: Option<&str>) -> Result<()> {

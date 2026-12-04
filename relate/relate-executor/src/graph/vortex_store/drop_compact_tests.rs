@@ -104,7 +104,7 @@ fn drop_compact_decode_error_is_a_storage_error_on_the_write_copy() {
     graph.begin_write().unwrap();
     let error = with_column_decode_fault(|| graph.cow_node(0))
         .expect_err("a corrupt chunk is a hard error on the write copy");
-    graph.abort_write();
+    graph.abort_write().unwrap();
     assert!(matches!(error, Error::Storage(_)), "{error}");
     assert!(error.to_string().contains("corrupt chunk"), "{error}");
 }

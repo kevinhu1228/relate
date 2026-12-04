@@ -26,12 +26,16 @@ fn range_index_orders_numbers() {
         op: relate_ir::BinaryOp::Gt,
         bound: Value::Int(1),
     };
-    let seek_ids = || g.lookup_range_seek(&labels, "x", &seek, g.commit_ts());
+    let seek_ids = || {
+        g.lookup_range_seek(&labels, "x", &seek, g.commit_ts())
+            .unwrap()
+    };
     assert!(seek_ids().is_none());
-    g.materialize_range_index("N", "x");
+    g.materialize_range_index("N", "x").unwrap();
     assert_eq!(seek_ids().unwrap(), vec![high]);
     let ids = g
         .lookup_nodes(&labels, &BTreeMap::from([("x".into(), Value::Int(1))]))
+        .unwrap()
         .unwrap();
     assert_eq!(ids, vec![low]);
 }
@@ -53,9 +57,10 @@ fn the_pair_answers_again_once_an_unpostable_value_is_superseded() {
         )
         .unwrap();
     g.commit_write();
-    g.materialize_range_index("N", "x");
+    g.materialize_range_index("N", "x").unwrap();
     assert!(
         g.range_extremum_at("N", "x", Extremum::Min, g.commit_ts())
+            .unwrap()
             .is_none(),
         "the NaN value declines the aggregate"
     );
@@ -65,7 +70,8 @@ fn the_pair_answers_again_once_an_unpostable_value_is_superseded() {
     g.set_property_node(node, "x", Value::Int(5)).unwrap();
     g.commit_write();
     assert_eq!(
-        g.range_extremum_at("N", "x", Extremum::Min, g.commit_ts()),
+        g.range_extremum_at("N", "x", Extremum::Min, g.commit_ts())
+            .unwrap(),
         Some(Value::Int(5)),
         "the live value restores the pair"
     );
@@ -81,7 +87,7 @@ fn range_seek_scans_when_a_datetime_does_not_fit_the_order_key() {
     )
     .unwrap();
     g.commit_write();
-    g.materialize_range_index("N", "t");
+    g.materialize_range_index("N", "t").unwrap();
     assert!(g
         .lookup_range_seek(
             &["N".into()],
@@ -92,5 +98,6 @@ fn range_seek_scans_when_a_datetime_does_not_fit_the_order_key() {
             },
             g.commit_ts(),
         )
+        .unwrap()
         .is_none());
 }

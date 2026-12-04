@@ -66,7 +66,7 @@ impl Graph {
         let edit = self.tracked_node_edit(id, |scope| {
             scope.touches_node(&live.labels, live.props.iter().map(|(kid, _)| kid))
         });
-        self.finish_node_edit(edit, id, Some(&live));
+        self.finish_node_edit(edit, id, Some(&live))?;
         let before_shape = self.node_chain_shape(id);
         let before_array = self.nodes.array_bytes();
         install(&self.nodes, id, xmin, live);
@@ -280,7 +280,7 @@ impl Graph {
         };
         // The edited live view is in hand: hand it to the map before it
         // moves into the version chain, never re-read it from the map.
-        self.finish_node_edit(keys, id, Some(&n));
+        self.finish_node_edit(keys, id, Some(&n))?;
         self.put_node(id, n);
         self.bump_stats(|s| s.properties_set += props_set);
         self.push_redo(op);
@@ -454,7 +454,7 @@ impl Graph {
         }
         // ADR-0439: free the node's constrained tuple(s) from the live
         // version before the tombstone (entity guard first, map lock last).
-        self.constraint_keys_delete_node(id);
+        self.constraint_keys_delete_node(id)?;
         let ts = self.tombstone_ts();
         // The tombstone's dying labels, carried out of the `nodes` guard
         // so the reclamation candidates (ADR-0595) are appended after it

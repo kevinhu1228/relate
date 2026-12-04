@@ -154,7 +154,7 @@ fn run_case(backend: &str) {
         for rec in wal.replay(0).unwrap() {
             graph.apply_redo(rec.ops.clone(), rec.commit_ts).unwrap();
         }
-        graph.rebuild_indexes();
+        graph.rebuild_indexes().unwrap();
         graph
     });
     assert_eq!(buffered_graph.live_node_count(), FRAMES);

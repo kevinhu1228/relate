@@ -30,8 +30,9 @@ fn build(n: i64, value_of: impl Fn(i64) -> i64, distinct: Option<u64>) -> Build 
             growths.set(growths.get() + 1);
         }
         last.set(cap);
+        Ok(())
     };
-    feed_build((0..n).collect(), &mut st, &feed, distinct);
+    feed_build((0..n).collect(), &mut st, &feed, distinct).unwrap();
     Build {
         tail_growths: growths.get(),
         capacity: st.postings.capacities().0,

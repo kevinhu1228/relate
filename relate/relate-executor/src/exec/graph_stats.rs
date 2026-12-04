@@ -304,13 +304,19 @@ impl relate_planner::PatternStats for GraphStats<'_> {
         let Value::String(needle) = needle else {
             return None;
         };
-        Some(
-            self.with_label_property(label, property, |label_text, property_text| {
-                self.graph
-                    .pattern_contains_rows(label_text, property_text, &needle)
-            })
-            .unwrap_or(ContainsCount::SampleScan { rows: 0, scan: 0 }),
-        )
+        // An absent label is the measurable zero the by-name path answers.
+        let Some(read) = self.with_label_property(label, property, |label_text, property_text| {
+            self.graph
+                .pattern_contains_rows(label_text, property_text, &needle)
+        }) else {
+            return Some(ContainsCount::SampleScan { rows: 0, scan: 0 });
+        };
+        // A cost signal with no error channel: a column that cannot decode
+        // leaves the figure unmeasured, never a fabricated count.
+        let Ok(count) = read else {
+            return None;
+        };
+        Some(count)
     }
 
     /// The per-key statistics of the `(label, property)` pair, shared with

@@ -187,7 +187,7 @@ pub(crate) fn node_part(lo: i64, hi: i64, rows: u64, bytes: u64) -> crate::snaps
 pub(crate) fn commit_open_write(graph: &Graph, wal: &mut Wal) -> u64 {
     let ops = graph.take_redo();
     let ts = graph.pending_commit_ts();
-    graph.abort_write();
+    graph.abort_write().unwrap();
     wal.append_commit(ts, &ops).unwrap();
     graph.apply_redo(ops, ts).unwrap();
     ts

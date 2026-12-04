@@ -23,7 +23,7 @@ fn abort_write_rebuilds_adjacency() {
     g.begin_write().unwrap();
     g.create_rel(a, b, "R".into(), BTreeMap::new()).unwrap();
     take_adj_builds();
-    g.abort_write();
+    g.abort_write().unwrap();
     assert_eq!(take_adj_builds(), 1);
     assert_eq!(g.degree_out(a), [kept]);
     assert_eq!(g.degree_in(b), [kept]);

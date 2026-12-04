@@ -200,7 +200,7 @@ impl Graph {
                         theater.index_options.insert(name, options);
                     }
                     self.refresh_index_charge();
-                    self.materialize_detail(&detail);
+                    self.materialize_detail(&detail)?;
                     self.recompute_used();
                 }
                 RedoOp::PutDatabase {

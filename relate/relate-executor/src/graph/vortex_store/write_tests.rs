@@ -38,7 +38,7 @@ fn props(i: i64) -> BTreeMap<String, Value> {
 /// The store-off arm of this population, its indexes built for the readers.
 fn store_off(rows: i64) -> Graph {
     let graph = off_fixture(rows, props);
-    graph.rebuild_indexes();
+    graph.rebuild_indexes().unwrap();
     graph
 }
 
@@ -54,7 +54,7 @@ fn store_on(rows: i64, group_rows: usize) -> Graph {
         vec![("k", ints(k)), ("name", strings(name))],
         true,
     );
-    graph.rebuild_indexes();
+    graph.rebuild_indexes().unwrap();
     graph
 }
 
@@ -197,7 +197,7 @@ fn reader_write_abort_leaves_the_base_row_store_on_and_store_off() {
         graph.begin_write().unwrap();
         graph.set_property_node(id, "other", Value::Int(1)).unwrap();
         graph.set_property_node(id, "k", Value::Null).unwrap();
-        graph.abort_write();
+        graph.abort_write().unwrap();
         assert_eq!(graph.commit_ts(), base, "an abort publishes nothing");
         assert_eq!(
             graph

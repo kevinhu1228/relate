@@ -27,5 +27,8 @@ fn a_scan_route_in_list_seek_declines_to_the_callers_one_scan() {
     g.apply_redo(ops, 1).unwrap();
     let ts = g.commit_ts();
     let values = vec![Value::Int(0), Value::Int(1), Value::Int(2)];
-    assert!(g.lookup_equality_upto(&[], "k", &values, ts, 10).is_none());
+    assert!(g
+        .lookup_equality_upto(&[], "k", &values, ts, 10)
+        .unwrap()
+        .is_none());
 }

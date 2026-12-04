@@ -173,7 +173,7 @@ fn multi_element_slice_install_equals_one_element_slice_install() {
     for g in [&bulk, &serial] {
         g.set_commit_ts(1);
         g.finish_restore();
-        g.rebuild_indexes();
+        g.rebuild_indexes().unwrap();
     }
 
     let (bulk_nodes, bulk_rels) = live_rows(&bulk, 1);
@@ -207,7 +207,7 @@ fn restoring_a_node_twice_keeps_one_version_of_the_later_row() {
     g.finish_restore();
     // The open flow's single post-replay site owns the index rebuild — a
     // bare load (this test's shape) supplies it the same way.
-    g.rebuild_indexes();
+    g.rebuild_indexes().unwrap();
     assert_eq!(g.nodes.get(&3).unwrap().len(), 1);
     let node = g.node(3).unwrap().unwrap();
     assert_eq!(node.labels.as_slice(), ["New".to_string()].as_slice());
@@ -216,8 +216,14 @@ fn restoring_a_node_twice_keeps_one_version_of_the_later_row() {
         restored_node(3, "New", "second").properties
     );
     let no_props = BTreeMap::new();
-    assert_eq!(g.lookup_nodes(&["Old".into()], &no_props), Some(vec![]));
-    assert_eq!(g.lookup_nodes(&["New".into()], &no_props), Some(vec![3]));
+    assert_eq!(
+        g.lookup_nodes(&["Old".into()], &no_props).unwrap(),
+        Some(vec![])
+    );
+    assert_eq!(
+        g.lookup_nodes(&["New".into()], &no_props).unwrap(),
+        Some(vec![3])
+    );
 
     g.begin_write().unwrap();
     g.delete_node(3, false).unwrap();
@@ -432,7 +438,7 @@ fn checkpoint_load_and_wal_replay_build_adjacency_once() {
     for (ops, ts) in tail.into_iter().zip(2..) {
         opened.apply_replayed_redo(ops, ts).unwrap();
     }
-    opened.rebuild_indexes();
+    opened.rebuild_indexes().unwrap();
     assert_eq!(take_adj_builds(), 1);
 
     assert_eq!(opened.commit_ts(), writer.commit_ts());
@@ -542,7 +548,7 @@ fn compaction_restore_roundtrip_rebuilds_the_durable_shape() {
     for (ts, ops) in tail {
         opened.apply_replayed_redo(ops, ts).unwrap();
     }
-    opened.rebuild_indexes();
+    opened.rebuild_indexes().unwrap();
 
     assert_eq!(opened.commit_ts(), writer.commit_ts());
     // The restore rebuilt the durable shape (ADR-0608): the fold-sized
@@ -607,7 +613,7 @@ fn restore_seals_multi_hop_chunks_and_leaves_short_ones_delta() {
         opened.load_checkpoint_rel(rel).unwrap();
     }
     opened.finish_restore();
-    opened.rebuild_indexes();
+    opened.rebuild_indexes().unwrap();
 
     // The build ends with both arenas at exact size (ADR-0599): every
     // buffer at the capacity its floor charges, the byte buffer at its

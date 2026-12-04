@@ -245,7 +245,7 @@ pub(super) fn checkpoint_at(
 pub(super) fn finish_write(graph: &Graph) -> (Vec<RedoOp>, u64) {
     let ops = graph.take_redo();
     let ts = graph.pending_commit_ts();
-    graph.abort_write();
+    graph.abort_write().unwrap();
     (ops, ts)
 }
 

@@ -193,7 +193,7 @@ fn a_wide_checkpoint_copies_clean_rows_and_keeps_every_property() {
             .unwrap();
         let ops = opened.take_redo();
         let ts = opened.pending_commit_ts();
-        opened.abort_write();
+        opened.abort_write().unwrap();
         wal.append_commit(ts, &ops).unwrap();
         opened.apply_redo(ops, ts).unwrap();
         // The live state every row must still carry after the next

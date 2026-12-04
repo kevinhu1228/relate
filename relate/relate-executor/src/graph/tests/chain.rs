@@ -118,7 +118,7 @@ fn abort_of_the_creating_write_removes_the_slot() {
     let a = g.create_node(Vec::new(), BTreeMap::new()).unwrap();
     let b = g.create_node(Vec::new(), BTreeMap::new()).unwrap();
     let r = g.create_rel(a, b, "R".into(), BTreeMap::new()).unwrap();
-    g.abort_write();
+    g.abort_write().unwrap();
     assert!(!g.nodes.contains_key(&a) && !g.nodes.contains_key(&b));
     assert!(!g.rels.contains_key(&r));
     assert_eq!(g.used_bytes(), g.accounted_bytes());
@@ -130,7 +130,7 @@ fn abort_of_the_spilling_write_restores_the_inline_row() {
     g.begin_write().unwrap();
     g.set_property_node(id, "n", Value::Int(2)).unwrap();
     assert!(!node_inline(&g, id));
-    g.abort_write();
+    g.abort_write().unwrap();
     assert!(node_inline(&g, id));
     assert_eq!(node_versions(&g, id), [(1, 0)]);
     assert_eq!(node_n(&g, id, g.commit_ts()), Some(Value::Int(1)));
@@ -143,7 +143,7 @@ fn abort_of_a_later_version_pops_it_and_folds_a_lone_survivor() {
     set_n(&g, id, 2);
     g.begin_write().unwrap();
     g.set_property_node(id, "n", Value::Int(3)).unwrap();
-    g.abort_write();
+    g.abort_write().unwrap();
     assert_eq!(node_versions(&g, id), [(1, 2), (2, 0)]);
 
     // GC leaves one version; a later aborted write folds back to it.
@@ -151,7 +151,7 @@ fn abort_of_a_later_version_pops_it_and_folds_a_lone_survivor() {
     assert!(node_inline(&g, id));
     g.begin_write().unwrap();
     g.set_property_node(id, "n", Value::Int(4)).unwrap();
-    g.abort_write();
+    g.abort_write().unwrap();
     assert!(node_inline(&g, id));
     assert_eq!(node_versions(&g, id), [(2, 0)]);
     assert_eq!(node_n(&g, id, g.commit_ts()), Some(Value::Int(2)));
@@ -163,7 +163,7 @@ fn abort_of_a_delete_restores_the_inline_row() {
     g.begin_write().unwrap();
     g.delete_node(id, false).unwrap();
     assert_eq!(node_versions(&g, id), [(1, 2)]);
-    g.abort_write();
+    g.abort_write().unwrap();
     assert!(node_inline(&g, id));
     assert_eq!(node_n(&g, id, g.commit_ts()), Some(Value::Int(1)));
     assert_eq!(g.used_bytes(), g.accounted_bytes());

@@ -122,7 +122,7 @@ impl Graph {
     /// passes its own term to [`Graph::estimate_redo_delta_with_constraint_growth`].
     #[doc(hidden)]
     pub fn estimate_redo_delta(&self, ops: &[RedoOp]) -> Result<crate::memory::RedoDelta> {
-        let growth = self.estimate_constraint_key_entry_growth(ops);
+        let growth = self.estimate_constraint_key_entry_growth(ops)?;
         Ok(self
             .estimate_redo_delta_with_constraint_growth(ops, growth, self.dense_spans())?
             .0)

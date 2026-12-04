@@ -144,7 +144,7 @@ fn an_aborted_write_leaves_the_label_sets_untouched() {
     g.begin_write().unwrap();
     node(&g, &["A", "B"]);
     g.add_labels(b, &["A".to_string()]).unwrap();
-    g.abort_write();
+    g.abort_write().unwrap();
     assert_matches_scan(&g, "after abort");
     let view = ExecGraph::read(&g);
     let total: i64 = census_answer(&view, ORDERED[0])

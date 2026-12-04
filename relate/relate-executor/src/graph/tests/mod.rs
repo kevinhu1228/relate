@@ -732,17 +732,20 @@ fn string_contains_lookup_is_selective() {
     )
     .unwrap();
     g.commit_write();
-    g.materialize_text_index("C", "name");
+    g.materialize_text_index("C", "name").unwrap();
     let ids = g
         .lookup_string_contains_at(&["C".into()], "name", "needle", g.commit_ts())
+        .unwrap()
         .unwrap();
     assert_eq!(ids.len(), 1);
     let none = g
         .lookup_string_contains_at(&["C".into()], "name", "zzz", g.commit_ts())
+        .unwrap()
         .unwrap();
     assert!(none.is_empty());
     assert!(g
         .lookup_string_contains_at(&["C".into()], "name", "", g.commit_ts())
+        .unwrap()
         .is_none());
 }
 
@@ -757,19 +760,23 @@ fn short_contains_needle_does_not_seek() {
         )
         .unwrap();
     g.commit_write();
-    g.materialize_text_index("C", "name");
+    g.materialize_text_index("C", "name").unwrap();
     assert!(g
         .lookup_string_contains_at(&["C".into()], "name", "a", g.commit_ts())
+        .unwrap()
         .is_none());
     assert!(g
         .lookup_string_contains_at(&["C".into()], "name", "ab", g.commit_ts())
+        .unwrap()
         .is_none());
     let ids = g
         .lookup_string_contains_at(&["C".into()], "name", "xab", g.commit_ts())
+        .unwrap()
         .unwrap();
     assert_eq!(ids, vec![id]);
     let none = g
         .lookup_string_contains_at(&["C".into()], "name", "zzz", g.commit_ts())
+        .unwrap()
         .unwrap();
     assert!(none.is_empty());
     let r = crate::exec::test_support::exec_cypher(
@@ -795,9 +802,10 @@ fn string_prefix_lookup() {
     )
     .unwrap();
     g.commit_write();
-    g.materialize_range_index("C", "name");
+    g.materialize_range_index("C", "name").unwrap();
     let ids = g
         .lookup_string_prefix_at(&["C".into()], "name", "Ad", g.commit_ts())
+        .unwrap()
         .unwrap();
     assert_eq!(ids.len(), 1);
 }
@@ -824,20 +832,24 @@ fn string_index_is_lazy_until_first_seek() {
     assert_eq!(g.gram_pair_state("C", "name"), None);
     assert!(g
         .lookup_string_contains_at(&["C".into()], "name", "needle", g.commit_ts())
+        .unwrap()
         .is_none());
     assert!(g
         .lookup_string_prefix_at(&["C".into()], "name", "need", g.commit_ts())
+        .unwrap()
         .is_none());
-    g.materialize_text_index("C", "name");
+    g.materialize_text_index("C", "name").unwrap();
     let ids = g
         .lookup_string_contains_at(&["C".into()], "name", "needle", g.commit_ts())
+        .unwrap()
         .unwrap();
     assert_eq!(ids, vec![a]);
     let (grams, dirty) = g.gram_pair_state("C", "name").unwrap();
     assert!(grams > 0 && dirty == 0);
-    g.materialize_range_index("C", "name");
+    g.materialize_range_index("C", "name").unwrap();
     let ids = g
         .lookup_string_prefix_at(&["C".into()], "name", "need", g.commit_ts())
+        .unwrap()
         .unwrap();
     assert_eq!(ids, vec![a]);
 }
@@ -856,13 +868,18 @@ fn an_unaddressable_in_list_answers_empty_without_building_the_pair() {
     let kid = g.interner.get_id("k").unwrap();
     let labels = ["C".to_string()];
     let ts = g.commit_ts();
-    assert!(g.equality_postings_values(&labels, "k", &[], ts).is_empty());
+    assert!(g
+        .equality_postings_values(&labels, "k", &[], ts)
+        .unwrap()
+        .is_empty());
     assert!(g
         .equality_postings_values(&labels, "k", &[Value::Float(f64::NAN)], ts)
+        .unwrap()
         .is_empty());
     assert!(!g.prop_pair_built((lid, kid)), "no probe, no build");
     assert_eq!(
         g.equality_postings_values(&labels, "k", &[Value::Int(1)], ts)
+            .unwrap()
             .len(),
         1
     );
@@ -886,9 +903,10 @@ fn string_index_dirty_catchup_after_writes() {
         )
         .unwrap();
     g.commit_write();
-    g.materialize_text_index("C", "name");
+    g.materialize_text_index("C", "name").unwrap();
     let ids = g
         .lookup_string_contains_at(&["C".into()], "name", "needle", g.commit_ts())
+        .unwrap()
         .unwrap();
     assert_eq!(ids, vec![a]);
 
@@ -911,6 +929,7 @@ fn string_index_dirty_catchup_after_writes() {
     assert_eq!(dirty, 3, "create + two SETs dirty three nodes");
     let ids = g
         .lookup_string_contains_at(&["C".into()], "name", "needle", g.commit_ts())
+        .unwrap()
         .unwrap();
     assert_eq!(
         ids,
@@ -925,6 +944,7 @@ fn string_index_dirty_catchup_after_writes() {
     g.commit_write();
     let ids = g
         .lookup_string_contains_at(&["C".into()], "name", "needle", g.commit_ts())
+        .unwrap()
         .unwrap();
     assert_eq!(ids, vec![b]);
 }
@@ -940,10 +960,11 @@ fn string_index_add_labels_catchup() {
         )
         .unwrap();
     g.commit_write();
-    g.materialize_text_index("B", "name");
+    g.materialize_text_index("B", "name").unwrap();
     // The text index exists on an empty label, then the node moves into :B.
     let ids = g
         .lookup_string_contains_at(&["B".into()], "name", "needle", g.commit_ts())
+        .unwrap()
         .unwrap();
     assert!(ids.is_empty());
     g.begin_write().unwrap();
@@ -951,6 +972,7 @@ fn string_index_add_labels_catchup() {
     g.commit_write();
     let ids = g
         .lookup_string_contains_at(&["B".into()], "name", "needle", g.commit_ts())
+        .unwrap()
         .unwrap();
     assert_eq!(
         ids,
@@ -963,6 +985,7 @@ fn string_index_add_labels_catchup() {
     g.commit_write();
     let ids = g
         .lookup_string_contains_at(&["B".into()], "name", "needle", g.commit_ts())
+        .unwrap()
         .unwrap();
     assert!(ids.is_empty());
 }
@@ -989,13 +1012,15 @@ fn string_index_serves_pre_build_snapshot() {
     g.commit_write();
     // The index is built after the overwrite and still posts every version,
     // so the pinned snapshot matches the old string.
-    g.materialize_text_index("C", "name");
+    g.materialize_text_index("C", "name").unwrap();
     let ids = g
         .lookup_string_contains_at(&["C".into()], "name", "needle", old_ts)
+        .unwrap()
         .unwrap();
     assert_eq!(ids, vec![a]);
     let ids = g
         .lookup_string_contains_at(&["C".into()], "name", "needle", g.commit_ts())
+        .unwrap()
         .unwrap();
     assert!(ids.is_empty());
     drop(pin);
@@ -1021,15 +1046,18 @@ fn string_index_star_pair_covers_all_labels() {
     // An unlabeled CONTAINS is not covered by any one text index.
     assert!(g
         .lookup_string_contains_at(&[], "name", "needle", g.commit_ts())
+        .unwrap()
         .is_none());
-    g.materialize_text_index("A", "name");
-    g.materialize_text_index("B", "name");
+    g.materialize_text_index("A", "name").unwrap();
+    g.materialize_text_index("B", "name").unwrap();
     let ids = g
         .lookup_string_contains_at(&["A".into()], "name", "needle", g.commit_ts())
+        .unwrap()
         .unwrap();
     assert_eq!(ids, vec![a]);
     let ids = g
         .lookup_string_contains_at(&["B".into()], "name", "needle", g.commit_ts())
+        .unwrap()
         .unwrap();
     assert_eq!(ids, vec![b]);
 }
@@ -1084,13 +1112,15 @@ fn catalog_index_detail_builds_and_drop_discards() {
     .unwrap();
     let ids = g
         .lookup_string_contains_at(&["Book".into()], "title", "and", g.commit_ts())
+        .unwrap()
         .unwrap();
     assert_eq!(ids, vec![book]);
     assert!(g.used_bytes() > before);
     assert_eq!(g.used_bytes(), g.accounted_bytes());
-    g.rebuild_indexes();
+    g.rebuild_indexes().unwrap();
     let ids = g
         .lookup_string_contains_at(&["Book".into()], "title", "and", g.commit_ts())
+        .unwrap()
         .unwrap();
     assert_eq!(ids, vec![book]);
 
@@ -1103,6 +1133,7 @@ fn catalog_index_detail_builds_and_drop_discards() {
     .unwrap();
     assert!(g
         .lookup_string_contains_at(&["Book".into()], "title", "and", g.commit_ts())
+        .unwrap()
         .is_none());
     assert_eq!(g.used_bytes(), before);
     assert_eq!(g.used_bytes(), g.accounted_bytes());
@@ -1133,9 +1164,12 @@ fn catalog_index_detail_builds_and_drop_discards() {
             },
             g.commit_ts(),
         )
+        .unwrap()
         .unwrap();
     assert_eq!(ids, vec![place]);
-    let ids = g.lookup_string_prefix_at(&["Place".into()], "name", "Ad", g.commit_ts());
+    let ids = g
+        .lookup_string_prefix_at(&["Place".into()], "name", "Ad", g.commit_ts())
+        .unwrap();
     assert!(ids.is_none(), "name has no range index");
 
     let point = crate::redo::IndexDetailSpec {
@@ -1174,6 +1208,7 @@ fn catalog_index_detail_builds_and_drop_discards() {
             },
             g.commit_ts(),
         )
+        .unwrap()
         .unwrap();
     assert_eq!(ids, vec![place]);
     assert_eq!(g.used_bytes(), g.accounted_bytes());
@@ -1202,7 +1237,7 @@ fn abort_then_apply_redo_is_the_commit() {
     g.create_rel(a, b, "R".into(), BTreeMap::new()).unwrap();
     let ops = g.take_redo();
     let ts = g.pending_commit_ts();
-    g.abort_write();
+    g.abort_write().unwrap();
     assert_eq!(g.live_node_count(), 0);
     g.apply_redo(ops.clone(), ts).unwrap();
     assert_eq!(g.live_node_count(), 2);
@@ -1215,7 +1250,7 @@ fn abort_then_apply_redo_is_the_commit() {
 fn commit_via_replay(g: &Graph) -> Vec<RedoOp> {
     let ops = g.take_redo();
     let ts = g.pending_commit_ts();
-    g.abort_write();
+    g.abort_write().unwrap();
     g.apply_redo(ops.clone(), ts).unwrap();
     ops
 }
@@ -1356,6 +1391,7 @@ fn gc_drops_superseded_version_after_pin_releases() {
             &BTreeMap::from([("n".into(), Value::Int(1))]),
             g.commit_ts(),
         )
+        .unwrap()
         .unwrap();
     assert!(found.is_empty());
     let found = g
@@ -1364,6 +1400,7 @@ fn gc_drops_superseded_version_after_pin_releases() {
             &BTreeMap::from([("n".into(), Value::Int(2))]),
             g.commit_ts(),
         )
+        .unwrap()
         .unwrap();
     assert_eq!(found, vec![id]);
 }
@@ -1479,6 +1516,7 @@ fn gc_removes_deleted_node_from_label_index() {
     g.gc_versions();
     let found = g
         .lookup_nodes_at(&["A".into()], &BTreeMap::new(), g.commit_ts())
+        .unwrap()
         .unwrap();
     assert_eq!(found, vec![keep]);
     assert!(g.node_at(gone, g.commit_ts()).unwrap().is_none());

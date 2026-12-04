@@ -23,10 +23,14 @@ fn postings_see_relationships_created_before_and_after_the_build() {
 
     // The first probe builds the pair with one pass over `rels`.
     assert_eq!(
-        g.rel_equality_postings("R", "x", &Value::Int(1)),
+        g.rel_equality_postings("R", "x", &Value::Int(1)).unwrap(),
         vec![before]
     );
-    assert_eq!(g.rel_equality_postings_len("R", "x", &Value::Int(1)), 1);
+    assert_eq!(
+        g.rel_equality_postings_len("R", "x", &Value::Int(1))
+            .unwrap(),
+        1
+    );
 
     g.begin_write().unwrap();
     let after = g
@@ -34,12 +38,19 @@ fn postings_see_relationships_created_before_and_after_the_build() {
         .unwrap();
     g.commit_write();
 
-    let mut ids = g.rel_equality_postings("R", "x", &Value::Int(1));
+    let mut ids = g.rel_equality_postings("R", "x", &Value::Int(1)).unwrap();
     ids.sort_unstable();
     assert_eq!(ids, vec![before, after]);
-    assert_eq!(g.rel_equality_postings_len("R", "x", &Value::Int(1)), 2);
+    assert_eq!(
+        g.rel_equality_postings_len("R", "x", &Value::Int(1))
+            .unwrap(),
+        2
+    );
     // The new relationship is in no unrelated bucket.
-    assert!(g.rel_equality_postings("R", "x", &Value::Int(2)).is_empty());
+    assert!(g
+        .rel_equality_postings("R", "x", &Value::Int(2))
+        .unwrap()
+        .is_empty());
 }
 
 #[test]
@@ -51,17 +62,30 @@ fn a_set_after_the_build_dirty_marks_the_committed_pair() {
         .create_rel(a, b, "R".into(), props(Value::Int(1)))
         .unwrap();
     g.commit_write();
-    assert_eq!(g.rel_equality_postings("R", "x", &Value::Int(1)), vec![id]);
+    assert_eq!(
+        g.rel_equality_postings("R", "x", &Value::Int(1)).unwrap(),
+        vec![id]
+    );
 
     g.begin_write().unwrap();
     g.set_property_rel(id, "x", Value::Int(2));
     g.commit_write();
 
     // The new value's bucket picks the id up on the next probe...
-    assert_eq!(g.rel_equality_postings("R", "x", &Value::Int(2)), vec![id]);
+    assert_eq!(
+        g.rel_equality_postings("R", "x", &Value::Int(2)).unwrap(),
+        vec![id]
+    );
     // ... and the old value stays a superset (ADR-0063).
-    assert_eq!(g.rel_equality_postings("R", "x", &Value::Int(1)), vec![id]);
-    assert_eq!(g.rel_equality_postings_len("R", "x", &Value::Int(2)), 1);
+    assert_eq!(
+        g.rel_equality_postings("R", "x", &Value::Int(1)).unwrap(),
+        vec![id]
+    );
+    assert_eq!(
+        g.rel_equality_postings_len("R", "x", &Value::Int(2))
+            .unwrap(),
+        1
+    );
 }
 
 #[test]
@@ -74,7 +98,10 @@ fn a_collected_version_leaves_the_built_pair() {
         .unwrap();
     g.commit_write();
     // Build the pair first: GC prunes only built pairs.
-    assert_eq!(g.rel_equality_postings("R", "x", &Value::Int(1)), vec![id]);
+    assert_eq!(
+        g.rel_equality_postings("R", "x", &Value::Int(1)).unwrap(),
+        vec![id]
+    );
 
     g.begin_write().unwrap();
     g.delete_rel(id);
@@ -83,8 +110,15 @@ fn a_collected_version_leaves_the_built_pair() {
     g.gc_versions();
 
     assert!(g.rel(id).is_none());
-    assert!(g.rel_equality_postings("R", "x", &Value::Int(1)).is_empty());
-    assert_eq!(g.rel_equality_postings_len("R", "x", &Value::Int(1)), 0);
+    assert!(g
+        .rel_equality_postings("R", "x", &Value::Int(1))
+        .unwrap()
+        .is_empty());
+    assert_eq!(
+        g.rel_equality_postings_len("R", "x", &Value::Int(1))
+            .unwrap(),
+        0
+    );
 }
 
 #[test]
@@ -100,15 +134,22 @@ fn rebuild_rebuilds_the_same_postings() {
         .unwrap();
     g.commit_write();
 
-    let before = g.rel_equality_postings("R", "x", &Value::Int(1));
+    let before = g.rel_equality_postings("R", "x", &Value::Int(1)).unwrap();
     assert_eq!(before, vec![one]);
 
-    g.rebuild_indexes();
+    g.rebuild_indexes().unwrap();
 
-    let after = g.rel_equality_postings("R", "x", &Value::Int(1));
+    let after = g.rel_equality_postings("R", "x", &Value::Int(1)).unwrap();
     assert_eq!(after, before);
-    assert_eq!(g.rel_equality_postings("R", "x", &Value::Int(2)), vec![two]);
-    assert_eq!(g.rel_equality_postings_len("R", "x", &Value::Int(1)), 1);
+    assert_eq!(
+        g.rel_equality_postings("R", "x", &Value::Int(2)).unwrap(),
+        vec![two]
+    );
+    assert_eq!(
+        g.rel_equality_postings_len("R", "x", &Value::Int(1))
+            .unwrap(),
+        1
+    );
 }
 
 #[test]
@@ -125,22 +166,34 @@ fn nan_and_never_interned_names_return_nothing() {
 
     assert!(g
         .rel_equality_postings("R", "x", &Value::Float(f64::NAN))
+        .unwrap()
         .is_empty());
     assert_eq!(
-        g.rel_equality_postings_len("R", "x", &Value::Float(f64::NAN)),
+        g.rel_equality_postings_len("R", "x", &Value::Float(f64::NAN))
+            .unwrap(),
         0
     );
     assert!(g
         .rel_equality_postings("Never", "x", &Value::Int(1))
+        .unwrap()
         .is_empty());
     assert!(g
         .rel_equality_postings("R", "never", &Value::Int(1))
+        .unwrap()
         .is_empty());
-    assert_eq!(g.rel_equality_postings_len("Never", "x", &Value::Int(1)), 0);
-    assert_eq!(g.rel_equality_postings_len("R", "never", &Value::Int(1)), 0);
+    assert_eq!(
+        g.rel_equality_postings_len("Never", "x", &Value::Int(1))
+            .unwrap(),
+        0
+    );
+    assert_eq!(
+        g.rel_equality_postings_len("R", "never", &Value::Int(1))
+            .unwrap(),
+        0
+    );
     // The NaN write did not disturb the indexable bucket.
     assert_eq!(
-        g.rel_equality_postings("R", "x", &Value::Int(1)),
+        g.rel_equality_postings("R", "x", &Value::Int(1)).unwrap(),
         vec![found]
     );
 }
@@ -155,13 +208,18 @@ fn probes_stay_current_beside_concurrent_commits() {
     // Build the pair before the commits.
     assert!(g
         .rel_equality_postings("R", "x", &Value::Int(-1))
+        .unwrap()
         .is_empty());
 
     let deadline = Instant::now() + Duration::from_secs(10);
     let reader = {
         let g = Arc::clone(&g);
         std::thread::spawn(move || loop {
-            if g.rel_equality_postings("R", "x", &Value::Int(-1)).len() >= 500 {
+            if g.rel_equality_postings("R", "x", &Value::Int(-1))
+                .unwrap()
+                .len()
+                >= 500
+            {
                 break;
             }
             assert!(
@@ -194,7 +252,7 @@ fn probes_stay_current_beside_concurrent_commits() {
         start.elapsed()
     );
 
-    let mut ids = g.rel_equality_postings("R", "x", &Value::Int(-1));
+    let mut ids = g.rel_equality_postings("R", "x", &Value::Int(-1)).unwrap();
     ids.sort_unstable();
     assert_eq!(ids, (0..500).collect::<Vec<_>>());
 }

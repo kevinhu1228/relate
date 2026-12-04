@@ -1,7 +1,7 @@
 //! Relationship equality seeks over the overlay (ADR-0185): the committed
 //! graph's lazy relationship postings plus the scratch twin.
 
-use relate_core::{RelId, Value};
+use relate_core::{RelId, Result, Value};
 
 use super::ExecGraph;
 
@@ -18,12 +18,15 @@ impl<'a> ExecGraph<'a> {
         rel_type: &str,
         key: &str,
         value: &Value,
-    ) -> Vec<RelId> {
-        self.merged_candidates(self.base.rel_equality_postings(rel_type, key, value), |s| {
-            s.batch
-                .rel_prop_ix
-                .seek(&s.batch.rels, rel_type, key, value)
-        })
+    ) -> Result<Vec<RelId>> {
+        Ok(self.merged_candidates(
+            self.base.rel_equality_postings(rel_type, key, value)?,
+            |s| {
+                s.batch
+                    .rel_prop_ix
+                    .seek(&s.batch.rels, rel_type, key, value)
+            },
+        ))
     }
 
     /// The committed-plus-scratch bucket length for `(rel_type, key) = value`
@@ -35,15 +38,15 @@ impl<'a> ExecGraph<'a> {
         rel_type: &str,
         key: &str,
         value: &Value,
-    ) -> usize {
-        self.merged_len(
-            self.base.rel_equality_postings_len(rel_type, key, value),
+    ) -> Result<usize> {
+        Ok(self.merged_len(
+            self.base.rel_equality_postings_len(rel_type, key, value)?,
             |s| {
                 s.batch
                     .rel_prop_ix
                     .seek_len(&s.batch.rels, rel_type, key, value)
             },
-        )
+        ))
     }
 }
 

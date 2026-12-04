@@ -284,20 +284,26 @@ fn matrix_window(
         return None;
     }
     let dim = prepared.dimension();
-    graph
-        .base()
-        .with_vector_matrix(label, property, graph.snapshot_ts(), dim, |matrix| {
-            let mut top = TopWindow::new(0, limit);
-            for (id, row) in matrix.rows() {
-                let Some(score) = similarity_row(*metric, prepared, row) else {
-                    continue;
-                };
-                // The matrix serves this snapshot, so the row's node is
-                // visible in it.
-                top.push_if_passes(score, id, || node_filters_pass(graph, id, filters))?;
-            }
-            Ok(top)
-        })
+    let window =
+        graph
+            .base()
+            .with_vector_matrix(label, property, graph.snapshot_ts(), dim, |matrix| {
+                let mut top = TopWindow::new(0, limit);
+                for (id, row) in matrix.rows() {
+                    let Some(score) = similarity_row(*metric, prepared, row) else {
+                        continue;
+                    };
+                    // The matrix serves this snapshot, so the row's node is
+                    // visible in it.
+                    top.push_if_passes(score, id, || node_filters_pass(graph, id, filters))?;
+                }
+                Ok(top)
+            });
+    match window {
+        Ok(Some(result)) => Some(result),
+        Ok(None) => None,
+        Err(error) => Some(Err(error)),
+    }
 }
 
 #[cfg(test)]

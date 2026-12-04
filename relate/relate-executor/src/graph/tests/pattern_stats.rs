@@ -47,7 +47,7 @@ fn pattern_stats_follow_labels_indexes_and_rel_deletes() {
         None
     );
 
-    g.materialize_range_index("Place", "name");
+    g.materialize_range_index("Place", "name").unwrap();
     assert_eq!(
         g.pattern_equality_rows("Place", "name", &Value::String("Manila".into())),
         Some(1)
@@ -57,20 +57,20 @@ fn pattern_stats_follow_labels_indexes_and_rel_deletes() {
         Some(0)
     );
 
-    g.materialize_text_index("Tag", "name");
+    g.materialize_text_index("Tag", "name").unwrap();
     assert_eq!(
-        g.pattern_contains_rows("Tag", "name", "pernicus"),
+        g.pattern_contains_rows("Tag", "name", "pernicus").unwrap(),
         ContainsCount::TextIndex(1)
     );
     assert_eq!(
-        g.pattern_contains_rows("Tag", "name", "zzz"),
+        g.pattern_contains_rows("Tag", "name", "zzz").unwrap(),
         ContainsCount::TextIndex(0)
     );
     // No TEXT index on Place: LABS-643's sampled estimate, exact at this
     // size (both Place nodes sit inside the sample bound), carrying the
     // label bucket's rows as the scan floor (the compound's ADR).
     assert_eq!(
-        g.pattern_contains_rows("Place", "name", "Manila"),
+        g.pattern_contains_rows("Place", "name", "Manila").unwrap(),
         ContainsCount::SampleScan { rows: 1, scan: 2 }
     );
 
@@ -83,7 +83,7 @@ fn pattern_stats_follow_labels_indexes_and_rel_deletes() {
     g.begin_write().unwrap();
     g.create_rel(person, manila, "LIVES_IN".into(), BTreeMap::new())
         .unwrap();
-    g.abort_write();
+    g.abort_write().unwrap();
     assert_eq!(g.pattern_rel_type_rows("LIVES_IN"), 2);
 }
 
@@ -125,18 +125,21 @@ fn sampled_contains_counts_exactly_inside_the_bound_and_extrapolates_beyond() {
     g.commit_write();
 
     assert_eq!(
-        g.pattern_contains_rows("Small", "name", "Copernicus"),
+        g.pattern_contains_rows("Small", "name", "Copernicus")
+            .unwrap(),
         ContainsCount::SampleScan { rows: 1, scan: 3 }
     );
     assert_eq!(
-        g.pattern_contains_rows("AllMatch", "name", "Copernicus"),
+        g.pattern_contains_rows("AllMatch", "name", "Copernicus")
+            .unwrap(),
         ContainsCount::SampleScan {
             rows: big as u64,
             scan: big as u64,
         }
     );
     assert_eq!(
-        g.pattern_contains_rows("NoMatch", "name", "Copernicus"),
+        g.pattern_contains_rows("NoMatch", "name", "Copernicus")
+            .unwrap(),
         ContainsCount::SampleScan {
             rows: big as u64 / 100,
             scan: big as u64,
@@ -163,7 +166,10 @@ fn sampled_contains_extrapolates_the_fraction_within_a_band() {
         .unwrap();
     }
     g.commit_write();
-    let rows = match g.pattern_contains_rows("Half", "name", "Copernicus") {
+    let rows = match g
+        .pattern_contains_rows("Half", "name", "Copernicus")
+        .unwrap()
+    {
         ContainsCount::SampleScan { rows, .. } => rows,
         other => panic!("expected the sampled estimate, got {other:?}"),
     };
@@ -194,7 +200,8 @@ fn sampled_contains_resamples_after_a_commit_moves_the_epoch() {
     .unwrap();
     g.commit_write();
     assert_eq!(
-        g.pattern_contains_rows("Tag", "name", "Copernicus"),
+        g.pattern_contains_rows("Tag", "name", "Copernicus")
+            .unwrap(),
         ContainsCount::SampleScan { rows: 1, scan: 2 }
     );
     g.begin_write().unwrap();
@@ -205,7 +212,8 @@ fn sampled_contains_resamples_after_a_commit_moves_the_epoch() {
     .unwrap();
     g.commit_write();
     assert_eq!(
-        g.pattern_contains_rows("Tag", "name", "Copernicus"),
+        g.pattern_contains_rows("Tag", "name", "Copernicus")
+            .unwrap(),
         ContainsCount::SampleScan { rows: 2, scan: 3 }
     );
 }
@@ -229,15 +237,15 @@ fn sampled_contains_answers_zero_for_uninterned_names_and_non_strings() {
     .unwrap();
     g.commit_write();
     assert_eq!(
-        g.pattern_contains_rows("NoLabel", "name", "x"),
+        g.pattern_contains_rows("NoLabel", "name", "x").unwrap(),
         ContainsCount::SampleScan { rows: 0, scan: 0 }
     );
     assert_eq!(
-        g.pattern_contains_rows("Tag", "nokey", "x"),
+        g.pattern_contains_rows("Tag", "nokey", "x").unwrap(),
         ContainsCount::SampleScan { rows: 0, scan: 1 }
     );
     assert_eq!(
-        g.pattern_contains_rows("Num", "name", "7"),
+        g.pattern_contains_rows("Num", "name", "7").unwrap(),
         ContainsCount::SampleScan { rows: 0, scan: 1 }
     );
 }

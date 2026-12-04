@@ -106,7 +106,7 @@ pub trait GraphImport: GraphExport + Sync {
         self.load_checkpoint_rels(std::slice::from_ref(&rel))
     }
     fn apply_replayed_redo(&self, ops: Vec<RedoOp>, commit_ts: u64) -> Result<()>;
-    fn rebuild_indexes(&self);
+    fn rebuild_indexes(&self) -> Result<()>;
     fn restore_graph_type_spec(&self, spec: Option<&str>) -> Result<()>;
     fn restore_legacy_enforced_constraints(&self, constraints: Vec<Constraint>) -> Result<()>;
 }

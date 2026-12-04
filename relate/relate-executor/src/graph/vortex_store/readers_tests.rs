@@ -136,7 +136,7 @@ fn reader_export_prop_keys_and_point_reads_serve_every_promoted_key() {
 fn reader_export_label_rebuild_never_reads_the_source() {
     let (g, _) = restored_population();
     let before = g.column_source_structure_bytes();
-    g.rebuild_indexes();
+    g.rebuild_indexes().unwrap();
     assert_eq!(
         g.column_source_structure_bytes(),
         before,

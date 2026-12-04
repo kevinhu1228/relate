@@ -102,7 +102,7 @@ impl Seek {
         graph: &ExecGraph<'_>,
         labels: &[String],
         cap: Option<usize>,
-    ) -> Option<ServedIds> {
+    ) -> Result<Option<ServedIds>> {
         let ids = match self {
             Seek::Ids(ids) => ids
                 .iter()
@@ -110,20 +110,41 @@ impl Seek {
                 .filter(|&id| graph.node_exists(id))
                 .collect(),
             Seek::Text(key, StringSeek::Contains(n)) => {
-                graph.lookup_string_contains(labels, key, n)?
+                let Some(ids) = graph.lookup_string_contains(labels, key, n)? else {
+                    return Ok(None);
+                };
+                ids
             }
-            Seek::Text(key, StringSeek::Prefix(n)) => graph.lookup_string_prefix(labels, key, n)?,
-            Seek::Range(key, seek) => match cap {
-                Some(cap) if self.is_point() => graph.lookup_point_upto(labels, key, seek, cap)?,
-                _ => graph.lookup_range(labels, key, seek)?,
-            },
-            Seek::Spatial(key, seek) => graph.lookup_spatial(labels, key, seek)?,
+            Seek::Text(key, StringSeek::Prefix(n)) => {
+                let Some(ids) = graph.lookup_string_prefix(labels, key, n)? else {
+                    return Ok(None);
+                };
+                ids
+            }
+            Seek::Range(key, seek) => {
+                let served = match cap {
+                    Some(cap) if self.is_point() => {
+                        graph.lookup_point_upto(labels, key, seek, cap)?
+                    }
+                    _ => graph.lookup_range(labels, key, seek)?,
+                };
+                let Some(ids) = served else {
+                    return Ok(None);
+                };
+                ids
+            }
+            Seek::Spatial(key, seek) => {
+                let Some(ids) = graph.lookup_spatial(labels, key, seek)? else {
+                    return Ok(None);
+                };
+                ids
+            }
         };
-        Some(if self.indexed() {
+        Ok(Some(if self.indexed() {
             ServedIds::Superset(ids)
         } else {
             ServedIds::Exact(ids)
-        })
+        }))
     }
 
     /// `Some(n)` is an upper bound on the ids this seek would materialize.
@@ -217,7 +238,7 @@ impl ServedIds {
                 // search on the sorted slice — no per-statement hash set
                 // (LABS-803's `make_hash<i64>` churn).
                 let eq = graph
-                    .lookup_nodes(labels, &props)
+                    .lookup_nodes(labels, &props)?
                     .expect("props non-empty: lookup_nodes always serves");
                 ids.retain(|id| eq.binary_search(id).is_ok());
                 Ok(ids)

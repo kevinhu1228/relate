@@ -281,7 +281,7 @@ fn checkpoint_rejects_forged_part_metrics_without_replacing_old_files() {
         .unwrap();
     let ops = graph.take_redo();
     let ts = graph.pending_commit_ts();
-    graph.abort_write();
+    graph.abort_write().unwrap();
     graph.apply_redo(ops, ts).unwrap();
     relate_storage::checkpoint_at(&store, &graph, 0, ts, None).unwrap();
     drop(store);
@@ -545,7 +545,7 @@ fn public_open_restores_last_supported_parquet_node_id() {
         .unwrap();
     let ops = graph.take_redo();
     let ts = graph.pending_commit_ts();
-    graph.abort_write();
+    graph.abort_write().unwrap();
     graph.apply_redo(ops, ts).unwrap();
     relate_storage::checkpoint_at(&target, &graph, 0, ts, None).unwrap();
     drop(target);
@@ -578,7 +578,7 @@ fn public_open_restores_last_supported_parquet_rel_id() {
         .unwrap();
     let ops = graph.take_redo();
     let ts = graph.pending_commit_ts();
-    graph.abort_write();
+    graph.abort_write().unwrap();
     graph.apply_redo(ops, ts).unwrap();
     relate_storage::checkpoint_at(&target, &graph, 0, ts, None).unwrap();
     drop(target);

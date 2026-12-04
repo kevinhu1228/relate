@@ -157,7 +157,7 @@ fn profile_point_index_end_to_end() {
     }
     g.commit_write();
     let t0 = Instant::now();
-    g.materialize_point_index("P", "loc");
+    g.materialize_point_index("P", "loc").unwrap();
     let build = t0.elapsed();
     println!("[e2e] n={n} materialize={build:?}");
 
@@ -181,6 +181,7 @@ fn profile_point_index_end_to_end() {
             };
             result_sizes.push(
                 g.lookup_spatial_seek(&["P".into()], "loc", &seek, g.commit_ts())
+                    .unwrap()
                     .unwrap()
                     .len(),
             );
@@ -210,6 +211,7 @@ fn profile_point_index_end_to_end() {
     let t = Instant::now();
     let drained = g
         .lookup_spatial_seek(&["P".into()], "loc", &seek, g.commit_ts())
+        .unwrap()
         .unwrap()
         .len();
     println!(

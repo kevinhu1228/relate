@@ -42,7 +42,7 @@ fn props(i: i64) -> BTreeMap<String, Value> {
 /// The store-off arm of this population, its indexes built for the readers.
 fn store_off(rows: i64) -> Graph {
     let graph = off_fixture(rows, props);
-    graph.rebuild_indexes();
+    graph.rebuild_indexes().unwrap();
     graph
 }
 
@@ -51,7 +51,7 @@ fn store_off(rows: i64) -> Graph {
 fn store_on(rows: i64, group_rows: usize) -> Graph {
     let cells: Vec<Option<i64>> = (0..rows).map(|i| Some(i % 16)).collect();
     let graph = on_fixture(rows, group_rows, props, vec![(PROMOTED, ints(cells))], true);
-    graph.rebuild_indexes();
+    graph.rebuild_indexes().unwrap();
     graph
 }
 
@@ -71,26 +71,34 @@ fn reader_index_label_and_postings_match_store_off() {
 
     // The lazy equality postings: unique ids per `i`, 16 buckets on `k`.
     for value in 0..16 {
-        let mut on_ids = on.equality_postings("Item", PROMOTED, &Value::Int(value));
-        let mut off_ids = off.equality_postings("Item", PROMOTED, &Value::Int(value));
+        let mut on_ids = on
+            .equality_postings("Item", PROMOTED, &Value::Int(value))
+            .unwrap();
+        let mut off_ids = off
+            .equality_postings("Item", PROMOTED, &Value::Int(value))
+            .unwrap();
         on_ids.sort_unstable();
         off_ids.sort_unstable();
         assert_eq!(on_ids, off_ids, "equality bucket for k = {value}");
     }
 
     // The declared RANGE pair's build and its re-check.
-    on.materialize_range_index("Item", PROMOTED);
-    off.materialize_range_index("Item", PROMOTED);
+    on.materialize_range_index("Item", PROMOTED).unwrap();
+    off.materialize_range_index("Item", PROMOTED).unwrap();
     let seek = BTreeMap::from([(PROMOTED.to_string(), Value::Int(3))]);
     let labels = vec!["Item".to_string()];
     assert_eq!(
-        on.lookup_nodes_at(&labels, &seek, on.commit_ts()).unwrap(),
+        on.lookup_nodes_at(&labels, &seek, on.commit_ts())
+            .unwrap()
+            .unwrap(),
         off.lookup_nodes_at(&labels, &seek, off.commit_ts())
+            .unwrap()
             .unwrap(),
         "the declared pair serves the same ids"
     );
     assert!(!off
         .lookup_nodes_at(&labels, &seek, off.commit_ts())
+        .unwrap()
         .unwrap()
         .is_empty());
 }
@@ -108,7 +116,8 @@ fn reader_index_pair_walk_serves_the_promoted_value_store_on() {
     let ts = on.commit_ts();
     for id in on.all_node_ids_at(ts) {
         let mut values = Vec::new();
-        on.for_each_node_pair_value(id, lid, kid, |value, _| values.push(value.clone()));
+        on.for_each_node_pair_value(id, lid, kid, |value, _| values.push(value.clone()))
+            .unwrap();
         assert_eq!(values, vec![Value::Int(id % 16)], "node {id} pair walk");
     }
 }
@@ -248,7 +257,7 @@ fn reader_index_vector_matrix_matches_store_off() {
             let part = table(&ids, vec![(PROMOTED, ints(cells))], 8);
             graph.attach_column_source(Arc::new(ColumnSource::new(vec![part], 1 << 20, ts)));
         }
-        graph.rebuild_indexes();
+        graph.rebuild_indexes().unwrap();
         graph
     };
     let mut rows = Vec::new();
@@ -261,6 +270,7 @@ fn reader_index_vector_matrix_matches_store_off() {
                 rows.sort_by_key(|(id, _)| *id);
                 rows
             })
+            .expect("a store-on matrix reads its rows")
             .expect("the matrix serves the exact rows");
         rows.push(scan);
     }
@@ -280,7 +290,9 @@ fn reader_index_equality_build_stream_independent_of_group_count() {
     let mut buckets = Vec::new();
     for graph in [&short, &long] {
         let _ = take_stream_peak();
-        let ids = graph.equality_postings("Item", PROMOTED, &Value::Int(1));
+        let ids = graph
+            .equality_postings("Item", PROMOTED, &Value::Int(1))
+            .unwrap();
         peaks.push(take_stream_peak());
         buckets.push(ids.len());
     }

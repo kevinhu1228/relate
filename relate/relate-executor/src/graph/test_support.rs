@@ -209,7 +209,7 @@ pub(crate) fn doomed_rel(g: &Graph, a: NodeId, b: NodeId, rel_type: &str) -> Rel
 /// modules outside the graph tree (the pattern-walk candidate tests,
 /// LABS-1083): `materialize_range_index` itself stays `pub(super)`.
 pub(crate) fn range_index(g: &Graph, label: &str, property: &str) {
-    g.materialize_range_index(label, property);
+    g.materialize_range_index(label, property).unwrap();
 }
 
 /// The out-of-window temporal the range-index tests build: a year past the

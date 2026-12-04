@@ -118,14 +118,14 @@ fn seeded_mate_gain(g: &Graph, crossing: &[RedoOp], mate: &[RedoOp]) -> (i64, i6
     let (_, advanced) = g
         .estimate_redo_delta_with_constraint_growth(
             crossing,
-            g.estimate_constraint_key_entry_growth(crossing),
+            g.estimate_constraint_key_entry_growth(crossing).unwrap(),
             seed,
         )
         .unwrap();
     let (seeded, _) = g
         .estimate_redo_delta_with_constraint_growth(
             mate,
-            g.estimate_constraint_key_entry_growth(mate),
+            g.estimate_constraint_key_entry_growth(mate).unwrap(),
             advanced,
         )
         .unwrap();

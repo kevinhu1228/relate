@@ -546,14 +546,21 @@ impl<'c> ConstraintCheck<'c> {
     /// choice of ADR-0184. `len_of` maps a property index to its bucket
     /// size. A single-property constraint selects 0 without consulting the
     /// lookup.
-    fn select_property(&self, len_of: impl Fn(usize) -> usize) -> usize {
+    fn select_property(&self, len_of: impl Fn(usize) -> Result<usize>) -> Result<usize> {
         let count = self.def.properties.len();
         if count <= 1 {
-            return 0;
+            return Ok(0);
         }
-        // `min_by_key` returns the first of equal minima — the
-        // ties-to-the-lowest-index contract.
-        (0..count).min_by_key(|&i| len_of(i)).unwrap_or(0)
+        // The first of equal minima — the ties-to-the-lowest-index
+        // contract.
+        let mut best: Option<(usize, usize)> = None;
+        for i in 0..count {
+            let len = len_of(i)?;
+            if best.is_none_or(|(_, least)| len < least) {
+                best = Some((i, len));
+            }
+        }
+        Ok(best.map(|(i, _)| i).unwrap_or(0))
     }
 
     /// Live entities other than `x` of the constraint's label or type whose
@@ -569,9 +576,9 @@ impl<'c> ConstraintCheck<'c> {
         if properties.is_empty() || values.len() != properties.len() {
             return Ok(Vec::new());
         }
-        let i = self.select_property(|i| self.bucket_len(graph, i, values));
+        let i = self.select_property(|i| self.bucket_len(graph, i, values))?;
         let mut partners = Vec::new();
-        for y in self.candidates(graph, i, values) {
+        for y in self.candidates(graph, i, values)? {
             graph.cancel_tick()?;
             if y == x {
                 continue;
@@ -587,7 +594,7 @@ impl<'c> ConstraintCheck<'c> {
     /// The committed-plus-scratch equality bucket size of the i'th
     /// constrained property: the node pairs or the lazy relationship pairs
     /// (ADR-0185), by entity kind.
-    fn bucket_len(&self, graph: &ExecGraph<'_>, i: usize, values: &[Value]) -> usize {
+    fn bucket_len(&self, graph: &ExecGraph<'_>, i: usize, values: &[Value]) -> Result<usize> {
         match &self.target {
             Target::Node { .. } => {
                 graph.equality_bucket_len(&self.def.label, &self.def.properties[i], &values[i])
@@ -599,7 +606,7 @@ impl<'c> ConstraintCheck<'c> {
     }
 
     /// The candidate ids of the i'th constrained property, by entity kind.
-    fn candidates(&self, graph: &ExecGraph<'_>, i: usize, values: &[Value]) -> Vec<i64> {
+    fn candidates(&self, graph: &ExecGraph<'_>, i: usize, values: &[Value]) -> Result<Vec<i64>> {
         match &self.target {
             Target::Node { .. } => {
                 graph.equality_candidates(&self.def.label, &self.def.properties[i], &values[i])

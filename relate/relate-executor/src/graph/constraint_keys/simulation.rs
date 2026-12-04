@@ -343,15 +343,15 @@ fn project<'v>(
 /// (ADR-0734 point 8).
 fn project_owned(
     keys: &HashSet<u32>,
-    mut lookup: impl FnMut(u32) -> Option<Value>,
-) -> CompactProps {
+    mut lookup: impl FnMut(u32) -> Result<Option<Value>>,
+) -> Result<CompactProps> {
     let mut out = CompactProps::default();
     for &kid in keys {
-        if let Some(value) = lookup(kid) {
+        if let Some(value) = lookup(kid)? {
             out.set(kid, value);
         }
     }
-    out
+    Ok(out)
 }
 
 impl ConstraintKeyScope {
@@ -359,11 +359,15 @@ impl ConstraintKeyScope {
     /// guard but cloning only the labels/type and the constrained values.
     /// A restored node's promoted keys come from the column source
     /// (ADR-0734 point 8), never from the compact record that dropped them.
-    fn committed_view(&self, graph: &Graph, entity: EntityId) -> Option<KeyView> {
+    fn committed_view(&self, graph: &Graph, entity: EntityId) -> Result<Option<KeyView>> {
         match entity {
             EntityId::Node(id) => {
-                let vers = graph.nodes.get(&id)?;
-                let live = live_version(&vers)?;
+                let Some(vers) = graph.nodes.get(&id) else {
+                    return Ok(None);
+                };
+                let Some(live) = live_version(&vers) else {
+                    return Ok(None);
+                };
                 let labels = live
                     .live
                     .labels
@@ -371,20 +375,22 @@ impl ConstraintKeyScope {
                     .copied()
                     .filter(|label| self.node_labels.contains(label))
                     .collect();
-                Some(KeyView::Node {
-                    labels,
-                    props: project_owned(&self.node_keys, |kid| {
-                        graph.prop_for_version(id, &live, kid).ok().flatten()
-                    }),
-                })
+                let props = project_owned(&self.node_keys, |kid| {
+                    graph.prop_for_version(id, &live, kid)
+                })?;
+                Ok(Some(KeyView::Node { labels, props }))
             }
             EntityId::Rel(id) => {
-                let vers = graph.rels.get(&id)?;
-                let live = live_version(&vers)?;
-                Some(KeyView::Rel {
+                let Some(vers) = graph.rels.get(&id) else {
+                    return Ok(None);
+                };
+                let Some(live) = live_version(&vers) else {
+                    return Ok(None);
+                };
+                Ok(Some(KeyView::Rel {
                     type_id: live.live.type_id,
                     props: self.rel_props(&graph.interner, &live.live.payload),
-                })
+                }))
             }
         }
     }
@@ -489,38 +495,38 @@ impl<'g> SlotSimulation<'g> {
     /// guarded once in [`Self::edit_tracked_props`], a label edit returns
     /// before touching state when out of scope), so the op is
     /// classified once and applied once.
-    pub(super) fn apply_tuple(&mut self, op: TupleOp<'_>) {
-        self.apply_tuple_inner(op);
+    pub(super) fn apply_tuple(&mut self, op: TupleOp<'_>) -> Result<()> {
+        self.apply_tuple_inner(op)
     }
 
     /// Classify and simulate one raw op — the replay loop's form, where the
     /// op is not classified yet.
-    pub(super) fn simulate_redo(&mut self, op: &RedoOp) {
+    pub(super) fn simulate_redo(&mut self, op: &RedoOp) -> Result<()> {
         match constraint_effect(op) {
             ConstraintOp::Introduce(tuple_op) | ConstraintOp::Free(tuple_op) => {
                 self.apply_tuple_inner(tuple_op)
             }
-            ConstraintOp::Ddl(_) | ConstraintOp::Irrelevant => {}
+            ConstraintOp::Ddl(_) | ConstraintOp::Irrelevant => Ok(()),
         }
     }
 
     /// Lazy-init the entity's `(before, after)` pair from the committed
     /// view, in first-touch order, and hand back the pair.
-    fn track(&mut self, entity: EntityId) -> &mut (Option<KeyView>, Option<KeyView>) {
+    fn track(&mut self, entity: EntityId) -> Result<&mut (Option<KeyView>, Option<KeyView>)> {
         match self.slots.entry(entity) {
-            std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
+            std::collections::hash_map::Entry::Occupied(entry) => Ok(entry.into_mut()),
             std::collections::hash_map::Entry::Vacant(entry) => {
-                let view = self.scope.committed_view(self.graph, entity);
+                let view = self.scope.committed_view(self.graph, entity)?;
                 self.order.push(entity);
-                entry.insert((view.clone(), view))
+                Ok(entry.insert((view.clone(), view)))
             }
         }
     }
 
     /// The entity's mutable after-view, lazily seeded from its committed
     /// state.
-    fn state(&mut self, entity: EntityId) -> &mut Option<KeyView> {
-        &mut self.track(entity).1
+    fn state(&mut self, entity: EntityId) -> Result<&mut Option<KeyView>> {
+        Ok(&mut self.track(entity)?.1)
     }
 
     /// Apply one property edit to the entity's tracked after-view: resolve
@@ -532,27 +538,28 @@ impl<'g> SlotSimulation<'g> {
         entity: EntityId,
         key: &str,
         edit: impl FnOnce(&mut CompactProps, u32),
-    ) {
+    ) -> Result<()> {
         let Some(kid) = self.graph.interner.get_id(key) else {
-            return;
+            return Ok(());
         };
         let in_scope = match entity {
             EntityId::Node(_) => self.scope.touches_node_key(kid),
             EntityId::Rel(_) => self.scope.touches_rel_key(kid),
         };
         if !in_scope {
-            return;
+            return Ok(());
         }
-        match (entity, self.state(entity).as_mut()) {
+        match (entity, self.state(entity)?.as_mut()) {
             (EntityId::Node(_), Some(KeyView::Node { props, .. }))
             | (EntityId::Rel(_), Some(KeyView::Rel { props, .. })) => edit(props, kid),
             _ => {}
         }
+        Ok(())
     }
 
     /// The per-variant view transition of one tuple-changing op — the only
     /// place that needs the op's payload, and exhaustive over [`TupleOp`].
-    fn apply_tuple_inner(&mut self, op: TupleOp<'_>) {
+    fn apply_tuple_inner(&mut self, op: TupleOp<'_>) -> Result<()> {
         match op {
             TupleOp::CreateNode {
                 id,
@@ -564,7 +571,7 @@ impl<'g> SlotSimulation<'g> {
                     self.scope
                         .node_view(&self.graph.interner, labels, properties),
                 );
-                self.replace_new(entity, after);
+                self.replace_new(entity, after)?;
             }
             TupleOp::CreateRel {
                 id,
@@ -575,25 +582,25 @@ impl<'g> SlotSimulation<'g> {
                 let after = self
                     .scope
                     .rel_view(&self.graph.interner, rel_type, properties);
-                self.replace_new(entity, after);
+                self.replace_new(entity, after)?;
             }
-            TupleOp::DeleteNode { id } => self.delete(EntityId::Node(id)),
-            TupleOp::DeleteRel { id } => self.delete(EntityId::Rel(id)),
+            TupleOp::DeleteNode { id } => self.delete(EntityId::Node(id))?,
+            TupleOp::DeleteRel { id } => self.delete(EntityId::Rel(id))?,
             TupleOp::SetNodeProp { id, key, value } => {
                 self.edit_tracked_props(EntityId::Node(id), key, |props, kid| {
                     props.set(kid, value.clone());
-                });
+                })?;
             }
             TupleOp::RemoveNodeProp { id, key } => {
-                self.edit_tracked_props(EntityId::Node(id), key, |props, kid| props.remove(kid));
+                self.edit_tracked_props(EntityId::Node(id), key, |props, kid| props.remove(kid))?;
             }
             TupleOp::SetRelProp { id, key, value } => {
                 self.edit_tracked_props(EntityId::Rel(id), key, |props, kid| {
                     props.set(kid, value.clone());
-                });
+                })?;
             }
             TupleOp::RemoveRelProp { id, key } => {
-                self.edit_tracked_props(EntityId::Rel(id), key, |props, kid| props.remove(kid));
+                self.edit_tracked_props(EntityId::Rel(id), key, |props, kid| props.remove(kid))?;
             }
             TupleOp::AddLabels { id, labels } => {
                 let entity = EntityId::Node(id);
@@ -602,9 +609,9 @@ impl<'g> SlotSimulation<'g> {
                     .in_scope_label_ids(&self.graph.interner, labels)
                     .collect();
                 if added.is_empty() {
-                    return;
+                    return Ok(());
                 }
-                if let Some(KeyView::Node { labels, .. }) = self.state(entity).as_mut() {
+                if let Some(KeyView::Node { labels, .. }) = self.state(entity)?.as_mut() {
                     for lid in added {
                         if !labels.contains(&lid) {
                             labels.push(lid);
@@ -619,25 +626,28 @@ impl<'g> SlotSimulation<'g> {
                     .in_scope_label_ids(&self.graph.interner, labels)
                     .collect();
                 if lost.is_empty() {
-                    return;
+                    return Ok(());
                 }
-                if let Some(KeyView::Node { labels, .. }) = self.state(entity).as_mut() {
+                if let Some(KeyView::Node { labels, .. }) = self.state(entity)?.as_mut() {
                     labels.retain(|lid| !lost.contains(lid));
                 }
             }
         }
+        Ok(())
     }
 
     /// Record a deletion: keep the committed before-view and clear the
     /// after-view, through the canonical first-touch registration.
-    fn delete(&mut self, entity: EntityId) {
-        self.track(entity).1 = None;
+    fn delete(&mut self, entity: EntityId) -> Result<()> {
+        self.track(entity)?.1 = None;
+        Ok(())
     }
 
     /// Record a created entity's view. Both callers are creates of a fresh
     /// id: it did not exist committed, so the before slot stays empty.
-    fn replace_new(&mut self, entity: EntityId, after: Option<KeyView>) {
-        *self.track(entity) = (None, after);
+    fn replace_new(&mut self, entity: EntityId, after: Option<KeyView>) -> Result<()> {
+        *self.track(entity)? = (None, after);
+        Ok(())
     }
 
     /// The slot's net state changes, one record per touched entity in

@@ -209,7 +209,7 @@ fn delta_seal_aborted_write_leaves_base_and_delta_unchanged() {
     graph
         .set_property_node(1, "name", Value::String(Arc::from("ghost")))
         .unwrap();
-    graph.abort_write();
+    graph.abort_write().unwrap();
 
     assert_eq!(
         graph.column_source_delta_rows(),

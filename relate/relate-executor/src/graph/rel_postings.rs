@@ -22,9 +22,9 @@ impl Graph {
         rel_type: &str,
         key: &str,
         value: &Value,
-    ) -> Vec<RelId> {
+    ) -> Result<Vec<RelId>> {
         let Some((type_id, kid, gk)) = self.rel_equality_pair_key(rel_type, key, value) else {
-            return Vec::new();
+            return Ok(Vec::new());
         };
         self.with_rel_prop_pair(type_id, kid, key, |st| st.postings.ids(&gk).to_vec())
     }
@@ -39,9 +39,9 @@ impl Graph {
         rel_type: &str,
         key: &str,
         value: &Value,
-    ) -> usize {
+    ) -> Result<usize> {
         let Some((type_id, kid, gk)) = self.rel_equality_pair_key(rel_type, key, value) else {
-            return 0;
+            return Ok(0);
         };
         self.with_rel_prop_pair(type_id, kid, key, |st| st.postings.ids(&gk).len())
     }
@@ -85,7 +85,7 @@ impl Graph {
         kid: u32,
         key: &str,
         read: impl FnOnce(&PropPairIndex) -> R,
-    ) -> R {
+    ) -> Result<R> {
         self.with_pair(
             &self.indexes.rel_prop_pairs,
             (type_id, kid),
@@ -97,12 +97,13 @@ impl Graph {
                 self.for_each_rel_pair_value(id, type_id, key, kid, |val| {
                     prop_pair_post(st, id, GroupKey::for_property_index(val).as_ref());
                 });
+                Ok(())
             },
             // Relationship keys have no statistics (ADR-0696).
             || None,
             // The column source holds node properties alone: relationships
             // keep the compact walk.
-            || None,
+            || Ok(None),
             read,
         )
     }

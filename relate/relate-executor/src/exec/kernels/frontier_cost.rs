@@ -182,12 +182,13 @@ fn probe_indexed_literal_seeds(
         let Some(val) = expr.seek_value(params).filter(|v| !v.is_null()) else {
             continue;
         };
-        if let Some(ids) =
-            graph.lookup_equality_upto(&labels, key, &[val], ts, ACTUAL_SEED_DEGREE_CAP + 1)
-        {
-            if ids.len() <= ACTUAL_SEED_DEGREE_CAP {
-                return Some(ids);
-            }
+        // A seed price with no error channel: an unreadable column leaves
+        // the seed unmeasured, and the walk that reads the column surfaces
+        // the typed storage error.
+        match graph.lookup_equality_upto(&labels, key, &[val], ts, ACTUAL_SEED_DEGREE_CAP + 1) {
+            Ok(Some(ids)) if ids.len() <= ACTUAL_SEED_DEGREE_CAP => return Some(ids),
+            Ok(_) => {}
+            Err(_) => return None,
         }
     }
     None

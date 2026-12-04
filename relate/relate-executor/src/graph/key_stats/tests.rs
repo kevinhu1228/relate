@@ -523,7 +523,7 @@ fn a_delete_counts_against_the_label() {
 fn an_index_rebuild_forgets_the_statistics() {
     let g = graph(10, |i| props(&[("k", Value::Int(i))]));
     assert!(consult_and_build(&g, "P", "k").is_some());
-    g.rebuild_indexes();
+    g.rebuild_indexes().unwrap();
     assert!(g.key_stats_named("P", "k").is_none());
 }
 
@@ -769,7 +769,7 @@ fn a_clear_leaves_the_counters_agreeing_with_the_labels() {
     let g = graph(10, |i| props(&[("k", Value::Int(i))]));
     assert!(g.key_stats_named("P", "k").is_none());
     assert!(g.indexes.key_stats.counters_agree());
-    g.rebuild_indexes();
+    g.rebuild_indexes().unwrap();
     assert!(g.indexes.key_stats.counters_agree());
     assert_eq!(pump(&g), 0, "the request was forgotten");
     assert!(g.key_stats_named("P", "k").is_none(), "asks again");

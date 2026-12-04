@@ -41,7 +41,7 @@ impl Graph {
     /// dirty postings are drained, so the caller reads current postings.
     /// The answer is [`Graph::drain_pair`]'s own presence check — no
     /// second `contains_key` beside it.
-    fn drain_range_pair(&self, lid: u32, kid: u32) -> bool {
+    fn drain_range_pair(&self, lid: u32, kid: u32) -> Result<bool> {
         self.drain_pair(&self.indexes.range_pairs, lid, kid)
     }
 
@@ -57,26 +57,34 @@ impl Graph {
         key: &str,
         extremum: Extremum,
         ts: u64,
-    ) -> Option<Value> {
-        let pair = self.string_pair_id(label, key)?;
-        if !self.drain_range_pair(pair.0, pair.1) {
-            return None;
+    ) -> Result<Option<Value>> {
+        let Some(pair) = self.string_pair_id(label, key) else {
+            return Ok(None);
+        };
+        if !self.drain_range_pair(pair.0, pair.1)? {
+            return Ok(None);
         }
         let pairs = &self.indexes.range_pairs;
-        if !pairs.get(&pair)?.answers_extremum() {
-            return None;
+        let Some(st) = pairs.get(&pair) else {
+            return Ok(None);
+        };
+        if !st.answers_extremum() {
+            return Ok(None);
         }
+        drop(st);
         let mut at: Option<OrderKey> = None;
         loop {
             // The guard is held for the step only, never across node
             // reads: the key and the ids are copied out under it, the
             // walk runs outside it.
             let (k, ids): (OrderKey, Vec<NodeId>) = {
-                let st = pairs.get(&pair)?;
+                let Some(st) = pairs.get(&pair) else {
+                    return Ok(None);
+                };
                 // No key left to step to: no live id holds a value — the
                 // index's own answer is `null`, never a decline.
                 let Some((k, postings)) = st.step_from(at.as_ref(), extremum) else {
-                    return Some(Value::Null);
+                    return Ok(Some(Value::Null));
                 };
                 (k.clone(), postings.copy_ids())
             };
@@ -90,11 +98,11 @@ impl Graph {
                     // (`answers_extremum`), so the key's variant decides
                     // which value types answer: a Float under an Int key
                     // is the scan's to give.
-                    return match (&k, &v) {
+                    return Ok(match (&k, &v) {
                         (OrderKey::Int(_), Value::Int(_))
                         | (OrderKey::String(_), Value::String(_)) => Some(v),
                         _ => None,
-                    };
+                    });
                 }
                 // Every id under this key is stale: step to the neighbor.
                 None => at = Some(k),
@@ -146,7 +154,7 @@ impl Graph {
         let Some(pair) = self.string_pair_id(label, key) else {
             return Ok(None);
         };
-        if self.drain_range_pair(pair.0, pair.1) {
+        if self.drain_range_pair(pair.0, pair.1)? {
             let pairs = &self.indexes.range_pairs;
             let keys: Vec<OrderKey> = {
                 let Some(st) = pairs.get(&pair) else {
@@ -191,7 +199,7 @@ impl Graph {
                         return None;
                     }
                     Some(st.postings.keys_sorted())
-                })
+                })?
             else {
                 return Ok(None);
             };
@@ -201,7 +209,7 @@ impl Graph {
                 // range arm's own policy, never a fabricated empty bucket.
                 let ids: Option<Vec<NodeId>> = self.with_prop_pair(pair.0, pair.1, |st| {
                     st.postings.bucket(&gk).map(<[NodeId]>::to_vec)
-                });
+                })?;
                 let Some(ids) = ids else {
                     return Ok(None);
                 };

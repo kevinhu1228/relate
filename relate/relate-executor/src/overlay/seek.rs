@@ -4,7 +4,7 @@
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashSet};
 
-use relate_core::{Node, NodeId, Value};
+use relate_core::{Node, NodeId, Result, Value};
 
 use crate::graph::{spatial_holds, Graph, RangeSeek, SpatialSeek};
 
@@ -19,7 +19,7 @@ impl<'a> ExecGraph<'a> {
         &self,
         labels: &[String],
         props: &BTreeMap<String, Value>,
-    ) -> Option<Vec<NodeId>> {
+    ) -> Result<Option<Vec<NodeId>>> {
         self.lookup_nodes_upto(labels, props, None)
     }
 
@@ -34,7 +34,7 @@ impl<'a> ExecGraph<'a> {
         labels: &[String],
         props: &BTreeMap<String, Value>,
         cap: Option<usize>,
-    ) -> Option<Vec<NodeId>> {
+    ) -> Result<Option<Vec<NodeId>>> {
         let ts = self.snapshot_ts();
         // The base's own answer carries the both-empty policy (its only
         // `None` is the `Unindexed` arm), so the overlay propagates it
@@ -47,7 +47,9 @@ impl<'a> ExecGraph<'a> {
         };
         // A view with write scratch asks the base uncapped: a truncated
         // base subset could lose members to the scratch's deletions.
-        let mut ids = self.base.lookup_nodes_upto_at(labels, props, ts, None)?;
+        let Some(mut ids) = self.base.lookup_nodes_upto_at(labels, props, ts, None)? else {
+            return Ok(None);
+        };
         // Only the scratch's deletions can hide more of the base answer.
         // Existence check is clone-free (node_exists, not node()).
         ids.retain(|id| self.node_exists(*id));
@@ -64,10 +66,10 @@ impl<'a> ExecGraph<'a> {
         // with `=` — one lookup, one relation, however the base is served
         // (LABS-1085 review).
         let by_index = self.base.equality_served_by_index(labels, props);
-        Some(union_ids(
+        Ok(Some(union_ids(
             ids,
             scratch_lookup_adds(cell, labels, props, by_index),
-        ))
+        )))
     }
 
     /// Committed postings plus the scratch's, for one equality probe
@@ -108,10 +110,17 @@ impl<'a> ExecGraph<'a> {
     /// equality postings for the pair plus the scratch's `prop_ix` seek.
     /// A superset — the caller re-verifies every id on this view. Empty when
     /// `value` has no property-index key (it contains a NaN).
-    pub(crate) fn equality_candidates(&self, label: &str, key: &str, value: &Value) -> Vec<NodeId> {
-        self.merged_candidates(self.base.equality_postings(label, key, value), |s| {
-            s.batch.prop_ix.seek(&s.batch.nodes, &[label], key, value)
-        })
+    pub(crate) fn equality_candidates(
+        &self,
+        label: &str,
+        key: &str,
+        value: &Value,
+    ) -> Result<Vec<NodeId>> {
+        Ok(
+            self.merged_candidates(self.base.equality_postings(label, key, value)?, |s| {
+                s.batch.prop_ix.seek(&s.batch.nodes, &[label], key, value)
+            }),
+        )
     }
 
     /// The size of the committed plus scratch equality bucket for
@@ -119,10 +128,17 @@ impl<'a> ExecGraph<'a> {
     /// selection of a composite uniqueness probe compares these sizes
     /// without materializing any candidate list. Zero when `value` has no
     /// property-index key (it contains a NaN).
-    pub(crate) fn equality_bucket_len(&self, label: &str, key: &str, value: &Value) -> usize {
-        self.merged_len(self.base.equality_postings_len(label, key, value), |s| {
-            s.batch.prop_ix.seek_len(&s.batch.nodes, label, key, value)
-        })
+    pub(crate) fn equality_bucket_len(
+        &self,
+        label: &str,
+        key: &str,
+        value: &Value,
+    ) -> Result<usize> {
+        Ok(
+            self.merged_len(self.base.equality_postings_len(label, key, value)?, |s| {
+                s.batch.prop_ix.seek_len(&s.batch.nodes, label, key, value)
+            }),
+        )
     }
 
     /// `None` when the base index cannot serve the needle (the gram index
@@ -133,13 +149,15 @@ impl<'a> ExecGraph<'a> {
         labels: &[String],
         key: &str,
         needle: &str,
-    ) -> Option<Vec<NodeId>> {
+    ) -> Result<Option<Vec<NodeId>>> {
+        let base = self
+            .base
+            .lookup_string_contains_at(labels, key, needle, self.snapshot_ts())?;
         self.merge_scratch_lookup(
             labels,
             key,
             |n| n.as_string().is_some_and(|s| s.contains(needle)),
-            self.base
-                .lookup_string_contains_at(labels, key, needle, self.snapshot_ts()),
+            base,
         )
     }
 
@@ -149,13 +167,15 @@ impl<'a> ExecGraph<'a> {
         labels: &[String],
         key: &str,
         prefix: &str,
-    ) -> Option<Vec<NodeId>> {
+    ) -> Result<Option<Vec<NodeId>>> {
+        let base = self
+            .base
+            .lookup_string_prefix_at(labels, key, prefix, self.snapshot_ts())?;
         self.merge_scratch_lookup(
             labels,
             key,
             |n| n.as_string().is_some_and(|s| s.starts_with(prefix)),
-            self.base
-                .lookup_string_prefix_at(labels, key, prefix, self.snapshot_ts()),
+            base,
         )
     }
 
@@ -164,14 +184,11 @@ impl<'a> ExecGraph<'a> {
         labels: &[String],
         key: &str,
         seek: &RangeSeek,
-    ) -> Option<Vec<NodeId>> {
-        self.merge_scratch_lookup(
-            labels,
-            key,
-            |v| Self::range_overlay_pred(v, seek),
-            self.base
-                .lookup_range_seek(labels, key, seek, self.snapshot_ts()),
-        )
+    ) -> Result<Option<Vec<NodeId>>> {
+        let base = self
+            .base
+            .lookup_range_seek(labels, key, seek, self.snapshot_ts())?;
+        self.merge_scratch_lookup(labels, key, |v| Self::range_overlay_pred(v, seek), base)
     }
 
     /// [`Self::lookup_range`] for the `=` / `IN` point seek when the
@@ -187,7 +204,7 @@ impl<'a> ExecGraph<'a> {
         key: &str,
         seek: &RangeSeek,
         cap: usize,
-    ) -> Option<Vec<NodeId>> {
+    ) -> Result<Option<Vec<NodeId>>> {
         if self.scratch.is_some() {
             return self.lookup_range(labels, key, seek);
         }
@@ -195,7 +212,7 @@ impl<'a> ExecGraph<'a> {
         let values = match seek {
             RangeSeek::Eq(v) => std::slice::from_ref(v),
             RangeSeek::In(vs) => vs.as_slice(),
-            RangeSeek::Cmp { .. } => return None,
+            RangeSeek::Cmp { .. } => return Ok(None),
         };
         self.base
             .lookup_equality_upto(labels, key, values, self.snapshot_ts(), cap)
@@ -223,14 +240,11 @@ impl<'a> ExecGraph<'a> {
         labels: &[String],
         key: &str,
         seek: &SpatialSeek,
-    ) -> Option<Vec<NodeId>> {
-        self.merge_scratch_lookup(
-            labels,
-            key,
-            |v| spatial_holds(v, seek),
-            self.base
-                .lookup_spatial_seek(labels, key, seek, self.snapshot_ts()),
-        )
+    ) -> Result<Option<Vec<NodeId>>> {
+        let base = self
+            .base
+            .lookup_spatial_seek(labels, key, seek, self.snapshot_ts())?;
+        self.merge_scratch_lookup(labels, key, |v| spatial_holds(v, seek), base)
     }
 
     fn range_overlay_pred(v: &Value, seek: &RangeSeek) -> bool {
@@ -261,8 +275,10 @@ impl<'a> ExecGraph<'a> {
         key: &str,
         pred: impl Fn(&Value) -> bool,
         base: Option<Vec<NodeId>>,
-    ) -> Option<Vec<NodeId>> {
-        let mut ids = base?;
+    ) -> Result<Option<Vec<NodeId>>> {
+        let Some(mut ids) = base else {
+            return Ok(None);
+        };
         ids.retain(|id| self.node_exists(*id));
         if let Some(cell) = self.scratch {
             // The same ascending-list merge `lookup_nodes_upto` reads: the
@@ -276,7 +292,7 @@ impl<'a> ExecGraph<'a> {
             adds.retain(|id| self.node_exists(*id));
             ids = union_ids(ids, adds);
         }
-        Some(ids)
+        Ok(Some(ids))
     }
 }
 

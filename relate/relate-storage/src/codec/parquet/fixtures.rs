@@ -29,7 +29,7 @@ pub(super) fn load_part(
 pub(super) fn commit_ops(g: &relate_executor::Graph) -> u64 {
     let ops = g.take_redo();
     let ts = g.pending_commit_ts();
-    g.abort_write();
+    g.abort_write().unwrap();
     g.apply_redo(ops, ts).unwrap();
     ts
 }

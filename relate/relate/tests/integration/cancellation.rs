@@ -170,7 +170,8 @@ fn run_cancelled(
 /// returns, so without in-loop checks the cancelled run would take about
 /// as long as `uncancelled_elapsed`. Requiring less than half of it
 /// leaves generous room for scheduling noise while still failing if the
-/// in-loop checks regress. `workload` names the loop under test;
+/// in-loop checks regress; the best of up to five attempts is judged, so one
+/// starved run on a loaded host cannot fail it. `workload` names the loop under test;
 /// `diagnosis` names the regression a bound failure means for it.
 fn assert_cancels_promptly(
     conn: &mut Connection,
@@ -179,15 +180,31 @@ fn assert_cancels_promptly(
     workload: &str,
     diagnosis: &str,
 ) {
-    let (outcome, elapsed) = run_cancelled(conn, query);
-
-    let error = outcome.unwrap_err();
-    assert_cancelled(&error, workload);
+    // A cancelled run's wall clock includes the scheduler's latency for two
+    // threads (the worker and the canceller's sleep), which a loaded runner
+    // can stretch by well over 100 ms once. A real regression (no in-loop
+    // check) makes *every* attempt take about the un-cancelled time, so the
+    // best of a few attempts keeps the assertion's meaning while shedding
+    // one-off starvation; each attempt must still fail with the cancellation
+    // error.
+    const ATTEMPTS: usize = 5;
     let bound = uncancelled_elapsed / 2;
+    let mut attempts = Vec::with_capacity(ATTEMPTS);
+    for _ in 0..ATTEMPTS {
+        let (outcome, elapsed) = run_cancelled(conn, query);
+        let error = outcome.unwrap_err();
+        assert_cancelled(&error, workload);
+        attempts.push(elapsed);
+        if elapsed < bound {
+            break;
+        }
+    }
+    let elapsed = *attempts.iter().min().expect("at least one attempt ran");
     assert!(
         elapsed < bound,
-        "cancelled {workload} took {elapsed:?}, not clearly faster than the \
-         {uncancelled_elapsed:?} un-cancelled run (bound {bound:?}); {diagnosis}"
+        "cancelled {workload} took {elapsed:?} at best over {attempts:?}, not clearly \
+         faster than the {uncancelled_elapsed:?} un-cancelled run (bound {bound:?}); \
+         {diagnosis}"
     );
 
     // The connection stays usable after the cancelled workload.

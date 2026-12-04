@@ -8,7 +8,7 @@ use std::ops::{Deref, DerefMut};
 use relate_core::Result;
 use relate_engine_api::{
     CheckpointDirty, CheckpointDirtyMarks, GraphExport, GraphImport, QueryEngine, ReadRequest,
-    WriteRequest,
+    StatementContext, WritableQueryEngine, WriteRequest,
 };
 use relate_planner::PatternStats;
 
@@ -60,9 +60,42 @@ impl DerefMut for InMemoryQueryEngine {
     }
 }
 
+/// The executor's request for a statement the facade handed over. The
+/// trait requests carry no PROFILE or batch-commit sink, so both stay off.
+fn exec_request<'a>(statement: &StatementContext<'a>) -> ExecRequest<'a> {
+    ExecRequest {
+        principal: statement.principal,
+        ..ExecRequest::new(statement.plan, statement.params, statement.query_text)
+    }
+}
+
 impl QueryEngine for InMemoryQueryEngine {
-    type Scratch = RefCell<WriteScratch>;
     type Output = QueryResult;
+
+    fn pattern_stats<'a>(
+        &'a self,
+        params: &'a std::collections::BTreeMap<String, relate_core::Value>,
+    ) -> Box<dyn PatternStats + 'a> {
+        Box::new(crate::exec::graph_stats::GraphStats::new(
+            &self.graph,
+            params,
+        ))
+    }
+
+    fn execute_read(&self, request: ReadRequest<'_>) -> Result<QueryResult> {
+        execute_read_at(&ReadAdmission {
+            graph: &self.graph,
+            snapshot_ts: request.snapshot_ts,
+            schema: request.schema,
+            request: exec_request(&request.statement),
+            cancel: request.statement.cancel,
+            ontology_document: request.statement.ontology_document,
+        })
+    }
+}
+
+impl WritableQueryEngine for InMemoryQueryEngine {
+    type Scratch = RefCell<WriteScratch>;
 
     fn gc_versions(&self) {
         self.graph.gc_versions();
@@ -81,47 +114,9 @@ impl QueryEngine for InMemoryQueryEngine {
             .validate_redo_group_applicability(records.iter().copied())
     }
 
-    fn pattern_stats<'a>(
-        &'a self,
-        params: &'a std::collections::BTreeMap<String, relate_core::Value>,
-    ) -> Box<dyn PatternStats + 'a> {
-        Box::new(crate::exec::graph_stats::GraphStats::new(
-            &self.graph,
-            params,
-        ))
-    }
-
-    fn execute_read(&self, request: ReadRequest<'_>) -> Result<QueryResult> {
-        execute_read_at(&ReadAdmission {
-            graph: &self.graph,
-            snapshot_ts: request.snapshot_ts,
-            schema: request.schema,
-            request: ExecRequest {
-                plan: request.plan,
-                params: request.params,
-                query_text: request.query_text,
-                principal: request.principal,
-                batch_commit: None,
-                plan_metrics: None,
-            },
-            cancel: request.cancel,
-            ontology_document: request.ontology_document,
-        })
-    }
-
     fn execute_write(&self, request: WriteRequest<'_, Self::Scratch>) -> Result<QueryResult> {
         let view = ExecGraph::write(&self.graph, request.scratch);
-        self.execute(
-            &view,
-            &ExecRequest {
-                plan: request.plan,
-                params: request.params,
-                query_text: request.query_text,
-                principal: request.principal,
-                batch_commit: None,
-                plan_metrics: None,
-            },
-        )
+        self.execute(&view, &exec_request(&request.statement))
     }
 
     fn take_redo(&self, scratch: &mut Self::Scratch) -> Vec<RedoOp> {
@@ -240,5 +235,22 @@ impl GraphImport for InMemoryQueryEngine {
         constraints: Vec<relate_model::Constraint>,
     ) -> Result<()> {
         Graph::restore_legacy_enforced_constraints(&self.graph, constraints)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use relate_engine_api::{QueryEngine, WritableQueryEngine};
+
+    use super::InMemoryQueryEngine;
+
+    /// The in-memory engine is both halves: the read-only base and the
+    /// writable extension.
+    #[test]
+    fn the_in_memory_engine_implements_the_base_and_the_extension() {
+        fn base<E: QueryEngine>() {}
+        fn writable<E: WritableQueryEngine>() {}
+        base::<InMemoryQueryEngine>();
+        writable::<InMemoryQueryEngine>();
     }
 }

@@ -27,14 +27,11 @@ impl Graph {
         (lid, kid): (u32, u32),
         ts: u64,
         still_keyed: impl FnOnce(&Value) -> bool,
-    ) -> Option<Value> {
+    ) -> Result<Option<Value>> {
         if !self.node_carries_label_at(id, lid, ts) {
-            return None;
+            return Ok(None);
         }
-        self.node_prop_id_at(id, ts, kid)
-            .ok()
-            .flatten()
-            .filter(still_keyed)
+        Ok(self.node_prop_id_at(id, ts, kid)?.filter(still_keyed))
     }
 
     /// Whether `(lid, kid)` has a declared range index; when it does its
@@ -90,9 +87,15 @@ impl Graph {
             };
             // The first live value still posting under this key — the
             // walk's one spelling, no mutable beside the loop.
-            match ids.iter().find_map(|&id| {
-                self.labeled_prop_at(id, pair, ts, |v| order_key(v).as_ref() == Some(&k))
-            }) {
+            let mut first = None;
+            for &id in &ids {
+                first =
+                    self.labeled_prop_at(id, pair, ts, |v| order_key(v).as_ref() == Some(&k))?;
+                if first.is_some() {
+                    break;
+                }
+            }
+            match first {
                 Some(v) => {
                     // The index ends in one Int or one String key variant
                     // (`answers_extremum`), so the key's variant decides
@@ -123,7 +126,7 @@ impl Graph {
         f: &mut impl FnMut(&Value) -> Result<()>,
     ) -> Result<()> {
         for id in ids {
-            if let Some(v) = self.labeled_prop_at(*id, pair, ts, &still_keyed) {
+            if let Some(v) = self.labeled_prop_at(*id, pair, ts, &still_keyed)? {
                 f(&v)?;
             }
         }

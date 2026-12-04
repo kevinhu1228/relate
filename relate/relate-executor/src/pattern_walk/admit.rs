@@ -162,9 +162,7 @@ pub(crate) fn pattern_node_ok(
     }
     let want = pattern_match_props(graph, row, np.properties.as_ref(), &np.prop_keys, params)?;
     // the wanted entries only, read key by key from the store
-    Ok(props_all_match(&want, |key| {
-        graph.node_prop_resolved(id, key).ok().flatten()
-    }))
+    props_all_match(&want, |key| graph.node_prop_resolved(id, key))
 }
 
 /// The one-hop rel-property admission the walker's [`rel_edge_ok`] and
@@ -191,9 +189,7 @@ pub(crate) fn rel_props_ok(
     let want = pattern_match_props(graph, row, Some(props), &rp.prop_keys, params)?;
     // the wanted entries only, read key by key from the store — never
     // the rel's whole property map (LABS-853)
-    Ok(props_all_match(&want, |key| {
-        graph.rel_prop_resolved(rid, key)
-    }))
+    props_all_match(&want, |key| Ok(graph.rel_prop_resolved(rid, key)))
 }
 
 /// One rel pattern's resolved walk facts (LABS-801), computed once at the

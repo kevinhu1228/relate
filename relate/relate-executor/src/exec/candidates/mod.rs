@@ -554,7 +554,7 @@ pub(crate) fn node_ok(
         }
     }
     let want = pattern_match_props(graph, row, np.properties.as_ref(), &np.prop_keys, params)?;
-    Ok(props_all_match(&want, |key| view.prop(graph, id, key)))
+    props_all_match(&want, |key| view.prop(graph, id, key))
 }
 
 /// The candidate's one read view (F-1-8): the row's tombstone for a
@@ -611,10 +611,10 @@ impl ReadView<'_> {
 
     /// One property read: the tombstone's own map, or the store's
     /// plan-resolved read.
-    fn prop(&self, graph: &ExecGraph<'_>, id: NodeId, key: &NamedToken) -> Option<Value> {
+    fn prop(&self, graph: &ExecGraph<'_>, id: NodeId, key: &NamedToken) -> Result<Option<Value>> {
         match self {
-            Self::Tombstone(node) => key.0.with_str(|text| node.properties.get(text).cloned()),
-            Self::Store => graph.node_prop_resolved(id, key).ok().flatten(),
+            Self::Tombstone(node) => Ok(key.0.with_str(|text| node.properties.get(text).cloned())),
+            Self::Store => graph.node_prop_resolved(id, key),
         }
     }
 }

@@ -177,7 +177,7 @@ fn apply_node_defaults(
         }
     }
     for (property, declaring) in &candidates {
-        if holds_non_null(graph.node_prop(node, property).ok().flatten()) {
+        if holds_non_null(graph.node_prop(node, property)?) {
             // Explicitly set in the statement: the default never applies
             // (CIP-262), whatever else competes for it.
             continue;

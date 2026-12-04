@@ -207,10 +207,14 @@ pub(crate) fn admit_props(
 /// without an interner lookup when the plan resolved the key.
 pub(crate) fn props_all_match(
     want: &[(NamedToken, Value)],
-    mut read: impl FnMut(&NamedToken) -> Option<Value>,
-) -> bool {
-    want.iter()
-        .all(|(key, v)| read(key).is_some_and(|stored| stored.eq_non_null(v)))
+    mut read: impl FnMut(&NamedToken) -> Result<Option<Value>>,
+) -> Result<bool> {
+    for (key, v) in want {
+        if !read(key)?.is_some_and(|stored| stored.eq_non_null(v)) {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 #[cfg(test)]

@@ -108,3 +108,63 @@ fn drop_compact_decode_error_is_a_storage_error_on_the_write_copy() {
     assert!(matches!(error, Error::Storage(_)), "{error}");
     assert!(error.to_string().contains("corrupt chunk"), "{error}");
 }
+
+/// Every `.rs` file under `dir`, test modules excluded.
+fn executor_sources(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+    for entry in std::fs::read_dir(dir).expect("read the executor source dir") {
+        let path = entry.expect("dir entry").path();
+        if path.is_dir() {
+            executor_sources(&path, out);
+        } else if path.extension().is_some_and(|ext| ext == "rs") {
+            let name = path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or_default();
+            if !name.contains("tests") && !path.components().any(|c| c.as_os_str() == "tests") {
+                out.push(path);
+            }
+        }
+    }
+}
+
+/// A promoted-key read answers a typed error, never an absent value
+/// (ADR-0734 point 8): no executor source flattens a node property read's
+/// `Result` away with `.ok().flatten()`. The scan covers the read names
+/// every promoted read goes through, so a new caller that swallows a decode
+/// failure fails here rather than in a later review.
+#[test]
+fn no_promoted_read_swallows_a_decode_failure() {
+    const READS: [&str; 4] = [
+        "node_prop(",
+        "node_prop_resolved(",
+        "node_prop_id_at(",
+        "promoted_",
+    ];
+    let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let mut files = Vec::new();
+    executor_sources(&src, &mut files);
+    assert!(files.len() > 100, "the scan must see the executor sources");
+    let mut hits = Vec::new();
+    for file in files {
+        let text = std::fs::read_to_string(&file).expect("read a source file");
+        let lines: Vec<&str> = text.lines().collect();
+        for (i, line) in lines.iter().enumerate() {
+            if !line.contains(".ok()") {
+                continue;
+            }
+            // the read and its `.ok().flatten()` may sit on adjacent lines
+            let window = lines[i.saturating_sub(2)..=i].join(" ");
+            let swallows = window.contains(".ok().flatten()") || window.contains(".ok()\n");
+            let flattened = lines
+                .get(i + 1)
+                .is_some_and(|n| n.trim_start().starts_with(".flatten()"));
+            if (swallows || flattened) && READS.iter().any(|read| window.contains(read)) {
+                hits.push(format!("{}:{}", file.display(), i + 1));
+            }
+        }
+    }
+    assert!(
+        hits.is_empty(),
+        "a promoted read swallows a decode failure: {hits:?}"
+    );
+}

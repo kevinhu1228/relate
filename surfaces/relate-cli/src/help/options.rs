@@ -228,14 +228,15 @@ pub(crate) const OPTION_ENTRIES: &[OptionEntry] = &[
     },
     #[cfg(feature = "vortex-store")]
     OptionEntry {
-        headline: "  --vortex-store      Attach the experimental Vortex columnar property store",
+        headline: "  --vortex-store      Attach the experimental Vortex row-group property store",
         continuation: &[
-            "                       (ADR-0665/0703) at open: point reads and the equality and",
-            "                       aggregate lookups route to it, writes publish through",
-            "                       its delta overlay; answers and the Cypher dialect are",
-            "                       unchanged. Needs the vortex-store build feature; the",
-            "                       same opt-in is RELATE_PREVIEW=vortex-store (then on for",
-            "                       every open in the process).",
+            "                       at open: a parquet-wide restore serves promoted",
+            "                       node-property columns from row-group chunks instead",
+            "                       of the compact records; answers and the Cypher",
+            "                       dialect are unchanged. Needs the vortex-store build",
+            "                       feature; the same opt-in is",
+            "                       RELATE_PREVIEW=vortex-store (then on for every open",
+            "                       in the process).",
         ],
         flags: &["--vortex-store"],
     },

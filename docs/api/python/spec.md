@@ -20,12 +20,13 @@ See the user book [Python Library](../../reference/python-library.md).
 
 ## Experimental storage preview (ADR-0703)
 
-The Vortex columnar property store (ADR-0665) is experimental: an
-alternative storage representation behind the engine's property-store
-seam — point reads and the equality and aggregate lookups route to it,
-writes publish through its delta overlay; answers, the Cypher dialect and
-the checkpoint format are unchanged. The binding has no per-open switch;
-set the environment spelling before the **first** open:
+The Vortex row-group property store (ADR-0665, ADR-0734) is experimental:
+a parquet-wide restore's promoted node-property columns load into
+row-group chunks and leave the compact records, writes publish through a
+delta the next checkpoint seals back; answers, the Cypher dialect and the
+checkpoint format are unchanged, and a store with no parquet-wide
+checkpoint attaches no tier. The binding has no per-open switch; set the
+environment spelling before the **first** open:
 
 ```python
 import os

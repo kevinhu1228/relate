@@ -11,7 +11,7 @@ use std::collections::{BTreeMap, HashSet};
 use relate_core::{Result, Value};
 use relate_ir::Clause;
 
-use crate::eval::{eval, expr_within, is_agg_expr};
+use crate::eval::{eval, expr_within, is_agg_expr, paired, ClosedSlot};
 use crate::overlay::ExecGraph;
 use crate::row::{Row, RowNames};
 
@@ -52,6 +52,9 @@ pub(crate) struct SinkProjection<'a> {
     /// `id(var)` — the order an id-ascending scan of `var` already
     /// delivers, so a full window can stop it.
     ascending_id_of: Option<relate_names::SmallName>,
+    /// One run-owned slot per projected item, in item order: a closed item
+    /// evaluates once and every row clones the answer (ADR-0768).
+    closed: Vec<ClosedSlot>,
 }
 
 impl<'a> SinkProjection<'a> {
@@ -102,6 +105,7 @@ impl<'a> SinkProjection<'a> {
             keys_read_incoming,
             keys_read_projected_only,
             ascending_id_of,
+            closed: ClosedSlot::for_items(items.iter().map(|item| &item.expr)),
         }
     }
 
@@ -155,8 +159,8 @@ impl<'a> SinkProjection<'a> {
         params: &BTreeMap<String, Value>,
     ) -> Result<Row> {
         let mut values = Vec::with_capacity(self.names.names().len());
-        for item in self.fields.items {
-            values.push(eval(graph, row, &item.expr, params)?);
+        for (item, slot) in paired(self.fields.items, &self.closed) {
+            values.push(slot.eval(graph, row, &item.expr, params)?);
         }
         values.extend(keys);
         Ok(Row::from_names(&self.names, values))
@@ -236,8 +240,8 @@ pub(crate) fn finish_match_row(
     // first push of a `Value` then allocates four slots. A one-column
     // expand kept the spare three, which the ledger does not charge.
     let mut values = Vec::with_capacity(projection.names.names().len());
-    for item in projection.fields.items {
-        values.push(eval(graph, row, &item.expr, params)?);
+    for (item, slot) in paired(projection.fields.items, &projection.closed) {
+        values.push(slot.eval(graph, row, &item.expr, params)?);
     }
     // `ORDER BY` keys read the projected row: the incoming bindings with
     // each item's value written over its output name. Without a key there

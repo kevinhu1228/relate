@@ -180,9 +180,12 @@ fn a_large_ordered_window_is_refused_without_a_workspace_ledger() {
     let mut c = common::expression_capped(common::EXPRESSION_CAP);
     // Each projected row carries one ~128 KB list — every single
     // allocation stays under the cap, so the only quantity that can cross
-    // it is the window's live total over fifty entries.
+    // it is the window's live total over fifty entries. The list reads `i`,
+    // so each row owns its own: a closed list is built once and shared
+    // across rows (ADR-0768), which would leave nothing for the window to
+    // total.
     let q = "UNWIND range(1, 50) AS i \
-             WITH i, range(1, 8000) AS pad \
+             WITH i, range(i, i + 7999) AS pad \
              ORDER BY i DESC LIMIT 50 \
              RETURN i";
     common::refused_expression_cap(&mut c, q);

@@ -8,7 +8,7 @@ use relate_core::{Error, Result, Value};
 use relate_ir::{expr_row_vars, Clause, Projection};
 
 use crate::ctx::ExecCtx;
-use crate::eval::{eval, expr_vars};
+use crate::eval::expr_vars;
 use crate::overlay::{ExecGraph, MaterializeCache};
 use crate::row::Row;
 
@@ -99,6 +99,9 @@ pub(crate) fn stream_terminal_return(
         sink.columns(&announced)?;
         Ok(announced)
     };
+    // The clause's one classification for the whole stream: its closed
+    // items evaluate once per run, not once per batch (ADR-0768).
+    let class = ProjectionClass::new(graph, fields, ProjectionShape::decide(fields)?);
     let mut columns: Option<Vec<String>> = None;
     while let Some(batch) = stream.next_batch()? {
         let batch = batch.into_vec();
@@ -113,7 +116,7 @@ pub(crate) fn stream_terminal_return(
                 ))
             }
         };
-        let mut rows = project_rows(ctx, input, fields, true, None)?;
+        let mut rows = project_classed(ctx, &class, input, true, None)?;
         let announced = match columns.take() {
             Some(announced) => announced,
             None => announce(sink, &rows)?,
@@ -611,8 +614,8 @@ fn star_output_row(
         }
     }
     carry_position_keys(&r, &mut n);
-    for (projection, name) in &class.value_items {
-        let value = eval(graph, &r, &projection.expr, params)?;
+    for (projection, name, slot) in &class.value_items {
+        let value = slot.eval(graph, &r, &projection.expr, params)?;
         n.insert(name.clone(), refresh.apply(graph, value));
     }
     drop(r);
@@ -730,8 +733,8 @@ fn plain_output_row(
     let projected: Vec<(String, Value)> = class
         .value_items
         .iter()
-        .map(|(projection, name)| {
-            let val = eval(graph, &row, &projection.expr, params)?;
+        .map(|(projection, name, slot)| {
+            let val = slot.eval(graph, &row, &projection.expr, params)?;
             Ok((name.clone(), refresh.apply(graph, val)))
         })
         .collect::<Result<Vec<_>>>()?;

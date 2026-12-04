@@ -9,7 +9,7 @@ use std::collections::BTreeMap;
 
 use relate_core::{Error, Result, Value};
 
-use crate::eval::is_agg_expr;
+use crate::eval::{is_agg_expr, ClosedSlot};
 use crate::overlay::ExecGraph;
 use crate::row::Row;
 use relate_ir::{Expr, Projection};
@@ -253,7 +253,12 @@ pub(crate) struct ProjectionClass<'a> {
     /// re-asked or re-rendered per row: the row-assembly closures iterate
     /// this and never test [`is_star_item`] or call
     /// [`Projection::output_name`] themselves.
-    pub(crate) value_items: Vec<(&'a Projection, String)>,
+    ///
+    /// Each item carries its run-owned [`ClosedSlot`]: a closed item
+    /// evaluates once and every row clones the answer (ADR-0768). The
+    /// class lives as long as the run, so a caller projecting in batches
+    /// builds it once and reuses it.
+    pub(crate) value_items: Vec<(&'a Projection, String, ClosedSlot)>,
 }
 
 /// Whether a projection takes the eager pre-projection page: `SKIP`/`LIMIT`
@@ -316,12 +321,12 @@ impl<'a> ProjectionClass<'a> {
             Some(w) => Some(WhereMode::Plain(w)),
             None => None,
         };
-        let value_items: Vec<(&'a Projection, String)> = fields
+        let value_items: Vec<(&'a Projection, String, ClosedSlot)> = fields
             .items
             .iter()
             .enumerate()
             .filter(|(_, item)| !is_star_item(item))
-            .map(|(index, item)| (item, item.output_name(index)))
+            .map(|(index, item)| (item, item.output_name(index), ClosedSlot::new(&item.expr)))
             .collect();
         Self {
             fields: *fields,
@@ -334,7 +339,10 @@ impl<'a> ProjectionClass<'a> {
                 fields.items,
                 fields.group_by.is_some(),
             ),
-            out_names: value_items.iter().map(|(_, name)| name.clone()).collect(),
+            out_names: value_items
+                .iter()
+                .map(|(_, name, _)| name.clone())
+                .collect(),
             value_items,
         }
     }

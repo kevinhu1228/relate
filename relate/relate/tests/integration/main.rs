@@ -46,6 +46,7 @@ mod civil_zoned_datetimes;
 mod classify;
 mod clause_projection_streams;
 mod clone;
+mod closed_expression_memory;
 mod collect_list_concat;
 mod comparison_semantics;
 mod compat_callables;

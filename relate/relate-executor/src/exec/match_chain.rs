@@ -67,7 +67,7 @@ use crate::row::Row;
 use super::match_arm::hash_join_disabled;
 
 use super::aggregate::Aggregation;
-use super::classification::ProjectionClass;
+use super::classification::{ProjectionClass, ProjectionShape};
 use super::feed::RowStream;
 use super::match_clause::{
     charge_and_fold, run_match_operator_ladder, LadderRun, MatchClauseInputs,
@@ -78,7 +78,7 @@ use super::match_stage_cache::MatchStageCache;
 use super::pattern_policies::{MatchFold, RowFold};
 use super::profile_chain::{CountingFold, StageStats};
 use super::project::{
-    maps_each_row, open_match_fold, project_rows, streams_into_projection, ProjectionInput,
+    maps_each_row, open_match_fold, project_classed, streams_into_projection, ProjectionInput,
     RowSource,
 };
 use super::pushdown::{live_from, match_limit_cap, trim_rows};
@@ -119,7 +119,7 @@ enum Transform<'a> {
     },
     /// A projection-only `WITH`.
     With {
-        spec: ProjectionFields<'a>,
+        class: ProjectionClass<'a>,
         /// The importing subquery's scope bindings a `WITH` must keep.
         scope: Option<&'a Row>,
     },
@@ -300,7 +300,13 @@ fn stage_transform<'a>(
         }
         Clause::With { .. } => {
             let spec = ProjectionFields::of_projection(&clauses[0])?;
-            Ok(maps_each_row(&spec).then_some(Transform::With { spec, scope }))
+            if !maps_each_row(&spec) {
+                return Ok(None);
+            }
+            // One classification for the run: every batch projects through
+            // it, so a closed item evaluates once per run (ADR-0768).
+            let class = ProjectionClass::new(ctx.graph, &spec, ProjectionShape::decide(&spec)?);
+            Ok(Some(Transform::With { class, scope }))
         }
         _ => Ok(None),
     }
@@ -511,11 +517,11 @@ impl<'a> Stage<'a> {
                 }
                 rows
             }
-            Transform::With { spec, scope } => {
-                let mut rows = project_rows(
+            Transform::With { class, scope } => {
+                let mut rows = project_classed(
                     self.ctx,
+                    class,
                     ProjectionInput::Feed(RowFeed::Held(RowStream::held(batch))),
-                    spec,
                     false,
                     *scope,
                 )?;

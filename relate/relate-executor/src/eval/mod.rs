@@ -25,6 +25,7 @@ use crate::row::{row_bound, Row};
 mod aggregate;
 mod arithmetic;
 pub(crate) mod bytecode;
+mod closed;
 mod collection;
 mod comprehension;
 mod expr;
@@ -53,6 +54,7 @@ pub(crate) use aggregate::{
     fold_aggregate, needs_numbers, rewrite_horizontal_aggregates, Aggregate, FoldInput, Percentile,
     PercentileSample, StreamFold, SumAcc,
 };
+pub(crate) use closed::{paired, ClosedSlot};
 pub(crate) use fold::{extreme_offer, fold_extreme, fold_quantifier, Extreme};
 pub(crate) use items::{into_items, iterated, open_source, Elements};
 pub(crate) use labels::{

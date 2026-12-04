@@ -48,6 +48,8 @@ pub(crate) mod create_admission;
 pub(crate) mod chunk;
 pub(crate) mod classification;
 mod clause_arms;
+#[cfg(test)]
+mod closed_expression_tests;
 pub(crate) mod compose;
 mod conditional_branches;
 pub(crate) mod constraint_validation;

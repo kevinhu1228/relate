@@ -127,7 +127,7 @@ pub(super) fn exec_create(
         }
     }
     driving.resize_with(|| live(&rows))?;
-    refresh_rows(graph, &mut rows);
+    refresh_rows(graph, &mut rows)?;
     driving.resize_with(|| live(&rows))?;
     Ok(rows)
 }
@@ -186,7 +186,7 @@ pub(super) fn exec_merge(
         }
     }
     rows = next;
-    refresh_rows(graph, &mut rows);
+    refresh_rows(graph, &mut rows)?;
     Ok(rows)
 }
 
@@ -319,7 +319,7 @@ pub(super) fn exec_delete(
     // tombstone (`refresh_rows`), which a later `MATCH` on the
     // same variable still matches (`node_ok`'s snapshot path)
     // while the store no longer holds the node.
-    refresh_rows(graph, &mut rows);
+    refresh_rows(graph, &mut rows)?;
     Ok(rows)
 }
 
@@ -335,7 +335,7 @@ pub(super) fn exec_set(
     for row in rows.iter_mut() {
         apply_sets(graph, row, items, params)?;
     }
-    refresh_rows(graph, &mut rows);
+    refresh_rows(graph, &mut rows)?;
     Ok(rows)
 }
 
@@ -355,7 +355,7 @@ pub(super) fn exec_remove(
     for items in resolved {
         apply_resolved_removes(graph, items)?;
     }
-    refresh_rows(graph, &mut rows);
+    refresh_rows(graph, &mut rows)?;
     Ok(rows)
 }
 

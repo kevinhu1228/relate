@@ -125,8 +125,8 @@ fn serving_gate_abort_leaves_base_answers_unchanged() {
     // without ever dirtying the source.
     let target = g.all_node_ids_at(g.commit_ts())[2];
     g.begin_write().unwrap();
-    g.set_property_node(target, "k", Value::Int(88));
-    g.abort_write();
+    g.set_property_node(target, "k", Value::Int(88)).unwrap();
+    g.abort_write().unwrap();
     assert!(
         same_rows(&try_exec_cypher(&g, query).unwrap(), &before),
         "an aborted write leaves the base answers unchanged"

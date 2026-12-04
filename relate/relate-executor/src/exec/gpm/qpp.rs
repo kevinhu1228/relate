@@ -408,7 +408,7 @@ fn gpm_qpp_dfs(
                     graph,
                     &iteration.nodes,
                     &iteration.rels,
-                )));
+                )?));
             } else {
                 values.push(
                     iteration

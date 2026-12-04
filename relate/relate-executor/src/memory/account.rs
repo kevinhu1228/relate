@@ -7,7 +7,7 @@ use std::collections::{HashMap, HashSet};
 use std::mem::size_of;
 use std::sync::Arc;
 
-use relate_core::{str_logical_bytes, Node, NodeId, RelId, Value};
+use relate_core::{str_logical_bytes, Node, NodeId, RelId, Result, Value};
 
 use crate::group_key::GroupKey;
 use crate::redo::RedoOp;
@@ -368,7 +368,7 @@ impl RedoDelta {
 pub fn estimate_redo_delta(
     interner: &Interner,
     ops: &[RedoOp],
-    lookup_node: impl Fn(NodeId) -> Option<Node>,
+    lookup_node: impl Fn(NodeId) -> Result<Option<Node>>,
     lookup_rel: impl Fn(RelId) -> Option<PayloadForm>,
     node_shape: impl Fn(NodeId) -> ChainShape,
     rel_shape: impl Fn(RelId) -> ChainShape,
@@ -376,7 +376,7 @@ pub fn estimate_redo_delta(
     rel_bytes: fn(ChainShape) -> u64,
     spans: DenseSpans,
     charge: &IndexCharge,
-) -> (RedoDelta, ChainSpanAdvance) {
+) -> Result<(RedoDelta, ChainSpanAdvance)> {
     let mut est = RedoEstimator {
         interner,
         charge,
@@ -402,9 +402,9 @@ pub fn estimate_redo_delta(
         spill: 0,
     };
     for op in ops {
-        est.apply(op);
+        est.apply(op)?;
     }
-    est.finish()
+    Ok(est.finish())
 }
 
 /// The per-batch state of [`estimate_redo_delta`]: the batch's view of
@@ -428,12 +428,12 @@ struct RedoEstimator<'a, LN, LR, NS, RS> {
 
 impl<LN, LR, NS, RS> RedoEstimator<'_, LN, LR, NS, RS>
 where
-    LN: Fn(NodeId) -> Option<Node>,
+    LN: Fn(NodeId) -> Result<Option<Node>>,
     LR: Fn(RelId) -> Option<PayloadForm>,
     NS: Fn(i64) -> ChainShape,
     RS: Fn(i64) -> ChainShape,
 {
-    fn apply(&mut self, op: &RedoOp) {
+    fn apply(&mut self, op: &RedoOp) -> Result<()> {
         match op {
             RedoOp::CreateNode {
                 id,
@@ -475,10 +475,10 @@ where
             }
             RedoOp::SetNodeProp { id, key, value } => self.edit_node(*id, |n| {
                 Arc::make_mut(&mut n.properties).insert(key.clone(), value.clone());
-            }),
+            })?,
             RedoOp::RemoveNodeProp { id, key } => self.edit_node(*id, |n| {
                 Arc::make_mut(&mut n.properties).remove(key);
-            }),
+            })?,
             RedoOp::SetRelProp { id, key, value } => {
                 let interner = self.interner;
                 self.edit_rel(*id, |form| form.set(interner, key, value.clone()));
@@ -493,10 +493,10 @@ where
                         Arc::make_mut(&mut n.labels).push(l.clone());
                     }
                 }
-            }),
+            })?,
             RedoOp::RemoveLabels { id, labels } => self.edit_node(*id, |n| {
                 Arc::make_mut(&mut n.labels).retain(|l| !labels.contains(l));
-            }),
+            })?,
             RedoOp::CreateIndex { .. }
             | RedoOp::DropIndex { .. }
             | RedoOp::CreateConstraint { .. }
@@ -511,22 +511,24 @@ where
             | RedoOp::OntologySet { .. }
             | RedoOp::OntologyDrop { .. } => {}
         }
+        Ok(())
     }
 
     /// Edit a node the batch sees (its own copy, else the committed one);
     /// a node that is absent or deleted prices nothing.
-    fn edit_node(&mut self, id: NodeId, edit: impl FnOnce(&mut Node)) {
+    fn edit_node(&mut self, id: NodeId, edit: impl FnOnce(&mut Node)) -> Result<()> {
         let in_batch = self.nodes.contains_key(&id);
         let found = match self.nodes.get(&id) {
             Some(v) => v.clone(),
-            None => (self.lookup_node)(id),
+            None => (self.lookup_node)(id)?,
         };
-        let Some(mut n) = found else { return };
+        let Some(mut n) = found else { return Ok(()) };
         let before = live_node_account(&n, self.charge);
         edit(&mut n);
         let after = live_node_account(&n, self.charge);
         self.delta += version_edit(in_batch, before, after, &mut self.node_shapes, id);
         self.nodes.insert(id, Some(n));
+        Ok(())
     }
 
     /// [`edit_node`](Self::edit_node)'s relationship twin.

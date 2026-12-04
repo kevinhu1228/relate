@@ -15,10 +15,13 @@ fn materialize_passes_entity_free_payloads_through() {
     let g = Graph::default();
     let view = ExecGraph::read(&g);
     let ns: Arc<Vec<Value>> = Arc::new((0..100).map(Value::Int).collect());
-    let Value::List(out) = view.materialize_cached(
-        Value::List(Arc::clone(&ns)),
-        &mut MaterializeCache::default(),
-    ) else {
+    let Value::List(out) = view
+        .materialize_cached(
+            Value::List(Arc::clone(&ns)),
+            &mut MaterializeCache::default(),
+        )
+        .unwrap()
+    else {
         panic!("expected a list");
     };
     assert!(Arc::ptr_eq(&out, &ns));
@@ -27,10 +30,13 @@ fn materialize_passes_entity_free_payloads_through() {
         Value::List(Arc::clone(&ns)),
         Value::Map(Arc::new(BTreeMap::from([("x".into(), Value::Int(1))]))),
     ]);
-    let Value::List(out) = view.materialize_cached(
-        Value::List(Arc::clone(&nested)),
-        &mut MaterializeCache::default(),
-    ) else {
+    let Value::List(out) = view
+        .materialize_cached(
+            Value::List(Arc::clone(&nested)),
+            &mut MaterializeCache::default(),
+        )
+        .unwrap()
+    else {
         panic!("expected a list");
     };
     assert!(Arc::ptr_eq(&out, &nested));
@@ -39,8 +45,9 @@ fn materialize_passes_entity_free_payloads_through() {
         ("ns".into(), Value::List(Arc::clone(&ns))),
         ("name".into(), Value::String("x".into())),
     ]));
-    let Value::Map(out) =
-        view.materialize_cached(Value::Map(Arc::clone(&m)), &mut MaterializeCache::default())
+    let Value::Map(out) = view
+        .materialize_cached(Value::Map(Arc::clone(&m)), &mut MaterializeCache::default())
+        .unwrap()
     else {
         panic!("expected a map");
     };
@@ -51,8 +58,9 @@ fn materialize_passes_entity_free_payloads_through() {
         relate_core::VectorCoordKind::Float64,
         VectorCoords::from_f64(Arc::clone(&values)),
     );
-    let Value::Vector { coords: out, .. } =
-        view.materialize_cached(vector, &mut MaterializeCache::default())
+    let Value::Vector { coords: out, .. } = view
+        .materialize_cached(vector, &mut MaterializeCache::default())
+        .unwrap()
     else {
         panic!("expected a vector");
     };
@@ -89,10 +97,13 @@ fn materialize_rebuilds_only_entity_holding_containers() {
         stale,
     ]);
     let view = ExecGraph::read(&g);
-    let Value::List(out) = view.materialize_cached(
-        Value::List(Arc::clone(&held)),
-        &mut MaterializeCache::default(),
-    ) else {
+    let Value::List(out) = view
+        .materialize_cached(
+            Value::List(Arc::clone(&held)),
+            &mut MaterializeCache::default(),
+        )
+        .unwrap()
+    else {
         panic!("expected a list");
     };
     assert!(!Arc::ptr_eq(&out, &held));
@@ -136,12 +147,16 @@ fn materialize_walks_each_shared_payload_once_per_cache() {
 
     let mut cache = MaterializeCache::default();
     for _ in 0..1000 {
-        let Value::List(out) = view.materialize_cached(Value::List(Arc::clone(&ns)), &mut cache)
+        let Value::List(out) = view
+            .materialize_cached(Value::List(Arc::clone(&ns)), &mut cache)
+            .unwrap()
         else {
             panic!("expected a list");
         };
         assert!(Arc::ptr_eq(&out, &ns));
-        let Value::Map(out) = view.materialize_cached(Value::Map(Arc::clone(&m)), &mut cache)
+        let Value::Map(out) = view
+            .materialize_cached(Value::Map(Arc::clone(&m)), &mut cache)
+            .unwrap()
         else {
             panic!("expected a map");
         };
@@ -158,12 +173,15 @@ fn materialize_walks_each_shared_payload_once_per_cache() {
     let held: Arc<Vec<Value>> = Arc::new(vec![stale, Value::List(Arc::clone(&ns))]);
     let mut cache = MaterializeCache::default();
     let outs: Vec<Arc<Vec<Value>>> = (0..1000)
-        .map(
-            |_| match view.materialize_cached(Value::List(Arc::clone(&held)), &mut cache) {
+        .map(|_| {
+            match view
+                .materialize_cached(Value::List(Arc::clone(&held)), &mut cache)
+                .unwrap()
+            {
                 Value::List(out) => out,
                 other => panic!("expected a list, got {other:?}"),
-            },
-        )
+            }
+        })
         .collect();
     // `held` and the `ns` beneath it, each once.
     assert_eq!(cache.walked(), 2);
@@ -184,7 +202,7 @@ fn materialize_walks_each_shared_payload_once_per_cache() {
     let mut cache = MaterializeCache::default();
     for _ in 0..10 {
         let one_off = Value::List(Arc::new(vec![Value::List(Arc::clone(&ns))]));
-        view.materialize_cached(one_off, &mut cache);
+        view.materialize_cached(one_off, &mut cache).unwrap();
     }
     assert_eq!(cache.walked(), 11);
 }

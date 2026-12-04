@@ -34,8 +34,8 @@ fn assert_json_snapshot_roundtrip(store: &StoreTarget, reopened: &StoreTarget) {
     let (loaded, _wal) = crate::open_store::<relate_executor::Graph>(reopened).unwrap();
     for id in [1, 2] {
         assert_eq!(
-            loaded.node(id).unwrap().properties,
-            graph.node(id).unwrap().properties
+            loaded.node(id).unwrap().unwrap().properties,
+            graph.node(id).unwrap().unwrap().properties
         );
     }
     assert_eq!(
@@ -76,7 +76,7 @@ fn snapshot_header_selects_legacy_or_escaped_map_decoding() {
     let legacy = graph_from_data::<relate_executor::Graph>(snapshot(bytes.clone(), None), 1, None)
         .unwrap()
         .0;
-    let node = legacy.node_at(1, 1).unwrap();
+    let node = legacy.node_at(1, 1).unwrap().unwrap();
     let Value::Map(map) = &node.properties["p"] else {
         panic!("expected map")
     };
@@ -89,7 +89,7 @@ fn snapshot_header_selects_legacy_or_escaped_map_decoding() {
     let v2 = graph_from_data::<relate_executor::Graph>(snapshot(bytes, Some(2)), 2, None)
         .unwrap()
         .0;
-    let node = v2.node_at(1, 1).unwrap();
+    let node = v2.node_at(1, 1).unwrap().unwrap();
     let Value::Map(map) = &node.properties["p"] else {
         panic!("expected map")
     };

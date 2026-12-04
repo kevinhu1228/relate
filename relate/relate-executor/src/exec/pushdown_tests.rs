@@ -521,12 +521,14 @@ fn set_rel_ts_reorders_before_limit() {
             &["B".into()],
             &BTreeMap::from([("k".into(), Value::Int(0))]),
         )
+        .unwrap()
         .unwrap()[0];
     let hub = g
         .lookup_nodes(
             &["A".into()],
             &BTreeMap::from([("id".into(), Value::Int(0))]),
         )
+        .unwrap()
         .unwrap()[0];
     let rid = g
         .neighbors(hub, relate_ir::Direction::Outgoing)
@@ -554,6 +556,7 @@ fn deleted_newest_are_skipped_then_limit_stops() {
             &["A".into()],
             &BTreeMap::from([("id".into(), Value::Int(0))]),
         )
+        .unwrap()
         .unwrap()[0];
     let newest: Vec<_> = g
         .neighbors(hub, relate_ir::Direction::Outgoing)
@@ -772,8 +775,10 @@ fn set_string_moves_contains_postings() {
             &["P".into()],
             &BTreeMap::from([("name".into(), Value::String("old-token".into()))]),
         )
+        .unwrap()
         .unwrap()[0];
-    g.set_property_node(id, "name", Value::String("new-token".into()));
+    g.set_property_node(id, "name", Value::String("new-token".into()))
+        .unwrap();
     g.commit_write();
     assert!(
         exec_cypher(&g, "MATCH (p:P) WHERE p.name CONTAINS 'old' RETURN p")

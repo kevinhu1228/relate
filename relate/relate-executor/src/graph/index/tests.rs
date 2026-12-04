@@ -23,6 +23,7 @@ fn prop_index_seek_crosses_int_float() {
             &["N".into()],
             &BTreeMap::from([("x".into(), Value::Float(1.0))]),
         )
+        .unwrap()
         .unwrap();
     assert_eq!(ids, vec![i1]);
     // ... and a stored Float(2.0) by an Int(2) seek.
@@ -31,11 +32,13 @@ fn prop_index_seek_crosses_int_float() {
             &["N".into()],
             &BTreeMap::from([("x".into(), Value::Int(2))]),
         )
+        .unwrap()
         .unwrap();
     assert_eq!(ids, vec![f2]);
     // The wildcard ("*") bucket normalizes the same way.
     let ids = g
         .lookup_nodes(&[], &BTreeMap::from([("x".into(), Value::Float(1.0))]))
+        .unwrap()
         .unwrap();
     assert_eq!(ids, vec![i1]);
     // No false positives: 1.5 matches neither Int(1) nor Float(2.0).
@@ -44,6 +47,7 @@ fn prop_index_seek_crosses_int_float() {
             &["N".into()],
             &BTreeMap::from([("x".into(), Value::Float(1.5))]),
         )
+        .unwrap()
         .unwrap();
     assert!(ids.is_empty());
 }
@@ -60,7 +64,7 @@ fn prop_index_gc_removes_normalized_dead_keys() {
         .unwrap();
     g.commit_write();
     g.begin_write().unwrap();
-    g.set_property_node(id, "x", Value::Float(2.0));
+    g.set_property_node(id, "x", Value::Float(2.0)).unwrap();
     g.commit_write();
     g.gc_versions();
     // The old Int(1) bucket no longer points at the node...
@@ -69,6 +73,7 @@ fn prop_index_gc_removes_normalized_dead_keys() {
             &["N".into()],
             &BTreeMap::from([("x".into(), Value::Float(1.0))]),
         )
+        .unwrap()
         .unwrap();
     assert!(ids.is_empty());
     // ... and the new Float(2.0) value is found by an Int(2) seek.
@@ -77,6 +82,7 @@ fn prop_index_gc_removes_normalized_dead_keys() {
             &["N".into()],
             &BTreeMap::from([("x".into(), Value::Int(2))]),
         )
+        .unwrap()
         .unwrap();
     assert_eq!(ids, vec![id]);
 }
@@ -103,6 +109,7 @@ fn prop_index_nan_is_unindexable_and_unfindable() {
             &["N".into()],
             &BTreeMap::from([("x".into(), Value::Float(f64::NAN))]),
         )
+        .unwrap()
         .unwrap();
     assert!(ids.is_empty());
     // The NaN write did not disturb other buckets.
@@ -111,6 +118,7 @@ fn prop_index_nan_is_unindexable_and_unfindable() {
             &["N".into()],
             &BTreeMap::from([("x".into(), Value::Float(1.0))]),
         )
+        .unwrap()
         .unwrap();
     assert_eq!(ids.len(), 1);
 }
@@ -136,16 +144,17 @@ fn equality_postings_len_matches_the_bucket_without_cloning_it() {
     }
     for (value, size) in [(0, 1), (1, 5), (2, 50)] {
         let value = Value::Int(value);
-        assert_eq!(g.equality_postings_len("P", "k", &value), size);
+        assert_eq!(g.equality_postings_len("P", "k", &value).unwrap(), size);
         assert_eq!(
-            g.equality_postings_len("P", "k", &value),
-            g.equality_postings("P", "k", &value).len(),
+            g.equality_postings_len("P", "k", &value).unwrap(),
+            g.equality_postings("P", "k", &value).unwrap().len(),
             "value {value:?}"
         );
     }
     // A NaN has no bucket on either side.
     assert_eq!(
-        g.equality_postings_len("P", "k", &Value::Float(f64::NAN)),
+        g.equality_postings_len("P", "k", &Value::Float(f64::NAN))
+            .unwrap(),
         0
     );
     // A commit after the pair was built adds to the size-5 bucket: the
@@ -160,10 +169,10 @@ fn equality_postings_len_matches_the_bucket_without_cloning_it() {
     )
     .unwrap();
     let one = Value::Int(1);
-    assert_eq!(g.equality_postings_len("P", "k", &one), 6);
+    assert_eq!(g.equality_postings_len("P", "k", &one).unwrap(), 6);
     assert_eq!(
-        g.equality_postings_len("P", "k", &one),
-        g.equality_postings("P", "k", &one).len()
+        g.equality_postings_len("P", "k", &one).unwrap(),
+        g.equality_postings("P", "k", &one).unwrap().len()
     );
 }
 
@@ -199,8 +208,8 @@ fn schema_presence_reads_never_false_positive_an_absent_name() {
 
     // SET and MERGE-style writes intern their keys too.
     g.begin_write().unwrap();
-    g.set_property_node(a, "set_key", Value::Int(2));
-    g.set_property_node(b, "merge_key", Value::Int(3));
+    g.set_property_node(a, "set_key", Value::Int(2)).unwrap();
+    g.set_property_node(b, "merge_key", Value::Int(3)).unwrap();
     g.commit_write();
     assert!(g.has_property_key("set_key"));
     assert!(g.has_property_key("merge_key"));
@@ -262,6 +271,7 @@ fn label_only_multi_label_lookup_answers_ascending() {
     let labels = vec!["A".to_string(), "B".to_string()];
     let ids = g
         .lookup_nodes(&labels, &BTreeMap::new())
+        .expect("the label-only lookup always serves")
         .expect("the label-only lookup always serves");
     assert_eq!(ids.len(), 25);
     assert!(

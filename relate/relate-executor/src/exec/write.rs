@@ -52,14 +52,11 @@ fn apply_to_node<T>(
     entity: EntityId,
     err: &'static str,
     payload: T,
-    on_node: impl FnOnce(NodeId, T),
+    on_node: impl FnOnce(NodeId, T) -> Result<()>,
 ) -> Result<()> {
     match entity {
         EntityId::Node(id) if is_virtual_id(id) => Err(Error::execution("Unable to load NODE")),
-        EntityId::Node(id) => {
-            on_node(id, payload);
-            Ok(())
-        }
+        EntityId::Node(id) => on_node(id, payload),
         // A relationship target cannot carry labels: the shape's static
         // class, the same one a non-entity value earned before the
         // rejection moved to resolution time.
@@ -208,9 +205,12 @@ fn resolve_property_target(
 /// An entity value's current properties: refreshed from the graph when the
 /// entity is still live there, otherwise the snapshot the value carries.
 /// `None` for non-entity values.
-fn current_properties(graph: &ExecGraph<'_>, value: &Value) -> Option<BTreeMap<String, Value>> {
-    match value {
-        Value::Node(n) => Some(match graph.node(n.id) {
+fn current_properties(
+    graph: &ExecGraph<'_>,
+    value: &Value,
+) -> Result<Option<BTreeMap<String, Value>>> {
+    Ok(match value {
+        Value::Node(n) => Some(match graph.node(n.id)? {
             // The live node is freshly built, so its property map is uniquely
             // owned and moves out. A deleted node's snapshot map is shared.
             // `SET n = map` still wants the Cypher map type.
@@ -222,7 +222,7 @@ fn current_properties(graph: &ExecGraph<'_>, value: &Value) -> Option<BTreeMap<S
             None => (*r.properties).clone().into(),
         }),
         _ => None,
-    }
+    })
 }
 
 /// The two SET map forms: `=` replaces every property, `+=` merges. The
@@ -290,7 +290,7 @@ fn set_map_source(
         Value::Map(m) => Arc::unwrap_or_clone(m),
         Value::Null if rules.null_source_clears => BTreeMap::new(),
         Value::Null => return Err(not_a_map()),
-        v => current_properties(graph, &v).ok_or_else(not_a_map)?,
+        v => current_properties(graph, &v)?.ok_or_else(not_a_map)?,
     };
     admit_props(raw, rules.nulls)
 }
@@ -410,8 +410,8 @@ pub(crate) fn apply_resolved_sets(graph: &ExecGraph<'_>, resolved: Vec<ResolvedS
                     LabelsFunctionOp::Remove => graph.remove_labels(id, &labels),
                     LabelsFunctionOp::Overwrite => graph.set_labels(id, &labels),
                 },
-            )?,
-        }
+            ),
+        }?;
     }
     Ok(())
 }
@@ -475,8 +475,8 @@ pub(crate) fn apply_resolved_removes(
                 "REMOVE labels requires a node",
                 labels,
                 |id, labels| graph.remove_labels(id, &labels),
-            )?,
-        }
+            ),
+        }?;
     }
     Ok(())
 }

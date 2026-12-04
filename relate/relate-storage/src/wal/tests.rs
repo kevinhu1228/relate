@@ -819,10 +819,10 @@ fn old_shape_wal_json_replays_on_typed_code() {
     let ts = g.commit_ts();
     assert_eq!(g.live_node_count(), 2);
     assert_eq!(
-        g.node_prop_at(1, ts, "name"),
+        g.node_prop_at(1, ts, "name").unwrap(),
         Some(Value::String("Alice".into()))
     );
-    assert_eq!(g.node_prop_at(1, ts, "age"), Some(Value::Int(30)));
+    assert_eq!(g.node_prop_at(1, ts, "age").unwrap(), Some(Value::Int(30)));
     assert_eq!(g.node_labels_at(1, ts), Some(vec!["Person".to_string()]));
     assert_eq!(g.rel_ends_at(10, ts), Some((1, 2)));
     assert_eq!(g.rel_prop_at(10, ts, "weight"), Some(Value::Float(1.5)));

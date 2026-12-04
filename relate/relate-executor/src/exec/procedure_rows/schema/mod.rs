@@ -6,7 +6,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use relate_core::{value_type_name, Value};
+use relate_core::{value_type_name, Result, Value};
 
 use crate::exec::catalog::string_list;
 use crate::overlay::ExecGraph;
@@ -46,10 +46,10 @@ impl SchemaCategory {
 
 /// Rows for `db.schema.nodeTypeProperties`: nodes grouped by their full sorted
 /// label set, with the inferred per-key types and mandatory flag.
-pub(super) fn schema_node_type_rows(graph: &ExecGraph<'_>) -> Vec<BTreeMap<String, Value>> {
+pub(super) fn schema_node_type_rows(graph: &ExecGraph<'_>) -> Result<Vec<BTreeMap<String, Value>>> {
     let mut categories: BTreeMap<Vec<String>, SchemaCategory> = BTreeMap::new();
     for id in graph.all_node_ids() {
-        let Some(node) = graph.node(id) else {
+        let Some(node) = graph.node(id)? else {
             continue;
         };
         let mut labels = (*node.labels).clone();
@@ -72,7 +72,7 @@ pub(super) fn schema_node_type_rows(graph: &ExecGraph<'_>) -> Vec<BTreeMap<Strin
         ]);
         rows.extend(category_rows(fixed, category));
     }
-    rows
+    Ok(rows)
 }
 
 /// Rows for `db.schema.relTypeProperties`: relationships grouped by type,

@@ -104,7 +104,7 @@ impl SnapshotContents {
             ids,
             "relationship",
             snapshot_ts,
-            |id| graph.rel_at(id, snapshot_ts),
+            |id| Ok(graph.rel_at(id, snapshot_ts)),
             |r| {
                 relate_core::validate_persisted_id(r.id, "relationship ID")?;
                 relate_core::validate_persisted_id(r.start, "relationship start ID")?;
@@ -121,12 +121,12 @@ fn rows_in<T>(
     ids: &[i64],
     what: &str,
     snapshot_ts: u64,
-    read: impl Fn(i64) -> Option<T>,
+    read: impl Fn(i64) -> Result<Option<T>>,
     validate: impl Fn(&T) -> Result<()>,
 ) -> Result<Vec<T>> {
     let mut rows = Vec::new();
     for id in ids {
-        let Some(row) = read(*id) else {
+        let Some(row) = read(*id)? else {
             return Err(Error::storage(format!(
                 "{what} {id} enumerated at snapshot {snapshot_ts} is not readable"
             )));
@@ -340,7 +340,7 @@ mod tests {
     ) -> Vec<(i64, Vec<String>, i64, i64, String)> {
         let mut rows = Vec::new();
         for id in graph.all_node_ids_at(graph.commit_ts()) {
-            let n = graph.node_at(id, graph.commit_ts()).unwrap();
+            let n = graph.node_at(id, graph.commit_ts()).unwrap().unwrap();
             rows.push((n.id, n.labels.as_ref().clone(), 0, 0, String::new()));
         }
         for id in graph.all_rel_ids_at(graph.commit_ts()) {

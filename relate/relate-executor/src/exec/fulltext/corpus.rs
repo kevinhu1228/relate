@@ -10,7 +10,7 @@ use std::num::NonZeroUsize;
 use std::rc::Rc;
 use std::sync::Arc;
 
-use relate_core::{PropertyMap, Value};
+use relate_core::{PropertyMap, Result, Value};
 
 use super::Analyzer;
 use crate::exec::candidates::index_population;
@@ -189,11 +189,11 @@ impl Corpus {
         bytes
     }
 
-    fn build(graph: &ExecGraph<'_>, detail: &IndexDetailSpec, index: Analyzer) -> Self {
+    fn build(graph: &ExecGraph<'_>, detail: &IndexDetailSpec, index: Analyzer) -> Result<Self> {
         let properties: Vec<Arc<str>> = detail.properties.iter().map(|p| Arc::from(&**p)).collect();
         // The shared index population (exec::candidates); the document
         // build and the corpus statistics are this scan's own.
-        let docs: Vec<CorpusDoc> = index_population(graph, detail)
+        let docs: Vec<CorpusDoc> = index_population(graph, detail)?
             .iter()
             .map(|(id, values)| CorpusDoc {
                 id: *id,
@@ -202,7 +202,7 @@ impl Corpus {
             })
             .collect();
         let stats = field_stats(&docs, &properties);
-        Self { docs, stats }
+        Ok(Self { docs, stats })
     }
 }
 
@@ -298,7 +298,7 @@ impl CorpusMemo {
         graph: &ExecGraph<'_>,
         detail: &IndexDetailSpec,
         index: Analyzer,
-    ) -> Rc<Corpus> {
+    ) -> Result<Rc<Corpus>> {
         let mut state = self.state.borrow_mut();
         // The one recency policy (the shared `RecencySlots`): a hit
         // refreshes its slot to the back.
@@ -306,7 +306,7 @@ impl CorpusMemo {
             .slots
             .hit(|slot| slot.detail == *detail && slot.analyzer == index)
         {
-            return Rc::clone(&slot.corpus);
+            return Ok(Rc::clone(&slot.corpus));
         }
         // The kernel memo's own freeze gate
         // (`exec::kernels::memo::Memo::remember`): the scan's corpus is
@@ -316,12 +316,12 @@ impl CorpusMemo {
         // rides back uncached and unmeasured; a kept slot settles both
         // meters by the one comparison — the new corpus against the
         // evicted refund.
-        let corpus = Rc::new(Corpus::build(graph, detail, index));
+        let corpus = Rc::new(Corpus::build(graph, detail, index)?);
         if !state
             .ledger
             .admits(state.ledger.charged(), state.ledger.table_ceiling())
         {
-            return corpus;
+            return Ok(corpus);
         }
         let bytes = corpus.heap_bytes() as u64;
         let refund = state
@@ -336,7 +336,7 @@ impl CorpusMemo {
         // The one settle (`MemoLedger::settle`): both meters move by the
         // net of the new corpus over the evicted refund.
         state.ledger.settle(graph, bytes, refund);
-        corpus
+        Ok(corpus)
     }
 }
 
@@ -377,10 +377,14 @@ mod tests {
     #[test]
     fn the_same_index_and_analyzer_share_one_corpus() {
         with_memo(|graph, memo| {
-            let first = memo.corpus(graph, &detail("a"), Analyzer::Standard);
+            let first = memo
+                .corpus(graph, &detail("a"), Analyzer::Standard)
+                .unwrap();
             assert!(Rc::ptr_eq(
                 &first,
-                &memo.corpus(graph, &detail("a"), Analyzer::Standard)
+                &memo
+                    .corpus(graph, &detail("a"), Analyzer::Standard)
+                    .unwrap()
             ));
         });
     }
@@ -388,24 +392,34 @@ mod tests {
     #[test]
     fn a_different_analyzer_or_index_is_its_own_corpus() {
         with_memo(|graph, memo| {
-            let first = memo.corpus(graph, &detail("a"), Analyzer::Standard);
+            let first = memo
+                .corpus(graph, &detail("a"), Analyzer::Standard)
+                .unwrap();
             // A different analyzer tokenizes differently and a different
             // index holds different documents: each is kept alive for the
             // statement's lifetime — a COMBINE alternating sources hits
             // both slots instead of thrashing one.
-            let folding = memo.corpus(graph, &detail("a"), Analyzer::StandardFolding);
+            let folding = memo
+                .corpus(graph, &detail("a"), Analyzer::StandardFolding)
+                .unwrap();
             assert!(!Rc::ptr_eq(&first, &folding));
-            let other = memo.corpus(graph, &detail("b"), Analyzer::Standard);
+            let other = memo
+                .corpus(graph, &detail("b"), Analyzer::Standard)
+                .unwrap();
             assert!(!Rc::ptr_eq(&folding, &other));
             assert!(Rc::ptr_eq(
                 &other,
-                &memo.corpus(graph, &detail("b"), Analyzer::Standard)
+                &memo
+                    .corpus(graph, &detail("b"), Analyzer::Standard)
+                    .unwrap()
             ));
             // Re-scanning the first index after the others hits its slot
             // (the old one-slot memo would have rebuilt it).
             assert!(Rc::ptr_eq(
                 &first,
-                &memo.corpus(graph, &detail("a"), Analyzer::Standard)
+                &memo
+                    .corpus(graph, &detail("a"), Analyzer::Standard)
+                    .unwrap()
             ));
         });
     }
@@ -419,27 +433,40 @@ mod tests {
     #[test]
     fn the_overflow_evicts_the_least_recently_used_slot() {
         with_memo(|graph, memo| {
-            let first = memo.corpus(graph, &detail("a"), Analyzer::Standard);
-            let folding = memo.corpus(graph, &detail("a"), Analyzer::StandardFolding);
-            memo.corpus(graph, &detail("b"), Analyzer::Standard);
+            let first = memo
+                .corpus(graph, &detail("a"), Analyzer::Standard)
+                .unwrap();
+            let folding = memo
+                .corpus(graph, &detail("a"), Analyzer::StandardFolding)
+                .unwrap();
+            memo.corpus(graph, &detail("b"), Analyzer::Standard)
+                .unwrap();
             for slot in 0..MEMO_CAPACITY - live_slots(memo) {
-                memo.corpus(graph, &detail(&format!("n{slot}")), Analyzer::Standard);
+                memo.corpus(graph, &detail(&format!("n{slot}")), Analyzer::Standard)
+                    .unwrap();
             }
             assert_eq!(live_slots(memo), MEMO_CAPACITY);
             // a-std was touched last of the original three, so its slot is
             // the freshest — the overflow evicts a-folding.
-            let refreshed = memo.corpus(graph, &detail("a"), Analyzer::Standard);
+            let refreshed = memo
+                .corpus(graph, &detail("a"), Analyzer::Standard)
+                .unwrap();
             assert!(Rc::ptr_eq(&first, &refreshed));
-            memo.corpus(graph, &detail("one-too-many"), Analyzer::Standard);
+            memo.corpus(graph, &detail("one-too-many"), Analyzer::Standard)
+                .unwrap();
             assert_eq!(live_slots(memo), MEMO_CAPACITY);
             assert!(Rc::ptr_eq(
                 &first,
-                &memo.corpus(graph, &detail("a"), Analyzer::Standard)
+                &memo
+                    .corpus(graph, &detail("a"), Analyzer::Standard)
+                    .unwrap()
             ));
             // The untouched a-folding is gone — its next scan rebuilds.
             assert!(!Rc::ptr_eq(
                 &folding,
-                &memo.corpus(graph, &detail("a"), Analyzer::StandardFolding)
+                &memo
+                    .corpus(graph, &detail("a"), Analyzer::StandardFolding)
+                    .unwrap()
             ));
         });
     }
@@ -449,7 +476,8 @@ mod tests {
     /// share this fill and state only the meter each one reads.
     fn overflowed(graph: &ExecGraph<'_>, memo: &CorpusMemo) {
         for slot in 0..MEMO_CAPACITY + 2 {
-            memo.corpus(graph, &detail(&format!("n{slot}")), Analyzer::Standard);
+            memo.corpus(graph, &detail(&format!("n{slot}")), Analyzer::Standard)
+                .unwrap();
         }
     }
 
@@ -535,8 +563,10 @@ mod tests {
         let prior = crate::exec::arm_store_profiling();
         let before = crate::exec::memo_counters();
         let memo = CorpusMemo::new(&graph);
-        memo.corpus(&graph, &detail("a"), Analyzer::Standard);
-        memo.corpus(&graph, &detail("b"), Analyzer::Standard);
+        memo.corpus(&graph, &detail("a"), Analyzer::Standard)
+            .unwrap();
+        memo.corpus(&graph, &detail("b"), Analyzer::Standard)
+            .unwrap();
         let expected = charged_bytes(&memo);
         drop(memo);
         let after = crate::exec::memo_counters();

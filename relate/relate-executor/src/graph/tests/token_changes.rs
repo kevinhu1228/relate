@@ -49,7 +49,7 @@ fn property_sets_report_their_key_and_labels() {
         .unwrap();
     drained(&g);
 
-    g.set_property_node(id, "age", Value::Int(41));
+    g.set_property_node(id, "age", Value::Int(41)).unwrap();
     let (tokens, _) = drained(&g);
     assert_eq!(
         tokens,
@@ -58,7 +58,8 @@ fn property_sets_report_their_key_and_labels() {
 
     // `SET n += {city: …}` is this seam once per key; the label rides every
     // call, so a second key reports both again.
-    g.set_property_node(id, "city", Value::String("Berlin".into()));
+    g.set_property_node(id, "city", Value::String("Berlin".into()))
+        .unwrap();
     let (tokens, _) = drained(&g);
     assert_eq!(
         tokens,
@@ -79,7 +80,7 @@ fn a_noop_property_removal_interns_nothing_and_reports_no_key() {
         .unwrap();
     drained(&g);
 
-    g.set_property_node(id, "age", Value::Null);
+    g.set_property_node(id, "age", Value::Null).unwrap();
     let (tokens, _) = drained(&g);
     assert_eq!(tokens, BTreeSet::from([token(&g, "Person")]));
     assert!(
@@ -91,9 +92,10 @@ fn a_noop_property_removal_interns_nothing_and_reports_no_key() {
     );
 
     // A carried key's removal reports that key beside the label.
-    g.set_property_node(id, "city", Value::String("Berlin".into()));
+    g.set_property_node(id, "city", Value::String("Berlin".into()))
+        .unwrap();
     drained(&g);
-    g.set_property_node(id, "city", Value::Null);
+    g.set_property_node(id, "city", Value::Null).unwrap();
     let (tokens, _) = drained(&g);
     assert_eq!(
         tokens,

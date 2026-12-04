@@ -229,6 +229,32 @@ impl ImportGraph {
         }
         Some(Arc::new(map))
     }
+
+    /// The spill's own node read, `None` for a miss or a logged spill
+    /// fault — the [`GraphExport::node_at`] arm wraps it (a local spill
+    /// read cannot carry a storage tier's decode error).
+    fn spill_node(&self, id: NodeId) -> Option<Node> {
+        if !(0..self.nodes).contains(&id) {
+            return None;
+        }
+        let mut rec = [0u8; NODE_REC];
+        self.read(
+            &self.node_idx,
+            id as u64 * NODE_REC as u64,
+            &mut rec,
+            "node record",
+        )?;
+        let Some(labels) = self.label_list.get(u32_at(&rec, 0) as usize) else {
+            return self.fail(format!("node {id} names an unknown label set"));
+        };
+        let labels = Arc::clone(labels);
+        let properties = self.decode_props(&self.node_props, u64_at(&rec, 8))?;
+        Some(Node {
+            id,
+            labels,
+            properties,
+        })
+    }
 }
 
 /// Spilled temporal tags (after the five scalar tags 0-4).
@@ -371,27 +397,8 @@ impl GraphExport for ImportGraph {
     fn all_rel_ids_at(&self, _ts: u64) -> Vec<RelId> {
         (0..self.rels).collect()
     }
-    fn node_at(&self, id: NodeId, _ts: u64) -> Option<Node> {
-        if !(0..self.nodes).contains(&id) {
-            return None;
-        }
-        let mut rec = [0u8; NODE_REC];
-        self.read(
-            &self.node_idx,
-            id as u64 * NODE_REC as u64,
-            &mut rec,
-            "node record",
-        )?;
-        let Some(labels) = self.label_list.get(u32_at(&rec, 0) as usize) else {
-            return self.fail(format!("node {id} names an unknown label set"));
-        };
-        let labels = Arc::clone(labels);
-        let properties = self.decode_props(&self.node_props, u64_at(&rec, 8))?;
-        Some(Node {
-            id,
-            labels,
-            properties,
-        })
+    fn node_at(&self, id: NodeId, _ts: u64) -> Result<Option<Node>> {
+        Ok(self.spill_node(id))
     }
     fn rel_at(&self, id: RelId, _ts: u64) -> Option<Relationship> {
         if !(0..self.rels).contains(&id) {
@@ -463,7 +470,7 @@ mod tests {
         b.add_node(&["P".to_string()], &[("n".to_string(), Value::Int(1))])
             .unwrap();
         let g = b.finish(Vec::new()).unwrap();
-        assert!(g.node_at(0, 0).is_some() && g.fault().is_none());
+        assert!(g.node_at(0, 0).unwrap().is_some() && g.fault().is_none());
         // a property offset past the end of the spill: unreadable
         assert!(g.decode_props(&g.node_props, 1 << 40).is_none());
         assert!(g.fault().is_some_and(|f| f.contains("property record")));

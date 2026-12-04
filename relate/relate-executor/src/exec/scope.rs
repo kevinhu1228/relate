@@ -450,13 +450,13 @@ pub(crate) fn carry_scope_bindings(rows: &mut [Row], scope: &Row) {
 /// engine still matches a deleted-but-bound variable through it
 /// (`node_ok`'s snapshot path), while a fresh scan of the store finds
 /// nothing. A deleted entity is never refetched.
-pub(crate) fn refresh_rows(graph: &ExecGraph<'_>, rows: &mut [Row]) {
+pub(crate) fn refresh_rows(graph: &ExecGraph<'_>, rows: &mut [Row]) -> Result<()> {
     for row in rows {
         let keys: Vec<_> = row.keys().cloned().collect();
         for k in keys {
             match row.get(&k) {
                 Some(Value::Node(n)) => {
-                    if let Some(fresh) = graph.node(n.id) {
+                    if let Some(fresh) = graph.node(n.id)? {
                         row.insert(k, Value::from_node(fresh));
                     } else if graph.is_deleted_node(n.id) {
                         row.insert(
@@ -496,4 +496,5 @@ pub(crate) fn refresh_rows(graph: &ExecGraph<'_>, rows: &mut [Row]) {
             }
         }
     }
+    Ok(())
 }

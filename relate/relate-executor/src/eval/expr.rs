@@ -47,7 +47,7 @@ pub(crate) fn prop(graph: &ExecGraph<'_>, v: &Value, key: &NamedToken) -> Result
             // `properties()`/`keys()` policy (`backing_properties`), read
             // through its single-key sibling — the map is never materialized.
             Value::Node(n) => graph
-                .node_prop_resolved(n.id, key)
+                .node_prop_resolved(n.id, key)?
                 .or_else(|| virtual_own_prop(n.id, &n.properties, text))
                 .unwrap_or(Value::Null),
             Value::Relationship(r) => graph

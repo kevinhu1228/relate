@@ -397,7 +397,7 @@ pub(crate) fn match_node(
             continue;
         }
         if idx >= path.rels.len() {
-            bind_named_path(graph, path, &mut row2, complete_rung);
+            bind_named_path(graph, path, &mut row2, complete_rung)?;
             sink.offer(graph, row2, &used)?;
             if sink.halted() {
                 return Ok(());

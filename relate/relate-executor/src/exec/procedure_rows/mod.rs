@@ -153,7 +153,7 @@ impl crate::procedure_registry::RowProducer {
             Self::DbPing => ping_rows(),
             Self::DbLabels => label_rows(graph),
             Self::DbRelationshipTypes => relationship_type_rows(graph),
-            Self::DbPropertyKeys => property_key_rows(graph),
+            Self::DbPropertyKeys => property_key_rows(graph)?,
             Self::DbInfo => db_info_rows(graph),
             Self::DbmsInfo => dbms_info_rows(),
             Self::DbmsShowCurrentUser => dbms_show_current_user_rows(principal),
@@ -167,7 +167,7 @@ impl crate::procedure_registry::RowProducer {
                     .expect("db.stats.retrieve binds its required section before its rows")
                     .as_string(),
             )?,
-            Self::SchemaNodeTypeProperties => schema_node_type_rows(graph),
+            Self::SchemaNodeTypeProperties => schema_node_type_rows(graph)?,
             Self::SchemaRelTypeProperties => schema_rel_type_rows(graph),
             Self::SchemaVisualization => schema_visualization_rows(graph, args.get("options")),
         };
@@ -308,16 +308,19 @@ fn relationship_type_rows(graph: &ExecGraph<'_>) -> Vec<BTreeMap<String, Value>>
 
 /// Rows for `db.propertyKeys`: every distinct property key on stored nodes
 /// or relationships, sorted.
-fn property_key_rows(graph: &ExecGraph<'_>) -> Vec<BTreeMap<String, Value>> {
-    let node_keys = graph
-        .all_node_ids()
-        .into_iter()
-        .flat_map(|id| graph.node_prop_keys(id));
+fn property_key_rows(graph: &ExecGraph<'_>) -> Result<Vec<BTreeMap<String, Value>>> {
+    let mut node_keys = Vec::new();
+    for id in graph.all_node_ids() {
+        node_keys.extend(graph.node_prop_keys(id)?);
+    }
     let rel_keys = graph
         .all_rel_ids()
         .into_iter()
         .flat_map(|id| graph.rel_prop_keys(id));
-    distinct_string_rows(node_keys.chain(rel_keys), "propertyKey")
+    Ok(distinct_string_rows(
+        node_keys.into_iter().chain(rel_keys),
+        "propertyKey",
+    ))
 }
 
 /// Row for `db.info`: the database the statement targets is the graph's

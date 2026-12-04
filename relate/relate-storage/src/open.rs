@@ -23,7 +23,7 @@ use crate::{codec, version, SnapshotCodecKind, StoreTarget};
 /// pass and emits its durable folded shape (ADR-0608).
 pub fn load<G: SnapshotGraph>(target: &StoreTarget) -> Result<G> {
     let graph: G = load_snapshot_with_schema_guard(target)?.graph;
-    graph.rebuild_indexes();
+    graph.rebuild_indexes()?;
     Ok(graph)
 }
 
@@ -431,6 +431,6 @@ fn replay_after_ontology(
     // (`live_node_count`) materializes and sorts the node-id list this call
     // walks anyway. The rebuild over an empty graph is a clear plus an empty
     // refill.
-    graph.rebuild_indexes();
+    graph.rebuild_indexes()?;
     Ok(ontology)
 }

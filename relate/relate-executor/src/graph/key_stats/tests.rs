@@ -523,7 +523,7 @@ fn a_delete_counts_against_the_label() {
 fn an_index_rebuild_forgets_the_statistics() {
     let g = graph(10, |i| props(&[("k", Value::Int(i))]));
     assert!(consult_and_build(&g, "P", "k").is_some());
-    g.rebuild_indexes();
+    g.rebuild_indexes().unwrap();
     assert!(g.key_stats_named("P", "k").is_none());
 }
 
@@ -539,7 +539,7 @@ fn the_build_holds_no_store_lock_between_chunks() {
         std::thread::scope(|s| {
             s.spawn(|| {
                 g.begin_write().unwrap();
-                g.set_property_node(first, "k", Value::Int(-1));
+                g.set_property_node(first, "k", Value::Int(-1)).unwrap();
                 g.commit_write();
                 done.send(()).unwrap();
             });
@@ -769,7 +769,7 @@ fn a_clear_leaves_the_counters_agreeing_with_the_labels() {
     let g = graph(10, |i| props(&[("k", Value::Int(i))]));
     assert!(g.key_stats_named("P", "k").is_none());
     assert!(g.indexes.key_stats.counters_agree());
-    g.rebuild_indexes();
+    g.rebuild_indexes().unwrap();
     assert!(g.indexes.key_stats.counters_agree());
     assert_eq!(pump(&g), 0, "the request was forgotten");
     assert!(g.key_stats_named("P", "k").is_none(), "asks again");

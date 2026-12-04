@@ -99,7 +99,7 @@ fn a_legacy_store_upgrades_wide_at_its_next_checkpoint_and_sticks() {
         let keys: Vec<&str> = columns.iter().map(|(key, _)| key.as_str()).collect();
         assert_eq!(keys, ["age", "name"], "the promoted keys in key order");
         assert_eq!(
-            opened.node(0).unwrap().properties.get("rare"),
+            opened.node(0).unwrap().unwrap().properties.get("rare"),
             Some(&relate_core::Value::Bool(true)),
             "the unpromoted key survives through the residual column"
         );
@@ -144,6 +144,7 @@ fn node_properties(opened: &Graph, i: i64) -> Vec<(String, relate_core::Value)> 
     opened
         .node(i)
         .unwrap()
+        .unwrap()
         .properties
         .iter()
         .map(|(key, value)| (key.clone(), value.clone()))
@@ -184,11 +185,15 @@ fn a_wide_checkpoint_copies_clean_rows_and_keeps_every_property() {
         // column reroutes it to the residual per row), node 2 gains a
         // key.
         opened.begin_write().unwrap();
-        opened.set_property_node(1, "age", relate_core::Value::String("old".into()));
-        opened.set_property_node(2, "joined", relate_core::Value::Int(2026));
+        opened
+            .set_property_node(1, "age", relate_core::Value::String("old".into()))
+            .unwrap();
+        opened
+            .set_property_node(2, "joined", relate_core::Value::Int(2026))
+            .unwrap();
         let ops = opened.take_redo();
         let ts = opened.pending_commit_ts();
-        opened.abort_write();
+        opened.abort_write().unwrap();
         wal.append_commit(ts, &ops).unwrap();
         opened.apply_redo(ops, ts).unwrap();
         // The live state every row must still carry after the next

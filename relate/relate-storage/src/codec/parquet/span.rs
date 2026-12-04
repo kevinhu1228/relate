@@ -201,7 +201,7 @@ mod tests {
     /// The ids among the first `n` a loaded graph holds, in order.
     fn loaded_ids(graph: &Graph, n: i64) -> Vec<i64> {
         (0..n)
-            .filter(|id| graph.node_at(*id, 1).is_some())
+            .filter(|id| graph.node_at(*id, 1).unwrap().is_some())
             .collect()
     }
 
@@ -221,7 +221,10 @@ mod tests {
         assert_eq!(loaded_ids(a, n), ids);
         assert_eq!(loaded_ids(b, n), ids);
         for id in ids {
-            let (x, y) = (a.node_at(*id, 1).unwrap(), b.node_at(*id, 1).unwrap());
+            let (x, y) = (
+                a.node_at(*id, 1).unwrap().unwrap(),
+                b.node_at(*id, 1).unwrap().unwrap(),
+            );
             assert_eq!(x.labels, y.labels, "node {id}");
             assert_eq!(x.properties, y.properties, "node {id}");
             let (x, y) = (a.rel_at(*id, 1).unwrap(), b.rel_at(*id, 1).unwrap());

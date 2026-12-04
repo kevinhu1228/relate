@@ -54,11 +54,16 @@ impl PairVersion {
 
 /// Feed `ids` to the pair ascending, so each bucket's sorted id vector
 /// grows by append — the one owner of that ordering for a build and a drain.
-fn feed_sorted(mut ids: Vec<i64>, st: &mut PropPairIndex, feed: &impl Fn(i64, &mut PropPairIndex)) {
+fn feed_sorted(
+    mut ids: Vec<i64>,
+    st: &mut PropPairIndex,
+    feed: &impl Fn(i64, &mut PropPairIndex) -> Result<()>,
+) -> Result<()> {
     ids.sort_unstable();
     for id in ids {
-        feed(id, st);
+        feed(id, st)?;
     }
+    Ok(())
 }
 
 /// [`feed_sorted`] for the pair's first build: after the first
@@ -70,19 +75,20 @@ fn feed_sorted(mut ids: Vec<i64>, st: &mut PropPairIndex, feed: &impl Fn(i64, &m
 fn feed_build(
     mut ids: Vec<i64>,
     st: &mut PropPairIndex,
-    feed: &impl Fn(i64, &mut PropPairIndex),
+    feed: &impl Fn(i64, &mut PropPairIndex) -> Result<()>,
     distinct: Option<u64>,
-) {
+) -> Result<()> {
     ids.sort_unstable();
     let total = ids.len();
     let (head, tail) = ids.split_at(PRESIZE_PREFIX.min(total));
     for &id in head {
-        feed(id, st);
+        feed(id, st)?;
     }
     st.postings.presize(head.len(), total, distinct);
     for &id in tail {
-        feed(id, st);
+        feed(id, st)?;
     }
+    Ok(())
 }
 
 impl Graph {
@@ -136,7 +142,7 @@ impl Graph {
         // and — where the pair keeps a trust mark — reconcile it from the
         // live version. The node pairs do; the relationship pairs post
         // alone.
-        feed: impl Fn(i64, &mut PropPairIndex),
+        feed: impl Fn(i64, &mut PropPairIndex) -> Result<()>,
         // The key's published distinct count, asked only when the pair is
         // built: the node pairs answer from the key statistics, the
         // relationship pairs have none.
@@ -145,14 +151,14 @@ impl Graph {
         // when the source carries the key uniformly, so the build posts its
         // row-group values instead of walking the compact records. The
         // relationship pairs have no source and answer `None`.
-        streamed: impl FnOnce() -> Option<PropPairIndex>,
+        streamed: impl FnOnce() -> Result<Option<PropPairIndex>>,
         read: impl FnOnce(&PropPairIndex) -> R,
-    ) -> R {
+    ) -> Result<R> {
         let mut st = pairs.entry(pair).or_default();
         if !st.built {
-            match streamed() {
+            match streamed()? {
                 Some(built) => *st = built,
-                None => feed_build(candidates(), &mut st, &feed, distinct()),
+                None => feed_build(candidates(), &mut st, &feed, distinct())?,
             }
             st.built = true;
             st.postings.shrink_to_fit();
@@ -163,9 +169,9 @@ impl Graph {
             // `post_pair_node`'s): a live version that carries no value for
             // the pair leaves whatever a stale version marked cleared, not
             // trusted.
-            feed_sorted(ids, &mut st, &feed);
+            feed_sorted(ids, &mut st, &feed)?;
         }
-        read(&st)
+        Ok(read(&st))
     }
 
     /// Prune `id` from the built pairs of `pairs` (ADR-0063, ADR-0185): for
@@ -225,7 +231,7 @@ impl Graph {
         lid: u32,
         kid: u32,
         read: impl FnOnce(&PropPairIndex) -> R,
-    ) -> R {
+    ) -> Result<R> {
         self.with_pair(
             &self.indexes.prop_pairs,
             (lid, kid),
@@ -253,31 +259,37 @@ impl Graph {
     /// hold — take the compact walk, which posts every version. `None` when
     /// no source carries the key, so the caller builds from the compact
     /// records alone.
-    pub(super) fn build_pair_streamed<St: DrainState>(&self, lid: u32, kid: u32) -> Option<St> {
+    pub(super) fn build_pair_streamed<St: DrainState>(
+        &self,
+        lid: u32,
+        kid: u32,
+    ) -> Result<Option<St>> {
         let key = self.interner.get(kid);
         if !self.columnar_uniform_keys(&[key.as_ref()]) {
-            return None;
+            return Ok(None);
         }
         let candidates: HashSet<NodeId> = self.pair_candidate_ids(lid).into_iter().collect();
         if candidates.is_empty() {
-            return None;
+            return Ok(None);
         }
         let label = (lid != self.indexes.star_label_id).then_some(lid);
         let mut st = St::default();
-        let covered = self.stream_covered_rows(Some(&candidates), label, |group, row, id| {
+        let Some(covered) = self.stream_covered_rows(Some(&candidates), label, |group, row, id| {
             let value = group.value(row, key.as_ref());
             match value.as_ref() {
                 Some(value) => st.insert(id, value),
                 None => st.remove_node(id),
             }
             st.reconcile_live(id, value.as_ref());
-        })?;
+        }) else {
+            return Ok(None);
+        };
         let mut rest: Vec<NodeId> = candidates.difference(&covered).copied().collect();
         rest.sort_unstable();
         for id in rest {
-            self.post_pair_node(&mut st, id, lid, kid);
+            self.post_pair_node(&mut st, id, lid, kid)?;
         }
-        Some(st)
+        Ok(Some(st))
     }
 
     /// The guard preamble `equality_postings` and `equality_postings_len`
@@ -304,9 +316,14 @@ impl Graph {
     /// is the one probe both entity kinds share. Empty when the label or key
     /// was never interned or `value` contains a NaN. Callers re-verify every
     /// id.
-    pub(crate) fn equality_postings(&self, label: &str, key: &str, value: &Value) -> Vec<NodeId> {
+    pub(crate) fn equality_postings(
+        &self,
+        label: &str,
+        key: &str,
+        value: &Value,
+    ) -> Result<Vec<NodeId>> {
         let Some((lid, kid, gk)) = self.equality_pair_key(label, key, value) else {
-            return Vec::new();
+            return Ok(Vec::new());
         };
         self.with_prop_pair(lid, kid, |st| st.postings.ids(&gk).to_vec())
     }
@@ -315,9 +332,14 @@ impl Graph {
     /// lazily built pair `equality_postings` reads, counted in place
     /// (ADR-0184). Empty when the label or key was never interned or
     /// `value` contains a NaN.
-    pub(crate) fn equality_postings_len(&self, label: &str, key: &str, value: &Value) -> usize {
+    pub(crate) fn equality_postings_len(
+        &self,
+        label: &str,
+        key: &str,
+        value: &Value,
+    ) -> Result<usize> {
         let Some((lid, kid, gk)) = self.equality_pair_key(label, key, value) else {
-            return 0;
+            return Ok(0);
         };
         self.with_prop_pair(lid, kid, |st| st.postings.ids(&gk).len())
     }
@@ -413,17 +435,17 @@ impl Graph {
         props: &BTreeMap<String, Value>,
         ts: u64,
         cap: Option<usize>,
-    ) -> Vec<NodeId> {
+    ) -> Result<Vec<NodeId>> {
         // The map form's own invariant: a keyed lookup carries a first
         // entry to seek (the route never sends an empty map here).
         let Some((key, value)) = props.first_key_value() else {
-            return Vec::new();
+            return Ok(Vec::new());
         };
         let Some(gk) = GroupKey::for_property_index(value) else {
-            return Vec::new();
+            return Ok(Vec::new());
         };
         let Some((lid, kid)) = self.smallest_serve_pair(labels, key) else {
-            return Vec::new();
+            return Ok(Vec::new());
         };
         let spec = RecheckSpec {
             labels,
@@ -432,14 +454,15 @@ impl Graph {
             cap,
         };
         let mut walk = self.recheck_walk(&spec);
-        self.with_prop_pair(lid, kid, |st| {
+        self.with_prop_pair(lid, kid, |st| -> Result<()> {
             for id in st.postings.ids(&gk) {
-                if walk.visit(*id).is_break() {
+                if walk.visit(*id)?.is_break() {
                     break;
                 }
             }
-        });
-        walk.finish()
+            Ok(())
+        })??;
+        Ok(walk.finish())
     }
 
     /// The single-key `=`/`IN` serve from the lazy equality postings
@@ -456,7 +479,7 @@ impl Graph {
         key: &str,
         values: &[Value],
         ts: u64,
-    ) -> Vec<NodeId> {
+    ) -> Result<Vec<NodeId>> {
         // A NaN has no property-index key and equals nothing, so it
         // contributes no bucket (the doc's contract). Nothing addressable
         // answers empty before the pair is built.
@@ -465,17 +488,17 @@ impl Graph {
             .filter_map(GroupKey::for_property_index)
             .collect();
         if keys.is_empty() {
-            return Vec::new();
+            return Ok(Vec::new());
         }
         let Some((lid, kid)) = self.smallest_serve_pair(labels, key) else {
-            return Vec::new();
+            return Ok(Vec::new());
         };
         let mut acc: HashSet<NodeId> = HashSet::new();
         self.with_prop_pair(lid, kid, |st| {
             for gk in &keys {
                 acc.extend(st.postings.ids(gk));
             }
-        });
+        })?;
         self.finish_ids(acc, labels, key, ts, |v| {
             values.iter().any(|b| v.eq_non_null(b))
         })
@@ -507,9 +530,9 @@ impl Graph {
         lid: u32,
         kid: u32,
         mut f: impl FnMut(&Value, PairVersion),
-    ) {
+    ) -> Result<()> {
         let Some(vers) = self.nodes.get(&id) else {
-            return;
+            return Ok(());
         };
         let star = lid == self.indexes.star_label_id;
         // THE live version is the newest open-ended one —
@@ -529,11 +552,12 @@ impl Graph {
                 // ADR-0734 point 8: a restored version's promoted key is the
                 // column source's, so the (label, key) build posts it. A
                 // version any write created carries its own full row.
-                if let Some(val) = self.promoted_restored_value(id, kid, v.xmin) {
+                if let Some(val) = self.promoted_restored_value(id, kid, v.xmin)? {
                     f(&val, PairVersion::at(idx, live_at));
                 }
             }
         }
+        Ok(())
     }
 }
 

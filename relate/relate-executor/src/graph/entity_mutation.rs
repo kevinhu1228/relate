@@ -66,7 +66,7 @@ impl Graph {
         let edit = self.tracked_node_edit(id, |scope| {
             scope.touches_node(&live.labels, live.props.iter().map(|(kid, _)| kid))
         });
-        self.finish_node_edit(edit, id, Some(&live));
+        self.finish_node_edit(edit, id, Some(&live))?;
         let before_shape = self.node_chain_shape(id);
         let before_array = self.nodes.array_bytes();
         install(&self.nodes, id, xmin, live);
@@ -189,24 +189,28 @@ impl Graph {
         Ok(())
     }
 
-    pub(in crate::graph) fn cow_node(&self, id: NodeId) -> Option<LiveNode> {
+    pub(in crate::graph) fn cow_node(&self, id: NodeId) -> Result<Option<LiveNode>> {
         // ADR-0734 point 8: a write copies the node's full row into the live
         // tier. A restored row's compact record no longer holds the promoted
         // keys, so the copy takes them from the column source before the
         // edit — the written record then shadows the base row for every key,
         // and a `SET n.key = null` removes a value that is really there
-        // rather than leaving an absence the source would fill again.
+        // rather than leaving an absence the source would fill again. A
+        // decode failure is a typed storage error: the write must not
+        // tombstone a promoted key it could not read.
         let restored = self
             .nodes
             .get(&id)
             .and_then(|vers| live_version(&vers).map(|ver| ver.xmin))
             .is_some_and(|xmin| xmin == super::restore::RESTORED_XMIN);
-        let live = cow(&self.write_ts, &self.nodes, id)?;
-        Some(if restored {
-            self.merge_promoted_live(id, live)
+        let Some(live) = cow(&self.write_ts, &self.nodes, id) else {
+            return Ok(None);
+        };
+        if restored {
+            self.merge_promoted_live(id, live).map(Some)
         } else {
-            live
-        })
+            Ok(Some(live))
+        }
     }
 
     pub(in crate::graph) fn put_node(&self, id: NodeId, live: LiveNode) {
@@ -235,11 +239,11 @@ impl Graph {
             .tail_live_mut() = live;
     }
 
-    pub fn set_property_node(&self, id: NodeId, key: &str, value: Value) {
-        let before = self.node(id);
+    pub fn set_property_node(&self, id: NodeId, key: &str, value: Value) -> Result<()> {
+        let before = self.node(id)?;
         if before.is_none() {
             // No live entity: there is nothing to edit or to hand off.
-            return;
+            return Ok(());
         }
         let before_shape = self.node_chain_shape(id);
         // ADR-0439: capture the before-image only when a uniqueness
@@ -248,7 +252,7 @@ impl Graph {
         // scope is the only source of that answer.
         let keys = self.tracked_node_key_edit(id, key);
         let mut n = self
-            .cow_node(id)
+            .cow_node(id)?
             .expect("a live node has a copy-on-write version");
         // ADR-0687's property-edit rule: report the key the edit touched
         // beside the node's labels — the (label, key) equality and range
@@ -276,7 +280,7 @@ impl Graph {
         };
         // The edited live view is in hand: hand it to the map before it
         // moves into the version chain, never re-read it from the map.
-        self.finish_node_edit(keys, id, Some(&n));
+        self.finish_node_edit(keys, id, Some(&n))?;
         self.put_node(id, n);
         self.bump_stats(|s| s.properties_set += props_set);
         self.push_redo(op);
@@ -286,7 +290,8 @@ impl Graph {
         // version carries; a removal leaves stale postings, which the
         // residual re-verification filters.
         self.index_add(id);
-        self.charge_node_after_edit(id, before.as_ref(), before_shape);
+        self.charge_node_after_edit(id, before.as_ref(), before_shape)?;
+        Ok(())
     }
 
     pub fn set_property_rel(&self, id: RelId, key: &str, value: Value) {
@@ -449,7 +454,7 @@ impl Graph {
         }
         // ADR-0439: free the node's constrained tuple(s) from the live
         // version before the tombstone (entity guard first, map lock last).
-        self.constraint_keys_delete_node(id);
+        self.constraint_keys_delete_node(id)?;
         let ts = self.tombstone_ts();
         // The tombstone's dying labels, carried out of the `nodes` guard
         // so the reclamation candidates (ADR-0595) are appended after it

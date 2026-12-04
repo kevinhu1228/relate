@@ -83,10 +83,10 @@ fn property_selection_picks_the_smallest_bucket() {
         enforced_label: None,
     };
     let check = ConstraintCheck::new(&def).unwrap();
-    assert_eq!(check.select_property(|i| [5, 3][i]), 1);
-    assert_eq!(check.select_property(|i| [3, 5][i]), 0);
+    assert_eq!(check.select_property(|i| Ok([5, 3][i])).unwrap(), 1);
+    assert_eq!(check.select_property(|i| Ok([3, 5][i])).unwrap(), 0);
     assert_eq!(
-        check.select_property(|i| [4, 4][i]),
+        check.select_property(|i| Ok([4, 4][i])).unwrap(),
         0,
         "ties go to the lowest index"
     );
@@ -102,7 +102,9 @@ fn property_selection_picks_the_smallest_bucket() {
     };
     let check = ConstraintCheck::new(&single).unwrap();
     assert_eq!(
-        check.select_property(|_| panic!("a single-property constraint consults no lookup")),
+        check
+            .select_property(|_| panic!("a single-property constraint consults no lookup"))
+            .unwrap(),
         0
     );
 }

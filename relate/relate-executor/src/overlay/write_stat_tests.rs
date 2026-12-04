@@ -164,6 +164,6 @@ fn add_labels_to_a_missing_node_counts_no_label() {
     let g = Graph::default();
     let scratch = write_scratch(&g);
     let view = ExecGraph::write(&g, &scratch);
-    view.add_labels(999, &["Ghost".into()]);
+    view.add_labels(999, &["Ghost".into()]).unwrap();
     assert_eq!(view.stats().labels_added, 0);
 }

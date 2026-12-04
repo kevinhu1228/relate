@@ -361,7 +361,7 @@ impl BulkWrite {
             let id = ids[(rest % ids.len() as u64) as usize];
             rest /= ids.len() as u64;
             let value = match factor.source {
-                FactorSource::Nodes { .. } => view.node(id).map(Value::from_node),
+                FactorSource::Nodes { .. } => view.node(id)?.map(Value::from_node),
                 FactorSource::Rels { .. } => view.rel(id).map(Value::from_relationship),
             };
             // A concurrently deleted entity voids its combinations: the

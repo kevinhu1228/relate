@@ -277,13 +277,13 @@ impl PreparedBytecode<'_> {
         ops: &[Op],
         consts: &[Value],
         stack: &mut Vec<Value>,
-        mut load_prop: impl FnMut(u16) -> Value,
+        mut load_prop: impl FnMut(u16) -> Result<Value>,
     ) -> Result<bool> {
         stack.clear();
         for &op in ops {
             match op {
                 Op::LoadProp(idx) => {
-                    stack.push(load_prop(idx));
+                    stack.push(load_prop(idx)?);
                 }
                 Op::LoadConst(idx) => {
                     stack.push(consts[idx as usize].clone());
@@ -313,7 +313,7 @@ impl PreparedBytecode<'_> {
             let key = &keys[idx as usize];
             ctx.graph
                 .node_prop_resolved(node, key)
-                .unwrap_or(Value::Null)
+                .map(|value| value.unwrap_or(Value::Null))
         })
     }
 
@@ -357,16 +357,16 @@ impl PreparedBytecode<'_> {
             let buf = &mut self.prop_buffers[k_idx];
             buf.clear();
             buf.resize(live.len(), None);
-            ctx.graph.node_prop_batch(&live, key, buf);
+            ctx.graph.node_prop_batch(&live, key, buf)?;
         }
 
         // Evaluate bytecode program per surviving candidate row
         for (position, &index) in survivors.iter().enumerate() {
             let passed =
                 Self::eval_program(&self.code.ops, &self.consts, &mut self.stack, |k_idx| {
-                    self.prop_buffers[k_idx as usize][position]
+                    Ok(self.prop_buffers[k_idx as usize][position]
                         .clone()
-                        .unwrap_or(Value::Null)
+                        .unwrap_or(Value::Null))
                 })?;
             if !passed {
                 mask.clear(index);

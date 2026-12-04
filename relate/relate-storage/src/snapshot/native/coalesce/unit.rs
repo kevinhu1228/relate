@@ -220,7 +220,7 @@ impl<'u, 'a> UnitWriter<'u, 'a> {
             .filter(|(_, part)| part.is_none())
             .flat_map(|(run, _)| run.iter().copied())
             .collect();
-        let columns = part_columns(kind, graph, ts, &encoded, carried);
+        let columns = part_columns(kind, graph, ts, &encoded, carried)?;
         let vfs = Arc::clone(&self.ctx.target.vfs);
         let (inputs, open) = (&self.inputs, &mut self.open);
         publish_candidate(self.ctx, kind, file, &columns, cap, |writer| {

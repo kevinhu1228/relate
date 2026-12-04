@@ -112,7 +112,7 @@ pub(super) fn signature(graph: &Graph) -> GraphSignature {
     // the label/name key for every endpoint.
     let mut key_by_id: BTreeMap<i64, String> = BTreeMap::new();
     for id in graph.all_node_ids_at(u64::MAX) {
-        let node = graph.node_at(id, u64::MAX).unwrap();
+        let node = graph.node_at(id, u64::MAX).unwrap().unwrap();
         // `name` is genuinely absent on nodes whose key property is
         // another string (Book keys on `title`): the empty name is the
         // oracle's honest fallback, not a fabricated default over an
@@ -167,7 +167,7 @@ pub(super) fn node_by_name(graph: &Graph, name: &str) -> Node {
     graph
         .all_node_ids_at(u64::MAX)
         .into_iter()
-        .map(|id| graph.node_at(id, u64::MAX).unwrap())
+        .map(|id| graph.node_at(id, u64::MAX).unwrap().unwrap())
         .find(|node| {
             node.properties
                 .get("name")
@@ -302,7 +302,9 @@ fn a_case_only_key_rename_survives_checkpoint() {
     let (graph, _wal) = crate::open_store::<relate_executor::Graph>(&store).unwrap();
     let node = node_by_name(&graph, "ada");
     graph.begin_write().unwrap();
-    graph.set_property_node(node.id, "name", string("Ada"));
+    graph
+        .set_property_node(node.id, "name", string("Ada"))
+        .unwrap();
     graph.commit_write();
     crate::checkpoint(&store, &graph, None).unwrap();
     // The renamed node's file holds the new spelling's content, and the
@@ -595,7 +597,7 @@ fn type_and_labels_properties_round_trip_through_demotion() {
     assert!(text.contains("type: Book\ntype_property: novel\nlabels_property: meta\n"));
     assert!(text.contains("labels:\n  - Read\n"));
     let (loaded, _wal) = crate::open_store::<relate_executor::Graph>(&store).unwrap();
-    let node = loaded.node_at(1, u64::MAX).unwrap();
+    let node = loaded.node_at(1, u64::MAX).unwrap().unwrap();
     assert_eq!(
         node.properties.get("type").and_then(Value::as_string),
         Some("novel")

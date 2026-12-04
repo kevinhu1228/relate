@@ -268,7 +268,7 @@ pub fn state_json(graph: &Graph) -> JsonValue {
     let nodes: Vec<JsonValue> = graph
         .all_node_ids()
         .into_iter()
-        .map(|id| graph.node(id).expect("listed node is live"))
+        .map(|id| graph.node(id).unwrap().expect("listed node is live"))
         .map(|n| {
             json!({
                 "id": n.id,

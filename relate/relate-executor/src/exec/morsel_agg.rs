@@ -176,7 +176,7 @@ impl<'a> AggregateSink<'a> {
         self.bound_nodes = bound;
     }
 
-    fn fetch_batches(&mut self, chunk: &MorselChunk) {
+    fn fetch_batches(&mut self, chunk: &MorselChunk) -> Result<()> {
         let chunk_len = chunk.len();
         if !matches!(self.storage, SinkStorage::SingleNode { .. }) {
             for (idx, key) in self.key_specs.iter().enumerate() {
@@ -185,7 +185,7 @@ impl<'a> AggregateSink<'a> {
                         &chunk.nodes[*slot],
                         prop,
                         &mut self.scratch_keys[idx][0..chunk_len],
-                    );
+                    )?;
                 }
             }
         }
@@ -203,8 +203,9 @@ impl<'a> AggregateSink<'a> {
                 &chunk.nodes[slot],
                 prop,
                 &mut self.scratch_aggs[idx][0..chunk_len],
-            );
+            )?;
         }
+        Ok(())
     }
 }
 
@@ -214,7 +215,7 @@ impl MorselSink for AggregateSink<'_> {
         if chunk_len == 0 {
             return Ok(());
         }
-        self.fetch_batches(chunk);
+        self.fetch_batches(chunk)?;
 
         let feed_ctx = FeedCtx {
             graph: self.graph,
@@ -675,7 +676,7 @@ fn for_each_single_node_group(
         let chunk_len = chunk_ids.len();
         for (k_idx, key) in key_specs.iter().enumerate() {
             if let KeySpec::NodeProp(_, prop) = key {
-                graph.node_prop_batch(chunk_ids, prop, &mut prop_bufs[k_idx][..chunk_len]);
+                graph.node_prop_batch(chunk_ids, prop, &mut prop_bufs[k_idx][..chunk_len])?;
             }
         }
         for (i, node_id) in chunk_ids.iter().enumerate() {

@@ -245,6 +245,88 @@ fn loader_threads_rebuild_the_same_row_group_tables_and_answers() {
     );
 }
 
+/// ADR-0734 point 8's drop, end to end: a parquet-wide restore with the
+/// opt-in installs the compact records with the residual keys alone — no
+/// promoted key of the part is present in any of them — and every node read
+/// still answers the store-off value.
+#[test]
+fn drop_compact_records_hold_only_residual_keys_and_reads_match_store_off() {
+    let dir = tempfile::tempdir().unwrap();
+    let uri = dir.path().to_str().unwrap().to_string();
+    {
+        let db = Database::open(&uri).unwrap();
+        seed_and_checkpoint(&db);
+    }
+    let promoted = ["age", "score", "ok", "name"];
+    // The store-off truth, read before the store-on open takes the lease.
+    let off = {
+        let db = Database::open(&uri).unwrap();
+        (nodes(&db), queries(&db))
+    };
+
+    let db = Database::open_with(&uri, store_on()).unwrap();
+    assert_eq!(db.column_source_parts(), 1, "one parquet-wide node part");
+    let ids = {
+        let mut conn = db.connect().unwrap();
+        conn.query("MATCH (n:N) RETURN id(n) AS id ORDER BY id(n)")
+            .unwrap()
+            .rows
+            .into_iter()
+            .map(|row| match &row[0] {
+                Value::Int(id) => *id,
+                other => panic!("a node id is not an integer: {other:?}"),
+            })
+            .collect::<Vec<i64>>()
+    };
+    assert_eq!(ids.len(), 4, "the checkpoint keeps four rows");
+
+    for &id in &ids {
+        let keys = db.compact_prop_keys(id).expect("a restored row is visible");
+        for key in promoted {
+            assert!(
+                !keys.iter().any(|present| present == key),
+                "node {id} keeps the promoted key {key} in its compact record"
+            );
+        }
+        assert!(
+            keys.iter().any(|present| present == "tags"),
+            "node {id} keeps its residual key"
+        );
+    }
+
+    assert_eq!(
+        nodes(&db),
+        off.0,
+        "every node read returns the store-off value"
+    );
+    assert_eq!(
+        queries(&db),
+        off.1,
+        "every probe returns the store-off value"
+    );
+}
+
+/// The two read shapes a store tier changes: a WHERE filter (the columnar
+/// predicate read) and a RETURN projection (the materialization).
+fn queries(db: &Database) -> Vec<Vec<Vec<String>>> {
+    let shapes = [
+        "MATCH (n:N) WHERE n.age >= 20 AND n.name <> 'skip' RETURN id(n) AS id ORDER BY id(n)",
+        "MATCH (n:N) RETURN n.age AS age, n.score AS score, n.name AS name ORDER BY age",
+    ];
+    let mut conn = db.connect().unwrap();
+    shapes
+        .iter()
+        .map(|cypher| {
+            conn.query(cypher)
+                .unwrap_or_else(|error| panic!("query failed: {cypher}: {error}"))
+                .rows
+                .into_iter()
+                .map(|row| row.iter().map(ToString::to_string).collect())
+                .collect()
+        })
+        .collect()
+}
+
 /// The attached column source is the store tier the CLI's store note and the
 /// serve banner report: `vortex_store_attached` covers it, so a parquet-wide
 /// store-on open says so.

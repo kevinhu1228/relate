@@ -464,7 +464,10 @@ impl<'c> ConstraintCheck<'c> {
                 return Visit::Fail(node_label_error(&self.def.label, enforced));
             }
         }
-        self.check_values(self.values_or_null(|key| graph.node_prop(id, key)))
+        match self.values_or_null(|key| graph.node_prop(id, key)) {
+            Ok(values) => self.check_values(values),
+            Err(error) => Visit::Fail(error),
+        }
     }
 
     fn visit_rel(
@@ -486,21 +489,27 @@ impl<'c> ConstraintCheck<'c> {
                 return Visit::Fail(endpoint_label_error(enforced));
             }
         }
-        self.check_values(self.values_or_null(|key| graph.rel_prop(id, key)))
+        match self.values_or_null(|key| Ok(graph.rel_prop(id, key))) {
+            Ok(values) => self.check_values(values),
+            Err(error) => Visit::Fail(error),
+        }
     }
 
     /// The constrained values read through `prop`, a missing one as `Null`.
-    fn values_or_null(&self, prop: impl Fn(&str) -> Option<Value>) -> Vec<Value> {
+    fn values_or_null(&self, prop: impl Fn(&str) -> Result<Option<Value>>) -> Result<Vec<Value>> {
         self.def
             .properties
             .iter()
-            .map(|key| prop(key).unwrap_or(Value::Null))
+            .map(|key| Ok(prop(key)?.unwrap_or(Value::Null)))
             .collect()
     }
 
     /// The constrained values read through `prop`; `None` when one is
     /// missing.
-    fn complete_values(&self, prop: impl Fn(&str) -> Option<Value>) -> Option<Vec<Value>> {
+    fn complete_values(
+        &self,
+        prop: impl Fn(&str) -> Result<Option<Value>>,
+    ) -> Result<Option<Vec<Value>>> {
         self.def.properties.iter().map(|key| prop(key)).collect()
     }
 
@@ -546,14 +555,21 @@ impl<'c> ConstraintCheck<'c> {
     /// choice of ADR-0184. `len_of` maps a property index to its bucket
     /// size. A single-property constraint selects 0 without consulting the
     /// lookup.
-    fn select_property(&self, len_of: impl Fn(usize) -> usize) -> usize {
+    fn select_property(&self, len_of: impl Fn(usize) -> Result<usize>) -> Result<usize> {
         let count = self.def.properties.len();
         if count <= 1 {
-            return 0;
+            return Ok(0);
         }
-        // `min_by_key` returns the first of equal minima — the
-        // ties-to-the-lowest-index contract.
-        (0..count).min_by_key(|&i| len_of(i)).unwrap_or(0)
+        // The first of equal minima — the ties-to-the-lowest-index
+        // contract.
+        let mut best: Option<(usize, usize)> = None;
+        for i in 0..count {
+            let len = len_of(i)?;
+            if best.is_none_or(|(_, least)| len < least) {
+                best = Some((i, len));
+            }
+        }
+        Ok(best.map(|(i, _)| i).unwrap_or(0))
     }
 
     /// Live entities other than `x` of the constraint's label or type whose
@@ -569,15 +585,15 @@ impl<'c> ConstraintCheck<'c> {
         if properties.is_empty() || values.len() != properties.len() {
             return Ok(Vec::new());
         }
-        let i = self.select_property(|i| self.bucket_len(graph, i, values));
+        let i = self.select_property(|i| self.bucket_len(graph, i, values))?;
         let mut partners = Vec::new();
-        for y in self.candidates(graph, i, values) {
+        for y in self.candidates(graph, i, values)? {
             graph.cancel_tick()?;
             if y == x {
                 continue;
             }
             note_inspect();
-            if self.verify(graph, y, values) {
+            if self.verify(graph, y, values)? {
                 partners.push(y);
             }
         }
@@ -587,7 +603,7 @@ impl<'c> ConstraintCheck<'c> {
     /// The committed-plus-scratch equality bucket size of the i'th
     /// constrained property: the node pairs or the lazy relationship pairs
     /// (ADR-0185), by entity kind.
-    fn bucket_len(&self, graph: &ExecGraph<'_>, i: usize, values: &[Value]) -> usize {
+    fn bucket_len(&self, graph: &ExecGraph<'_>, i: usize, values: &[Value]) -> Result<usize> {
         match &self.target {
             Target::Node { .. } => {
                 graph.equality_bucket_len(&self.def.label, &self.def.properties[i], &values[i])
@@ -599,7 +615,7 @@ impl<'c> ConstraintCheck<'c> {
     }
 
     /// The candidate ids of the i'th constrained property, by entity kind.
-    fn candidates(&self, graph: &ExecGraph<'_>, i: usize, values: &[Value]) -> Vec<i64> {
+    fn candidates(&self, graph: &ExecGraph<'_>, i: usize, values: &[Value]) -> Result<Vec<i64>> {
         match &self.target {
             Target::Node { .. } => {
                 graph.equality_candidates(&self.def.label, &self.def.properties[i], &values[i])
@@ -612,23 +628,25 @@ impl<'c> ConstraintCheck<'c> {
 
     /// Candidate verification, by entity kind: `y` carries the constraint's
     /// label or type and its complete constrained tuple equals `values`.
-    fn verify(&self, graph: &ExecGraph<'_>, y: i64, values: &[Value]) -> bool {
-        match &self.target {
+    fn verify(&self, graph: &ExecGraph<'_>, y: i64, values: &[Value]) -> Result<bool> {
+        let candidate = match &self.target {
             Target::Node { .. } => {
-                graph.node_has_label(y, &self.def.label) == Some(true)
-                    && self
-                        .complete_values(|key| graph.node_prop(y, key))
-                        .is_some_and(|candidate| tuples_equal(values, &candidate))
+                if graph.node_has_label(y, &self.def.label) != Some(true) {
+                    return Ok(false);
+                }
+                self.complete_values(|key| graph.node_prop(y, key))?
             }
             Target::Rel { .. } => {
-                graph
+                if !graph
                     .rel_type(y)
                     .is_some_and(|rel_type| rel_type == self.def.label)
-                    && self
-                        .complete_values(|key| graph.rel_prop(y, key))
-                        .is_some_and(|candidate| tuples_equal(values, &candidate))
+                {
+                    return Ok(false);
+                }
+                self.complete_values(|key| Ok(graph.rel_prop(y, key)))?
             }
-        }
+        };
+        Ok(candidate.is_some_and(|candidate| tuples_equal(values, &candidate)))
     }
 
     /// Full re-validation over every live entity of the label/type in

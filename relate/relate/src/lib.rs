@@ -610,6 +610,19 @@ impl Database {
         self.inner.graph.column_source_parts()
     }
 
+    /// One restored row's compact-record property key names, without the
+    /// attached column source's promoted keys merged in — the store-on
+    /// loader tests' proof that a parquet-wide part's promoted keys were
+    /// left to the source (ADR-0734 point 8). `None` when no row is visible.
+    /// Doc-hidden like the seam it asks.
+    #[cfg(feature = "vortex-store")]
+    #[doc(hidden)]
+    pub fn compact_prop_keys(&self, id: i64) -> Option<Vec<String>> {
+        self.inner
+            .graph
+            .compact_prop_keys(id, self.inner.graph.commit_ts())
+    }
+
     /// One attached part's decoded group column (`Value::Null` for an
     /// absent cell), or `None` when no source is attached or the part does
     /// not carry the key — the loader tests' read of the sealed table.

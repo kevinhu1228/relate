@@ -15,8 +15,13 @@ fn ids(n: i64) -> Vec<i64> {
 #[test]
 fn promotes_a_key_present_on_half_the_rows() {
     let columns = derive_columns(&ids(4), |id| {
-        Some(props(if id < 2 { &[("k", Value::Int(1))] } else { &[] }))
-    });
+        Ok(Some(props(if id < 2 {
+            &[("k", Value::Int(1))]
+        } else {
+            &[]
+        })))
+    })
+    .unwrap();
     assert_eq!(
         columns,
         vec![("k".to_string(), ColumnType::Int)],
@@ -27,12 +32,13 @@ fn promotes_a_key_present_on_half_the_rows() {
 #[test]
 fn below_half_stays_residual() {
     let columns = derive_columns(&ids(5), |id| {
-        Some(props(if id < 2 {
+        Ok(Some(props(if id < 2 {
             &[("rare", Value::Int(1))]
         } else {
             &[("common", Value::Int(2))]
-        }))
-    });
+        })))
+    })
+    .unwrap();
     assert_eq!(
         columns,
         vec![("common".to_string(), ColumnType::Int)],
@@ -48,12 +54,13 @@ fn a_key_over_the_promotion_bound_stays_residual() {
     let big = "k".repeat(MAX_PROMOTED_KEY_BYTES + 1);
     let rows = props(&[(big.as_str(), Value::Int(1))]);
     let columns = derive_columns(&ids(2), |id| {
-        Some(if id < 2 {
+        Ok(Some(if id < 2 {
             Arc::clone(&rows)
         } else {
             props(&[])
-        })
-    });
+        }))
+    })
+    .unwrap();
     assert!(
         columns.is_empty(),
         "a key over the byte bound stays in the residual column"
@@ -65,23 +72,25 @@ fn mixed_flat_types_never_promote() {
     let int_row = props(&[("k", Value::Int(1))]);
     let str_row = props(&[("k", Value::String("s".into()))]);
     let columns = derive_columns(&ids(2), |id| {
-        Some(if id == 0 {
+        Ok(Some(if id == 0 {
             Arc::clone(&int_row)
         } else {
             Arc::clone(&str_row)
-        })
-    });
+        }))
+    })
+    .unwrap();
     assert!(columns.is_empty(), "Int and String on one key is residual");
 }
 
 #[test]
 fn non_flat_values_never_promote() {
     let columns = derive_columns(&ids(3), |_| {
-        Some(props(&[(
+        Ok(Some(props(&[(
             "list",
             Value::List(Arc::new(vec![Value::Int(1)])),
-        )]))
-    });
+        )])))
+    })
+    .unwrap();
     assert!(columns.is_empty(), "a list has no flat column shape");
 }
 
@@ -90,20 +99,22 @@ fn null_rows_are_absent_not_residual() {
     // 2 of 3 rows carry Int, the third Null: the nulls do not count,
     // so the key still meets the half threshold.
     let columns = derive_columns(&ids(3), |id| {
-        Some(props(if id < 2 {
+        Ok(Some(props(if id < 2 {
             &[("k", Value::Int(1))]
         } else {
             &[("k", Value::Null)]
-        }))
-    });
+        })))
+    })
+    .unwrap();
     assert_eq!(columns, vec![("k".to_string(), ColumnType::Int)]);
 }
 
 #[test]
 fn invisible_ids_do_not_count_toward_the_denominator() {
     let columns = derive_columns(&ids(4), |id| {
-        (id < 2).then(|| props(&[("k", Value::Bool(true))]))
-    });
+        Ok((id < 2).then(|| props(&[("k", Value::Bool(true))])))
+    })
+    .unwrap();
     assert_eq!(
         columns,
         vec![("k".to_string(), ColumnType::Bool)],
@@ -114,20 +125,31 @@ fn invisible_ids_do_not_count_toward_the_denominator() {
 #[test]
 fn columns_come_out_in_key_order() {
     let columns = derive_columns(&ids(2), |_| {
-        Some(props(&[
+        Ok(Some(props(&[
             ("b", Value::Int(1)),
             ("a", Value::Int(2)),
             ("c", Value::Int(3)),
-        ]))
-    });
+        ])))
+    })
+    .unwrap();
     let keys: Vec<&str> = columns.iter().map(|(k, _)| k.as_str()).collect();
     assert_eq!(keys, vec!["a", "b", "c"]);
 }
 
 #[test]
 fn no_rows_derive_no_columns() {
-    assert!(derive_columns(&[], |_| -> Option<Arc<PropertyMap>> { None }).is_empty());
-    assert!(derive_columns(&ids(3), |_| -> Option<Arc<PropertyMap>> { None }).is_empty());
+    assert!(
+        derive_columns(&[], |_| -> Result<Option<Arc<PropertyMap>>> { Ok(None) })
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        derive_columns(&ids(3), |_| -> Result<Option<Arc<PropertyMap>>> {
+            Ok(None)
+        })
+        .unwrap()
+        .is_empty()
+    );
 }
 
 fn node(id: i64, labels: &[&str], pairs: &[(&str, Value)]) -> Node {

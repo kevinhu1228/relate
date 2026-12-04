@@ -59,10 +59,13 @@ fn prop_ix_seek_sees_set_and_added_label_after_the_pair_is_built() {
     let view = ExecGraph::write(&g, &scratch);
     let labels = ["A".to_string()];
     let props = BTreeMap::from([("x".to_string(), Value::Int(2))]);
-    assert_eq!(view.lookup_nodes(&labels, &props), Some(vec![]));
-    view.set_property_node(a, "x", Value::Int(2));
-    view.add_labels(b, &labels);
-    assert_eq!(view.lookup_nodes(&labels, &props), Some(vec![a, b]));
+    assert_eq!(view.lookup_nodes(&labels, &props).unwrap(), Some(vec![]));
+    view.set_property_node(a, "x", Value::Int(2)).unwrap();
+    view.add_labels(b, &labels).unwrap();
+    assert_eq!(
+        view.lookup_nodes(&labels, &props).unwrap(),
+        Some(vec![a, b])
+    );
 }
 
 /// LABS-803: a multi-label property seek's scratch additions satisfy the
@@ -90,7 +93,10 @@ fn multi_label_property_seek_admits_only_whole_label_scratch_nodes() {
         .unwrap();
     let labels = ["A".to_string(), "B".to_string()];
     let props = BTreeMap::from([("x".to_string(), Value::Int(1))]);
-    assert_eq!(view.lookup_nodes(&labels, &props), Some(vec![both]));
+    assert_eq!(
+        view.lookup_nodes(&labels, &props).unwrap(),
+        Some(vec![both])
+    );
 }
 
 /// ADR-0184: `equality_bucket_len` sums the committed and the scratch
@@ -112,17 +118,27 @@ fn equality_bucket_len_sums_committed_and_scratch() {
     .unwrap();
     let scratch = write_scratch(&g);
     let view = ExecGraph::write(&g, &scratch);
-    assert_eq!(view.equality_bucket_len("P", "a", &Value::Int(1)), 2);
-    assert_eq!(view.equality_bucket_len("P", "a", &Value::Int(2)), 1);
+    assert_eq!(
+        view.equality_bucket_len("P", "a", &Value::Int(1)).unwrap(),
+        2
+    );
+    assert_eq!(
+        view.equality_bucket_len("P", "a", &Value::Int(2)).unwrap(),
+        1
+    );
     // A scratch node posted after the pairs were built joins the sum.
     view.create_node(
         vec!["P".into()],
         BTreeMap::from([("a".into(), Value::Int(1))]),
     )
     .unwrap();
-    assert_eq!(view.equality_bucket_len("P", "a", &Value::Int(1)), 3);
     assert_eq!(
-        view.equality_bucket_len("P", "a", &Value::Float(f64::NAN)),
+        view.equality_bucket_len("P", "a", &Value::Int(1)).unwrap(),
+        3
+    );
+    assert_eq!(
+        view.equality_bucket_len("P", "a", &Value::Float(f64::NAN))
+            .unwrap(),
         0
     );
 }
@@ -155,22 +171,28 @@ fn a_keyed_lookup_finds_statement_creates_through_the_scratch_index() {
     let a_label = ["A".to_string()];
     let k1 = BTreeMap::from([("k".to_string(), Value::Int(1))]);
     // Found by key among the statement's creates (builds the pair).
-    assert_eq!(view.lookup_nodes(&a_label, &k1), Some(vec![a, only_a]));
+    assert_eq!(
+        view.lookup_nodes(&a_label, &k1).unwrap(),
+        Some(vec![a, only_a])
+    );
     // Cypher equality: 1.0 = 1 through the normalized index key.
     let k1_float = BTreeMap::from([("k".to_string(), Value::Float(1.0))]);
     assert_eq!(
-        view.lookup_nodes(&a_label, &k1_float),
+        view.lookup_nodes(&a_label, &k1_float).unwrap(),
         Some(vec![a, only_a])
     );
     // The whole label conjunction: only `a` carries both labels.
     let ab = ["A".to_string(), "B".to_string()];
-    assert_eq!(view.lookup_nodes(&ab, &k1), Some(vec![a]));
+    assert_eq!(view.lookup_nodes(&ab, &k1).unwrap(), Some(vec![a]));
     // A value moved away after the pair was built: the stale posting
     // stays in the index, the re-verify filters it out.
-    view.set_property_node(only_a, "k", Value::Int(2));
-    assert_eq!(view.lookup_nodes(&a_label, &k1), Some(vec![a]));
+    view.set_property_node(only_a, "k", Value::Int(2)).unwrap();
+    assert_eq!(view.lookup_nodes(&a_label, &k1).unwrap(), Some(vec![a]));
     let k2 = BTreeMap::from([("k".to_string(), Value::Int(2))]);
-    assert_eq!(view.lookup_nodes(&a_label, &k2), Some(vec![only_a]));
+    assert_eq!(
+        view.lookup_nodes(&a_label, &k2).unwrap(),
+        Some(vec![only_a])
+    );
 }
 
 /// The scratch half runs in the base half's equality mode, so one
@@ -216,14 +238,17 @@ fn the_scratch_half_matches_the_base_half_s_equality_mode() {
     // Scan-served: no index on (E, t) — the `=`-equal twin is found, the
     // same answer the base's scan gives committed twins.
     assert_eq!(
-        view.lookup_nodes(&label, &needle),
+        view.lookup_nodes(&label, &needle).unwrap(),
         Some(vec![first, second])
     );
 
     // Index-served: declare the range index — now BOTH halves key on the
     // value's identity, and the seek finds only its own half.
     crate::exec::test_support::exec_autocommit(&g, "CREATE INDEX FOR (e:E) ON (e.t)").unwrap();
-    assert_eq!(view.lookup_nodes(&label, &needle), Some(vec![first]));
+    assert_eq!(
+        view.lookup_nodes(&label, &needle).unwrap(),
+        Some(vec![first])
+    );
 }
 
 /// ADR-0614: a keyed lookup no declared index covers serves from the
@@ -279,7 +304,7 @@ fn postings_served_lookup_merges_base_and_scratch_halves() {
     let x1 = BTreeMap::from([("x".to_string(), Value::Int(1))]);
     let mut served = vec![base_hit, added];
     served.sort_unstable();
-    assert_eq!(view.lookup_nodes(&a, &x1), Some(served));
+    assert_eq!(view.lookup_nodes(&a, &x1).unwrap(), Some(served));
 
     // Declined (a zoned-datetime value): both halves scan with `=` —
     // the committed twin and the scratch twin found together, the
@@ -288,5 +313,5 @@ fn postings_served_lookup_merges_base_and_scratch_halves() {
     let needle = BTreeMap::from([("t".to_string(), dst_overlap_half(false))]);
     let mut twins = vec![base_twin, scratch_twin];
     twins.sort_unstable();
-    assert_eq!(view.lookup_nodes(&e, &needle), Some(twins));
+    assert_eq!(view.lookup_nodes(&e, &needle).unwrap(), Some(twins));
 }

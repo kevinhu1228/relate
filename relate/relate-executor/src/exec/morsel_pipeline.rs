@@ -360,7 +360,7 @@ impl MorselSink for SinkMode {
                         ctx.graph.cancel_tick()?;
                         let node = chunk.nodes[*slot][r];
                         if matches!(
-                            ctx.graph.node_prop_resolved(node, key),
+                            ctx.graph.node_prop_resolved(node, key)?,
                             Some(v) if !v.is_null()
                         ) {
                             *hit = true;

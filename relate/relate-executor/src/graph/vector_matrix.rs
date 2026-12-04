@@ -39,7 +39,7 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, RwLock};
 
-use relate_core::{NodeId, Value};
+use relate_core::{NodeId, Result, Value};
 
 use super::access::visible_version;
 #[cfg(feature = "test-hooks")]
@@ -293,33 +293,35 @@ impl Graph {
     }
 
     /// The carrier's contribution at snapshot `ts`. A restored version's
-    /// premise key comes from the column source (ADR-0734 point 8), so a
+    /// promoted keys come from the column source (ADR-0734 point 8), so a
     /// vector index on that key packs the value the compact record dropped.
-    fn pack_node(&self, id: NodeId, lid: u32, kid: u32, ts: u64, dim: usize) -> Packed {
+    fn pack_node(&self, id: NodeId, lid: u32, kid: u32, ts: u64, dim: usize) -> Result<Packed> {
         let Some(versions) = self.nodes.get(&id) else {
-            return Packed::Skip;
+            return Ok(Packed::Skip);
         };
         let Some(version) = visible_version(&versions, ts) else {
-            return Packed::Skip;
+            return Ok(Packed::Skip);
         };
         let live = &version.live;
         if !live.labels.contains(&lid) {
-            return Packed::Skip;
+            return Ok(Packed::Skip);
         }
-        match self.prop_for_version(id, &version, kid) {
+        Ok(match self.prop_for_version(id, &version, kid)? {
             Some(value) => pack_value(&value, dim),
             None => Packed::Skip,
-        }
+        })
     }
 
     /// Run `scan` over the packed rows of `(label, key)` as a reader at
     /// snapshot `ts` with a `dim`-length query sees them, building or
     /// refreshing the matrix first when needed. `None` when the matrix
     /// cannot serve this reader exactly; the caller then takes the `Value`
-    /// scan. The caller guarantees `ts` is a committed snapshot with no
-    /// uncommitted writes of its own. The build or refresh holds the write
-    /// lock for the mutation only — the scan runs under the read lock,
-    /// re-checked, so concurrent searches of the same pair never
+    /// scan. A store-on restore's promoted key is read from the column
+    /// source, so a decode failure is the typed storage error it is
+    /// (ADR-0734 point 8). The caller guarantees `ts` is a committed
+    /// snapshot with no uncommitted writes of its own. The build or refresh
+    /// holds the write lock for the mutation only — the scan runs under the
+    /// read lock, re-checked, so concurrent searches of the same pair never
     /// serialize behind a builder.
     pub(crate) fn with_vector_matrix<R>(
         &self,
@@ -328,9 +330,13 @@ impl Graph {
         ts: u64,
         dim: usize,
         scan: impl FnOnce(&VectorMatrix) -> R,
-    ) -> Option<R> {
-        let lid = self.label_id(label)?;
-        let kid = self.prop_key_id(key)?;
+    ) -> Result<Option<R>> {
+        let Some(lid) = self.label_id(label) else {
+            return Ok(None);
+        };
+        let Some(kid) = self.prop_key_id(key) else {
+            return Ok(None);
+        };
         // Register the slot before any build reads the graph, so a write
         // that lands during the build is recorded as dirty.
         let slot: Arc<VectorMatrixSlot> =
@@ -341,7 +347,7 @@ impl Graph {
             if let Some(m) = matrix.as_ref() {
                 if slot.serves_reader(m, dim, ts) {
                     note_served(label);
-                    return Some(scan(m));
+                    return Ok(Some(scan(m)));
                 }
             }
         }
@@ -354,10 +360,10 @@ impl Graph {
                 // past its snapshot, or for another dimension. Never
                 // rewind, never evict a valid matrix — this reader scans
                 // `Value`s.
-                Some(m) if !m.can_refresh(dim, ts) => return None,
+                Some(m) if !m.can_refresh(dim, ts) => return Ok(None),
                 Some(m) => {
                     for id in slot.take_pending_at(ts) {
-                        let packed = self.pack_node(id, lid, kid, ts, dim);
+                        let packed = self.pack_node(id, lid, kid, ts, dim)?;
                         m.apply(id, packed);
                     }
                     m.built_ts = ts;
@@ -370,11 +376,11 @@ impl Graph {
                     // head could publish rows stale for every later
                     // reader. Decline; a reader at the head builds fresh.
                     if self.read_ts() > ts {
-                        return None;
+                        return Ok(None);
                     }
                     let mut m = VectorMatrix::new(dim, ts);
                     for id in self.node_ids_with_label_at(label, ts) {
-                        let packed = self.pack_node(id, lid, kid, ts, dim);
+                        let packed = self.pack_node(id, lid, kid, ts, dim)?;
                         m.apply(id, packed);
                     }
                     // The build read every carrier at `ts`: writes up to
@@ -388,12 +394,14 @@ impl Graph {
         // Serve under the read lock, re-checked: a concurrent refresh past
         // `ts` in the gap declines to the `Value` scan.
         let matrix = slot.matrix.read().expect("vector matrix lock poisoned");
-        let m = matrix.as_ref()?;
+        let Some(m) = matrix.as_ref() else {
+            return Ok(None);
+        };
         if !slot.serves_reader(m, dim, ts) {
-            return None;
+            return Ok(None);
         }
         note_served(label);
-        Some(scan(m))
+        Ok(Some(scan(m)))
     }
 }
 

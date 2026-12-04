@@ -181,7 +181,7 @@ pub(crate) fn scan_candidates(
     };
     // The survivors materialize through the one ranked composition
     // (exec::candidates), with the kind the caller passed.
-    Ok(ranked_candidates(graph, kind, top.into_sorted_rows()))
+    ranked_candidates(graph, kind, top.into_sorted_rows())
 }
 
 /// The `Value` sweep (ADR-0256): the top-k window filled from the index's
@@ -216,7 +216,7 @@ fn value_window(
     if detail.relationship {
         // Relationship carriers: the base has no per-type postings, so the
         // population is the sweep and each record's properties are in hand.
-        for (id, properties) in index_population(graph, detail) {
+        for (id, properties) in index_population(graph, detail)? {
             if let Some(score) = score_of(properties.get(property)) {
                 top.push_if_passes(score, id, || {
                     search_filter_passes(graph, id, &properties, filters)
@@ -229,7 +229,7 @@ fn value_window(
         // properties are read only when a filter must see a row the window
         // would keep.
         for id in node_population_ids(graph, detail) {
-            let value = enumerated_node_prop(graph, id, property);
+            let value = enumerated_node_prop(graph, id, property)?;
             if let Some(score) = score_of(value.as_ref()) {
                 top.push_if_passes(score, id, || node_filters_pass(graph, id, filters))?;
             }
@@ -249,7 +249,7 @@ fn node_filters_pass(
     if filters.is_empty() {
         return Ok(true);
     }
-    let node = expect_enumerated_candidate(graph.node(id), id);
+    let node = expect_enumerated_candidate(graph.node(id)?, id);
     search_filter_passes(graph, id, &node.properties, filters)
 }
 
@@ -284,20 +284,26 @@ fn matrix_window(
         return None;
     }
     let dim = prepared.dimension();
-    graph
-        .base()
-        .with_vector_matrix(label, property, graph.snapshot_ts(), dim, |matrix| {
-            let mut top = TopWindow::new(0, limit);
-            for (id, row) in matrix.rows() {
-                let Some(score) = similarity_row(*metric, prepared, row) else {
-                    continue;
-                };
-                // The matrix serves this snapshot, so the row's node is
-                // visible in it.
-                top.push_if_passes(score, id, || node_filters_pass(graph, id, filters))?;
-            }
-            Ok(top)
-        })
+    let window =
+        graph
+            .base()
+            .with_vector_matrix(label, property, graph.snapshot_ts(), dim, |matrix| {
+                let mut top = TopWindow::new(0, limit);
+                for (id, row) in matrix.rows() {
+                    let Some(score) = similarity_row(*metric, prepared, row) else {
+                        continue;
+                    };
+                    // The matrix serves this snapshot, so the row's node is
+                    // visible in it.
+                    top.push_if_passes(score, id, || node_filters_pass(graph, id, filters))?;
+                }
+                Ok(top)
+            });
+    match window {
+        Ok(Some(result)) => Some(result),
+        Ok(None) => None,
+        Err(error) => Some(Err(error)),
+    }
 }
 
 #[cfg(test)]

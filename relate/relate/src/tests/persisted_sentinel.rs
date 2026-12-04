@@ -120,7 +120,7 @@ fn invalid_replicated_ids_leave_existing_wal_and_graph_reopenable() {
             "{name}"
         );
         assert_eq!(std::fs::read(&wal_file).unwrap(), before, "{name}");
-        assert!(db.inner.graph.node(1).is_none(), "{name}");
+        assert!(db.inner.graph.node(1).unwrap().is_none(), "{name}");
         drop(db);
 
         let reopened = Database::open(uri.to_str().unwrap()).unwrap();
@@ -241,7 +241,7 @@ fn replicated_incomplete_label_constraint_does_not_append() {
         assert_eq!(db.inner.wal.lock().unwrap().lsn, 1);
         assert_eq!(std::fs::read(&wal_file).unwrap(), before);
         assert!(db.inner.graph.named_constraints().is_empty());
-        assert!(db.inner.graph.node(1).is_none());
+        assert!(db.inner.graph.node(1).unwrap().is_none());
     }
     db.leak_without_checkpoint();
     let reopened = Database::open(uri.to_str().unwrap()).unwrap();
@@ -281,7 +281,7 @@ fn checkpoint_rejects_forged_part_metrics_without_replacing_old_files() {
         .unwrap();
     let ops = graph.take_redo();
     let ts = graph.pending_commit_ts();
-    graph.abort_write();
+    graph.abort_write().unwrap();
     graph.apply_redo(ops, ts).unwrap();
     relate_storage::checkpoint_at(&store, &graph, 0, ts, None).unwrap();
     drop(store);
@@ -348,7 +348,7 @@ fn last_valid_wal_ids_readable_but_new_creates_do_not_append() {
     let scenarios: [(Vec<RedoOp>, LastValidReadable, &str); 2] = [
         (
             vec![node(i64::MAX - 1)],
-            |graph| graph.node(i64::MAX - 1).is_some(),
+            |graph| graph.node(i64::MAX - 1).unwrap().is_some(),
             "CREATE (:Extra)",
         ),
         (
@@ -545,20 +545,20 @@ fn public_open_restores_last_supported_parquet_node_id() {
         .unwrap();
     let ops = graph.take_redo();
     let ts = graph.pending_commit_ts();
-    graph.abort_write();
+    graph.abort_write().unwrap();
     graph.apply_redo(ops, ts).unwrap();
     relate_storage::checkpoint_at(&target, &graph, 0, ts, None).unwrap();
     drop(target);
     let db = Database::open(uri.to_str().unwrap()).unwrap();
     assert_eq!(db.inner.graph.next_node_id(), i64::MAX);
-    assert!(db.inner.graph.node(i64::MAX - 1).is_some());
+    assert!(db.inner.graph.node(i64::MAX - 1).unwrap().is_some());
     let err = db.connect().unwrap().query("CREATE (:Extra)").unwrap_err();
     assert!(matches!(err, Error::Execution(_)), "{err}");
     assert_eq!(db.inner.wal.lock().unwrap().lsn, 0);
     drop(db);
     let reopened = Database::open(uri.to_str().unwrap()).unwrap();
     assert_eq!(reopened.inner.graph.next_node_id(), i64::MAX);
-    assert!(reopened.inner.graph.node(i64::MAX - 1).is_some());
+    assert!(reopened.inner.graph.node(i64::MAX - 1).unwrap().is_some());
 }
 
 #[cfg(feature = "parquet")]
@@ -578,7 +578,7 @@ fn public_open_restores_last_supported_parquet_rel_id() {
         .unwrap();
     let ops = graph.take_redo();
     let ts = graph.pending_commit_ts();
-    graph.abort_write();
+    graph.abort_write().unwrap();
     graph.apply_redo(ops, ts).unwrap();
     relate_storage::checkpoint_at(&target, &graph, 0, ts, None).unwrap();
     drop(target);

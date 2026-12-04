@@ -202,7 +202,7 @@ fn path_from_trail_walks_relationships_either_way() {
         rels: r,
     } = build(&[&[][..]; 3], &[(0, 1, "R"), (2, 1, "R")]);
     let view = ExecGraph::read(&g);
-    let path = path_from_trail(&view, n[0], &[r[0], r[1]]);
+    let path = path_from_trail(&view, n[0], &[r[0], r[1]]).unwrap();
     let ids = |p: &relate_core::Path| p.nodes.iter().map(|x| x.id).collect::<Vec<_>>();
     assert_eq!(ids(&path), n);
     assert_eq!(path.rels.iter().map(|x| x.id).collect::<Vec<_>>(), r);

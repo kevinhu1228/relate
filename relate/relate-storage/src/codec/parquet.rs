@@ -279,12 +279,16 @@ pub(crate) fn part_columns(
     ts: u64,
     ids: &[i64],
     carried: &[(String, ColumnType)],
-) -> Vec<(String, ColumnType)> {
+) -> Result<Vec<(String, ColumnType)>> {
     let derived = match kind {
-        Kind::Node => wide::derive_columns(ids, |id| graph.node_at(id, ts).map(|n| n.properties)),
-        Kind::Rel => wide::derive_columns(ids, |id| graph.rel_at(id, ts).map(|r| r.properties)),
+        Kind::Node => {
+            wide::derive_columns(ids, |id| Ok(graph.node_at(id, ts)?.map(|n| n.properties)))?
+        }
+        Kind::Rel => {
+            wide::derive_columns(ids, |id| Ok(graph.rel_at(id, ts).map(|r| r.properties)))?
+        }
     };
-    wide::merge_columns(carried, derived)
+    Ok(wide::merge_columns(carried, derived))
 }
 
 #[cfg(test)]

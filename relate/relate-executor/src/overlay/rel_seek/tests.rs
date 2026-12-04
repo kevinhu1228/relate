@@ -42,15 +42,25 @@ fn candidates_merge_committed_and_scratch_ascending_and_deduplicated() {
     .unwrap();
 
     assert_eq!(
-        view.rel_equality_candidates("R", "x", &Value::Int(1)),
+        view.rel_equality_candidates("R", "x", &Value::Int(1))
+            .unwrap(),
         vec![committed, scratch_rel]
     );
-    assert_eq!(view.rel_equality_bucket_len("R", "x", &Value::Int(1)), 2);
+    assert_eq!(
+        view.rel_equality_bucket_len("R", "x", &Value::Int(1))
+            .unwrap(),
+        2
+    );
     // The committed bucket alone answers an unrelated value.
     assert!(view
         .rel_equality_candidates("R", "x", &Value::Int(9))
+        .unwrap()
         .is_empty());
-    assert_eq!(view.rel_equality_bucket_len("R", "x", &Value::Int(9)), 0);
+    assert_eq!(
+        view.rel_equality_bucket_len("R", "x", &Value::Int(9))
+            .unwrap(),
+        0
+    );
 }
 
 #[test]
@@ -68,7 +78,10 @@ fn a_scratch_set_posts_the_new_value_while_the_committed_side_keeps_the_old() {
         .unwrap();
     g.commit_write();
     // Build the committed pair first (the scratch pair builds on its seek).
-    assert_eq!(g.rel_equality_postings("R", "x", &Value::Int(1)), vec![id]);
+    assert_eq!(
+        g.rel_equality_postings("R", "x", &Value::Int(1)).unwrap(),
+        vec![id]
+    );
 
     let scratch = write_scratch(&g);
     let view = ExecGraph::write(&g, &scratch);
@@ -76,14 +89,24 @@ fn a_scratch_set_posts_the_new_value_while_the_committed_side_keeps_the_old() {
 
     // The scratch copy serves the new value...
     assert_eq!(
-        view.rel_equality_candidates("R", "x", &Value::Int(2)),
+        view.rel_equality_candidates("R", "x", &Value::Int(2))
+            .unwrap(),
         vec![id]
     );
-    assert_eq!(view.rel_equality_bucket_len("R", "x", &Value::Int(2)), 1);
+    assert_eq!(
+        view.rel_equality_bucket_len("R", "x", &Value::Int(2))
+            .unwrap(),
+        1
+    );
     // ... and the committed postings still serve the old one (superset).
     assert_eq!(
-        view.rel_equality_candidates("R", "x", &Value::Int(1)),
+        view.rel_equality_candidates("R", "x", &Value::Int(1))
+            .unwrap(),
         vec![id]
     );
-    assert_eq!(view.rel_equality_bucket_len("R", "x", &Value::Int(1)), 1);
+    assert_eq!(
+        view.rel_equality_bucket_len("R", "x", &Value::Int(1))
+            .unwrap(),
+        1
+    );
 }

@@ -16,10 +16,10 @@
 use super::*;
 
 impl Graph {
-    pub fn add_labels(&self, id: NodeId, labels: &[String]) {
-        let before = self.node(id);
+    pub fn add_labels(&self, id: NodeId, labels: &[String]) -> Result<()> {
+        let before = self.node(id)?;
         if before.is_none() {
-            return;
+            return Ok(());
         }
         let before_shape = self.node_chain_shape(id);
         // The effect, not the request: the ids the node does not already
@@ -37,7 +37,7 @@ impl Graph {
             }
         }
         if added_ids.is_empty() {
-            return;
+            return Ok(());
         }
         // ADR-0687: the added label ids are the footprint tokens whose row
         // counts just moved.
@@ -48,7 +48,7 @@ impl Graph {
         // the only source of that answer.
         let keys = self.tracked_node_edit(id, |scope| scope.touches_node_labels(&added_ids));
         let mut n = self
-            .cow_node(id)
+            .cow_node(id)?
             .expect("a live node has a copy-on-write version");
         n.labels.extend(added_ids.iter().copied());
         crate::memory::fit_reserved(&mut n.labels);
@@ -56,7 +56,7 @@ impl Graph {
         let string_kids: Vec<u32> = n.props.iter().map(|(kid, _)| kid).collect();
         // The edited live view is in hand: hand it to the map before it
         // moves into the version chain (the canonical completion arm).
-        self.finish_node_edit(keys, id, Some(&n));
+        self.finish_node_edit(keys, id, Some(&n))?;
         self.put_node(id, n);
         // The WAL/catalog names derive from the effect ids, through the
         // canonical id→name lookup (remove_labels' policy): the ids are node
@@ -84,13 +84,14 @@ impl Graph {
                 self.declared_dirty(lid, kid, id);
             }
         }
-        self.charge_node_after_edit(id, before.as_ref(), before_shape);
+        self.charge_node_after_edit(id, before.as_ref(), before_shape)?;
         // The one count-family entry: the degree rebucket (LABS-351), the
         // incident pair counts and the exact label counts (LABS-370).
         self.apply_label_delta_stats(id, &live, &added_ids, CountDelta::Add);
+        Ok(())
     }
 
-    pub fn remove_labels(&self, id: NodeId, labels: &[String]) {
+    pub fn remove_labels(&self, id: NodeId, labels: &[String]) -> Result<()> {
         // A name never interned cannot be on the node (its label set is
         // interned ids): the drop set resolves through lookups only, so
         // a stray request name neither mints an id nor charges
@@ -114,9 +115,9 @@ impl Graph {
         // all the same.
         let live = self.live_label_ids(id);
         if !drop.iter().any(|l| live.contains(l)) {
-            return;
+            return Ok(());
         }
-        let before = self.node(id);
+        let before = self.node(id)?;
         let before_shape = self.node_chain_shape(id);
         // ADR-0439: a removed constraint label frees the node's constrained
         // tuple; a label no constraint carries cannot change any tuple. The
@@ -126,7 +127,7 @@ impl Graph {
         let drop_ids: Vec<u32> = drop.iter().copied().collect();
         let keys = self.tracked_node_edit(id, |scope| scope.touches_node_labels(&drop_ids));
         let mut n = self
-            .cow_node(id)
+            .cow_node(id)?
             .expect("a live node has a copy-on-write version");
         // One pass, the overlay twin's canonical move: extract_if both
         // collects the actually-removed ids and retains the rest.
@@ -134,7 +135,7 @@ impl Graph {
         crate::memory::fit_reserved(&mut n.labels);
         // The edited live view is in hand: hand it to the map before it
         // moves into the version chain (the canonical completion arm).
-        self.finish_node_edit(keys, id, Some(&n));
+        self.finish_node_edit(keys, id, Some(&n))?;
         self.put_node(id, n);
         self.bump_stats(|s| s.labels_removed += actually_removed.len() as i64);
         // The redo/dirty pair is guarded on the actually-mutated ids; the
@@ -161,10 +162,11 @@ impl Graph {
             self.suspect_postings(id, &actually_removed);
         }
         self.index_add(id);
-        self.charge_node_after_edit(id, before.as_ref(), before_shape);
+        self.charge_node_after_edit(id, before.as_ref(), before_shape)?;
         // The one count-family entry, in the removal direction (the ids are
         // the labels ACTUALLY removed, never the requested list).
         self.apply_label_delta_stats(id, &live, &actually_removed, CountDelta::Remove);
+        Ok(())
     }
 }
 

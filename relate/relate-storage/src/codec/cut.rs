@@ -208,7 +208,7 @@ impl GraphExport for CheckpointCut<'_> {
     fn all_rel_ids_at(&self, _ts: u64) -> Vec<RelId> {
         self.graph.all_rel_ids_at(self.snapshot_ts)
     }
-    fn node_at(&self, id: NodeId, _ts: u64) -> Option<Node> {
+    fn node_at(&self, id: NodeId, _ts: u64) -> Result<Option<Node>> {
         self.graph.node_at(id, self.snapshot_ts)
     }
     fn rel_at(&self, id: RelId, _ts: u64) -> Option<Relationship> {
@@ -289,8 +289,8 @@ mod tests {
         fn all_rel_ids_at(&self, _ts: u64) -> Vec<RelId> {
             Vec::new()
         }
-        fn node_at(&self, _id: NodeId, _ts: u64) -> Option<Node> {
-            None
+        fn node_at(&self, _id: NodeId, _ts: u64) -> Result<Option<Node>> {
+            Ok(None)
         }
         fn rel_at(&self, _id: RelId, _ts: u64) -> Option<Relationship> {
             None

@@ -21,7 +21,7 @@ use std::sync::{Arc, Mutex};
 use arrow::record_batch::RecordBatch;
 use relate_core::{Error, NodeId, Result, Value};
 
-use super::{live_version, Graph, StreamedGroup};
+use super::{live_version, visible_version, Graph, StreamedGroup};
 
 // The row-group column source (ADR-0734 step 30): built over RowGroupTables,
 // charged and read by the loader and the per-group reads (steps 40-50).
@@ -32,6 +32,12 @@ mod columns;
 mod row_group;
 
 use row_group::{RowGroupTable, RowPatch};
+
+/// The corrupt-chunk fault injection, used by a dependent crate's hard-error
+/// tests (`test-hooks`).
+#[cfg(any(test, feature = "test-hooks"))]
+#[doc(hidden)]
+pub use row_group::with_column_decode_fault;
 
 /// One row group per this many rows in the loader-sealed parts (ADR-0734
 /// point 1), the measurement's `G`: pruning stays at row-group granularity
@@ -155,9 +161,11 @@ impl Graph {
     /// source's base snapshot, is cleared and handed to that fallback (point
     /// 5) — the base columns no longer speak for them. Answers `false` — the
     /// whole batch left to the caller's store/compact path — when no source is
-    /// attached or a decode failed (the additive preview's fallback, exactly
-    /// the store miss's). Every decode's cache growth is charged to the memory
-    /// counter so `recompute_used` stays the oracle.
+    /// attached. A decode failure is the typed storage error it is
+    /// (ADR-0734 point 8): the loader dropped the promoted keys from the
+    /// compact records, so a decline would answer them absent. Every decode's
+    /// cache growth is charged to the memory counter so `recompute_used`
+    /// stays the oracle.
     pub(crate) fn columnar_point_batch(
         &self,
         ids: &[NodeId],
@@ -165,27 +173,23 @@ impl Graph {
         kid: Option<u32>,
         ts: u64,
         out: &mut [Option<Value>],
-    ) -> bool {
+    ) -> Result<bool> {
         let Some(source) = self.column_source.get() else {
-            return false;
+            return Ok(false);
         };
         let read = self.with_column_source_charge(source, || source.read_into(ids, key, out));
-        match read {
-            Ok(mut uncovered) => {
-                let unserved = source.unserved(ts, ids);
-                for &index in &unserved {
-                    out[index] = None;
-                }
-                uncovered.extend(unserved);
-                if let Some(kid) = kid {
-                    for index in uncovered {
-                        out[index] = self.node_prop_row(ids[index], ts, kid);
-                    }
-                }
-                true
-            }
-            Err(_) => false,
+        let mut uncovered = read?;
+        let unserved = source.unserved(ts, ids);
+        for &index in &unserved {
+            out[index] = None;
         }
+        uncovered.extend(unserved);
+        if let Some(kid) = kid {
+            for index in uncovered {
+                out[index] = self.node_prop_row(ids[index], ts, kid)?;
+            }
+        }
+        Ok(true)
     }
 
     /// Whether the attached column source may answer every id at `ts` — the
@@ -323,6 +327,17 @@ impl Graph {
         )));
     }
 
+    /// The compact record's own property key names for `id` at `ts`, without
+    /// the attached column source's promoted keys merged in — the store-on
+    /// loader tests' proof that a parquet-wide part's promoted keys were left
+    /// to the source (ADR-0734 point 8). `None` when no row is visible.
+    #[doc(hidden)]
+    pub fn compact_prop_keys(&self, id: NodeId, ts: u64) -> Option<Vec<String>> {
+        let vers = self.nodes.get(&id)?;
+        let ver = visible_version(&vers, ts)?;
+        Some(ver.live.props.keys_as_strings(&self.interner))
+    }
+
     /// How many parts the attached column source holds — the loader tests'
     /// seam and a store-info reader; zero when none is attached.
     #[doc(hidden)]
@@ -406,18 +421,22 @@ impl Graph {
     }
 
     /// A restored value for one property key, read through the attached
-    /// column source and charged to the memory counter. `None` when the key
-    /// is not promoted, no source is attached, or the source holds no value
-    /// for `id`.
-    fn promoted_point(&self, id: NodeId, key: &str) -> Option<Value> {
-        let source = self.column_source.get()?;
+    /// column source and charged to the memory counter. `Ok(None)` when the
+    /// key is not promoted, no source is attached, or the source holds no
+    /// value for `id`; a decode failure is the typed storage error it is
+    /// (ADR-0734 point 8) — after the drop there is no compact record left
+    /// to answer the key, so a decode failure silently answered absent is a
+    /// lost value.
+    fn promoted_point(&self, id: NodeId, key: &str) -> Result<Option<Value>> {
+        let Some(source) = self.column_source.get() else {
+            return Ok(None);
+        };
         if !source.holds_key(key) {
-            return None;
+            return Ok(None);
         }
         let mut out = [None];
-        let read =
-            self.with_column_source_charge(source, || source.read_into(&[id], key, &mut out));
-        read.ok().and_then(|_| out[0].clone())
+        self.with_column_source_charge(source, || source.read_into(&[id], key, &mut out))?;
+        Ok(out[0].clone())
     }
 
     /// [`Self::promoted_point`] for one restored version: a version born at
@@ -426,9 +445,14 @@ impl Graph {
     /// created carries its full row in the compact records, a delete
     /// included, so it never reads the source (a deleted promoted key must
     /// not resurrect).
-    pub(crate) fn promoted_restored_value(&self, id: NodeId, kid: u32, xmin: u64) -> Option<Value> {
+    pub(crate) fn promoted_restored_value(
+        &self,
+        id: NodeId,
+        kid: u32,
+        xmin: u64,
+    ) -> Result<Option<Value>> {
         if xmin != super::restore::RESTORED_XMIN {
-            return None;
+            return Ok(None);
         }
         self.promoted_point(id, &self.interner.get(kid))
     }
@@ -436,25 +460,26 @@ impl Graph {
     /// Merge the source's promoted keys into a materialized node read of a
     /// restored version — the `to_node` / export / checkpoint-writer path.
     /// A key the compact record already carries keeps its value: the record
-    /// is the written row's authority, the source fills what it left out.
+    /// is the written row's authority, the source fills what it left out
+    /// ([`Self::promoted_value`]).
     pub(crate) fn merge_promoted_node(
         &self,
         id: NodeId,
         xmin: u64,
         mut node: relate_core::Node,
-    ) -> relate_core::Node {
+    ) -> Result<relate_core::Node> {
         if xmin != super::restore::RESTORED_XMIN {
-            return node;
+            return Ok(node);
         }
         for key in self.promoted_keys() {
             if node.properties.contains_key(key) {
                 continue;
             }
-            if let Some(value) = self.promoted_point(id, key) {
+            if let Some(value) = self.promoted_point(id, key)? {
                 std::sync::Arc::make_mut(&mut node.properties).insert(key.to_string(), value);
             }
         }
-        node
+        Ok(node)
     }
 
     /// Push every promoted key the source holds a value for onto a restored
@@ -465,19 +490,19 @@ impl Graph {
         id: NodeId,
         xmin: u64,
         mut keys: Vec<String>,
-    ) -> Vec<String> {
+    ) -> Result<Vec<String>> {
         if xmin != super::restore::RESTORED_XMIN {
-            return keys;
+            return Ok(keys);
         }
         for key in self.promoted_keys() {
             if keys.iter().any(|present| present == &**key) {
                 continue;
             }
-            if self.promoted_point(id, key).is_some() {
+            if self.promoted_point(id, key)?.is_some() {
                 keys.push(key.to_string());
             }
         }
-        keys
+        Ok(keys)
     }
 
     /// Merge the source's promoted keys into a copy-on-write live record
@@ -489,7 +514,7 @@ impl Graph {
         &self,
         id: NodeId,
         mut live: crate::store::LiveNode,
-    ) -> crate::store::LiveNode {
+    ) -> Result<crate::store::LiveNode> {
         for key in self.promoted_keys() {
             // Attach interns every promoted key name, so a source key
             // always has its id.
@@ -500,11 +525,11 @@ impl Graph {
             if live.props.get(kid).is_some() {
                 continue;
             }
-            if let Some(value) = self.promoted_point(id, key) {
+            if let Some(value) = self.promoted_point(id, key)? {
                 live.props.set(kid, value);
             }
         }
-        live
+        Ok(live)
     }
 
     /// Fold the committed delta rows into rewritten base chunks at the
@@ -703,7 +728,7 @@ fn vortex_error(error: impl std::fmt::Display) -> Error {
 #[cfg(test)]
 mod account_tests;
 #[cfg(test)]
-mod premise_tests;
+mod drop_compact_tests;
 #[cfg(test)]
 mod reader_tests;
 #[cfg(test)]

@@ -195,7 +195,7 @@ fn a_nan_value_in_a_built_equality_pair_declines() {
     for nan in ["0.0 / 0.0", "[1, 0.0 / 0.0]"] {
         let g = setup_unindexed();
         exec_autocommit(&g, &format!("CREATE (:P {{age: {nan}}})")).unwrap();
-        g.equality_postings("P", "age", &Value::Int(3));
+        g.equality_postings("P", "age", &Value::Int(3)).unwrap();
         let view = ExecGraph::read(&g);
         // The pair cannot post the NaN: whichever shapes still answer
         // must equal the scan, and none may disagree.
@@ -227,7 +227,7 @@ fn counts_use_only_a_pair_that_already_exists() {
     // Something else builds the equality pair (a uniqueness probe, say);
     // the counts then ride it.
     drop(view);
-    g.equality_postings("P", "age", &Value::Int(3));
+    g.equality_postings("P", "age", &Value::Int(3)).unwrap();
     exec_autocommit(&g, "MATCH (n:P {age: 9}) SET n.age = 4").unwrap();
     let view = ExecGraph::read(&g);
     for q in [GROUPED[0], FOLDS[1]] {

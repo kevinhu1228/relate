@@ -177,7 +177,7 @@ fn apply_node_defaults(
         }
     }
     for (property, declaring) in &candidates {
-        if holds_non_null(graph.node_prop(node, property)) {
+        if holds_non_null(graph.node_prop(node, property)?) {
             // Explicitly set in the statement: the default never applies
             // (CIP-262), whatever else competes for it.
             continue;
@@ -216,7 +216,7 @@ fn apply_node_defaults(
             )));
         };
         let value = eval_lowered_default(graph, lowered_expr(lowered, &default.value)?)?;
-        graph.set_property_node(node, property, value);
+        graph.set_property_node(node, property, value)?;
     }
     Ok(())
 }

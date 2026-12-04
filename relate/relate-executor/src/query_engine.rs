@@ -154,7 +154,11 @@ impl GraphExport for InMemoryQueryEngine {
     fn all_rel_ids_at(&self, ts: u64) -> Vec<relate_core::RelId> {
         Graph::all_rel_ids_at(&self.graph, ts)
     }
-    fn node_at(&self, id: relate_core::NodeId, ts: u64) -> Option<relate_core::Node> {
+    fn node_at(
+        &self,
+        id: relate_core::NodeId,
+        ts: u64,
+    ) -> relate_core::Result<Option<relate_core::Node>> {
         Graph::node_at(&self.graph, id, ts)
     }
     fn rel_at(&self, id: relate_core::RelId, ts: u64) -> Option<relate_core::Relationship> {
@@ -236,7 +240,7 @@ impl GraphImport for InMemoryQueryEngine {
     fn apply_replayed_redo(&self, ops: Vec<RedoOp>, commit_ts: u64) -> Result<()> {
         Graph::apply_replayed_redo(&self.graph, ops, commit_ts)
     }
-    fn rebuild_indexes(&self) {
+    fn rebuild_indexes(&self) -> Result<()> {
         Graph::rebuild_indexes(&self.graph)
     }
     fn restore_graph_type_spec(&self, spec: Option<&str>) -> Result<()> {

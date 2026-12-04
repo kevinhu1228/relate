@@ -281,8 +281,8 @@ fn fold_values(
     let mut row = Row::new();
     for item in folds {
         let value = match item.fold {
-            PropFold::Min => base.range_extremum_at(label, key, Extremum::Min, ts),
-            PropFold::Max => base.range_extremum_at(label, key, Extremum::Max, ts),
+            PropFold::Min => base.range_extremum_at(label, key, Extremum::Min, ts)?,
+            PropFold::Max => base.range_extremum_at(label, key, Extremum::Max, ts)?,
             PropFold::Count => {
                 let mut count = 0u64;
                 // The walk's decline is the fold's decline — a swallowed

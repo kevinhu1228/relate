@@ -115,7 +115,7 @@ pub(super) fn combine_candidates(
     }
     // The windowed survivors materialize through the one ranked
     // composition (exec::candidates) with the fused kind.
-    let candidates = ranked_candidates(env.ctx.graph, kind, top.into_sorted_rows());
+    let candidates = ranked_candidates(env.ctx.graph, kind, top.into_sorted_rows())?;
     Ok(Some(SpecCandidates {
         kind,
         candidates,

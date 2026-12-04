@@ -156,7 +156,7 @@ fn rebuild_carries_replay_duplicates_forward() {
     // that matters is that the re-tally does not MOVE it: a drifted
     // incremental charge would surface as a difference here.
     let used_before_rebuild = graph.used_bytes();
-    graph.rebuild_indexes();
+    graph.rebuild_indexes().unwrap();
     assert_eq!(
         graph.constraint_key_holder_count("c", &tuple([Value::Int(1)])),
         2
@@ -183,7 +183,7 @@ fn abort_write_rebuilds_the_map_and_the_recount_agrees() {
             std::collections::BTreeMap::from([("email".to_string(), Value::Int(7))]),
         )
         .unwrap();
-    graph.abort_write();
+    graph.abort_write().unwrap();
     assert_eq!(
         graph.constraint_key_holder_count("c", &tuple([Value::Int(7)])),
         0,
@@ -341,7 +341,7 @@ fn scope_stays_the_union_of_specs_across_install_drop_and_rebuild() {
         .apply_redo(vec![RedoOp::DropConstraint { name: "c".into() }], 3)
         .unwrap();
     assert_scope_matches_specs(&graph);
-    graph.rebuild_indexes();
+    graph.rebuild_indexes().unwrap();
     assert_scope_matches_specs(&graph);
 }
 
@@ -369,7 +369,7 @@ fn site_key_graph_type() -> relate_parser::CreateGraphTypeClause {
 /// delta)` and pins the recount oracle on the applied state.
 fn estimate_and_apply(graph: &Graph, ops: Vec<RedoOp>) -> (i64, i64) {
     let before = graph.constraint_keys_structure_bytes();
-    let estimate = graph.estimate_constraint_key_entry_growth(&ops);
+    let estimate = graph.estimate_constraint_key_entry_growth(&ops).unwrap();
     graph.apply_redo(ops, graph.commit_ts() + 1).unwrap();
     assert_eq!(
         graph.used_bytes(),

@@ -104,12 +104,18 @@ impl ExecGraph<'_> {
         Ok(id)
     }
 
-    fn cow_node<'b>(s: &'b mut WriteScratch, base: &Graph, id: NodeId) -> Option<&'b mut Node> {
+    fn cow_node<'b>(
+        s: &'b mut WriteScratch,
+        base: &Graph,
+        id: NodeId,
+    ) -> Result<Option<&'b mut Node>> {
         if s.batch.deleted_nodes.contains(&id) {
-            return None;
+            return Ok(None);
         }
         if !s.batch.nodes.contains_key(&id) {
-            let n = base.node_at(id, s.snapshot_ts())?;
+            let Some(n) = base.node_at(id, s.snapshot_ts())? else {
+                return Ok(None);
+            };
             // LABS-1085 review: a copy-on-write introduces the base node
             // into the scratch, so its whole label/property vocabulary
             // posts into the equality index — exactly what a create
@@ -123,7 +129,7 @@ impl ExecGraph<'_> {
             }
             s.batch.nodes.insert(id, n);
         }
-        s.batch.nodes.get_mut(&id)
+        Ok(s.batch.nodes.get_mut(&id))
     }
 
     fn cow_rel<'b>(
@@ -145,9 +151,9 @@ impl ExecGraph<'_> {
         s.batch.rels.get_mut(&id)
     }
 
-    pub fn add_labels(&self, id: NodeId, labels: &[String]) {
+    pub fn add_labels(&self, id: NodeId, labels: &[String]) -> Result<()> {
         if labels.is_empty() {
-            return;
+            return Ok(());
         }
         let existing = self.node_labels(id).unwrap_or_default();
         // The labels this write actually adds: the distinct requested labels
@@ -164,7 +170,7 @@ impl ExecGraph<'_> {
         let created = s.batch.created_nodes.contains(&id);
         let shift = CreatedShift::begin(&s, created, node_label_bytes(id));
         let mut added = Vec::new();
-        if let Some(n) = Self::cow_node(&mut s, self.base, id) {
+        if let Some(n) = Self::cow_node(&mut s, self.base, id)? {
             std::sync::Arc::make_mut(&mut n.labels).extend(fresh.iter().cloned());
             added = fresh;
         }
@@ -177,9 +183,10 @@ impl ExecGraph<'_> {
             s.batch.bump_live_labels(&added, 1);
             s.push_redo(RedoOp::add_labels(id, added));
         }
+        Ok(())
     }
 
-    pub fn remove_labels(&self, id: NodeId, labels: &[String]) {
+    pub fn remove_labels(&self, id: NodeId, labels: &[String]) -> Result<()> {
         // Cow the node first and derive everything from `n.labels` in one
         // pass: `extract_if` walks the node's labels once, dropping the
         // ones the request names and collecting them into `actually` in
@@ -193,7 +200,7 @@ impl ExecGraph<'_> {
         let created = s.batch.created_nodes.contains(&id);
         let shift = CreatedShift::begin(&s, created, node_label_bytes(id));
         let mut actually: Vec<String> = Vec::new();
-        if let Some(n) = Self::cow_node(&mut s, self.base, id) {
+        if let Some(n) = Self::cow_node(&mut s, self.base, id)? {
             actually = std::sync::Arc::make_mut(&mut n.labels)
                 .extract_if(.., |l| requested.contains(l.as_str()))
                 .collect();
@@ -208,6 +215,7 @@ impl ExecGraph<'_> {
             // the node did not carry is a no-op).
             s.push_redo(RedoOp::remove_labels(id, actually));
         }
+        Ok(())
     }
 
     /// CIP-162 overwrite semantics, spelled once beside the primitives it
@@ -216,7 +224,7 @@ impl ExecGraph<'_> {
     /// list's labels arrive ([`add_labels`]). Each half keeps its own
     /// accounting and redo, so the overwrite is their compose, not a third
     /// label-write path.
-    pub fn set_labels(&self, id: NodeId, labels: &[String]) {
+    pub fn set_labels(&self, id: NodeId, labels: &[String]) -> Result<()> {
         let current = self.node_labels(id).unwrap_or_default();
         let remove: Vec<String> = current
             .into_iter()
@@ -225,16 +233,16 @@ impl ExecGraph<'_> {
         // An empty diff skips the remove half (mirroring add_labels' own
         // empty-list guard) instead of cowing the node for nothing.
         if !remove.is_empty() {
-            self.remove_labels(id, &remove);
+            self.remove_labels(id, &remove)?;
         }
-        self.add_labels(id, labels);
+        self.add_labels(id, labels)
     }
 
-    pub fn set_property_node(&self, id: NodeId, key: &str, value: Value) {
+    pub fn set_property_node(&self, id: NodeId, key: &str, value: Value) -> Result<()> {
         let mut s = self.scratch_mut();
         let created = s.batch.created_nodes.contains(&id);
         let shift = CreatedShift::begin(&s, created, node_property_bytes(id));
-        let outcome = Self::cow_node(&mut s, self.base, id).map(|n| {
+        let outcome = Self::cow_node(&mut s, self.base, id)?.map(|n| {
             set_prop_core(
                 std::sync::Arc::make_mut(&mut n.properties),
                 created,
@@ -247,6 +255,7 @@ impl ExecGraph<'_> {
             PropOpKind::Set(k, v) => RedoOp::set_node_prop(id, k, v),
             PropOpKind::Remove(k) => RedoOp::remove_node_prop(id, k),
         });
+        Ok(())
     }
 
     pub fn set_property_rel(&self, id: RelId, key: &str, value: Value) {
@@ -271,10 +280,11 @@ impl ExecGraph<'_> {
     /// `SET n += map`: per-key merge through the set verb (an existing
     /// key keeps its position, a new one is added) — the node and
     /// relationship forms are the same loop over their set verbs.
-    pub fn merge_properties_node(&self, id: NodeId, map: &BTreeMap<String, Value>) {
+    pub fn merge_properties_node(&self, id: NodeId, map: &BTreeMap<String, Value>) -> Result<()> {
         for (k, v) in map {
-            self.set_property_node(id, k, v.clone());
+            self.set_property_node(id, k, v.clone())?;
         }
+        Ok(())
     }
 
     /// The relationship form of [`Self::merge_properties_node`].
@@ -284,35 +294,45 @@ impl ExecGraph<'_> {
         }
     }
 
-    pub fn replace_properties_node(&self, id: NodeId, map: BTreeMap<String, Value>) {
+    pub fn replace_properties_node(&self, id: NodeId, map: BTreeMap<String, Value>) -> Result<()> {
         let keys: Vec<String> = self
-            .node(id)
+            .node(id)?
             .map(|n| n.properties.keys().cloned().collect())
             .unwrap_or_default();
-        replace_props(keys, map, |k, v| self.set_property_node(id, k, v));
+        replace_props(keys, map, |k, v| self.set_property_node(id, k, v))
     }
 
-    pub fn replace_properties_rel(&self, id: RelId, map: BTreeMap<String, Value>) {
+    pub fn replace_properties_rel(&self, id: RelId, map: BTreeMap<String, Value>) -> Result<()> {
         let keys: Vec<String> = self
             .rel(id)
             .map(|r| r.properties.keys().cloned().collect())
             .unwrap_or_default();
-        replace_props(keys, map, |k, v| self.set_property_rel(id, k, v));
+        replace_props(keys, map, |k, v| {
+            self.set_property_rel(id, k, v);
+            Ok(())
+        })
     }
 
     /// The kind-addressed forms of the three property verbs a resolved
     /// write drives: the `EntityId` selector lives here once, so no write
     /// arm re-opens a `match entity { Node => …_node, Rel => …_rel }` of
     /// its own.
-    pub(crate) fn set_property(&self, entity: EntityId, key: &str, value: Value) {
+    pub(crate) fn set_property(&self, entity: EntityId, key: &str, value: Value) -> Result<()> {
         match entity {
             EntityId::Node(id) => self.set_property_node(id, key, value),
-            EntityId::Rel(id) => self.set_property_rel(id, key, value),
+            EntityId::Rel(id) => {
+                self.set_property_rel(id, key, value);
+                Ok(())
+            }
         }
     }
 
     /// [`Self::set_property`]'s full-replacement form.
-    pub(crate) fn replace_properties(&self, entity: EntityId, map: BTreeMap<String, Value>) {
+    pub(crate) fn replace_properties(
+        &self,
+        entity: EntityId,
+        map: BTreeMap<String, Value>,
+    ) -> Result<()> {
         match entity {
             EntityId::Node(id) => self.replace_properties_node(id, map),
             EntityId::Rel(id) => self.replace_properties_rel(id, map),
@@ -320,10 +340,17 @@ impl ExecGraph<'_> {
     }
 
     /// [`Self::set_property`]'s per-key merge form.
-    pub(crate) fn merge_properties(&self, entity: EntityId, map: &BTreeMap<String, Value>) {
+    pub(crate) fn merge_properties(
+        &self,
+        entity: EntityId,
+        map: &BTreeMap<String, Value>,
+    ) -> Result<()> {
         match entity {
             EntityId::Node(id) => self.merge_properties_node(id, map),
-            EntityId::Rel(id) => self.merge_properties_rel(id, map),
+            EntityId::Rel(id) => {
+                self.merge_properties_rel(id, map);
+                Ok(())
+            }
         }
     }
 
@@ -350,7 +377,7 @@ impl ExecGraph<'_> {
         }
         // One fetch answers both "is the node live" and "what does it
         // carry": a missing node has nothing to delete.
-        let Some(node) = self.node(id) else {
+        let Some(node) = self.node(id)? else {
             return Ok(());
         };
         let nprops = node.properties.len() as i64;
@@ -613,16 +640,17 @@ fn set_prop_core(
 fn replace_props(
     keys: Vec<String>,
     map: BTreeMap<String, Value>,
-    mut set: impl FnMut(&str, Value),
-) {
+    mut set: impl FnMut(&str, Value) -> Result<()>,
+) -> Result<()> {
     for k in &keys {
         if !map.contains_key(k) {
-            set(k, Value::Null);
+            set(k, Value::Null)?;
         }
     }
     for (k, v) in map {
-        set(&k, v);
+        set(&k, v)?;
     }
+    Ok(())
 }
 
 /// Stats deltas for a set_property on a pre-existing (or CREATE-added) map:

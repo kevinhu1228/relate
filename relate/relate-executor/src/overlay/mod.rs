@@ -581,14 +581,14 @@ impl<'a> ExecGraph<'a> {
     /// virtual ids (CIP-257 "Write behavior on virtual entities"), this
     /// read-path materialization is the only place the fallback is
     /// consulted.
-    pub fn node_value(&self, id: NodeId) -> Value {
-        if let Some(node) = self.node(id) {
-            return Value::from_node(node);
+    pub fn node_value(&self, id: NodeId) -> Result<Value> {
+        if let Some(node) = self.node(id)? {
+            return Ok(Value::from_node(node));
         }
         if let Some(value @ relate_model::CypherValue::Node { .. }) = lookup_virtual_node(id) {
-            return relate_core::cypher_to_value(&value);
+            return Ok(relate_core::cypher_to_value(&value));
         }
-        Value::Null
+        Ok(Value::Null)
     }
 
     pub fn rel_value(&self, id: RelId) -> Value {

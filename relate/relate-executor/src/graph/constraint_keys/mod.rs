@@ -176,9 +176,9 @@ impl KeySpec {
     /// does not carry the label or any component is missing/null/NaN. A
     /// null never equals under `unique` (several nulls coexist), a NaN
     /// never equals itself, and a missing `key` property is the
-    /// required-property check, not uniqueness. A restored version's premise
-    /// key (`xmin == RESTORED_XMIN`) comes from the column source (ADR-0734
-    /// point 8), so a constraint on that key sees the value the compact
+    /// required-property check, not uniqueness. A restored version's promoted
+    /// keys (`xmin == RESTORED_XMIN`) come from the column source (ADR-0734
+    /// point 8), so a constraint on such a key sees the value the compact
     /// record no longer holds; a write's after-image passes `None`, since it
     /// carries its full row.
     fn live_node_tuple(
@@ -187,22 +187,28 @@ impl KeySpec {
         id: NodeId,
         xmin: Option<u64>,
         node: &LiveNode,
-    ) -> Option<KeyTuple> {
+    ) -> Result<Option<KeyTuple>> {
         let SpecSide::Node { label_id } = self.side else {
-            return None;
+            return Ok(None);
         };
         if !node.labels.contains(&label_id) {
-            return None;
+            return Ok(None);
         }
         let mut values: Vec<Option<Value>> = Vec::with_capacity(self.property_ids.len());
         for &kid in self.property_ids.iter() {
             let value = match node.props.get(kid) {
                 Some(value) => value.clone(),
-                None => graph.promoted_restored_value(id, kid, xmin?)?,
+                None => match xmin {
+                    Some(xmin) => match graph.promoted_restored_value(id, kid, xmin)? {
+                        Some(value) => value,
+                        None => return Ok(None),
+                    },
+                    None => return Ok(None),
+                },
             };
             values.push(Some(value));
         }
-        Self::tuple_of(values.iter().map(Option::as_ref))
+        Ok(Self::tuple_of(values.iter().map(Option::as_ref)))
     }
 
     /// The tuple a live relationship carries for this constraint — the
@@ -267,9 +273,9 @@ impl KeyedConstraint {
     /// candidate is liveness-checked), O(L) over the live entities of that
     /// label; a relationship backfill walks `rels` (no relationship-type
     /// index), O(R).
-    fn backfilled(graph: &Graph, spec: KeySpec) -> Self {
-        let entries = graph.backfill_constraint(&spec);
-        Self { spec, entries }
+    fn backfilled(graph: &Graph, spec: KeySpec) -> Result<Self> {
+        let entries = graph.backfill_constraint(&spec)?;
+        Ok(Self { spec, entries })
     }
 
     /// The bytes every entry of this constraint carries: the one spelling of
@@ -581,7 +587,7 @@ impl Graph {
         let spec = spec_from_def(&self.interner, &def);
         self.catalog.lock().unwrap().insert_constraint(def)?;
         if let Some(spec) = spec {
-            self.constraint_keys_install(spec);
+            self.constraint_keys_install(spec)?;
         }
         Ok(())
     }
@@ -591,11 +597,12 @@ impl Graph {
     /// index, and charge the new entries net of the refund the index returns
     /// for the previous entries of the same name. The index owns the removal,
     /// the insert and the scope refresh.
-    pub(super) fn constraint_keys_install(&self, spec: KeySpec) {
-        let kc = KeyedConstraint::backfilled(self, spec);
+    pub(super) fn constraint_keys_install(&self, spec: KeySpec) -> Result<()> {
+        let kc = KeyedConstraint::backfilled(self, spec)?;
         let charged = kc.charge_total();
         let refunded = self.constraint_keys.lock().unwrap().install(kc);
         self.charge(charged as i64 - refunded as i64);
+        Ok(())
     }
 
     /// Drop a constraint's entries and refund their charge.
@@ -604,7 +611,7 @@ impl Graph {
         self.charge(-(refunded as i64));
     }
 
-    fn backfill_constraint(&self, spec: &KeySpec) -> HashMap<KeyTuple, TupleEntry> {
+    fn backfill_constraint(&self, spec: &KeySpec) -> Result<HashMap<KeyTuple, TupleEntry>> {
         let mut holders: HashMap<KeyTuple, Vec<EntityId>> = HashMap::new();
         if spec.is_relationship() {
             self.rels.for_each(|id, vers| {
@@ -664,18 +671,18 @@ impl Graph {
                 let Some(live) = super::live_version(&vers) else {
                     continue;
                 };
-                if let Some(tuple) = spec.live_node_tuple(self, id, Some(live.xmin), live.live) {
+                if let Some(tuple) = spec.live_node_tuple(self, id, Some(live.xmin), live.live)? {
                     holders.entry(tuple).or_default().push(EntityId::Node(id));
                 }
             }
         }
-        holders
+        Ok(holders
             .into_iter()
             .map(|(tuple, holders)| {
                 let charged = entry_charge(&tuple, holders.len());
                 (tuple, TupleEntry { holders, charged })
             })
-            .collect()
+            .collect())
     }
 
     /// Every uniqueness constraint the committed catalog and the theater's
@@ -722,13 +729,14 @@ impl Graph {
     /// restore, abort). The map is not checkpointed: it is reproducible, and
     /// its charge is re-tallied by `recompute_used`. Replay-installed
     /// duplicates keep their holder list instead of collapsing to one entry.
-    pub(super) fn rebuild_constraint_keys(&self) {
+    pub(super) fn rebuild_constraint_keys(&self) -> Result<()> {
         let mut index = ConstraintKeyIndex::default();
-        index.replace_all(
-            self.uniqueness_specs()
-                .into_iter()
-                .map(|spec| KeyedConstraint::backfilled(self, spec)),
-        );
+        let specs: Vec<KeyedConstraint> = self
+            .uniqueness_specs()
+            .into_iter()
+            .map(|spec| KeyedConstraint::backfilled(self, spec))
+            .collect::<Result<_>>()?;
+        index.replace_all(specs);
         let rebuilt = index.charge_total();
         let mut current = self.constraint_keys.lock().unwrap();
         let previous = current.charge_total();
@@ -737,6 +745,7 @@ impl Graph {
         // Keep the incremental charge in step with the rebuilt entries;
         // `rebuild_indexes` re-tallies the whole account afterwards anyway.
         self.charge(rebuilt as i64 - previous as i64);
+        Ok(())
     }
 
     /// The map's share of the retained-structure recount (the account

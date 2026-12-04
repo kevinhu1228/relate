@@ -103,6 +103,18 @@ impl<T> ScratchAnswer<T> {
             Self::Snapshot => snapshot(),
         }
     }
+
+    /// [`Self::resolve`] for a snapshot arm that can fail — a promoted
+    /// property read that decodes the column source (ADR-0734 point 8). The
+    /// scratch's answers are infallible; only the snapshot read carries the
+    /// typed storage error.
+    fn resolve_result(self, deleted: T, snapshot: impl FnOnce() -> Result<T>) -> Result<T> {
+        match self {
+            Self::Deleted => Ok(deleted),
+            Self::Answered(answer) => Ok(answer),
+            Self::Snapshot => snapshot(),
+        }
+    }
 }
 
 impl ExecGraph<'_> {
@@ -140,9 +152,9 @@ impl ExecGraph<'_> {
         ScratchAnswer::Snapshot
     }
 
-    pub fn node(&self, id: NodeId) -> Option<Node> {
+    pub fn node(&self, id: NodeId) -> Result<Option<Node>> {
         self.node_prologue(id, |n| Some(n.clone()))
-            .resolve(None, || self.base.node_at(id, self.snapshot_ts()))
+            .resolve_result(None, || self.base.node_at(id, self.snapshot_ts()))
     }
 
     /// Existence check without materializing the node. The profiled hot path
@@ -240,11 +252,11 @@ impl ExecGraph<'_> {
         .resolve(None, || self.base.rel_stub_at(id, self.snapshot_ts()))
     }
 
-    pub fn node_prop(&self, id: NodeId, key: &str) -> Option<Value> {
+    pub fn node_prop(&self, id: NodeId, key: &str) -> Result<Option<Value>> {
         #[cfg(test)]
         note_prop_reads(1);
         self.node_prologue(id, |n| n.properties.get(key).cloned())
-            .resolve(None, || self.base.node_prop_at(id, self.snapshot_ts(), key))
+            .resolve_result(None, || self.base.node_prop_at(id, self.snapshot_ts(), key))
     }
 
     /// The plan token as this view must read it — the one rebase policy
@@ -287,14 +299,14 @@ impl ExecGraph<'_> {
         &self,
         id: NodeId,
         (name, token): &relate_names::NamedToken,
-    ) -> Option<Value> {
+    ) -> Result<Option<Value>> {
         name.with_str(|text| {
             #[cfg(test)]
             note_prop_reads(1);
             self.node_prologue(id, |n| n.properties.get(text).cloned())
-                .resolve(None, || {
-                    self.prop_key_id_resolved(text, *token)
-                        .and_then(|kid| self.node_prop_snapshot(id, kid))
+                .resolve_result(None, || match self.prop_key_id_resolved(text, *token) {
+                    Some(kid) => self.node_prop_snapshot(id, kid),
+                    None => Ok(None),
                 })
         })
     }
@@ -305,7 +317,7 @@ impl ExecGraph<'_> {
     /// per-read gate's resolution is not paid here. The seam's one
     /// resolution (`point_through`) answers: a declined key and a store
     /// miss both fall to the compact records.
-    fn node_prop_snapshot(&self, id: NodeId, kid: u32) -> Option<Value> {
+    fn node_prop_snapshot(&self, id: NodeId, kid: u32) -> Result<Option<Value>> {
         self.base.point_through(
             self.resolved_store().map(|store| store.as_ref()),
             self.snapshot_ts(),
@@ -327,7 +339,7 @@ impl ExecGraph<'_> {
         ids: &[NodeId],
         (name, token): &relate_names::NamedToken,
         out: &mut [Option<Value>],
-    ) {
+    ) -> Result<()> {
         assert_eq!(
             ids.len(),
             out.len(),
@@ -338,17 +350,17 @@ impl ExecGraph<'_> {
         name.with_str(|text| {
             if self.has_write_overlay() {
                 for (i, &id) in ids.iter().enumerate() {
-                    out[i] = self.node_prop(id, text);
+                    out[i] = self.node_prop(id, text)?;
                 }
-                return;
+                return Ok(());
             }
             let kid = self.prop_key_id_resolved(text, *token);
             #[cfg(feature = "vortex-store")]
             if self
                 .base
-                .columnar_point_batch(ids, text, kid, self.snapshot_ts(), out)
+                .columnar_point_batch(ids, text, kid, self.snapshot_ts(), out)?
             {
-                return;
+                return Ok(());
             }
             if let Some(kid) = kid {
                 self.base.point_batch_through(
@@ -357,11 +369,12 @@ impl ExecGraph<'_> {
                     ids,
                     kid,
                     out,
-                );
+                )?;
             } else {
                 out.fill(None);
             }
-        });
+            Ok(())
+        })
     }
 
     /// The row groups `ids` touch with the zones of the predicate `keys`
@@ -435,9 +448,9 @@ impl ExecGraph<'_> {
             .resolve(None, || self.base.rel_prop_at(id, self.snapshot_ts(), key))
     }
 
-    pub fn node_prop_keys(&self, id: NodeId) -> Vec<String> {
+    pub fn node_prop_keys(&self, id: NodeId) -> Result<Vec<String>> {
         self.node_prologue(id, |n| n.properties.keys().cloned().collect())
-            .resolve(Vec::new(), || {
+            .resolve_result(Vec::new(), || {
                 self.base.node_prop_keys_at(id, self.snapshot_ts())
             })
     }

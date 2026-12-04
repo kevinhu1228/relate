@@ -17,6 +17,8 @@
 
 use std::collections::BTreeMap;
 
+use relate_core::Result;
+
 use super::ddl::{net_transitions, BatchDdlState};
 use super::simulation::{
     constraint_effect, is_constraint_ddl, ConstraintOp, DdlOp, SlotSimulation,
@@ -37,7 +39,10 @@ impl Graph {
     /// Every caller reaches this under the store's publication write guard
     /// (`shared::admit_redo_capacity`), which excludes the apply seams, so
     /// the snapshot below cannot go stale mid-estimate.
-    pub(in crate::graph) fn estimate_constraint_key_entry_growth(&self, ops: &[RedoOp]) -> i64 {
+    pub(in crate::graph) fn estimate_constraint_key_entry_growth(
+        &self,
+        ops: &[RedoOp],
+    ) -> Result<i64> {
         // Snapshot what the estimate prices, then release the map lock: the
         // DDL derivation interns (an interner write) and the simulation takes
         // entity guards, both of which the apply seams take BEFORE the map
@@ -49,7 +54,7 @@ impl Graph {
             // constraint DDL means there is no entry to price — the
             // simulation is skipped and nothing is cloned.
             if index.specs().next().is_none() && !ops.iter().any(is_constraint_ddl) {
-                return 0;
+                return Ok(0);
             }
             let committed: BTreeMap<String, KeySpec> = index
                 .specs()
@@ -94,7 +99,7 @@ impl Graph {
                 }
                 ConstraintOp::Introduce(tuple_op) | ConstraintOp::Free(tuple_op) => {
                     if simulate_tuples {
-                        simulation.apply_tuple(tuple_op);
+                        simulation.apply_tuple(tuple_op)?;
                     }
                 }
                 ConstraintOp::Irrelevant => {}
@@ -119,7 +124,7 @@ impl Graph {
                 }
             }
         }
-        delta
+        Ok(delta)
     }
 }
 

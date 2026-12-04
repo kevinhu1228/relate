@@ -16,7 +16,7 @@
 
 use std::cell::Cell;
 
-use relate_core::{Node, NodeId, Path, RelId, Relationship, Value};
+use relate_core::{Node, NodeId, Path, RelId, Relationship, Result, Value};
 use relate_ir::{NodePattern, PathPattern, RelPattern};
 use relate_names::SmallName;
 
@@ -370,24 +370,25 @@ pub(crate) fn bind_path_names(
     row: &mut Row,
     path: &PathPattern,
     rung: &RowRung,
-    build: impl FnOnce() -> Value,
-) {
+    build: impl FnOnce() -> Result<Value>,
+) -> Result<()> {
     if !path.has_path_name() {
-        return;
+        return Ok(());
     }
     // Path names ride the IR's representation (cheap copies); the row
     // probes read through the free text bridge and the inserts render.
     let (bound, fresh): (Vec<&SmallName>, Vec<&SmallName>) = path
         .path_names()
         .partition(|name| name.with_str(|text| row.contains_key(text)));
-    let value = build();
+    let value = build()?;
     for name in bound {
         row.insert(name.to_string(), value.clone());
     }
     if fresh.is_empty() {
-        return;
+        return Ok(());
     }
     row.stamp(rung, std::iter::repeat_n(value.clone(), fresh.len()));
+    Ok(())
 }
 
 /// The path-name bind's per-walk rung: the row's schema plus the
@@ -495,8 +496,8 @@ fn walk_rel_chunks(
     row: &Row,
     nodes: &mut Vec<Node>,
     rels: &mut Vec<Relationship>,
-    mut on_empty: impl FnMut(usize, &mut Vec<Node>),
-) {
+    mut on_empty: impl FnMut(usize, &mut Vec<Node>) -> Result<()>,
+) -> Result<()> {
     for (i, rp) in path.rels.iter().enumerate() {
         let chunk = rel_chunk(
             rel_bind_name(
@@ -516,14 +517,15 @@ fn walk_rel_chunks(
                 r.start
             };
             rels.push(graph.rel(r.id).unwrap_or(r));
-            if let Some(n) = graph.node(next_id) {
+            if let Some(n) = graph.node(next_id)? {
                 nodes.push(n);
             }
         }
         if empty {
-            on_empty(i, nodes);
+            on_empty(i, nodes)?;
         }
     }
+    Ok(())
 }
 
 /// The terminal path bind's orchestration skeleton — the one shape both
@@ -551,19 +553,21 @@ pub(crate) fn bind_reconstructed_path(
     path: &PathPattern,
     row: &mut Row,
     rung: &RowRung,
-    first_node: impl FnOnce(&Row, &mut Vec<Node>),
-    mut on_empty: impl FnMut(usize, &Row, &mut Vec<Node>),
-    last_node: impl FnOnce(&Row, &mut Vec<Node>),
-) {
+    first_node: impl FnOnce(&Row, &mut Vec<Node>) -> Result<()>,
+    mut on_empty: impl FnMut(usize, &Row, &mut Vec<Node>) -> Result<()>,
+    last_node: impl FnOnce(&Row, &mut Vec<Node>) -> Result<()>,
+) -> Result<()> {
     if !path.has_path_name() {
-        return;
+        return Ok(());
     }
     let mut nodes = Vec::new();
     let mut rels = Vec::new();
-    first_node(row, &mut nodes);
+    first_node(row, &mut nodes)?;
     walk_rel_chunks(graph, path, row, &mut nodes, &mut rels, |i, nodes| {
         on_empty(i, row, nodes)
-    });
-    last_node(row, &mut nodes);
-    bind_path_names(row, path, rung, || Value::from_path(Path { nodes, rels }));
+    })?;
+    last_node(row, &mut nodes)?;
+    bind_path_names(row, path, rung, || {
+        Ok(Value::from_path(Path { nodes, rels }))
+    })
 }

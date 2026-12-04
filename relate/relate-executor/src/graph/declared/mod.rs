@@ -76,15 +76,16 @@ impl Graph {
             .map(|st| (st.grams.len(), st.dirty.len()))
     }
 
-    pub(super) fn materialize_detail(&self, detail: &IndexDetailSpec) {
+    pub(super) fn materialize_detail(&self, detail: &IndexDetailSpec) -> Result<()> {
         for (label, property, kind) in detail.covered_pairs() {
             match kind {
-                IndexKindSpec::Text => self.materialize_text_index(label, property),
-                IndexKindSpec::Range => self.materialize_range_index(label, property),
-                IndexKindSpec::Point => self.materialize_point_index(label, property),
+                IndexKindSpec::Text => self.materialize_text_index(label, property)?,
+                IndexKindSpec::Range => self.materialize_range_index(label, property)?,
+                IndexKindSpec::Point => self.materialize_point_index(label, property)?,
                 _ => {}
             }
         }
+        Ok(())
     }
 
     pub(super) fn drop_detail(&self, detail: &IndexDetailSpec) {
@@ -124,7 +125,7 @@ impl Graph {
         }
     }
 
-    pub(super) fn rebuild_declared_indexes(&self) {
+    pub(super) fn rebuild_declared_indexes(&self) -> Result<()> {
         self.indexes.gram_pairs.clear();
         self.indexes.range_pairs.clear();
         self.indexes.point_pairs.clear();
@@ -137,8 +138,9 @@ impl Graph {
             .cloned()
             .collect();
         for detail in details {
-            self.materialize_detail(&detail);
+            self.materialize_detail(&detail)?;
         }
+        Ok(())
     }
 
     /// The node `(label, property)` pairs the store's RANGE indexes serve an
@@ -198,7 +200,7 @@ impl Graph {
         id: NodeId,
         lid: u32,
         kid: u32,
-    ) {
+    ) -> Result<()> {
         st.remove_node(id);
         // The reconcile runs inside the walk (the value reference cannot
         // leave it — the walk's closure is higher-ranked over the value
@@ -213,10 +215,11 @@ impl Graph {
                 live_seen = true;
                 st.reconcile_live(id, Some(value));
             }
-        });
+        })?;
         if !live_seen {
             st.reconcile_live(id, None);
         }
+        Ok(())
     }
 
     /// Build one pair from every version of every node in the label index
@@ -228,14 +231,14 @@ impl Graph {
         pairs: &CoreMap<(u32, u32), St>,
         label: &str,
         property: &str,
-    ) {
+    ) -> Result<()> {
         let (lid, kid) = self.intern_pair(label, property);
-        let mut st = match self.build_pair_streamed::<St>(lid, kid) {
+        let mut st = match self.build_pair_streamed::<St>(lid, kid)? {
             Some(built) => built,
             None => {
                 let mut st = St::default();
                 for id in self.pair_candidate_ids(lid) {
-                    self.post_pair_node(&mut st, id, lid, kid);
+                    self.post_pair_node(&mut st, id, lid, kid)?;
                 }
                 st
             }
@@ -244,18 +247,19 @@ impl Graph {
         // built pair or none of it.
         st.seal();
         pairs.insert((lid, kid), st);
+        Ok(())
     }
 
-    pub(super) fn materialize_text_index(&self, label: &str, property: &str) {
-        self.materialize_pair(&self.indexes.gram_pairs, label, property);
+    pub(super) fn materialize_text_index(&self, label: &str, property: &str) -> Result<()> {
+        self.materialize_pair(&self.indexes.gram_pairs, label, property)
     }
 
-    pub(super) fn materialize_range_index(&self, label: &str, property: &str) {
-        self.materialize_pair(&self.indexes.range_pairs, label, property);
+    pub(super) fn materialize_range_index(&self, label: &str, property: &str) -> Result<()> {
+        self.materialize_pair(&self.indexes.range_pairs, label, property)
     }
 
-    pub(super) fn materialize_point_index(&self, label: &str, property: &str) {
-        self.materialize_pair(&self.indexes.point_pairs, label, property);
+    pub(super) fn materialize_point_index(&self, label: &str, property: &str) -> Result<()> {
+        self.materialize_pair(&self.indexes.point_pairs, label, property)
     }
 
     /// Repost every dirty node of one pair. The write guard is held across
@@ -269,15 +273,15 @@ impl Graph {
         pairs: &CoreMap<(u32, u32), St>,
         lid: u32,
         kid: u32,
-    ) -> bool {
+    ) -> Result<bool> {
         let Some(mut st) = pairs.get_mut(&(lid, kid)) else {
-            return false;
+            return Ok(false);
         };
         let ids = std::mem::take(st.dirty_mut());
         for id in ids {
-            self.post_pair_node(&mut *st, id, lid, kid);
+            self.post_pair_node(&mut *st, id, lid, kid)?;
         }
-        true
+        Ok(true)
     }
 }
 
@@ -434,11 +438,11 @@ mod tests {
         let unlabeled = node(&["N"], 7);
         let failing = node(&["N", "M"], 8);
         g.commit_write();
-        g.materialize_range_index("N", "x");
+        g.materialize_range_index("N", "x").unwrap();
         let before = g.commit_ts();
         g.begin_write().unwrap();
         g.delete_node(dead, true).unwrap();
-        g.set_property_node(failing, "x", Value::Int(0));
+        g.set_property_node(failing, "x", Value::Int(0)).unwrap();
         g.commit_write();
         let after = g.commit_ts();
 
@@ -453,7 +457,7 @@ mod tests {
             let mut ids: Vec<_> = [kept, dead, unlabeled, failing]
                 .into_iter()
                 .filter(|id| {
-                    g.node_at(*id, ts).is_some_and(|n| {
+                    g.node_at(*id, ts).unwrap().is_some_and(|n| {
                         Graph::node_matches(&n, &labels, &BTreeMap::new())
                             && n.properties
                                 .get("x")
@@ -464,7 +468,11 @@ mod tests {
             ids.sort();
             ids
         };
-        let lazy = |ts: u64| g.lookup_range_seek(&labels, "x", &seek, ts).unwrap();
+        let lazy = |ts: u64| {
+            g.lookup_range_seek(&labels, "x", &seek, ts)
+                .unwrap()
+                .unwrap()
+        };
 
         assert_eq!(lazy(before), vec![kept, dead, failing]);
         assert_eq!(lazy(before), eager(before));
@@ -472,6 +480,9 @@ mod tests {
         assert_eq!(lazy(after), eager(after));
         // A pattern label the interner never saw is carried by no node.
         let ghost = vec!["N".to_string(), "Ghost".to_string()];
-        assert_eq!(g.lookup_range_seek(&ghost, "x", &seek, after), Some(vec![]));
+        assert_eq!(
+            g.lookup_range_seek(&ghost, "x", &seek, after).unwrap(),
+            Some(vec![])
+        );
     }
 }

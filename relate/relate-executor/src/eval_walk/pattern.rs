@@ -268,7 +268,8 @@ fn walk_pattern(
             continue;
         }
         if let Binding::Unbound(v) = node_binding {
-            v.with_str(|name| bind_rung_name(&mut row2, name, graph.node_value(id), node_rung));
+            let value = graph.node_value(id)?;
+            v.with_str(|name| bind_rung_name(&mut row2, name, value, node_rung));
         }
         descend_candidate(
             ctx, path, ladder, filters, node_idx, descent, id, row2, &used, collect,
@@ -345,7 +346,7 @@ fn descend_candidate(
             )
         }),
         Descent::Terminal => {
-            bind_eval_path(graph, path, &mut row2, &ladder.complete);
+            bind_eval_path(graph, path, &mut row2, &ladder.complete)?;
             // Element inline predicates are evaluated once the whole pattern
             // is bound, so a predicate may reference an element declared
             // later in the same pattern (CIP-17/CIP-18 5.2.1). The shared
@@ -556,7 +557,7 @@ pub(crate) fn bind_eval_path(
     path: &PathPattern,
     row: &mut Row,
     rung: &RowRung,
-) {
+) -> Result<()> {
     bind_reconstructed_path(
         graph,
         path,
@@ -572,12 +573,13 @@ pub(crate) fn bind_eval_path(
             )
             .flatten();
             if let Some(Value::Node(n)) = first {
-                nodes.push(graph.node(n.id).unwrap_or_else(|| (**n).clone()));
+                nodes.push(graph.node(n.id)?.unwrap_or_else(|| (**n).clone()));
             }
+            Ok(())
         },
-        |_, _, _| {},
-        |_, _| {},
-    );
+        |_, _, _| Ok(()),
+        |_, _| Ok(()),
+    )
 }
 
 /// The eval walk engine's node candidates — the one counted funnel

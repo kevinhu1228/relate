@@ -140,7 +140,7 @@ impl Graph {
         // schema-equivalent to a surviving catalog one, so that derived name
         // has no row either. Rebuild from the committed catalog + the
         // re-derived set so the map still covers both.
-        self.rebuild_constraint_keys();
+        self.rebuild_constraint_keys()?;
         Ok(())
     }
 }

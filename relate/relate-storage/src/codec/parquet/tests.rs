@@ -48,8 +48,14 @@ fn node_and_relationship_shards_roundtrip() {
     let loaded = Graph::default();
     load_part(load_nodes, &loaded, &node_bytes).unwrap();
     load_part(load_rels, &loaded, &rel_bytes).unwrap();
-    assert_eq!(loaded.node_at(0, 1).unwrap().labels.as_slice(), ["A"]);
-    assert_eq!(loaded.node_at(1, 1).unwrap().labels.as_slice(), ["B"]);
+    assert_eq!(
+        loaded.node_at(0, 1).unwrap().unwrap().labels.as_slice(),
+        ["A"]
+    );
+    assert_eq!(
+        loaded.node_at(1, 1).unwrap().unwrap().labels.as_slice(),
+        ["B"]
+    );
     assert_eq!(loaded.rel_at(rid, 1).unwrap().rel_type, "KNOWS");
 }
 
@@ -78,7 +84,7 @@ fn large_property_shard_omits_page_statistics() {
     let loaded = Graph::default();
     load_part(load_nodes, &loaded, &bytes).unwrap();
     assert_eq!(
-        loaded.node_at(0, ts).unwrap().properties["content"],
+        loaded.node_at(0, ts).unwrap().unwrap().properties["content"],
         Value::String(content.into())
     );
 }
@@ -277,8 +283,8 @@ fn multiple_row_groups_share_one_recovery_budget() {
         let loaded = Graph::default();
         load_part(loader, &loaded, &bytes).unwrap();
         if is_node {
-            assert!(loaded.node_at(0, 1).is_some());
-            assert!(loaded.node_at(1, 1).is_some());
+            assert!(loaded.node_at(0, 1).unwrap().is_some());
+            assert!(loaded.node_at(1, 1).unwrap().is_some());
         } else {
             assert!(loaded.rel_at(rid, 1).is_some());
         }
@@ -629,13 +635,13 @@ fn loader_promoted_columns_reach_the_table_without_nodes() {
     // promoted columns, so it answers exactly as the store-off load.
     for &id in &ids {
         assert_eq!(
-            on.node_at(id, 1).unwrap().properties,
-            off.node_at(id, 1).unwrap().properties,
+            on.node_at(id, 1).unwrap().unwrap().properties,
+            off.node_at(id, 1).unwrap().unwrap().properties,
             "node {id} compact props"
         );
         assert_eq!(
-            on.node_at(id, 1).unwrap().properties,
-            off_graph.node_at(id, 1).unwrap().properties,
+            on.node_at(id, 1).unwrap().unwrap().properties,
+            off_graph.node_at(id, 1).unwrap().unwrap().properties,
             "node {id} compact props vs the encoded graph"
         );
     }
@@ -697,7 +703,7 @@ fn loader_drops_every_promoted_key_from_the_compact_records() {
     // Before the restore tail attaches the source, the compact records are
     // the only tier, and they carry the residual key alone.
     for &id in &ids {
-        let compact = on.node_at(id, 1).unwrap().properties;
+        let compact = on.node_at(id, 1).unwrap().unwrap().properties;
         for promoted in ["age", "ok", "name", "score"] {
             assert!(
                 compact.get(promoted).is_none(),
@@ -706,7 +712,12 @@ fn loader_drops_every_promoted_key_from_the_compact_records() {
         }
         assert_eq!(
             compact.get("tags"),
-            off_graph.node_at(id, 1).unwrap().properties.get("tags"),
+            off_graph
+                .node_at(id, 1)
+                .unwrap()
+                .unwrap()
+                .properties
+                .get("tags"),
             "node {id} keeps its residual key"
         );
     }
@@ -722,14 +733,14 @@ fn loader_drops_every_promoted_key_from_the_compact_records() {
     // node read returns the full row again.
     for &id in &ids {
         assert_eq!(
-            on.node_at(id, 1).unwrap().properties,
-            off_graph.node_at(id, 1).unwrap().properties,
+            on.node_at(id, 1).unwrap().unwrap().properties,
+            off_graph.node_at(id, 1).unwrap().unwrap().properties,
             "node {id} reads its promoted keys back from the source"
         );
         for key in ["age", "score", "ok", "name"] {
             assert_eq!(
-                on.node_prop_at(id, 1, key),
-                off_graph.node_prop_at(id, 1, key),
+                on.node_prop_at(id, 1, key).unwrap(),
+                off_graph.node_prop_at(id, 1, key).unwrap(),
                 "node {id} point-reads {key} from the source"
             );
         }
@@ -756,7 +767,7 @@ fn reader_export_dump_and_reopen_roundtrip_store_on_matches_store_off() {
 
     // The encoder derives the part's columns from `node_at`, so the dropped
     // keys are promoted again — they read the source, not the compact record.
-    let columns = part_columns(Kind::Node, &on, 1, &ids, &[]);
+    let columns = part_columns(Kind::Node, &on, 1, &ids, &[]).unwrap();
     let keys: Vec<&str> = columns.iter().map(|(key, _)| key.as_str()).collect();
     assert_eq!(keys, ["age", "name", "ok", "score"]);
 
@@ -772,29 +783,29 @@ fn reader_export_dump_and_reopen_roundtrip_store_on_matches_store_off() {
     reopened_on.finish_restore();
 
     for &id in &ids {
-        let want = off_graph.node_at(id, 1).unwrap().properties;
+        let want = off_graph.node_at(id, 1).unwrap().unwrap().properties;
         assert_eq!(
-            off.node_at(id, 1).unwrap().properties,
+            off.node_at(id, 1).unwrap().unwrap().properties,
             want,
             "node {id} off"
         );
         assert_eq!(
-            on.node_at(id, 1).unwrap().properties,
+            on.node_at(id, 1).unwrap().unwrap().properties,
             want,
             "node {id} on: the source key is served back"
         );
         assert_eq!(
-            reopened_off.node_at(id, 1).unwrap().properties,
+            reopened_off.node_at(id, 1).unwrap().unwrap().properties,
             want,
             "node {id} reopened off"
         );
         assert_eq!(
-            reopened_on.node_at(id, 1).unwrap().properties,
+            reopened_on.node_at(id, 1).unwrap().unwrap().properties,
             want,
             "node {id} reopened on"
         );
         assert_eq!(
-            on.node_prop_keys_at(id, 1).len(),
+            on.node_prop_keys_at(id, 1).unwrap().len(),
             want.len(),
             "node {id} key set names every restored key"
         );
@@ -905,7 +916,7 @@ fn loader_stream_retains_a_few_row_groups_whatever_the_part_size() {
             .expect("the part carries age");
         let expected: Vec<Value> = (group as i64 * ROW_GROUP_CAP as i64
             ..(group as i64 + 1) * ROW_GROUP_CAP as i64)
-            .map(|id| off.node_at(id, 1).unwrap().properties["age"].clone())
+            .map(|id| off.node_at(id, 1).unwrap().unwrap().properties["age"].clone())
             .collect();
         assert_eq!(decoded, expected, "row group {group}");
     }

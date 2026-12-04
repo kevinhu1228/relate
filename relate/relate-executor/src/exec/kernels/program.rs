@@ -237,7 +237,7 @@ impl PropCheck for CmpCheck<'_> {
         // null operand is `binary`'s null arm again.
         let have = ctx
             .graph
-            .node_prop_resolved(node, self.key)
+            .node_prop_resolved(node, self.key)?
             .unwrap_or(Value::Null);
         if have.is_null() {
             return Ok(false);
@@ -256,7 +256,7 @@ impl PropCheck for NullCheck<'_> {
     fn check_props(&mut self, ctx: ExecCtx<'_>, node: NodeId) -> Result<bool> {
         let is_null = ctx
             .graph
-            .node_prop_resolved(node, self.key)
+            .node_prop_resolved(node, self.key)?
             .is_none_or(|value: Value| value.is_null());
         Ok(is_null == self.is_null)
     }

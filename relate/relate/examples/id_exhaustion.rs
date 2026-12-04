@@ -23,7 +23,7 @@ fn main() {
     ));
     assert_eq!(graph.next_node_id(), i64::MAX);
     assert_eq!(graph.next_rel_id(), i64::MAX);
-    assert!(graph.node(i64::MAX).is_none());
+    assert!(graph.node(i64::MAX).unwrap().is_none());
     assert!(graph.rel(i64::MAX).is_none());
     let scratch = RefCell::new(WriteScratch::new(
         graph.commit_ts(),

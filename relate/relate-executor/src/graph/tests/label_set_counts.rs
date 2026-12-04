@@ -33,9 +33,9 @@ fn incremental_label_set_counts_equal_the_rebuild_and_the_node_total() {
     let gone = node(&g, &["A", "B"]);
     g.commit_write();
     g.begin_write().unwrap();
-    g.add_labels(b, &["A".to_string()]);
-    g.remove_labels(ab, &["A".to_string()]);
-    g.add_labels(ab, &["A".to_string()]);
+    g.add_labels(b, &["A".to_string()]).unwrap();
+    g.remove_labels(ab, &["A".to_string()]).unwrap();
+    g.add_labels(ab, &["A".to_string()]).unwrap();
     g.delete_node(gone, true).unwrap();
     g.commit_write();
 

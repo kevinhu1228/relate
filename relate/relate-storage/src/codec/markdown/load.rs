@@ -544,7 +544,7 @@ fn restore_embeddings(
         // case (the one tolerated skip, the externally deleted node,
         // exited at the lookup above).
         let node = graph
-            .node_at(id, u64::MAX)
+            .node_at(id, u64::MAX)?
             .expect("every embedding key maps to a loaded node");
         let mut props: BTreeMap<String, Value> = node
             .properties

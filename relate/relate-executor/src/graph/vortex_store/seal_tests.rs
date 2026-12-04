@@ -80,8 +80,10 @@ fn two_part_store_on() -> Graph {
 /// one row and a delete of another.
 fn write_and_delete(graph: &Graph) {
     graph.begin_write().unwrap();
-    graph.set_property_node(1, "k", Value::Int(999));
-    graph.set_property_node(1, "name", Value::String(Arc::from("written")));
+    graph.set_property_node(1, "k", Value::Int(999)).unwrap();
+    graph
+        .set_property_node(1, "name", Value::String(Arc::from("written")))
+        .unwrap();
     graph.delete_node(6, false).unwrap();
     graph.commit_write();
 }
@@ -138,8 +140,11 @@ fn delta_seal_folds_committed_rows_into_the_base_and_drops_the_delta() {
 
     // The reads agree with the committed state, and the memory charge is
     // still the recount oracle's.
-    assert_eq!(graph.node_prop_at(1, ts, "k"), Some(Value::Int(999)));
-    assert_eq!(graph.node_prop_at(6, ts, "k"), None);
+    assert_eq!(
+        graph.node_prop_at(1, ts, "k").unwrap(),
+        Some(Value::Int(999))
+    );
+    assert_eq!(graph.node_prop_at(6, ts, "k").unwrap(), None);
     graph.recompute_used();
     assert_eq!(
         graph.used_bytes(),
@@ -157,11 +162,11 @@ fn delta_seal_older_timestamp_still_sees_the_pre_write_value() {
     let graph = store_on(4, 2);
     let base = graph.commit_ts();
     let pin = graph.pin_now().unwrap();
-    let before = graph.node_prop_at(2, base, "k");
+    let before = graph.node_prop_at(2, base, "k").unwrap();
     assert_eq!(before, Some(Value::Int(2)));
 
     graph.begin_write().unwrap();
-    graph.set_property_node(2, "k", Value::Int(99));
+    graph.set_property_node(2, "k", Value::Int(99)).unwrap();
     graph.commit_write();
     let ts = graph.commit_ts();
     graph.gc_versions();
@@ -173,11 +178,14 @@ fn delta_seal_older_timestamp_still_sees_the_pre_write_value() {
         "a pinned older version keeps its row in the delta"
     );
     assert_eq!(
-        graph.node_prop_at(2, base, "k"),
+        graph.node_prop_at(2, base, "k").unwrap(),
         before,
         "the older timestamp still sees the pre-write value"
     );
-    assert_eq!(graph.node_prop_at(2, ts, "k"), Some(Value::Int(99)));
+    assert_eq!(
+        graph.node_prop_at(2, ts, "k").unwrap(),
+        Some(Value::Int(99))
+    );
 
     drop(pin);
     seal(&graph, ts);
@@ -197,9 +205,11 @@ fn delta_seal_aborted_write_leaves_base_and_delta_unchanged() {
     let ts = graph.commit_ts();
     let before = graph.column_source_group_values(0, "k", 0).unwrap();
     graph.begin_write().unwrap();
-    graph.set_property_node(1, "k", Value::Int(88));
-    graph.set_property_node(1, "name", Value::String(Arc::from("ghost")));
-    graph.abort_write();
+    graph.set_property_node(1, "k", Value::Int(88)).unwrap();
+    graph
+        .set_property_node(1, "name", Value::String(Arc::from("ghost")))
+        .unwrap();
+    graph.abort_write().unwrap();
 
     assert_eq!(
         graph.column_source_delta_rows(),
@@ -213,7 +223,7 @@ fn delta_seal_aborted_write_leaves_base_and_delta_unchanged() {
         before,
         "the base chunk is unchanged"
     );
-    assert_eq!(graph.node_prop_at(1, ts, "k"), Some(Value::Int(1)));
+    assert_eq!(graph.node_prop_at(1, ts, "k").unwrap(), Some(Value::Int(1)));
 }
 
 /// A seal that refuses partway leaves every row consistent: the parts it
@@ -225,8 +235,8 @@ fn delta_seal_crash_midway_keeps_every_row_consistent() {
     let base = graph.commit_ts();
 
     graph.begin_write().unwrap();
-    graph.set_property_node(1, "k", Value::Int(999));
-    graph.set_property_node(5, "k", Value::Int(555));
+    graph.set_property_node(1, "k", Value::Int(999)).unwrap();
+    graph.set_property_node(5, "k", Value::Int(555)).unwrap();
     graph.commit_write();
     let ts = graph.commit_ts();
     assert_eq!(graph.column_source_delta_rows(), 2);
@@ -251,8 +261,14 @@ fn delta_seal_crash_midway_keeps_every_row_consistent() {
         "the unsealed part still answers from the live tier"
     );
     assert_eq!(base_value(&graph, 0, "k", 0, 1), Some(Value::Int(999)));
-    assert_eq!(graph.node_prop_at(5, ts, "k"), Some(Value::Int(555)));
-    assert_eq!(graph.node_prop_at(1, ts, "k"), Some(Value::Int(999)));
+    assert_eq!(
+        graph.node_prop_at(5, ts, "k").unwrap(),
+        Some(Value::Int(555))
+    );
+    assert_eq!(
+        graph.node_prop_at(1, ts, "k").unwrap(),
+        Some(Value::Int(999))
+    );
     let _ = base;
     graph.recompute_used();
     assert_eq!(graph.used_bytes(), graph.accounted_bytes());
@@ -272,7 +288,9 @@ fn delta_seal_concurrent_reader_sees_a_consistent_snapshot() {
     let graph = Arc::new(store_on(2048, 4));
     graph.begin_write().unwrap();
     for id in 0..2048 {
-        graph.set_property_node(id, "k", Value::Int(1000 + id));
+        graph
+            .set_property_node(id, "k", Value::Int(1000 + id))
+            .unwrap();
     }
     graph.commit_write();
     let ts = graph.commit_ts();
@@ -291,7 +309,7 @@ fn delta_seal_concurrent_reader_sees_a_consistent_snapshot() {
             while !stop.load(Ordering::Acquire) {
                 for id in 0..64 {
                     assert_eq!(
-                        graph.node_prop_at(id, ts, "k"),
+                        graph.node_prop_at(id, ts, "k").unwrap(),
                         Some(Value::Int(1000 + id)),
                         "id {id} read a value other than the committed one"
                     );
@@ -340,7 +358,10 @@ fn delta_seal_drops_created_rows_without_a_base_chunk() {
     assert_eq!(graph.column_source_delta_rows(), 1);
     seal(&graph, ts);
     assert_eq!(graph.column_source_delta_rows(), 0);
-    assert_eq!(graph.node_prop_at(id, ts, "k"), Some(Value::Int(4242)));
+    assert_eq!(
+        graph.node_prop_at(id, ts, "k").unwrap(),
+        Some(Value::Int(4242))
+    );
 }
 
 /// The delta stays bounded across ten sustained-write checkpoints: each

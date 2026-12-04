@@ -623,7 +623,7 @@ fn full_scan_oracle(graph: &ExecGraph<'_>) -> Result<()> {
             }
         } else {
             for id in graph.all_node_ids() {
-                let Some(entity) = graph.node(id) else {
+                let Some(entity) = graph.node(id).unwrap() else {
                     continue;
                 };
                 if !entity.labels.iter().any(|label| label == &constraint.label) {

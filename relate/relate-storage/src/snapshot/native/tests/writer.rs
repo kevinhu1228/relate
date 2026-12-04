@@ -68,8 +68,14 @@ fn real_page_and_decoded_envelopes_split_into_reopenable_parts() {
             let cut = wal.rotate().unwrap();
             wal.recycle(cut).unwrap();
             let (reopened, _) = open_store::<relate_executor::Graph>(&store).unwrap();
-            assert_eq!(reopened.node(0).unwrap().labels.as_ref(), &labels[0]);
-            assert_eq!(reopened.node(1).unwrap().labels.as_ref(), &labels[1]);
+            assert_eq!(
+                reopened.node(0).unwrap().unwrap().labels.as_ref(),
+                &labels[0]
+            );
+            assert_eq!(
+                reopened.node(1).unwrap().unwrap().labels.as_ref(),
+                &labels[1]
+            );
         });
     };
 
@@ -161,7 +167,10 @@ fn late_numeric_collections_preflight_before_encoding_and_split_reopen() {
         assert!(manifest.node_parts.len() > 1);
         assert!(manifest.rel_parts.len() > 1);
         let (reopened, _) = open_store::<relate_executor::Graph>(&store).unwrap();
-        assert_eq!(reopened.node(70).unwrap().properties.as_ref(), &rich);
+        assert_eq!(
+            reopened.node(70).unwrap().unwrap().properties.as_ref(),
+            &rich
+        );
         assert_eq!(reopened.rel_at(70, ts).unwrap().properties.as_ref(), &rich);
     });
 }
@@ -253,11 +262,13 @@ fn single_row_over_target_reopens_and_hard_page_or_row_failure_keeps_wal() {
             let old = get_object(&store, MANIFEST_JSON).unwrap();
 
             graph.begin_write().unwrap();
-            graph.set_property_node(
-                0,
-                "big",
-                relate_core::Value::String("x".repeat(payload_len).into()),
-            );
+            graph
+                .set_property_node(
+                    0,
+                    "big",
+                    relate_core::Value::String("x".repeat(payload_len).into()),
+                )
+                .unwrap();
             commit_open_write(&graph, &mut wal);
             let lsn = wal.lsn;
             let err = checkpoint_at(&store, &graph, lsn, graph.commit_ts(), MAX_FILE).unwrap_err();
@@ -269,6 +280,7 @@ fn single_row_over_target_reopens_and_hard_page_or_row_failure_keeps_wal() {
                     .unwrap()
                     .0
                     .node(0)
+                    .unwrap()
                     .unwrap()
                     .properties["big"],
                 relate_core::Value::String("x".repeat(payload_len).into())
@@ -294,7 +306,13 @@ fn single_row_over_target_reopens_and_hard_page_or_row_failure_keeps_wal() {
     let part = &manifest(&store).node_parts[0];
     assert!(part.bytes > 1);
     assert_eq!(
-        load(&store).unwrap().node(0).unwrap().labels.as_slice(),
+        load(&store)
+            .unwrap()
+            .node(0)
+            .unwrap()
+            .unwrap()
+            .labels
+            .as_slice(),
         ["A"]
     );
 }

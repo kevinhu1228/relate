@@ -198,7 +198,7 @@ fn offline_adoption_recovers_pre_adr_snapshot_and_wal_without_lock_files() {
     assert!(replayed.replay(0).unwrap().is_empty());
     assert_eq!(restored.live_node_count(), 2);
     assert_eq!(
-        restored.node(0).unwrap(),
+        restored.node(0).unwrap().unwrap(),
         relate_core::Node {
             id: 0,
             labels: vec!["Person".into()].into(),
@@ -209,7 +209,7 @@ fn offline_adoption_recovers_pre_adr_snapshot_and_wal_without_lock_files() {
         }
     );
     assert_eq!(
-        restored.node(1).unwrap(),
+        restored.node(1).unwrap().unwrap(),
         relate_core::Node {
             id: 1,
             labels: vec!["Person".into()].into(),
@@ -766,7 +766,7 @@ fn default_wal_alias_retarget_does_not_redirect_open_replay_or_rotation() {
     let (graph, wal) = open_store::<relate_executor::Graph>(&reopened).unwrap();
     assert_eq!(wal.lsn, 1);
     assert_eq!(graph.live_node_count(), 1);
-    assert!(graph.node(0).is_some());
+    assert!(graph.node(0).unwrap().is_some());
     assert_eq!(
         std::fs::read(wal_b.join("00000001.log")).unwrap(),
         b"unleased decoy"

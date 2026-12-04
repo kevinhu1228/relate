@@ -209,7 +209,7 @@ pub(crate) fn doomed_rel(g: &Graph, a: NodeId, b: NodeId, rel_type: &str) -> Rel
 /// modules outside the graph tree (the pattern-walk candidate tests,
 /// LABS-1083): `materialize_range_index` itself stays `pub(super)`.
 pub(crate) fn range_index(g: &Graph, label: &str, property: &str) {
-    g.materialize_range_index(label, property);
+    g.materialize_range_index(label, property).unwrap();
 }
 
 /// The out-of-window temporal the range-index tests build: a year past the
@@ -263,7 +263,7 @@ pub(crate) fn live_rows(g: &Graph, ts: u64) -> (Vec<Node>, Vec<Relationship>) {
     let nodes = g
         .all_node_ids_at(ts)
         .into_iter()
-        .map(|id| g.node_at(id, ts).unwrap())
+        .map(|id| g.node_at(id, ts).unwrap().unwrap())
         .collect();
     let rels = g
         .all_rel_ids_at(ts)

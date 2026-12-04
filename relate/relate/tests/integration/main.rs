@@ -79,6 +79,7 @@ mod explain_profile;
 mod float16_coordinate_types_gate;
 mod foreach_create_shadow;
 mod fulltext_cjk;
+mod fulltext_corpus_cache;
 mod fulltext_folding;
 mod fulltext_query_strictness;
 mod fulltext_search_semantics;

@@ -79,6 +79,13 @@ impl Graph {
             self.suspect_postings(id, &[]);
         }
         self.index_add(id);
+        // ADR-0781: only the actually-added labels can enter a fulltext index's
+        // population; slots for other labels stay clean.
+        self.fulltext_note_write(
+            relate_model::EntityKind::Node,
+            &added_ids,
+            FulltextWriteScope::Population,
+        );
         for &lid in &added_ids {
             for &kid in &string_kids {
                 self.declared_dirty(lid, kid, id);
@@ -159,6 +166,13 @@ impl Graph {
             // candidates here, at the removal site — the apply's tail
             // drain decides their fate, not a probe's walk.
             self.suspect_postings(id, &actually_removed);
+            // ADR-0781: only the actually-removed labels can leave a fulltext
+            // index's population; slots for other labels stay clean.
+            self.fulltext_note_write(
+                relate_model::EntityKind::Node,
+                &actually_removed,
+                FulltextWriteScope::Population,
+            );
         }
         self.index_add(id);
         self.charge_node_after_edit(id, before.as_ref(), before_shape);

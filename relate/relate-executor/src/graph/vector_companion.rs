@@ -77,6 +77,12 @@ pub(super) struct VectorCompanionSlot {
     companion: RwLock<Option<Companion>>,
 }
 
+impl VectorCompanionSlot {
+    pub(super) fn note_write(&self, id: NodeId, ts: u64) {
+        self.dirty.note_write(id, ts);
+    }
+}
+
 /// What one carrier contributes to the companion.
 enum CarrierRow {
     /// The carrier's coordinates narrowed to `f32`.
@@ -276,20 +282,6 @@ fn carrier_row(value: &Value, dim: usize) -> CarrierRow {
 }
 
 impl Graph {
-    /// Record a node write for every vector companion keyed on one of
-    /// `labels`. Free when no companion has been built.
-    pub(super) fn vector_companion_note_write(&self, labels: &[u32], id: NodeId) {
-        if self.indexes.vector_companions.is_empty() {
-            return;
-        }
-        let ts = self.read_ts();
-        for entry in self.indexes.vector_companions.iter() {
-            if labels.contains(&entry.key().0) {
-                entry.value().dirty.note_write(id, ts);
-            }
-        }
-    }
-
     /// The carrier's contribution at snapshot `ts`.
     fn companion_carrier(&self, id: NodeId, lid: u32, kid: u32, ts: u64, dim: usize) -> CarrierRow {
         let Some(versions) = self.nodes.get(&id) else {
@@ -446,6 +438,7 @@ impl Graph {
         let slot: Arc<VectorCompanionSlot> = Arc::clone(
             &self
                 .indexes
+                .caches
                 .vector_companions
                 .entry((lid, kid))
                 .or_default(),

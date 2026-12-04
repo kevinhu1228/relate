@@ -18,10 +18,10 @@ use std::collections::BinaryHeap;
 
 use relate_core::Result;
 
-use super::corpus::{Corpus, FieldStats, Posting};
 use super::distance::bounded_distance;
 use super::query::{Clause, Occur, Target};
 use super::wildcard::Pattern;
+use crate::fulltext_corpus::{Corpus, FieldStats, Posting};
 use crate::overlay::ExecGraph;
 
 /// Live Neo4j's fulltext similarity parameters (fitted on 2026.10.1
@@ -357,8 +357,8 @@ pub(super) fn clause_matches(
 mod tests {
     use std::sync::Arc;
 
-    use super::super::corpus::{CorpusField, Posting};
     use super::*;
+    use crate::fulltext_corpus::{CorpusField, Posting};
 
     /// One field's statistics, the tests' own shape.
     fn stat_of(terms: &[(&str, usize)]) -> FieldStats {

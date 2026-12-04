@@ -109,6 +109,7 @@ impl Graph {
                     };
                     if let Some(detail) = removed {
                         self.drop_detail(&detail);
+                        self.fulltext_drop_detail(&detail);
                         self.refresh_index_charge();
                         self.recompute_used();
                     }

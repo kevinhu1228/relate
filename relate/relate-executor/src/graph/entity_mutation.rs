@@ -84,6 +84,9 @@ impl Graph {
             self.rebucket_added_labels(id, &label_ids);
         }
         self.index_add(id);
+        // ADR-0781: dirty-mark cached node fulltext slots strictly after
+        // install (apply-before-dirty).
+        self.fulltext_note_node_write(id, FulltextWriteScope::Population);
         self.mark_node_dirty(id);
         // ADR-0063: lazy string postings — just dirty-mark built pairs, and
         // only after the version is installed (apply-before-dirty ordering).
@@ -193,6 +196,13 @@ impl Graph {
         // ADR-0185: lazy relationship postings — dirty-mark built pairs, and
         // only after the version is installed (apply-before-dirty ordering).
         self.rel_index_add(id);
+        // ADR-0781: dirty-mark cached relationship fulltext slots covering this
+        // type, strictly after install.
+        self.fulltext_note_write(
+            relate_model::EntityKind::Relationship,
+            &[live_type_id],
+            FulltextWriteScope::Population,
+        );
         self.charge(
             charge as i64
                 + crate::memory::chain_growth(
@@ -288,6 +298,12 @@ impl Graph {
         // version carries; a removal leaves stale postings, which the
         // residual re-verification filters.
         self.index_add(id);
+        // ADR-0781: dirty-mark only cached node fulltext slots covering this
+        // property, strictly after install; skip on a no-op property removal
+        // (`key_id.is_none()`).
+        if key_id.is_some() {
+            self.fulltext_note_node_write(id, FulltextWriteScope::Property(key));
+        }
         self.charge_node_after_edit(id, before.as_ref(), before_shape);
     }
 
@@ -316,22 +332,27 @@ impl Graph {
         // removing one finds a carried value under a name with no id, and
         // the id-keyed stamp table has nothing to record for it. The
         // removal itself proceeds below either way.
-        let key_id = if value.is_null() {
-            match self.interner.get_id(key) {
-                Some(kid) => r.payload.get(&self.interner, key).is_some().then_some(kid),
-                None => None,
-            }
+        let (key_id, prop_changed, op, props_set) = if value.is_null() {
+            let carried = r.payload.get(&self.interner, key).is_some();
+            let kid = carried.then(|| self.interner.get_id(key)).flatten();
+            r.payload.remove(&self.interner, key);
+            (
+                kid,
+                carried,
+                RedoOp::remove_rel_prop(id, key.to_string()),
+                0i64,
+            )
         } else {
-            Some(self.interner.intern(key))
+            let kid = Some(self.interner.intern(key));
+            r.payload.set(&self.interner, key, value.clone());
+            (
+                kid,
+                true,
+                RedoOp::set_rel_prop(id, key.to_string(), value.clone()),
+                1,
+            )
         };
         self.note_changed_tokens(key_id.into_iter().chain(std::iter::once(type_id)));
-        let (op, props_set) = if value.is_null() {
-            r.payload.remove(&self.interner, key);
-            (RedoOp::remove_rel_prop(id, key.to_string()), 0i64)
-        } else {
-            r.payload.set(&self.interner, key, value.clone());
-            (RedoOp::set_rel_prop(id, key.to_string(), value.clone()), 1)
-        };
         let new_ts = r.payload.ts(&self.interner);
         // The edited live view is in hand: hand it to the map before it
         // moves into the version chain, never re-read it from the map.
@@ -360,6 +381,15 @@ impl Graph {
         // own type and keys; a removal's key is gone from the payload, and
         // its stale postings are filtered by the residual re-verification.
         self.rel_index_add(id);
+        // ADR-0781: dirty-mark only relationship fulltext slots covering both
+        // this type and this property, strictly after install.
+        if prop_changed {
+            self.fulltext_note_write(
+                relate_model::EntityKind::Relationship,
+                &[type_id],
+                FulltextWriteScope::Property(key),
+            );
+        }
         self.bump_stats(|s| s.properties_set += props_set);
         self.push_redo(op);
         self.mark_rel_dirty(id);
@@ -438,6 +468,13 @@ impl Graph {
         self.bump_stats(|s| s.relationships_deleted += 1);
         self.push_redo(RedoOp::delete_rel(id));
         self.mark_rel_dirty(id);
+        // ADR-0781: dirty-mark cached relationship fulltext slots covering the
+        // deleted relationship's type, strictly after the tombstone lands.
+        self.fulltext_note_write(
+            relate_model::EntityKind::Relationship,
+            &[type_id],
+            FulltextWriteScope::Population,
+        );
     }
 
     pub fn delete_node(&self, id: NodeId, detach: bool) -> Result<()> {
@@ -490,6 +527,13 @@ impl Graph {
         // none — become reclamation candidates here, at the removal
         // site, for the apply's tail drain.
         self.suspect_postings(id, &dying_labels);
+        // ADR-0781: dirty-mark cached node fulltext slots covering any dying
+        // label, strictly after the tombstone lands.
+        self.fulltext_note_write(
+            relate_model::EntityKind::Node,
+            &dying_labels,
+            FulltextWriteScope::Population,
+        );
         self.charge(crate::memory::chain_growth(
             before_shape,
             before_shape.after_delete(),

@@ -399,3 +399,71 @@ fn the_scan_scores_only_the_admitted_documents() {
     let (rows, scored) = run("haystack AND straw");
     assert_eq!((rows, scored), (1, 1));
 }
+
+/// ADR-0781 two-size work pin: second and later statements over an unchanged
+/// store pay only the posting-list scan — zero graph-cache builds, zero
+/// store reads for an absent term and `df = 1` term, and identical scored
+/// document counts at 10x population size.
+#[test]
+fn second_statement_work_is_flat_across_index_sizes() {
+    use relate_model::EntityKind;
+
+    use crate::graph::{take_fulltext_corpus_builds, take_fulltext_corpus_serves};
+
+    let measure = |label: &str, count: usize| {
+        let g = Graph::default();
+        exec_autocommit(
+            &g,
+            &format!("CREATE FULLTEXT INDEX ft_{label} FOR (d:{label}) ON EACH [d.text]"),
+        )
+        .unwrap();
+        exec_autocommit(
+            &g,
+            &format!("CREATE (:{label} {{text: 'uniquetoken common'}})"),
+        )
+        .unwrap();
+        exec_autocommit(
+            &g,
+            &format!(
+                "UNWIND range(1, {}) AS i CREATE (:{label} {{text: 'common filler ' + toString(i)}})",
+                count - 1
+            ),
+        )
+        .unwrap();
+
+        let _ = take_fulltext_corpus_builds(EntityKind::Node, &[label], &["text"], "standard");
+        let _ = take_fulltext_corpus_serves(EntityKind::Node, &[label], &["text"], "standard");
+
+        let run_stmt = |query: &str| {
+            let graph = ExecGraph::read(&g);
+            let memo = CorpusMemo::new(&graph);
+            let scan = resolve_analyzers(&graph, &format!("ft_{label}"), None).unwrap();
+            let _ = take_docs_scored();
+            let rows = rank(&memo, &graph, &scan, query, TopWindow::new(0, 10), &[]).unwrap();
+            (
+                rows.len(),
+                take_docs_scored(),
+                take_fulltext_corpus_builds(EntityKind::Node, &[label], &["text"], "standard"),
+                take_fulltext_corpus_serves(EntityKind::Node, &[label], &["text"], "standard"),
+            )
+        };
+
+        // First statement warms the graph slot once.
+        let warm = run_stmt("uniquetoken");
+        assert_eq!(warm, (1, 1, 1, 1));
+
+        // Second and third statements hit the graph cache: zero builds,
+        // flat scored-document work across index sizes.
+        let absent = run_stmt("zzqxv_absent");
+        let rare = run_stmt("uniquetoken");
+        (absent, rare)
+    };
+
+    let (small_absent, small_rare) = measure("FtFlatSmall", 100);
+    let (large_absent, large_rare) = measure("FtFlatLarge", 1_000);
+
+    assert_eq!(small_absent, (0, 0, 0, 1));
+    assert_eq!(large_absent, (0, 0, 0, 1));
+    assert_eq!(small_rare, (1, 1, 0, 1));
+    assert_eq!(large_rare, (1, 1, 0, 1));
+}

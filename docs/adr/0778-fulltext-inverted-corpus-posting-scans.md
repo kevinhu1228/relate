@@ -147,3 +147,10 @@ to a constant — the scan cost is what a cross-statement corpus cache
   builds and the rest scan — its own decision, not this one's.
 - PROFILE plan shapes are unchanged; the memo-bytes rows reflect the new
   estimate.
+
+## Later references
+
+- [ADR-0781](./0781-fulltext-corpus-graph-cache.md) moves the inverted corpus
+  into graph-level lazy slots shared across statements with selective
+  write-dirt invalidation, keeping the per-statement memo as the fallback for
+  uncommitted overlays and declined snapshots.

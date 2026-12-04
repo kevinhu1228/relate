@@ -53,13 +53,16 @@ pub(crate) mod census;
 mod chain;
 mod conflict;
 pub(crate) mod constraint_keys;
+mod contains_memo;
 mod count_state;
 mod declared;
 mod degree_stats;
 mod degree_stats_estimate;
 mod degree_stats_incident;
 mod derived_migration;
+mod dirty_span;
 mod entity_mutation;
+mod fulltext_corpus_cache;
 mod id_vec;
 mod index;
 mod index_lookup;
@@ -114,11 +117,13 @@ pub(crate) use vector_companion::Companion as VectorCompanion;
 mod vector_dirty;
 mod vector_matrix;
 
+use contains_memo::ContainsMemo;
+#[cfg(test)]
+pub(crate) use contains_memo::CONTAINS_SAMPLE_BOUND;
 pub(crate) use declared::{spatial_holds, trigram_count, Extremum, RangeSeek, SpatialSeek};
 use declared::{GramIndex, PointIndex, RangeIndex};
-#[cfg(test)]
-pub(crate) use index::CONTAINS_SAMPLE_BOUND;
-use index::{ContainsMemo, Indexes};
+use fulltext_corpus_cache::FulltextWriteScope;
+use index::Indexes;
 // One canonical provenance type (LABS-643): defined beside the planner's
 // `PatternStats` contract that consumes it, re-exported so the executor's
 // construction sites and tests keep the one path.
@@ -139,6 +144,10 @@ pub use vector_companion::take_vector_companion_serves;
 #[cfg(feature = "test-hooks")]
 #[doc(hidden)]
 pub use vector_matrix::take_vector_matrix_serves;
+// The graph-level fulltext corpus cache's build and serve counts (ADR-0781).
+#[cfg(any(test, feature = "test-hooks"))]
+#[doc(hidden)]
+pub use fulltext_corpus_cache::{take_fulltext_corpus_builds, take_fulltext_corpus_serves};
 // The adjacency side the `test-hooks` sealed-chunk seam is read by, so the
 // storage open tests can name the direction across the crate boundary.
 #[cfg(feature = "test-hooks")]

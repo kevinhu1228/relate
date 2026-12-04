@@ -15,16 +15,7 @@ const ENGLISH_STOP_WORDS: [&str; 33] = [
     "they", "this", "to", "was", "will", "with",
 ];
 
-/// The search-side analyzers this engine differentiates.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub(crate) enum Analyzer {
-    Standard,
-    /// `standard-folding`: the standard tokenizer plus ASCII folding.
-    StandardFolding,
-    English,
-    /// `cjk`: overlapping bigrams over Han, Hiragana and Katakana runs.
-    Cjk,
-}
+pub(crate) use crate::fulltext_corpus::Analyzer;
 
 /// The one analyzer vocabulary: every fulltext analyzer name live Neo4j
 /// admits (live-verified 2026-11-02 on neo4j:2026.09-enterprise) with the

@@ -29,12 +29,46 @@ pub(super) struct PropPairIndex {
     pub(super) dirty: HashSet<NodeId>,
 }
 
+/// Uncharged, lazily built cross-statement query caches on a [`Graph`]: each
+/// map builds its slot on the first committed read, tracks invalidation via
+/// [`super::dirty_span::DirtySpan`], sits outside `Graph::used_bytes`
+/// (ADR-0042) and per-statement memory meters, and drops wholesale on
+/// [`IndexCaches::clear`] (rebuild, reopen, restore, aborted write).
+#[derive(Debug, Default)]
+pub(super) struct IndexCaches {
+    /// `(label_id, key_id)` → packed `f32` rows for vector SEARCH
+    /// (ADR-0705, `graph/vector_matrix`).
+    pub(super) vector_matrices: CoreMap<(u32, u32), Arc<super::vector_matrix::VectorMatrixSlot>>,
+    /// `(label_id, key_id)` → the 1-bit companion for vector SEARCH (ADR-0424,
+    /// `graph/vector_companion`).
+    pub(super) vector_companions:
+        CoreMap<(u32, u32), Arc<super::vector_companion::VectorCompanionSlot>>,
+    /// `(entity kind, labels/types, properties, analyzer)` → immutable
+    /// inverted corpus for fulltext SEARCH and procedures (ADR-0781,
+    /// `graph/fulltext_corpus_cache`). Default SipHash `DashMap` rather than
+    /// `CoreMap` because the key carries user-chosen label/property names
+    /// (ADR-0355).
+    pub(super) fulltext_corpora: dashmap::DashMap<
+        crate::fulltext_corpus::FulltextCorpusKey,
+        Arc<super::fulltext_corpus_cache::FulltextCorpusSlot>,
+    >,
+}
+
+impl IndexCaches {
+    fn clear(&self) {
+        self.vector_matrices.clear();
+        self.vector_companions.clear();
+        self.fulltext_corpora.clear();
+    }
+}
+
 /// All lazily maintained index state of a [`Graph`] (ADR-0063 lazy
 /// postings, ADR-0185 relationship pairs): the label index, the equality
 /// and declared pair maps, the interned `*`/empty-label sentinel ids, the
-/// label-posting reclamation candidates (ADR-0595), and the committed
-/// index memory charge. Bundled so `Graph`'s fields name what the graph
-/// is, and the index lifecycle lives beside the index code.
+/// label-posting reclamation candidates (ADR-0595), the committed index
+/// memory charge, and the uncharged cross-statement [`IndexCaches`].
+/// Bundled so `Graph`'s fields name what the graph is, and the index
+/// lifecycle lives beside the index code.
 #[derive(Debug)]
 pub(super) struct Indexes {
     pub(super) label_index: CoreMap<u32, HashSet<NodeId>>,
@@ -69,15 +103,9 @@ pub(super) struct Indexes {
     /// changes so each node write clones an `Arc` instead of rescanning the
     /// catalog.
     pub(super) charge_cache: Mutex<Arc<crate::memory::IndexCharge>>,
-    /// `(label_id, key_id)` → packed `f32` rows for vector SEARCH
-    /// (ADR-0705, `graph/vector_matrix`). Built by the first search over the
-    /// pair; node writes dirty-mark it.
-    pub(super) vector_matrices: CoreMap<(u32, u32), Arc<super::vector_matrix::VectorMatrixSlot>>,
-    /// `(label_id, key_id)` → the 1-bit companion for vector SEARCH (ADR-0424,
-    /// `graph/vector_companion`); built by the first companion search over the
-    /// pair, dirty-marked by node writes like the matrix.
-    pub(super) vector_companions:
-        CoreMap<(u32, u32), Arc<super::vector_companion::VectorCompanionSlot>>,
+    /// Uncharged cross-statement query caches (vector matrix, vector
+    /// companion, fulltext corpus).
+    pub(super) caches: IndexCaches,
 }
 
 /// One label-posting reclamation candidate's fate at a drain
@@ -107,8 +135,7 @@ impl Indexes {
             label_suspects: CoreMap::default(),
             key_stats: super::key_stats::KeyStatsState::default(),
             charge_cache: Mutex::new(Arc::new(crate::memory::IndexCharge::default())),
-            vector_matrices: CoreMap::default(),
-            vector_companions: CoreMap::default(),
+            caches: IndexCaches::default(),
         }
     }
 
@@ -127,8 +154,7 @@ impl Indexes {
         self.range_pairs.clear();
         self.point_pairs.clear();
         self.key_stats.clear();
-        self.vector_matrices.clear();
-        self.vector_companions.clear();
+        self.caches.clear();
     }
 }
 
@@ -190,8 +216,7 @@ impl Graph {
     /// `label_index` guard held, and this call takes neither.
     pub(super) fn suspect_postings(&self, id: NodeId, dying: &[u32]) {
         self.key_stats_note_write(dying);
-        self.vector_matrix_note_write(dying, id);
-        self.vector_companion_note_write(dying, id);
+        self.vector_caches_note_write(dying, id, || self.read_ts());
         for &lid in self.label_buckets(dying) {
             self.indexes
                 .label_suspects
@@ -302,8 +327,7 @@ impl Graph {
         let live = &v.live;
         self.label_index_insert(id, &live.labels);
         self.key_stats_note_write(&live.labels);
-        self.vector_matrix_note_write(&live.labels, id);
-        self.vector_companion_note_write(&live.labels, id);
+        self.vector_caches_note_write(&live.labels, id, || ts);
         // Equality postings are lazy (ADR-0063 contract): dirty-mark only the
         // `(label, key)` pairs already materialized by a seek. A pair nobody
         // seeks costs nothing on the write path.
@@ -562,54 +586,6 @@ fn collect_index_keys(
     }
 }
 
-/// How many of a label's nodes a sampled `CONTAINS` estimate reads before
-/// it extrapolates (LABS-643): enough that a rare needle still surfaces in
-/// the sample of a million-row label, few enough that the plan-time read
-/// stays a bounded microsecond cost, never a scan. `pub(crate)` for the
-/// pattern-stats tests, which size labels around it.
-pub(crate) const CONTAINS_SAMPLE_BOUND: usize = 1024;
-
-/// The floor on a sampled estimate, as a divisor of the label's rows
-/// (LABS-643): an unindexed `CONTAINS` filter still pays the whole-label
-/// scan, so its estimate never drops below 1% of the label. Low enough
-/// that the survivor count still beats a competing label scan (GBL SF0.1
-/// q19: a 160-row floor on the 16k Tag label still seeds ahead of
-/// Place's 1,460 whole-label rows), high enough that it never undercuts
-/// an index-served seed (GBL q2/q16: the 1%-of-Post floor loses to the
-/// RANGE-equality person/place seed, where anchoring on a whole-post
-/// content scan is the 200 ms plan).
-const CONTAINS_SAMPLE_FLOOR_DIVISOR: u64 = 100;
-
-/// How many needle estimates one committed epoch's
-/// [`ContainsMemo`](struct@ContainsMemo) keeps. The memo is keyed by a
-/// query-supplied needle, so it is a query-controlled map — the memory
-/// discipline the charged stats maps (`pair_counts`, `label_counts`)
-/// solve with `used_bytes`, this one solves with a hard cap: past it the
-/// memo clears and the next caller resamples.
-const CONTAINS_MEMO_CAP: usize = 64;
-
-/// One interned `(label, key)` pair's needle estimates: the needle texts
-/// and their sampled counts, few enough per pair that a borrowed linear
-/// scan beats hashing an owned triple.
-type NeedleEstimates = Vec<(Box<str>, ContainsCount)>;
-
-/// The committed epoch's memoized sampled `CONTAINS` estimates
-/// (LABS-643): the executor's per-row start-selection estimate re-asks
-/// one `(label, property, needle)` question for every row of a clause,
-/// and the sample scan must not ride that loop. Needles nest per interned
-/// `(label, key)` pair, not one flat `(u32, u32, Box<str>)` key, so the
-/// hot lookup borrows the caller's needle text without allocating an
-/// owned key per row.
-#[derive(Default, Debug)]
-pub(super) struct ContainsMemo {
-    /// The `commit_ts` the entries sampled: a commit moves the epoch and
-    /// the next reader resets the map, so no entry can outlive the
-    /// committed data it sampled.
-    ts: u64,
-    /// `(label_id, key_id)` → the epoch's needle estimates.
-    entries: HashMap<(u32, u32), NeedleEstimates>,
-}
-
 impl Graph {
     /// Nodes stored under `label`. `0` when the label is absent.
     /// The label index can hold stale ids, so this is an upper bound used
@@ -671,165 +647,6 @@ impl Graph {
         };
         self.range_seek_cardinality(&[label.to_string()], property, &seek)
             .map(|count| count as u64)
-    }
-
-    /// `CONTAINS` candidates for the pattern-stats ladder (ADR-0218):
-    /// the exact count a TEXT index on `(label, property)` answers, and —
-    /// LABS-643 — without that index the bounded sampled estimate
-    /// carrying its whole-label scan rows, never `None`. The planner's
-    /// CONTAINS level used to be measurable only through a TEXT index, so
-    /// a RANGE-only store fell back to whole-label rows (GBL SF0.1 q19:
-    /// Tag priced at its 16k label rows lost the seed to Place's 1.4k,
-    /// and the walk rode 342k neighbor hops for a query whose needle
-    /// selects ~35 tags). The sampled form's `scan` field is the one the
-    /// compound start estimate (ADR-0474) floors the seed's walk with.
-    pub fn pattern_contains_rows(
-        &self,
-        label: &str,
-        property: &str,
-        needle: &str,
-    ) -> ContainsCount {
-        // One epoch read threaded through both provenance paths (the TEXT
-        // lookup and the sample): the two could observe different commits
-        // if each took its own `commit_ts`.
-        let ts = self.commit_ts();
-        if let Some(ids) = self.lookup_text_contains(&[label.to_string()], property, needle, ts) {
-            return ContainsCount::TextIndex(ids.len() as u64);
-        }
-        self.sampled_contains_rows(label, property, needle, ts)
-    }
-
-    /// The LABS-643 sampled estimate, memoized per committed epoch: the
-    /// first caller of an epoch scans, every later one reads the memo —
-    /// the executor's per-row start-selection estimate re-asks one
-    /// `(label, property, needle)` question per row and must not rescan
-    /// per row. `ts` is the epoch the caller's provenance paths already
-    /// read ([`Self::pattern_contains_rows`]).
-    fn sampled_contains_rows(
-        &self,
-        label: &str,
-        property: &str,
-        needle: &str,
-        ts: u64,
-    ) -> ContainsCount {
-        let pair = match (self.interner.get_id(label), self.interner.get_id(property)) {
-            (Some(lid), Some(kid)) => (lid, kid),
-            // A key the store never interned can match nothing, but the
-            // label's bucket is still the scan a seed there would pay; a
-            // label never interned has no bucket at all. Both stay
-            // measurable zeros.
-            (Some(lid), None) => {
-                let scan = self
-                    .indexes
-                    .label_index
-                    .get(&lid)
-                    .map_or(0, |bucket| bucket.len() as u64);
-                return ContainsCount::SampleScan { rows: 0, scan };
-            }
-            _ => return ContainsCount::SampleScan { rows: 0, scan: 0 },
-        };
-        if let Some(count) = self.contains_memo_hit(ts, pair, needle) {
-            return count;
-        }
-        let count = self.scan_contains_sample(pair, needle, ts);
-        self.contains_memo_store(ts, pair, needle, count);
-        count
-    }
-
-    /// One bounded sample scan: the first `CONTAINS_SAMPLE_BOUND` ids of
-    /// the label's index bucket, each probed for its live string at `ts`.
-    /// The bucket's ids are copied under one short `label_index` guard
-    /// that is dropped before the first `nodes` guard — the lock order of
-    /// [`label_probe`](super::label_probe)'s copies, never reversing
-    /// [`Graph::index_add`]'s `nodes` -> `label_index` order. A stale id
-    /// (deleted since, bucketed until GC) counts as a scanned non-match,
-    /// the same upper-bound stance [`Graph::label_count`] takes, so the
-    /// extrapolation stays consistent with the label-row level above it.
-    /// The bucket's whole row count rides along as the count's `scan`:
-    /// the unseekable filter pays that scan before any match, the cost
-    /// the compound start estimate (ADR-0474) floors the seed's walk
-    /// with.
-    fn scan_contains_sample(&self, pair: (u32, u32), needle: &str, ts: u64) -> ContainsCount {
-        let (lid, kid) = pair;
-        // (sample, bucket rows): the copy takes at most the bound, and the
-        // bucket's whole size is the extrapolation's denominator base.
-        let (sample, total): (Vec<NodeId>, u64) = match self.indexes.label_index.get(&lid) {
-            Some(bucket) => (
-                bucket.iter().take(CONTAINS_SAMPLE_BOUND).copied().collect(),
-                bucket.len() as u64,
-            ),
-            None => return ContainsCount::SampleScan { rows: 0, scan: 0 },
-        };
-        let scanned = sample.len() as u64;
-        if scanned == 0 {
-            return ContainsCount::SampleScan {
-                rows: 0,
-                scan: total,
-            };
-        }
-        let matches = sample
-            .iter()
-            .filter(|id| {
-                // The raw version's one-slot `CompactProps::get`, not
-                // `node_at`: the sample must not materialize a property
-                // map per node (the profile-hot `to_map` path, ADR-0033),
-                // and the visible version's probe stays inside the one
-                // `nodes` guard it borrows.
-                self.nodes.get(id).is_some_and(|vers| {
-                    visible_version(&vers, ts).is_some_and(|ver| {
-                        ver.live.props.get(kid).is_some_and(|value| {
-                            value.as_string().is_some_and(|s| s.contains(needle))
-                        })
-                    })
-                })
-            })
-            .count() as u64;
-        // The count: exact when the whole bucket was scanned (`scanned ==
-        // total` collapses the formula to `matches`), extrapolated beyond
-        // it. The u128 product keeps a full-bucket match count from
-        // overflowing before the divide. The floor keeps the unseekable
-        // filter from pricing itself below an index-served seed
-        // (`CONTAINS_SAMPLE_FLOOR_DIVISOR` owns the one rationale).
-        let counted =
-            ((matches as u128 * total as u128) / u128::from(scanned)).min(u64::MAX as u128) as u64;
-        ContainsCount::SampleScan {
-            rows: counted.max(total / CONTAINS_SAMPLE_FLOOR_DIVISOR),
-            scan: total,
-        }
-    }
-
-    /// The memo read of the current epoch: `None` on a miss or when the
-    /// epoch moved (the caller rescans and stores under the new epoch).
-    fn contains_memo_hit(&self, ts: u64, pair: (u32, u32), needle: &str) -> Option<ContainsCount> {
-        let memo = self.contains_memo.lock().unwrap();
-        if memo.ts != ts {
-            return None;
-        }
-        memo.entries
-            .get(&pair)?
-            .iter()
-            .find(|(text, _)| text.as_ref() == needle)
-            .map(|(_, count)| *count)
-    }
-
-    /// The memo write: a moved epoch resets first, and a map at the cap
-    /// clears instead of growing (the query-controlled-map bound, see
-    /// [`ContainsMemo`](struct@ContainsMemo)). Concurrent samplers of one
-    /// needle update the slot in place rather than stacking duplicates.
-    fn contains_memo_store(&self, ts: u64, pair: (u32, u32), needle: &str, count: ContainsCount) {
-        let mut memo = self.contains_memo.lock().unwrap();
-        if memo.ts != ts {
-            memo.ts = ts;
-            memo.entries.clear();
-        }
-        if memo.entries.values().map(Vec::len).sum::<usize>() >= CONTAINS_MEMO_CAP {
-            memo.entries.clear();
-        }
-        let bucket = memo.entries.entry(pair).or_default();
-        match bucket.iter_mut().find(|(text, _)| text.as_ref() == needle) {
-            Some(slot) => slot.1 = count,
-            None => bucket.push((Box::from(needle), count)),
-        }
     }
 
     /// Record a DDL-named graph catalog name in the namespace its entity

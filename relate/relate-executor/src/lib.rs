@@ -27,6 +27,10 @@ mod exec;
 // The frontier rung's decline vocabulary (ADR-0478, ADR-0516): private
 // module, root re-exports only (one public path).
 mod frontier_decline;
+// The shared fulltext inverted-corpus data model (ADR-0778, ADR-0781): private
+// module at the crate root so `graph` and `exec::fulltext` both import
+// downward without `graph` ever depending on `exec`.
+mod fulltext_corpus;
 mod function_registry;
 mod graph;
 mod graph_type;
@@ -161,6 +165,12 @@ pub use graph::take_vector_companion_serves;
 #[cfg(feature = "test-hooks")]
 #[doc(hidden)]
 pub use graph::take_vector_matrix_serves;
+// The graph-level fulltext corpus cache's build and serve counts (ADR-0781),
+// read by integration tests to pin cross-statement caching and selective
+// write-dirt invalidation without wall-clock.
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub use graph::{take_fulltext_corpus_builds, take_fulltext_corpus_serves};
 #[cfg(feature = "test-hooks")]
 #[doc(hidden)]
 pub use vector_config::set_vector_companion_labels_for_tests;

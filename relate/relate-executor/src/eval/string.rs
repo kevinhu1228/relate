@@ -25,15 +25,11 @@ pub(crate) fn string_arg(vals: &[Value], i: usize) -> Result<Option<&str>> {
 /// over a long ASCII string reads `i` bytes in bulk instead of decoding `i`
 /// characters.
 pub(crate) fn char_range(s: &str, r: Range<usize>) -> &str {
-    let byte = |s: &str, c: usize| {
+    let byte = |s: &str, c: usize| match s.as_bytes().get(..c) {
         // Past the byte length, no string has `c` characters: the end.
-        let Some(prefix) = s.as_bytes().get(..c) else {
-            return s.len();
-        };
-        if prefix.is_ascii() {
-            return c;
-        }
-        s.char_indices().nth(c).map_or(s.len(), |(b, _)| b)
+        None => s.len(),
+        Some(prefix) if prefix.is_ascii() => c,
+        Some(_) => s.char_indices().nth(c).map_or(s.len(), |(b, _)| b),
     };
     let rest = &s[byte(s, r.start)..];
     &rest[..byte(rest, r.end.saturating_sub(r.start))]
@@ -227,6 +223,8 @@ mod tests {
     fn char_range_ascii_prefix_fast_path_agrees_with_the_character_walk() {
         // Mixed strings put the first non-ASCII character at every offset, so
         // the prefix check flips from the fast path to the walk mid-range.
+        // One overshoot bound (`0..=n + 2`) serves start and end: it covers
+        // each bound at, one past and two past the character count (clamp).
         for s in [
             "",
             "abcdef",
@@ -238,7 +236,7 @@ mod tests {
         ] {
             let n = s.chars().count();
             for start in 0..=n + 2 {
-                for end in 0..=n + 3 {
+                for end in 0..=n + 2 {
                     let walked: String = s
                         .chars()
                         .skip(start)

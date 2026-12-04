@@ -157,6 +157,12 @@ impl InternedLabels<'_> {
         }
     }
 
+    /// Whether this filter requires no static labels.
+    #[inline]
+    pub(crate) fn is_empty(&self) -> bool {
+        self.required.is_empty() && self.any_of.is_empty()
+    }
+
     /// Check `node` visibility and static label requirement (all `required`
     /// labels present, plus at least one `any_of` label when non-empty).
     #[inline]

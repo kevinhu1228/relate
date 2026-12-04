@@ -89,14 +89,16 @@ enum RelKey {
 }
 
 /// What one search reads of a start: its identity, the hop bound that
-/// shapes the reach set, and the identity of its relationship admission.
-/// The relationship types are the pattern's, fixed for the cache's life.
+/// shapes the reach set, and the identities of its relationship admission
+/// and QPP edge admission (`rels` and `edges`). The relationship types are
+/// the pattern's, fixed for the cache's life.
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct Key {
     start: NodeId,
     dir: Direction,
     max: u32,
     rels: RelKey,
+    edges: RelKey,
 }
 
 impl Key {
@@ -106,11 +108,17 @@ impl Key {
             Some(admission) if admission.row_invariant() => RelKey::Shared,
             Some(admission) => RelKey::Own(admission.id()),
         };
+        let edges = match &search.edges {
+            None => RelKey::None,
+            Some(admission) if admission.row_invariant() => RelKey::Shared,
+            Some(admission) => RelKey::Own(admission.id()),
+        };
         Key {
             start,
             dir: search.dir,
             max: search.max,
             rels,
+            edges,
         }
     }
 }

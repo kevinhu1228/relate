@@ -5,8 +5,8 @@ use std::collections::{BTreeMap, HashSet};
 
 use relate_core::Value;
 use relate_ir::{
-    label_expr_vars, pattern_prop_key, Expr, MatchMode, NodePattern, PathMode, PathPattern,
-    PathSelector, PatternElement, QuantifiedPathPattern, RelPattern,
+    label_expr_vars, pattern_prop_key, BinaryOp, Expr, MatchMode, NodePattern, PathMode,
+    PathPattern, PathSelector, PatternElement, QuantifiedPathPattern, RelPattern,
 };
 use relate_names::NamedToken;
 
@@ -139,28 +139,33 @@ impl InnerPlan {
     }
 }
 
-/// An inner boundary node pattern paired with its compiled evaluation plan.
+/// An inner boundary node pattern paired with any QPP-level `WHERE` conjuncts
+/// promoted to it and its compiled evaluation plan.
 #[derive(Clone)]
 pub(super) struct InnerNode<'p> {
     pub(super) pattern: &'p NodePattern,
+    pub(super) extra_where: Vec<&'p Expr>,
     pub(super) plan: InnerPlan,
 }
 
 impl<'p> InnerNode<'p> {
-    fn new(pattern: &'p NodePattern) -> Self {
+    fn new(pattern: &'p NodePattern, extra_where: Vec<&'p Expr>) -> Self {
         Self {
-            plan: compile_inner_node_plan(pattern),
+            plan: compile_inner_node_plan(pattern, &extra_where),
             pattern,
+            extra_where,
         }
     }
 }
 
-/// Inner boundary node patterns and compiled plans of a 1-hop quantified path
-/// pattern `((head)-[rel]-(tail)){m,n}`.
+/// Inner boundary node patterns, compiled plans, and any remaining per-hop
+/// QPP-level `WHERE` conjuncts of a 1-hop quantified path pattern
+/// `((head)-[rel]-(tail) WHERE ...){m,n}`.
 #[derive(Clone)]
 pub(super) struct QppInner<'p> {
     pub(super) head: InnerNode<'p>,
     pub(super) tail: InnerNode<'p>,
+    pub(super) edge_where: Vec<&'p Expr>,
 }
 
 /// The three elements of a routed pattern and its selector kind.
@@ -274,16 +279,27 @@ pub(super) fn route_shape<'p>(
     {
         return None;
     }
-    // GPM checks the end node with the relationship variable already bound;
-    // an endpoint map that reads it (or the path variable) stays on GPM.
+    // GPM checks the end node with the relationship and QPP group variables
+    // already bound; an endpoint map that reads them (or the path variable)
+    // stays on GPM.
     // Text render: the late-binding list compares against the String
     // variable sets of the filter walk.
+    let qpp_group_vars = hop.qpp_inner.as_ref().into_iter().flat_map(|inner| {
+        [
+            inner.head.pattern.variable.as_ref(),
+            inner.tail.pattern.variable.as_ref(),
+        ]
+        .into_iter()
+        .flatten()
+        .map(|v| v.to_string())
+    });
     let late: Vec<String> = hop
         .rel
         .variable
         .as_ref()
         .map(|v| v.to_string())
         .into_iter()
+        .chain(qpp_group_vars)
         .chain(path.path_names().map(|name| name.to_string()))
         .collect();
     let endpoint_ok = |np: &NodePattern| {
@@ -382,7 +398,8 @@ fn routed_hop<'p>(
 }
 
 /// Match and validate a general 1-hop QPP element `((head)-[rel]-(tail)){m,n}`
-/// eligible for shortest-route search with interior pruning.
+/// eligible for shortest-route search with interior pruning and optional
+/// QPP-level `WHERE` admission.
 fn qpp_hop<'p>(
     path: &'p PathPattern,
     start: &'p NodePattern,
@@ -390,7 +407,7 @@ fn qpp_hop<'p>(
     qpp: &'p QuantifiedPathPattern,
     row: &Row,
 ) -> Option<(&'p RelPattern, QppInner<'p>)> {
-    if qpp.subpath_variable.is_some() || qpp.where_clause.is_some() {
+    if qpp.subpath_variable.is_some() {
         return None;
     }
     let [PatternElement::Node(head), PatternElement::Relationship(rel), PatternElement::Node(tail)] =
@@ -407,13 +424,77 @@ fn qpp_hop<'p>(
     {
         return None;
     }
-    let head = InnerNode::new(head);
-    let tail = InnerNode::new(tail);
-    Some((rel, QppInner { head, tail }))
+    let mut head_extra = Vec::new();
+    let mut tail_extra = Vec::new();
+    let mut edge_where = Vec::new();
+    if let Some(where_expr) = &qpp.where_clause {
+        let mut all_vars = HashSet::new();
+        expr_vars(where_expr, &mut all_vars);
+        let bound = row_bound(row);
+        let allowed = |name: &str| {
+            head.variable.as_ref().is_some_and(|v| v == name)
+                || rel.variable.as_ref().is_some_and(|v| v == name)
+                || tail.variable.as_ref().is_some_and(|v| v == name)
+                || bound(name)
+        };
+        if !all_vars.iter().all(|name| allowed(name.as_str())) {
+            return None;
+        }
+        let mut conjuncts = Vec::new();
+        flatten_and(where_expr, &mut conjuncts);
+        for conjunct in conjuncts {
+            let mut vars = HashSet::new();
+            expr_vars(conjunct, &mut vars);
+            let only_var = |v: Option<&relate_names::SmallName>| {
+                v.is_some_and(|v| {
+                    vars.len() == 1
+                        && v.with_str(|s| vars.contains(s))
+                        && NodeBytecode::compile_entries_and_exprs(Some(v), [], [conjunct])
+                            .is_some()
+                        // Regex conjuncts stay in `edge_where` to preserve lazy
+                        // regex-compilation error semantics when no hop is traversed.
+                        && !conjunct
+                            .any(&mut |e| matches!(e, Expr::Binary { op: BinaryOp::Regex, .. }))
+                })
+            };
+            if only_var(head.variable.as_ref()) {
+                head_extra.push(conjunct);
+            } else if only_var(tail.variable.as_ref()) {
+                tail_extra.push(conjunct);
+            } else {
+                edge_where.push(conjunct);
+            }
+        }
+    }
+    let head = InnerNode::new(head, head_extra);
+    let tail = InnerNode::new(tail, tail_extra);
+    Some((
+        rel,
+        QppInner {
+            head,
+            tail,
+            edge_where,
+        },
+    ))
 }
 
-/// Compile a 1-hop QPP inner node pattern into its [`InnerPlan`].
-fn compile_inner_node_plan(np: &NodePattern) -> InnerPlan {
+fn flatten_and<'p>(expr: &'p Expr, out: &mut Vec<&'p Expr>) {
+    if let Expr::Binary {
+        op: BinaryOp::And,
+        left,
+        right,
+    } = expr
+    {
+        flatten_and(left, out);
+        flatten_and(right, out);
+    } else {
+        out.push(expr);
+    }
+}
+
+/// Compile a 1-hop QPP inner node pattern (plus any promoted QPP-level
+/// `WHERE` conjuncts) into its [`InnerPlan`].
+fn compile_inner_node_plan(np: &NodePattern, extra_where: &[&Expr]) -> InnerPlan {
     if !np.labels_serve_by_name() {
         return InnerPlan::Fallback;
     }
@@ -434,13 +515,13 @@ fn compile_inner_node_plan(np: &NodePattern) -> InnerPlan {
         }
         Some(_) => return InnerPlan::Fallback,
     };
-    if np.where_clause.is_none() && map_entries.is_empty() {
+    if np.where_clause.is_none() && extra_where.is_empty() && map_entries.is_empty() {
         return InnerPlan::LabelsOnly;
     }
     match NodeBytecode::compile_entries_and_exprs(
         np.variable.as_ref(),
         map_entries,
-        np.where_clause.as_ref(),
+        np.where_clause.iter().chain(extra_where.iter().copied()),
     ) {
         Some(code) => InnerPlan::Bytecode(code),
         None => InnerPlan::Fallback,

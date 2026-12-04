@@ -202,6 +202,13 @@ impl Search<'_, '_> {
         let mut next = Vec::new();
         let mut stopped = false;
         for &cur in &grown.frontier {
+            // A non-origin frontier node reached during an open fan
+            // (`target == None`) is reported in its layer as a potential
+            // endpoint, but may only expand further if it is admitted as
+            // an interior node.
+            if grown.depth > 0 && !self.admits_interior(cur)? {
+                continue;
+            }
             self.each_hop(cur, |n, rid| {
                 if Some(rid) == self.skip || n == origin {
                     return Ok(());

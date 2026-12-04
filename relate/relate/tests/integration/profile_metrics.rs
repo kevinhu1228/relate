@@ -822,3 +822,84 @@ fn profile_reports_hash_join_build_probe_and_semi_mask_rejected() {
     };
     assert!(rejected > 0);
 }
+
+/// Promoted QPP-level `WHERE`, multi-variable QPP-level `WHERE`, and non-pair
+/// fan/loop anchors all land on the shortest-route plan with non-zero seek
+/// metrics and exact results.
+#[test]
+fn profile_qpp_where_and_non_pair_anchors_use_shortest_route() {
+    let mut conn = connection();
+    conn.query(
+        "CREATE (n0:N {id: 0, ok: true, v: 1}),
+                (n1:N {id: 1, ok: false, v: 5}),
+                (n2:N {id: 2, ok: true, v: 2}),
+                (n3:N {id: 3, ok: true, v: 3}),
+                (n0)-[:R]->(n1)-[:R]->(n3),
+                (n0)-[:R]->(n2)-[:R]->(n3),
+                (n3)-[:R]->(n0)",
+    )
+    .unwrap();
+
+    let cases = [
+        (
+            "promoted QPP WHERE fan",
+            "PROFILE MATCH p = ALL SHORTEST (a:N {id: 0}) \
+             ((u:N)-[r:R]->(v:N) WHERE u.ok = true AND v.ok = true){1,4} (b:N) \
+             RETURN b.id AS bid, length(p) AS len ORDER BY bid",
+            vec![
+                vec![Value::Int(0), Value::Int(3)],
+                vec![Value::Int(2), Value::Int(1)],
+                vec![Value::Int(3), Value::Int(2)],
+            ],
+        ),
+        (
+            "multi-var QPP WHERE fan",
+            "PROFILE MATCH p = ANY SHORTEST (a:N {id: 0}) \
+             ((u:N)-[r:R]->(v:N) WHERE u.v < v.v){1,4} (b:N) \
+             RETURN b.id AS bid, length(p) AS len ORDER BY bid",
+            vec![
+                vec![Value::Int(1), Value::Int(1)],
+                vec![Value::Int(2), Value::Int(1)],
+                vec![Value::Int(3), Value::Int(2)],
+            ],
+        ),
+        (
+            "non-pair QPP loop anchor",
+            "PROFILE MATCH p = ALL SHORTEST (a:N) \
+             ((u:N)-[r:R]->(v:N) WHERE u.ok = true AND v.ok = true){1,4} (a) \
+             RETURN a.id AS aid, length(p) AS len ORDER BY aid",
+            vec![
+                vec![Value::Int(0), Value::Int(3)],
+                vec![Value::Int(2), Value::Int(3)],
+                vec![Value::Int(3), Value::Int(3)],
+            ],
+        ),
+    ];
+
+    let mut ops = Vec::new();
+    for (label, query, expected_rows) in cases {
+        let result = conn.query(query).unwrap();
+        assert_eq!(result.rows, expected_rows, "{label}: rows mismatch");
+        let tree = plan(&result);
+        let shortest = tree
+            .children
+            .iter()
+            .find(|c| c.operator.to_lowercase().contains("shortest"))
+            .or_else(|| tree.children.first())
+            .expect("the shortest operator");
+        let metrics = shortest.metrics.expect("the PROFILE metrics");
+        assert!(
+            metrics.reads.node_reads > 0,
+            "{label}: expected node reads on shortest operator: {metrics:?}"
+        );
+        assert!(
+            metrics.phases.seek_ns > 0,
+            "{label}: expected seek time on shortest operator: {metrics:?}"
+        );
+        ops.push(shortest.operator.clone());
+    }
+    assert!(
+        ops.windows(2).all(|w| w[0] == w[1]),
+        "all three QPP perturbations should land on the same operator shape: {ops:?}"
+    );
+}

@@ -225,10 +225,12 @@ impl<'s, 'a, 'g> Sweep<'s, 'a, 'g> {
                 continue;
             }
             self.visited[at] |= lanes;
-            self.frontier[at] = lanes;
-            self.frontier_nodes.push(node);
             if self.target_bits[at / 64] & (1 << (at % 64)) != 0 {
                 self.reached.push((node, lanes));
+            }
+            if self.search.admits_interior(node)? {
+                self.frontier[at] = lanes;
+                self.frontier_nodes.push(node);
             }
         }
         self.next_nodes.clear();

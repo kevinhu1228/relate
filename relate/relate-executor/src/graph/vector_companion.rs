@@ -163,6 +163,11 @@ impl Companion {
         self.exact.iter().copied()
     }
 
+    /// The number of coded rows — the upper bound on the stage-1 rerank width.
+    pub(crate) fn len(&self) -> usize {
+        self.ids.len()
+    }
+
     /// Whether this companion can be brought current for a `dim`-length query
     /// read at snapshot `ts`: the dimensions match and it was built at or
     /// before the reader's snapshot.

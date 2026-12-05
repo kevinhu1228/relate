@@ -95,6 +95,10 @@ mod tiered_set_tests;
 mod vector_config;
 mod vector_popcount;
 mod vector_rabitq;
+// The companion's ignored measurement sweep (recall/latency over synthetic
+// and real corpora): test-only, never part of a shipped build or CI.
+#[cfg(test)]
+mod vector_rabitq_sweep_tests;
 mod vector_similarity;
 
 pub use call_gate::validate_function_calls;

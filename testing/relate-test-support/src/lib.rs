@@ -51,6 +51,9 @@ pub mod test_binaries;
 
 /// Authored CE error texts more than one crate's tests pin, held once.
 pub mod ce_text;
+/// Deterministic synthetic vector corpora shared by the engine's vector
+/// tests, the companion measurement sweep and the client integration tests.
+pub mod corpus;
 pub mod sampling;
 pub mod temporal;
 /// Shared [`Value`] fixtures: the one constructor per value kind the

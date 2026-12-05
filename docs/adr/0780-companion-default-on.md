@@ -78,3 +78,11 @@ measured speed and memory win off the index shape users get by default.
   searches refresh the dirty rows incrementally.
 - The escape hatch fails toward the default — an unrecognized value keeps the
   companion on — so documentation names the four off spellings.
+
+## Later references
+
+[ADR-0784](./0784-vector-companion-rerank-guarantee.md): the recall@10
+figure above is scoped to real embeddings, not a distribution-free promise.
+The companion's closing pass is now the standard rerank guarantee (every row
+whose upper bound reaches the window is rescored, no cap), the rerank width
+bounds stage-1 work rather than recall, and the expansion factor is bounded.

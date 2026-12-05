@@ -4,14 +4,17 @@
 //! the population the answer is the exact answer. The oracle is the `Value`
 //! scan itself — the same statement inside a transaction that holds an
 //! unrelated uncommitted write, which the companion (like the matrix)
-//! declines. A seeded walk of writes checks the incremental refresh, a recall
-//! test measures the default rerank width on random data, and the
-//! `test-hooks` served count proves the companion side ran.
+//! declines. A seeded walk of writes checks the incremental refresh; at the
+//! default width the answer is the exact top ten on clustered data and on a
+//! low-dimensional corpus where more rows reach the bound than the width
+//! (ADR-0784), with a recall floor on unstructured data; the `test-hooks`
+//! served count proves the companion side ran.
 
 use std::collections::{BTreeMap, BTreeSet};
 
 use relate::{Connection, Database, Value};
 use relate_executor::take_vector_companion_serves;
+use relate_test_support::corpus;
 use relate_test_support::rng::Rng;
 
 use crate::common;
@@ -65,8 +68,12 @@ fn index(label: &str, expansion: f64) -> String {
     index_with(label, "cosine", expansion)
 }
 
+fn create_with_dim(label: &str, dim: usize) -> String {
+    format!("CREATE (:{label} {{id: $id, grp: $g, hits: 0, emb: vector($v, {dim}, FLOAT32)}})")
+}
+
 fn create(label: &str) -> String {
-    format!("CREATE (:{label} {{id: $id, grp: $g, hits: 0, emb: vector($v, {DIM}, FLOAT32)}})")
+    create_with_dim(label, DIM)
 }
 
 fn unfiltered(label: &str) -> String {
@@ -84,11 +91,16 @@ fn filtered(label: &str) -> String {
     )
 }
 
-/// One indexed row: the `create(label)` parameter contract, shared by every
-/// corpus in this file.
-fn insert(c: &mut Connection, label: &str, id: i64, v: Value, g: Value) {
+/// One indexed row of a `dim`-dimension index: the `create_with_dim(label,
+/// dim)` parameter contract, shared by every corpus in this file.
+fn insert_with_dim(c: &mut Connection, label: &str, id: i64, v: Value, g: Value, dim: usize) {
     let p = common::params(&[("id", Value::Int(id)), ("v", v), ("g", g)]);
-    c.query_with_params(&create(label), p).unwrap();
+    c.query_with_params(&create_with_dim(label, dim), p)
+        .unwrap();
+}
+
+fn insert(c: &mut Connection, label: &str, id: i64, v: Value, g: Value) {
+    insert_with_dim(c, label, id, v, g, DIM);
 }
 
 fn populate(c: &mut Connection, label: &str, rng: &mut Rng, n: i64) {
@@ -262,17 +274,124 @@ fn a_wide_rerank_keeps_recall_and_exact_scores() {
 }
 
 /// At the stored default width (3.0, raised to the companion's floor of 6) the
-/// companion's scores are exact and the filter semantics hold. Recall at the default is measured and printed, not
-/// asserted: it was 0.87 on this small set and about 0.54 on random 100,000 x
-/// 384 vectors in the local harness, and the recall bar and the default width
-/// come from real-embedding runs (ADR-0424), not from synthetic data.
+/// companion's scores are exact, the filter semantics hold, and the sound
+/// closing pass returns the exact top ten up to the estimator's stated error
+/// (ADR-0424). This is the unstructured set the old capped pass scored 0.87 on;
+/// the sound pass recovers the neighbours the cap dropped, so the documented
+/// floor is 0.98 (the measured floor on this corpus is reported below).
 #[test]
 fn the_default_rerank_width_keeps_exact_scores_and_filter_semantics() {
     let recall = recall_run(RECALL_DEFAULT, 3.0);
     assert!(
-        (0.0..=1.0).contains(&recall),
-        "recall is a fraction, measured not asserted: {recall}"
+        recall >= 0.98,
+        "recall@10 at the default width on unstructured data: {recall}"
     );
+}
+
+/// The rerank guarantee (ADR-0424) at the DDL-default width: on a corpus
+/// where the estimate window cannot separate the top ten — two dimensions
+/// make the estimator's error large, and the clustered ranks sit close
+/// together, so many more rows than the stage-1 width pass the upper-bound
+/// bar — the returned id set is exactly the exact top ten. The replaced
+/// capped closing pass reranked only the printed width's worth of those rows
+/// and dropped true neighbours (measured recall 0.600 on this shape); this
+/// test fails on it.
+#[test]
+fn the_default_width_returns_the_exact_top_ten_when_many_rows_reach_the_bar() {
+    enable_companion();
+    const LABEL: &str = "CompanionAmbiguous";
+    const SMALL_DIM: usize = 2;
+    const CLUSTERS: usize = 20;
+    const PER_CLUSTER: usize = 50;
+    let db = Database::open(":memory:").unwrap();
+    let mut c = db.connect().unwrap();
+    c.query(&format!(
+        "CREATE VECTOR INDEX doc_e IF NOT EXISTS FOR (n:{LABEL}) ON (n.emb) \
+         WITH [n.grp] OPTIONS {{indexConfig: {{`vector.dimensions`: {SMALL_DIM}, \
+         `vector.similarity_function`: 'cosine', \
+         `vector.default_search_expansion_factor`: 3.0}}}}"
+    ))
+    .unwrap();
+    let mut rng = Rng(0x0dd_ba11_a6b1);
+    // Well-separated centres, every point its centre plus a rank-scaled
+    // noise: within a cluster the top ten are only slightly better than the
+    // rest, which is where a noisy estimate and a capped rerank lose them.
+    let rows: Vec<Vec<f64>> = corpus::clustered(
+        CLUSTERS * PER_CLUSTER,
+        SMALL_DIM,
+        CLUSTERS,
+        0x0dd_ba11_a6b1,
+        20.0,
+        0.001,
+    )
+    .into_iter()
+    .map(|row| row.into_iter().map(f64::from).collect())
+    .collect();
+    for (id, v) in rows.iter().enumerate() {
+        insert_with_dim(
+            &mut c,
+            LABEL,
+            id as i64,
+            common::floats(v),
+            Value::String("a".into()),
+            SMALL_DIM,
+        );
+    }
+    let n = rows.len() as i64;
+    take_vector_companion_serves(LABEL);
+    for query_index in 0..8 {
+        let base = &rows[(query_index * 37) % rows.len()];
+        let query: Vec<f64> = base
+            .iter()
+            .map(|&x| x + 0.05 * gaussian(&mut rng))
+            .collect();
+        let q = common::floats(&query);
+        let p = common::params(&[("q", q.clone()), ("k", Value::Int(n))]);
+        let exact: Vec<i64> = common::declined_answer(&mut c, &unfiltered(LABEL), &p)
+            .into_iter()
+            .take(10)
+            .map(|(id, _)| id)
+            .collect();
+        let p = common::params(&[("q", q), ("k", Value::Int(10))]);
+        let got: Vec<i64> = common::answer(&mut c, &unfiltered(LABEL), &p)
+            .into_iter()
+            .map(|(id, _)| id)
+            .collect();
+        assert_eq!(
+            got, exact,
+            "query {query_index}: the default-width answer is the exact top ten"
+        );
+    }
+    assert!(
+        take_vector_companion_serves(LABEL) > 0,
+        "the companion answered"
+    );
+}
+
+/// The expansion factor's domain (ADR-0424): an out-of-range value is the
+/// typed `NumberOutOfRange` DDL rejection — never a silent clamp or a
+/// saturating rerank width — and the documented ceiling itself is admitted.
+#[test]
+fn an_outsized_expansion_factor_is_a_typed_ddl_error() {
+    let db = Database::open(":memory:").unwrap();
+    let mut c = db.connect().unwrap();
+    let create = |expansion: f64| {
+        format!(
+            "CREATE VECTOR INDEX doc_exp FOR (n:ExpansionDoc) ON (n.emb) \
+             OPTIONS {{indexConfig: {{`vector.dimensions`: {DIM}, \
+             `vector.similarity_function`: 'cosine', \
+             `vector.default_search_expansion_factor`: {expansion:.1}}}}}"
+        )
+    };
+    for bad in [0.0, 1_000_000.0] {
+        let error = c.query(&create(bad)).expect_err("out-of-range is rejected");
+        assert!(
+            format!("{error}").contains("NumberOutOfRange"),
+            "{bad} rejection is typed: {error}"
+        );
+    }
+    // The ceiling is admitted and the index builds.
+    c.query(&create(1000.0)).expect("the ceiling is admitted");
 }
 
 /// A view with an uncommitted write is declined to the exact path: the
@@ -299,13 +418,13 @@ fn an_uncommitted_write_declines_to_the_exact_scan() {
     );
 }
 
-/// The recall bar of ADR-0424 decision 5 (recall@10 ≥ 0.99 at the default
-/// rerank width) on a corpus with real neighbour structure. Random vectors
-/// have none — the ADR measures its floor on real embeddings — so this
-/// corpus is clustered: every point is its cluster's centre plus noise
-/// scaled by its rank, and a query sits at a centre. The true top 10 are the
-/// ten lowest ranks of one cluster, separated by a clear distance gap, which
-/// is what a real embedding neighbourhood looks like to the scan.
+/// The rerank guarantee on a corpus with real neighbour structure: at the
+/// DDL-default width the search returns exactly the exact top ten, with
+/// exact scores. Random vectors have no structure, so this corpus is
+/// clustered: every point is its cluster's centre plus noise scaled by its
+/// rank, and a query sits at a centre. The true top 10 are the ten lowest
+/// ranks of one cluster, separated by a clear distance gap, which is what a
+/// real embedding neighbourhood looks like to the scan.
 const CLUSTER_DOC: &str = "CompanionClusterDoc";
 const CLUSTERS: usize = 20;
 const PER_CLUSTER: i64 = 100;
@@ -355,7 +474,6 @@ fn the_default_rerank_width_keeps_recall_at_or_above_the_bar() {
     take_vector_companion_serves(CLUSTER_DOC);
     // The insert loop's own counter is the authoritative row count.
     let n = next_id;
-    let (mut hit, mut total) = (0usize, 0usize);
     for center in &centers {
         let mut query = center.to_vec();
         for x in &mut query {
@@ -364,15 +482,27 @@ fn the_default_rerank_width_keeps_recall_at_or_above_the_bar() {
         let q = common::floats(&query);
         let ten = common::params(&[("q", q.clone()), ("k", Value::Int(10))]);
         let got = common::answer(&mut c, &unfiltered(CLUSTER_DOC), &ten);
-        let (_, top) = exact_top10(&mut c, CLUSTER_DOC, q, n);
-        hit += got.iter().filter(|(id, _)| top.contains(id)).count();
-        total += 10;
+        // The exact answer over the population, and its top ten in the
+        // scan's order (score descending, id ascending on ties).
+        let all = common::params(&[("q", q), ("k", Value::Int(n))]);
+        let exact = common::declined_answer(&mut c, &unfiltered(CLUSTER_DOC), &all);
+        let exact_top: Vec<i64> = exact.iter().take(10).map(|(id, _)| *id).collect();
+        let got_top: Vec<i64> = got.iter().map(|(id, _)| *id).collect();
+        assert_eq!(
+            got_top, exact_top,
+            "the default width returns exactly the exact top ten on clustered data"
+        );
+        // Every returned score is the exact score's bits.
+        for (id, bits) in &got {
+            assert_eq!(
+                exact.iter().find(|(x, _)| x == id).map(|(_, b)| b),
+                Some(bits),
+                "id {id} carries its exact score"
+            );
+        }
     }
     assert!(
         take_vector_companion_serves(CLUSTER_DOC) > 0,
         "the companion answered"
     );
-    let recall = hit as f64 / total as f64;
-    println!("companion recall@10 at the default width on clustered data: {recall:.3}");
-    assert!(recall >= 0.99, "recall@10 at the default width: {recall}");
 }

@@ -95,13 +95,16 @@ A vector index is schema metadata (name, label, property, dimensions,
 similarity function); Relate builds no ANN structure. Top-k search scans the
 indexed vectors with a bounded top-k heap, so cost grows linearly with the
 number of indexed vectors and every returned score is exact. A BINARY-quantized
-index (the DDL default) is served by an approximate two-stage scan: a cheap
-RaBitQ prune keeps a rerank window, then the survivors are rescored exactly.
-Recall@10 is at least 0.99 at the default rerank width; it is approximate only
-in which rows come back, never in the scores. Indexes with
-`vector.quantization.type: 'NONE'` or `'SCALAR'` keep the exact scan, and
-`RELATE_VECTOR_COMPANION=off` turns the companion off for every index that
-would use it. The Neo4j HNSW tuning keys (`vector.hnsw.m`,
+index (the DDL default) is served by a two-stage scan: a cheap RaBitQ prune
+keeps a rerank window, then the survivors are rescored exactly. Every returned
+score is exact, and the id set is the exact top-k up to the estimator's stated
+error — the closing pass rescored every row whose upper bound reaches the
+window, so recall does not depend on the rerank width; on data where the
+estimate cannot separate the top-k it rescored more rows, degrading toward the
+exact scan. On real embeddings (Cohere Embed v3) recall@10 measured 0.995–1.0.
+Indexes with `vector.quantization.type: 'NONE'` or `'SCALAR'` keep the exact
+scan, and `RELATE_VECTOR_COMPANION=off` turns the companion off for every index
+that would use it. The Neo4j HNSW tuning keys (`vector.hnsw.m`,
 `vector.hnsw.ef_construction`) are accepted and reported for compatibility but
 do not change the scan.
 

@@ -25,8 +25,10 @@ use crate::exec::search_filters::{
 use crate::metrics::VectorScanCounters;
 use crate::overlay::ExecGraph;
 use crate::row::Row;
-use crate::vector_config::{QuantizationType, StorableMetric, StoredVectorConfig};
-use crate::vector_rabitq::{CompanionQuery, Estimate};
+use crate::vector_config::{
+    QuantizationType, StorableMetric, StoredVectorConfig, COMPANION_MIN_EXPANSION,
+};
+use crate::vector_rabitq::{CompanionQuery, Estimate, RowScalars};
 use crate::vector_similarity::{similarity_row, value_coords, PreparedQuery};
 
 pub(crate) fn vector_operand(value: &Value) -> Result<Option<Vec<f64>>> {
@@ -52,12 +54,6 @@ pub(crate) fn vector_operand(value: &Value) -> Result<Option<Vec<f64>>> {
     }
     Ok(Some(values))
 }
-
-/// The smallest rerank-width multiplier the binary companion uses (ADR-0424):
-/// recall@10 on real embeddings was 1.0 at 6 and 0.995 at 3 on 1,000,000
-/// vectors, and the stored default of 3.0 (written on every index) would pass
-/// without margin.
-const COMPANION_MIN_EXPANSION: f64 = 6.0;
 
 /// One drift contract for every invalid stored index option: the
 /// create-time validation (`super::ddl_options::create_config`)
@@ -117,23 +113,24 @@ pub(crate) fn resolve_vector_index(
     // invariant) — no fabricated empty property name, and a drifted
     // multi-property detail fails loudly instead of first() quietly
     // picking a winner (stellar round 1, std-5).
-    if detail.properties.len() != 1 {
+    let [property] = detail.properties.as_slice() else {
         return Err(Error::execution(format!(
             "InvalidIndexDefinition: vector index {index_name} must index exactly one property"
         )));
-    }
-    let property = detail.properties[0].clone();
+    };
+    let property = property.clone();
     // The companion serves a BINARY-quantized index unless the engine switch
     // disables it (the default is on, ADR-0424); its rerank width is the
-    // stored expansion factor, floored at [`COMPANION_MIN_EXPANSION`] (the
-    // measured default, ADR-0424). [`companion_eligible`] folds in the
-    // test-hooks label allow-list behind its own signature.
+    // stored expansion factor, floored at [`COMPANION_MIN_EXPANSION`] and
+    // ceilinged by the parse's `COMPANION_MAX_EXPANSION` admission (the
+    // stored read already rejected an out-of-domain value as catalog drift,
+    // so this trusts it). [`companion_eligible`] folds in the test-hooks label
+    // allow-list behind its own signature.
     let companion_expansion = (config.quantization == QuantizationType::Binary
         && crate::vector_config::companion_eligible(&detail.labels))
     .then(|| {
         config
             .expansion
-            .filter(|f| f.is_finite())
             .map_or(COMPANION_MIN_EXPANSION, |f| f.max(COMPANION_MIN_EXPANSION))
     });
     Ok(VectorScan {
@@ -418,71 +415,219 @@ fn companion_scan(
     let VectorScan {
         property, metric, ..
     } = scan;
-    let estimate = |bits: &[u64], s: &crate::vector_rabitq::RowScalars| -> Estimate {
+    // `LIMIT 0` has no answer rows: no window can fill, and the no-bar
+    // closing pass would otherwise rescore the whole population for nothing.
+    if limit == 0 {
+        return Ok(TopWindow::vector_window(0));
+    }
+    let estimate = |bits: &[u64], s: &RowScalars| -> Estimate {
         match metric {
             StorableMetric::Cosine => query.cosine(bits, s),
             StorableMetric::Euclidean => query.neg_squared_distance(bits, s),
         }
     };
-    // Stage 1: the estimated window, and every row's estimate for the closing pass.
-    let width = ((expansion * limit as f64).ceil() as usize).max(limit);
+    // Stage 1: the estimated window — the best `width` by estimate rank, and
+    // the largest estimate error seen (the closing pass's separation test).
+    let width = companion_width(expansion, limit, companion.len());
     let mut survivors = TopWindow::vector_window(width);
-    let mut estimates: Vec<Estimate> = Vec::new();
+    let mut max_err = 0.0f64;
     for (id, bits, scalars) in companion.rows() {
         let e = estimate(bits, scalars);
-        estimates.push(e);
+        // A non-finite error disables the separation skip below; it never
+        // narrows it (the range guards make it unreachable).
+        max_err = max_err.max(finite_or_infinity(e.err));
         survivors.push_if_passes(e.rank, id, || node_filters_pass(graph, id, filters))?;
     }
+    // The window's worst retained estimate rank before the window is
+    // consumed; `None` means the window never filled, so every coded row is
+    // a survivor and the closing pass has nothing to add.
+    let window_rank = survivors.worst_score();
     // Stage 2: the exact scores of the survivors and of the uncodable carriers.
-    let mut top = TopWindow::vector_window(limit);
-    let mut reranked = std::collections::HashSet::new();
-    let rerank = |top: &mut TopWindow,
-                  reranked: &mut std::collections::HashSet<i64>,
-                  id: i64|
-     -> Result<()> {
-        if !reranked.insert(id) {
-            return Ok(());
+    let mut reranker = Reranker::new(graph, property, *metric, prepared, filters, limit);
+    reranker.rerank_window(survivors)?;
+    for id in companion.exact_ids() {
+        reranker.rerank(id)?;
+    }
+    // Stage 3: the rerank guarantee.
+    reranker.closing_pass(companion, estimate, window_rank, max_err)?;
+    Ok(reranker.into_top())
+}
+
+/// The exact-rerank stages of one companion scan: the result window, the
+/// bounded set of ids stage 2 already rescored, and the graph facts a rescore
+/// needs. Methods name the stages so the scan reads as its three steps, and
+/// [`Self::rescore`] keeps the retained set at the stage-2 ids instead of
+/// growing it to the population the closing pass may visit (ADR-0555).
+struct Reranker<'a, 'g, 'f> {
+    graph: &'g ExecGraph<'f>,
+    property: &'a str,
+    metric: StorableMetric,
+    prepared: &'a PreparedQuery<'a>,
+    filters: &'a [PreparedSearchFilter<'a>],
+    top: TopWindow,
+    reranked: std::collections::HashSet<i64>,
+}
+
+impl<'a, 'g, 'f> Reranker<'a, 'g, 'f> {
+    fn new(
+        graph: &'g ExecGraph<'f>,
+        property: &'a str,
+        metric: StorableMetric,
+        prepared: &'a PreparedQuery<'a>,
+        filters: &'a [PreparedSearchFilter<'a>],
+        limit: usize,
+    ) -> Self {
+        Self {
+            graph,
+            property,
+            metric,
+            prepared,
+            filters,
+            top: TopWindow::vector_window(limit),
+            reranked: std::collections::HashSet::new(),
         }
-        let value = enumerated_node_prop(graph, id, property);
-        let Some(score) = value
+    }
+
+    /// The exact user score of `id`'s stored vector, if the carrier has one.
+    fn exact_score(&self, id: i64) -> Option<f64> {
+        let value = enumerated_node_prop(self.graph, id, self.property);
+        value
             .as_ref()
             .and_then(value_coords)
-            .and_then(|coords| coords.score(*metric, prepared))
-        else {
+            .and_then(|coords| coords.score(self.metric, self.prepared))
+    }
+
+    /// Score `id` into the window, recording it so later stages skip it. The
+    /// stage-2 path, whose ids are bounded by the rerank width and the
+    /// uncodable carriers.
+    fn rerank(&mut self, id: i64) -> Result<()> {
+        if self.reranked.insert(id) {
+            self.rescore(id)?;
+        }
+        Ok(())
+    }
+
+    /// Score `id` into the window without retaining it: the closing pass
+    /// visits each coded row at most once, so it needs no visit set and the
+    /// retained set stays bounded (ADR-0555).
+    fn rescore(&mut self, id: i64) -> Result<()> {
+        let Some(score) = self.exact_score(id) else {
             return Ok(());
         };
-        top.push_if_passes(score, id, || node_filters_pass(graph, id, filters))
-    };
-    for (id, _) in survivors.into_sorted_rows() {
-        rerank(&mut top, &mut reranked, id)?;
+        let graph = self.graph;
+        let filters = self.filters;
+        self.top
+            .push_if_passes(score, id, || node_filters_pass(graph, id, filters))
     }
-    for id in companion.exact_ids() {
-        rerank(&mut top, &mut reranked, id)?;
-    }
-    // Closing pass, bounded: a row outside the survivors whose estimate's upper
-    // bound still reaches the exact window's worst score could belong. At most
-    // `width` such rows are reranked, the ones with the highest upper bound, so
-    // the exact work is two rerank widths whatever the data (an unbounded pass
-    // reranks thousands of rows when the top scores sit close to the bulk).
-    let bar = top.worst_score().map(|s| rank_bar(*metric, s));
-    let mut near = TopWindow::vector_window(width);
-    for ((id, _, _), e) in companion.rows().zip(&estimates) {
-        let upper = e.rank + e.err;
-        if !reranked.contains(&id) && bar.is_none_or(|bar| upper >= bar) {
-            near.push(upper, id);
+
+    /// Stage 2: the exact scores of the estimated window's survivors.
+    fn rerank_window(&mut self, survivors: TopWindow) -> Result<()> {
+        for (id, _) in survivors.into_sorted_rows() {
+            self.rerank(id)?;
         }
+        Ok(())
     }
-    for (id, _) in near.into_sorted_rows() {
-        rerank(&mut top, &mut reranked, id)?;
+
+    /// The exact window's worst user score, mapped to the estimator's rank
+    /// unit (the closing pass's bar).
+    fn bar(&self) -> Option<f64> {
+        self.top.worst_score().map(|s| rank_bar(self.metric, s))
     }
-    Ok(top)
+
+    /// Stage 3, the rerank guarantee: a row outside the survivors can still
+    /// belong to the exact top-k while its estimate's upper bound reaches the
+    /// window's bar. One more pass rescored every such row, re-reading the bar
+    /// after each; a row skipped earlier stays out because the bar only rises
+    /// as better exact rows enter, so no skipped row can reach a later bar.
+    /// This replaces the former bounded pass, which dropped any row beyond a
+    /// second rerank width and so had no guarantee at all (ADR-0424).
+    ///
+    /// Memory is the window and the stage-2 id set — the per-row estimate is
+    /// recomputed here rather than retained (ADR-0555), one popcount pass.
+    /// The exact work is one score per qualifying row: bounded in practice by
+    /// the estimate's error, and degenerate only when the window cannot
+    /// separate the top-k, where the pass rescores the population (the exact
+    /// scan) rather than silently missing rows.
+    ///
+    /// The separation skip: a non-survivor's estimate rank is at most the
+    /// window's worst retained rank, so its upper bound is at most that rank
+    /// plus the largest error seen. When that sum is below the exact bar no
+    /// non-survivor can enter, and the pass — and its second popcount sweep —
+    /// is skipped without weakening the guarantee. The bound uses the largest
+    /// error seen, so it separates well-separated windows (most wider ones on
+    /// real embeddings) and fails on unstructured data, where the pass runs.
+    fn closing_pass<F>(
+        &mut self,
+        companion: &crate::graph::VectorCompanion,
+        estimate: F,
+        window_rank: Option<f64>,
+        max_err: f64,
+    ) -> Result<()>
+    where
+        F: Fn(&[u64], &RowScalars) -> Estimate,
+    {
+        let separated = match (self.bar(), window_rank) {
+            // The window never filled: every coded row was a survivor.
+            (Some(_), None) => true,
+            (Some(bar), Some(window_rank)) => window_rank + max_err < bar,
+            // No exact bar yet: the window can still be filled by any row.
+            (None, _) => false,
+        };
+        if separated {
+            return Ok(());
+        }
+        for (id, bits, scalars) in companion.rows() {
+            if self.reranked.contains(&id) {
+                continue;
+            }
+            let upper = estimate_upper(estimate(bits, scalars));
+            if self.bar().is_none_or(|bar| upper >= bar) {
+                self.rescore(id)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn into_top(self) -> TopWindow {
+        self.top
+    }
+}
+
+/// The stage-1 rerank width: `expansion x limit`, at least `limit`, and
+/// bounded by `max(population, limit)` — so it never exceeds the coded
+/// population when the population can fill the window. The expansion is a
+/// validated finite positive value
+/// ([`crate::vector_config::COMPANION_MAX_EXPANSION`]); [`TopWindow`] caps
+/// its reserved capacity and its heap only ever grows to the population, so
+/// an outsized product cannot allocate past the rows.
+pub(crate) fn companion_width(expansion: f64, limit: usize, population: usize) -> usize {
+    let scaled = (expansion * limit as f64).ceil() as usize;
+    scaled.max(limit).min(population.max(limit))
+}
+
+/// A value that must be finite for a bound to hold: a non-finite value means
+/// "no bound" and is treated as [`f64::INFINITY`], never dropped.
+pub(crate) fn finite_or_infinity(value: f64) -> f64 {
+    if value.is_finite() {
+        value
+    } else {
+        f64::INFINITY
+    }
+}
+
+/// The estimator's upper bound on a row's rank, conservative over a non-finite
+/// estimate: a `NaN`/`inf` estimate — which the range guards in the quantizer
+/// make unreachable — is treated as "could belong" rather than silently
+/// dropped by a `NaN >= bar` comparison.
+pub(crate) fn estimate_upper(e: Estimate) -> f64 {
+    finite_or_infinity(e.rank) + finite_or_infinity(e.err)
 }
 
 /// The estimator's ranking unit at which an exact score `score` (the user
 /// scores of ADR-0256) sits, with a slack covering the float32 rounding
 /// chain: cosine ranks by the raw cosine (`score = (cosine + 1) / 2`),
 /// euclidean by the negated squared distance (`score = 1 / (1 + d^2)`).
-fn rank_bar(metric: StorableMetric, score: f64) -> f64 {
+pub(crate) fn rank_bar(metric: StorableMetric, score: f64) -> f64 {
     const SLACK: f64 = 1e-6;
     match metric {
         StorableMetric::Cosine => 2.0 * score - 1.0 - SLACK,

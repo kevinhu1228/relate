@@ -172,10 +172,22 @@ pub(crate) fn companion_row_bytes(dim: usize) -> usize {
         + std::mem::size_of::<i64>()
 }
 
+/// Whether a norm is representable in the `f32` scalars the estimator holds:
+/// finite and within `f32::MAX` (a larger value narrows to `inf`).
+fn narrows_to_f32(value: f64) -> bool {
+    value.is_finite() && value.abs() <= f64::from(f32::MAX)
+}
+
+/// Whether a norm gives the estimator a usable direction: representable in
+/// the `f32` scalars and nonzero.
+fn codable_norm(value: f64) -> bool {
+    narrows_to_f32(value) && value != 0.0
+}
+
 /// Quantize one vector against the centroid: write its sign bits and return
 /// its scalars. `None` when the vector cannot be coded — it equals the
-/// centroid, is the zero vector, or has a non-finite norm — and the scan then
-/// scores it with the exact kernel.
+/// centroid, is the zero vector, or has a norm or product outside the `f32`
+/// scalar range — and the scan then scores it with the exact kernel.
 pub(crate) fn quantize_row(
     rot: &Rotation,
     centroid: &[f32],
@@ -192,7 +204,11 @@ pub(crate) fn quantize_row(
         a_dot_c += a * f64::from(ci);
     }
     let (norm_a, raw_norm) = (norm_a2.sqrt(), raw2.sqrt());
-    if !norm_a.is_finite() || norm_a == 0.0 || !raw_norm.is_finite() || raw_norm == 0.0 {
+    // The scalars are narrowed to `f32` below; a norm or product outside the
+    // `f32` range would narrow to `inf` (or make a `NaN` estimate later) and
+    // silently drop the row from every window. Such a vector is uncodable:
+    // the scan scores it with the exact kernel (ADR-0424).
+    if !codable_norm(norm_a) || !codable_norm(raw_norm) || !narrows_to_f32(a_dot_c) {
         return None;
     }
     let inv = 1.0 / norm_a;
@@ -260,7 +276,12 @@ impl CompanionQuery {
             q_dot_c += qi * f64::from(ci);
         }
         let (norm_qa, q_norm) = (norm_qa2.sqrt(), q2.sqrt());
-        if !norm_qa.is_finite() || norm_qa == 0.0 || !q_norm.is_finite() {
+        // The all-zero query declines zeroth; a nonzero query whose squared
+        // norm underflows `f64` (coordinates near `1e-200`) is also uncodable
+        // here, because its cosine denominator would be zero and every rank
+        // `NaN`. `q_dot_c` is narrowed to `f32` with the row's scalars, so it
+        // takes the same representable-range guard (ADR-0424).
+        if !codable_norm(norm_qa) || !codable_norm(q_norm) || !narrows_to_f32(q_dot_c) {
             return None;
         }
         let mut scratch = Scratch::new(dp);
@@ -366,55 +387,9 @@ impl CompanionQuery {
 
 #[cfg(test)]
 mod tests {
+    use relate_test_support::corpus::{anisotropic, centroid, clustered, gaussian, iso};
+
     use super::*;
-
-    fn gaussian(state: &mut u64) -> f64 {
-        let mut next = || (splitmix(state) >> 11) as f64 / (1u64 << 53) as f64;
-        let (u1, u2) = (next().max(1e-12), next());
-        (-2.0 * u1.ln()).sqrt() * (std::f64::consts::TAU * u2).cos()
-    }
-
-    /// Random data with a per-coordinate scale and offset, so the centroid is
-    /// not at the origin and the coordinates are anisotropic.
-    fn corpus(n: usize, dim: usize, seed: u64, anisotropic: bool) -> Vec<Vec<f32>> {
-        let mut state = seed;
-        let scales: Vec<f64> = (0..dim)
-            .map(|i| {
-                if anisotropic {
-                    0.1 + 2.0 * ((i * 7919) % 97) as f64 / 97.0
-                } else {
-                    1.0
-                }
-            })
-            .collect();
-        let offsets: Vec<f64> = (0..dim)
-            .map(|i| {
-                if anisotropic {
-                    ((i * 31) % 11) as f64 - 5.0
-                } else {
-                    0.0
-                }
-            })
-            .collect();
-        (0..n)
-            .map(|_| {
-                (0..dim)
-                    .map(|i| (offsets[i] + scales[i] * gaussian(&mut state)) as f32)
-                    .collect()
-            })
-            .collect()
-    }
-
-    fn centroid(rows: &[Vec<f32>]) -> Vec<f32> {
-        let dim = rows[0].len();
-        let mut sum = vec![0.0f64; dim];
-        for r in rows {
-            for (s, &v) in sum.iter_mut().zip(r) {
-                *s += f64::from(v);
-            }
-        }
-        sum.iter().map(|s| (s / rows.len() as f64) as f32).collect()
-    }
 
     fn cosine_exact(a: &[f32], q: &[f64]) -> f64 {
         let (mut dot, mut na, mut nq) = (0.0, 0.0, 0.0);
@@ -424,6 +399,107 @@ mod tests {
             nq += y * y;
         }
         dot / (na.sqrt() * nq.sqrt())
+    }
+
+    /// The stated-error-bound contract for one corpus: the fraction of
+    /// (row, query) pairs whose estimate misses the truth by more than its
+    /// error, and the mean bias.
+    fn outside_rate(rows: &[Vec<f32>], queries: &[Vec<f32>], dim: usize) -> (f64, f64) {
+        let c = centroid(rows);
+        let rot = Rotation::new(dim, 3);
+        let words = rot.dp / 64;
+        let mut scratch = Scratch::new(rot.dp);
+        // A row the quantizer cannot code (the zero vector, a row equal to
+        // the centroid) is scored exactly by the scan, so it is not a pair.
+        let coded: Vec<(usize, Vec<u64>, RowScalars)> = rows
+            .iter()
+            .enumerate()
+            .filter_map(|(i, r)| {
+                let mut bits = vec![0u64; words];
+                quantize_row(&rot, &c, r, &mut bits, &mut scratch).map(|s| (i, bits, s))
+            })
+            .collect();
+        let (mut pairs, mut outside, mut bias) = (0usize, 0usize, 0.0f64);
+        for (qi, q32) in queries.iter().enumerate() {
+            let q: Vec<f64> = q32.iter().map(|&v| f64::from(v)).collect();
+            let Some(query) = CompanionQuery::new(&rot, &c, &q, qi as u64) else {
+                continue;
+            };
+            for (i, bits, s) in &coded {
+                let truth = cosine_exact(&rows[*i], &q);
+                let est = query.cosine(bits, s);
+                let miss = (est.rank - truth).abs();
+                pairs += 1;
+                bias += est.rank - truth;
+                if miss > est.err {
+                    outside += 1;
+                }
+            }
+        }
+        assert!(pairs > 0, "a corpus must yield at least one pair");
+        (outside as f64 / pairs as f64, bias / pairs as f64)
+    }
+
+    /// The bound holds across dimensions (including non-multiples of 64 and
+    /// the padded tiny dims) and across the distributions the companion
+    /// serves (isotropic, anisotropic, clustered): the rerank guarantee is
+    /// only as good as `err`, so every shape the scan can meet must be
+    /// inside the stated bound at the same negligible rate (ADR-0424).
+    #[test]
+    fn the_bound_holds_across_dimensions_and_distributions() {
+        let dims = [
+            1usize, 3, 7, 16, 31, 32, 63, 64, 65, 127, 128, 129, 255, 384, 1024,
+        ];
+        for dim in dims {
+            let iso_rows = iso(200, dim, 17 + dim as u64);
+            let aniso_rows = anisotropic(200, dim, 17 + dim as u64);
+            let clustered_rows = clustered(200, dim, 8, 41 + dim as u64, 10.0, 0.05);
+            let queries = iso(8, dim, 71 + dim as u64);
+            let clustered_queries = clustered(8, dim, 8, 89 + dim as u64, 10.0, 0.05);
+            for (name, rows, qs) in [
+                ("iso", &iso_rows, &queries),
+                ("aniso", &aniso_rows, &queries),
+                ("clustered", &clustered_rows, &clustered_queries),
+            ] {
+                let (rate, bias) = outside_rate(rows, qs, dim);
+                println!("dim={dim} {name}: outside {rate:.5}, bias {bias:+.2e}");
+                assert!(
+                    rate <= 0.002,
+                    "dim={dim} {name}: {rate} of pairs outside the stated bound"
+                );
+                // The bias is a small systematic offset, not a bound
+                // violation: the clustered tiny-dimension centroids sit far
+                // from the origin, which moves the mean by a few hundredths
+                // of the cosine range without pushing pairs outside `err`.
+                assert!(bias.abs() < 0.05, "dim={dim} {name}: bias {bias}");
+            }
+        }
+    }
+
+    /// The range guards (ADR-0424): a finite vector whose norm exceeds the
+    /// `f32` range is uncodable (it would narrow to `inf` and produce a `NaN`
+    /// estimate), and a nonzero query whose squared norm underflows the `f64`
+    /// range is uncodable (its cosine denominator would be zero). Both go to
+    /// the exact kernel instead of poisoning the windows.
+    #[test]
+    fn out_of_range_vectors_and_underflowing_queries_decline() {
+        let rot = Rotation::new(20, 1);
+        let c = vec![0.0f32; 20];
+        let mut scratch = Scratch::new(rot.dp);
+        let mut bits = vec![0u64; rot.dp / 64];
+        // 20 x 1e38: finite in f64 and f32 coordinates, but its f64 norm
+        // (~4.5e38) does not fit the f32 scalar.
+        let huge = [1e38f32; 20];
+        assert!(
+            quantize_row(&rot, &c, &huge, &mut bits, &mut scratch).is_none(),
+            "a norm past f32::MAX is uncodable"
+        );
+        // 20 x 1e-200: a nonzero query whose squared norm underflows to 0.
+        let tiny = [1e-200f64; 20];
+        assert!(
+            CompanionQuery::new(&rot, &c, &tiny, 0).is_none(),
+            "an underflowing nonzero query is uncodable"
+        );
     }
 
     /// The rotation is orthogonal: it preserves the norm of any vector, for
@@ -457,7 +533,7 @@ mod tests {
     /// alone.
     #[test]
     fn quantization_is_deterministic_from_the_seed() {
-        let rows = corpus(20, 384, 5, true);
+        let rows = anisotropic(20, 384, 5);
         let c = centroid(&rows);
         let words = padded_dim(384) / 64;
         let run = |seed: u64| {
@@ -482,9 +558,17 @@ mod tests {
     #[test]
     fn the_estimate_stays_inside_the_stated_bound() {
         let mut results = Vec::new();
-        for (dim, anisotropic) in [(384, false), (384, true), (1024, false), (1024, true)] {
-            let rows = corpus(300, dim, 17 + dim as u64, anisotropic);
-            let queries = corpus(12, dim, 71 + dim as u64, anisotropic);
+        for (dim, aniso) in [(384, false), (384, true), (1024, false), (1024, true)] {
+            let rows = if aniso {
+                anisotropic(300, dim, 17 + dim as u64)
+            } else {
+                iso(300, dim, 17 + dim as u64)
+            };
+            let queries = if aniso {
+                anisotropic(12, dim, 71 + dim as u64)
+            } else {
+                iso(12, dim, 71 + dim as u64)
+            };
             let c = centroid(&rows);
             let rot = Rotation::new(dim, 3);
             let words = rot.dp / 64;
@@ -515,17 +599,17 @@ mod tests {
             }
             let rate = outside as f64 / pairs as f64;
             let mean_bias = bias / pairs as f64;
-            println!("dim={dim} aniso={anisotropic}: outside {rate:.5}, mean bias {mean_bias:+.2e}, worst miss/err {worst:.2}");
-            results.push((dim, anisotropic, rate, mean_bias));
+            println!("dim={dim} aniso={aniso}: outside {rate:.5}, mean bias {mean_bias:+.2e}, worst miss/err {worst:.2}");
+            results.push((dim, aniso, rate, mean_bias));
         }
-        for (dim, anisotropic, rate, mean_bias) in results {
+        for (dim, aniso, rate, mean_bias) in results {
             assert!(
                 rate <= 0.002,
-                "dim={dim} aniso={anisotropic}: {rate} of pairs outside the bound"
+                "dim={dim} aniso={aniso}: {rate} of pairs outside the bound"
             );
             assert!(
                 mean_bias.abs() < 0.01,
-                "dim={dim} aniso={anisotropic}: bias {mean_bias}"
+                "dim={dim} aniso={aniso}: bias {mean_bias}"
             );
         }
     }

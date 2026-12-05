@@ -270,7 +270,7 @@ fn euclidean_squared_lanes(
 /// rounded to the float32 contract, mapped to `[0, 1]`, rounded again —
 /// one spelling shared by the `Value` and packed-row dispatches, so the
 /// user-visible score contract cannot drift between them (ADR-0705).
-fn cosine_score(raw: f64) -> f64 {
+pub(crate) fn cosine_score(raw: f64) -> f64 {
     round_f32((round_f32(raw) + 1.0) / 2.0)
 }
 

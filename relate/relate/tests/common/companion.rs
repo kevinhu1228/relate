@@ -11,6 +11,7 @@ pub const LABELS: &[&str] = &[
     "CompanionRecallDoc",
     "CompanionRecallDefaultDoc",
     "CompanionClusterDoc",
+    "CompanionAmbiguous",
     "CompanionPendingDoc",
     "PathCompanionDoc",
     "PathCompanionPerturbDoc",

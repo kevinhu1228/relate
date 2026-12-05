@@ -22,6 +22,7 @@ mod sealed_arena;
 mod services;
 mod spatial_profile;
 mod token_changes;
+mod vector_cache;
 
 #[test]
 fn schema_capture_never_waits_for_theater_while_holding_catalog() {
@@ -1552,62 +1553,6 @@ fn vector_index_detail() -> crate::redo::IndexDetailSpec {
         properties: vec!["embedding".into()],
         with_properties: vec!["ttl".into()],
     }
-}
-
-#[test]
-fn apply_redo_catalog_index_detail_stores_the_typed_model() {
-    let g = Graph::default();
-    let detail = vector_index_detail();
-    let op = RedoOp::CatalogIndexDetail {
-        name: "vec_idx".into(),
-        detail: detail.clone(),
-        options: redo::props_json(&BTreeMap::from([(
-            "indexConfig".to_string(),
-            Value::Map(
-                BTreeMap::from([("vector.dimensions".to_string(), Value::Int(1536))]).into(),
-            ),
-        )])),
-    };
-    g.apply_redo(vec![op], 1).unwrap();
-    let theater = g.theater.lock().unwrap();
-    assert_eq!(theater.index_details.get("vec_idx"), Some(&detail));
-    assert_eq!(
-        theater.index_options["vec_idx"]["indexConfig"],
-        Value::Map(BTreeMap::from([("vector.dimensions".to_string(), Value::Int(1536))]).into())
-    );
-}
-
-#[test]
-fn apply_redo_malformed_index_detail_options_returns_err() {
-    let g = Graph::default();
-    let op = RedoOp::CatalogIndexDetail {
-        name: "idx".into(),
-        detail: crate::redo::IndexDetailSpec {
-            kind: crate::redo::IndexKindSpec::Range,
-            relationship: false,
-            labels: vec!["L".into()],
-            properties: vec!["p".into()],
-            with_properties: vec![],
-        },
-        options: serde_json::json!("corrupted"),
-    };
-    assert!(g.apply_redo(vec![op], 1).is_err());
-    // Nothing was silently stored: the decode failure aborts the op.
-    let theater = g.theater.lock().unwrap();
-    assert!(theater.index_details.is_empty());
-    assert!(theater.index_options.is_empty());
-}
-
-#[test]
-fn apply_redo_malformed_index_detail_option_value_returns_err() {
-    let g = Graph::default();
-    let op = RedoOp::CatalogIndexDetail {
-        name: "idx".into(),
-        detail: vector_index_detail(),
-        options: serde_json::json!({"indexConfig": {"not": "tagged"}}),
-    };
-    assert!(g.apply_redo(vec![op], 1).is_err());
-    assert!(g.theater.lock().unwrap().index_details.is_empty());
 }
 
 #[test]

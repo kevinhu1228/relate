@@ -205,7 +205,7 @@ pub(crate) fn scan_candidates(
     // exactly; otherwise the `Value` sweep runs unchanged.
     // The serving path is recorded against the clause (PROFILE's vector-scan
     // counters), so the matrix's decline is observable, not inferred.
-    let companion = companion_window(graph, scan, &prepared, limit, filters).transpose()?;
+    let companion = companion_window(graph, scan, &prepared, limit, filters)?;
     let (top, served) = match companion {
         Some(top) => (
             top,
@@ -214,7 +214,7 @@ pub(crate) fn scan_candidates(
                 ..VectorScanCounters::default()
             },
         ),
-        None => match matrix_window(graph, scan, &prepared, limit, filters).transpose()? {
+        None => match matrix_window(graph, scan, &prepared, limit, filters)? {
             Some(top) => (
                 top,
                 VectorScanCounters {
@@ -335,18 +335,24 @@ fn matrix_window(
     prepared: &PreparedQuery<'_>,
     limit: usize,
     filters: &[PreparedSearchFilter<'_>],
-) -> Option<Result<TopWindow>> {
+) -> Result<Option<TopWindow>> {
     let VectorScan {
         detail,
         property,
         metric,
         ..
     } = scan;
-    let label = single_label_exact_view(graph, detail)?;
+    let Some(label) = single_label_exact_view(graph, detail) else {
+        return Ok(None);
+    };
     let dim = prepared.dimension();
-    graph
-        .base()
-        .with_vector_matrix(label, property, graph.snapshot_ts(), dim, |matrix| {
+    let served: Result<Option<Result<TopWindow>>> = graph.base().with_vector_matrix(
+        label,
+        property,
+        graph.snapshot_ts(),
+        dim,
+        graph.cancel_token(),
+        |matrix| {
             let mut top = TopWindow::vector_window(limit);
             for (id, row) in matrix.rows() {
                 let Some(score) = similarity_row(*metric, prepared, row) else {
@@ -357,7 +363,11 @@ fn matrix_window(
                 top.push_if_passes(score, id, || node_filters_pass(graph, id, filters))?;
             }
             Ok(top)
-        })
+        },
+    );
+    // The outer error is the statement's cancellation, the inner the
+    // scan's: `transpose` merges them into one propagation.
+    served?.transpose()
 }
 
 /// The binary-companion scan (ADR-0424): stage 1 estimates every coded row's
@@ -378,29 +388,43 @@ fn companion_window(
     prepared: &PreparedQuery<'_>,
     limit: usize,
     filters: &[PreparedSearchFilter<'_>],
-) -> Option<Result<TopWindow>> {
+) -> Result<Option<TopWindow>> {
     let VectorScan {
         detail,
         property,
         metric,
         companion_expansion,
     } = scan;
-    let expansion = (*companion_expansion)?;
-    let label = single_label_exact_view(graph, detail)?;
+    let Some(expansion) = *companion_expansion else {
+        return Ok(None);
+    };
+    let Some(label) = single_label_exact_view(graph, detail) else {
+        return Ok(None);
+    };
     if *metric == StorableMetric::Cosine && prepared.is_zero() {
-        return None;
+        return Ok(None);
     }
     let dim = prepared.dimension();
-    graph
-        .base()
-        .with_vector_companion(label, property, graph.snapshot_ts(), dim, |c| {
+    // A cancelled build returns the typed cancellation error instead of the
+    // exact answer: the statement stops at the build's chunk boundary
+    // (ADR-0111), never after minutes of work other searches wait behind.
+    let served: Result<Option<Result<TopWindow>>> = graph.base().with_vector_companion(
+        label,
+        property,
+        graph.snapshot_ts(),
+        dim,
+        graph.cancel_token(),
+        |c| {
             let query =
                 CompanionQuery::new(c.rotation(), c.centroid(), prepared.coords(), c.seed())?;
             Some(companion_scan(
                 graph, c, &query, scan, prepared, limit, expansion, filters,
             ))
-        })
-        .flatten()
+        },
+    );
+    // The outer error is the statement's cancellation, the inner the
+    // scan's: `transpose` merges them into one propagation.
+    served?.transpose()
 }
 
 /// The two stages over one served companion; see [`companion_window`].

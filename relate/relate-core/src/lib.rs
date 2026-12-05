@@ -48,7 +48,7 @@ pub use arity::{
     KEYS_ARITY, LENGTH_REQUIRES_A_PATH, NULLIF_ARITY, VECTOR_ARITY,
 };
 pub use auto_literal::{auto_literal, AutoLiteralGuard};
-pub use cancel::CancelToken;
+pub use cancel::{check_cancelled, CancelToken};
 pub use convert::{
     column_type_name, cypher_to_value, plan_value_to_cypher, value_to_cypher, MAX_PLAN_WIRE_DEPTH,
 };

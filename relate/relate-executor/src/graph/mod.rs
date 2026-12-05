@@ -113,6 +113,7 @@ mod vector_companion;
 pub(crate) use vector_companion::Companion as VectorCompanion;
 mod vector_dirty;
 mod vector_matrix;
+mod vector_slot;
 
 pub(crate) use declared::{spatial_holds, trigram_count, Extremum, RangeSeek, SpatialSeek};
 use declared::{GramIndex, PointIndex, RangeIndex};

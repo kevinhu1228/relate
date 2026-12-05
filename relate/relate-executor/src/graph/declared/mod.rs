@@ -31,6 +31,68 @@ pub(super) use point::{point_insert, spatial_ids};
 pub(crate) use text::trigram_count;
 pub(super) use text::GramIndex;
 
+/// The executor-side store one covered pair's index kind keeps: the one
+/// mapping from a kind to what its create materializes and its drop retires,
+/// so the two per-kind switches cannot drift apart.
+#[derive(Clone, Copy)]
+enum PairBacking {
+    Gram,
+    Range,
+    Point,
+    /// The packed matrix and the binary companion (ADR-0705, ADR-0424).
+    Vector,
+}
+
+impl PairBacking {
+    /// The backing a covered pair's kind keeps — the one home of the kind
+    /// vocabulary's create/retire pairing. `None` for the kinds that cover no
+    /// pair; `covered_pairs` never yields those.
+    fn of(kind: IndexKindSpec) -> Option<Self> {
+        match kind {
+            IndexKindSpec::Text => Some(PairBacking::Gram),
+            IndexKindSpec::Range => Some(PairBacking::Range),
+            IndexKindSpec::Point => Some(PairBacking::Point),
+            IndexKindSpec::Vector => Some(PairBacking::Vector),
+            IndexKindSpec::Fulltext | IndexKindSpec::Lookup => None,
+        }
+    }
+
+    /// Build the pair's store now (a `CREATE` or a reopen rebuild). The
+    /// vector caches build lazily on the first SEARCH over the pair, so
+    /// their create has nothing to post.
+    fn materialize(self, graph: &Graph, label: &str, property: &str) {
+        match self {
+            PairBacking::Gram => graph.materialize_text_index(label, property),
+            PairBacking::Range => graph.materialize_range_index(label, property),
+            PairBacking::Point => graph.materialize_point_index(label, property),
+            PairBacking::Vector => {}
+        }
+    }
+
+    /// Retire the pair's store with its last covering index. The vector
+    /// caches are keyed on the pair directly, not on the catalog: leaving
+    /// them would keep dirty-marking a pair no index reads and hand a
+    /// re-created index a slot of the old dimension, which the serve gate
+    /// declines forever.
+    fn retire(self, graph: &Graph, pair: (u32, u32)) {
+        match self {
+            PairBacking::Gram => {
+                graph.indexes.gram_pairs.remove(&pair);
+            }
+            PairBacking::Range => {
+                graph.indexes.range_pairs.remove(&pair);
+            }
+            PairBacking::Point => {
+                graph.indexes.point_pairs.remove(&pair);
+            }
+            PairBacking::Vector => {
+                graph.indexes.vector_matrices.remove(&pair);
+                graph.indexes.vector_companions.remove(&pair);
+            }
+        }
+    }
+}
+
 /// One declared index's postings for a `(label, property)` pair. The
 /// graph wiring below is written once against this trait.
 pub(super) trait DrainState: Default {
@@ -78,12 +140,9 @@ impl Graph {
 
     pub(super) fn materialize_detail(&self, detail: &IndexDetailSpec) {
         for (label, property, kind) in detail.covered_pairs() {
-            match kind {
-                IndexKindSpec::Text => self.materialize_text_index(label, property),
-                IndexKindSpec::Range => self.materialize_range_index(label, property),
-                IndexKindSpec::Point => self.materialize_point_index(label, property),
-                _ => {}
-            }
+            PairBacking::of(kind)
+                .expect("covered_pairs yields only kinds with a backing store")
+                .materialize(self, label, property);
         }
     }
 
@@ -96,31 +155,22 @@ impl Graph {
             .values()
             .cloned()
             .collect();
+        // The pairs the catalog still covers, computed once: a pair another
+        // index (of the same kind) still covers keeps its postings.
+        let surviving: Vec<(&str, &str, IndexKindSpec)> = remaining
+            .iter()
+            .flat_map(IndexDetailSpec::covered_pairs)
+            .collect();
         for (label, property, kind) in detail.covered_pairs() {
-            let still = remaining.iter().any(|other| {
-                other
-                    .covered_pairs()
-                    .iter()
-                    .any(|(l, p, k)| *l == label && *p == property && *k == kind)
-            });
-            if still {
+            if surviving.contains(&(label, property, kind)) {
                 continue;
             }
             let Some(pk) = self.string_pair_id(label, property) else {
                 continue;
             };
-            match kind {
-                IndexKindSpec::Text => {
-                    self.indexes.gram_pairs.remove(&pk);
-                }
-                IndexKindSpec::Range => {
-                    self.indexes.range_pairs.remove(&pk);
-                }
-                IndexKindSpec::Point => {
-                    self.indexes.point_pairs.remove(&pk);
-                }
-                _ => {}
-            }
+            PairBacking::of(kind)
+                .expect("covered_pairs yields only kinds with a backing store")
+                .retire(self, pk);
         }
     }
 

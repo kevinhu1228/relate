@@ -451,22 +451,30 @@ impl IndexDetailSpec {
 
     /// Node `(label, property)` pairs this detail materializes and charges.
     /// Relationship indexes, multi-label indexes, and kinds other than
-    /// single-property TEXT or POINT, or RANGE, contribute nothing.
+    /// single-property TEXT, POINT or VECTOR, or RANGE, contribute nothing.
+    /// VECTOR's pair is the one its lazily built cache slots (the packed
+    /// matrix and the binary companion) are keyed on, so the drop path
+    /// retires them with the index (ADR-0705, ADR-0424).
     pub fn covered_pairs(&self) -> Vec<(&str, &str, IndexKindSpec)> {
-        if self.relationship || self.labels.len() != 1 || self.properties.is_empty() {
+        if self.relationship || self.labels.len() != 1 {
             return Vec::new();
         }
         let label = self.labels[0].as_str();
+        // Exhaustive over the kind vocabulary: a new kind is a compile error
+        // here rather than a silent fall into "covers nothing".
         match self.kind {
-            IndexKindSpec::Text | IndexKindSpec::Point if self.properties.len() == 1 => {
-                vec![(label, self.properties[0].as_str(), self.kind)]
+            IndexKindSpec::Text | IndexKindSpec::Point | IndexKindSpec::Vector => {
+                match self.properties.as_slice() {
+                    [property] => vec![(label, property.as_str(), self.kind)],
+                    _ => Vec::new(),
+                }
             }
             IndexKindSpec::Range => self
                 .properties
                 .iter()
                 .map(|property| (label, property.as_str(), IndexKindSpec::Range))
                 .collect(),
-            _ => Vec::new(),
+            IndexKindSpec::Fulltext | IndexKindSpec::Lookup => Vec::new(),
         }
     }
 

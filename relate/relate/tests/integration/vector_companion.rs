@@ -51,14 +51,19 @@ fn group(rng: &mut Rng) -> Value {
     Value::String(if rng.below(2) == 0 { "a" } else { "b" }.into())
 }
 
-/// The one index-DDL builder every corpus here uses.
-fn index_with(label: &str, metric: &str, expansion: f64) -> String {
+/// The one index-DDL builder every corpus here uses: a node vector index
+/// named `doc_e` on `label.emb` over `dim`-dimension vectors.
+fn vector_index(label: &str, dim: usize, metric: &str, expansion: f64) -> String {
     format!(
         "CREATE VECTOR INDEX doc_e IF NOT EXISTS FOR (n:{label}) ON (n.emb) WITH [n.grp] \
-         OPTIONS {{indexConfig: {{`vector.dimensions`: {DIM}, \
+         OPTIONS {{indexConfig: {{`vector.dimensions`: {dim}, \
          `vector.similarity_function`: '{metric}', \
          `vector.default_search_expansion_factor`: {expansion:.1}}}}}"
     )
+}
+
+fn index_with(label: &str, metric: &str, expansion: f64) -> String {
+    vector_index(label, DIM, metric, expansion)
 }
 
 fn index(label: &str, expansion: f64) -> String {
@@ -66,7 +71,12 @@ fn index(label: &str, expansion: f64) -> String {
 }
 
 fn create(label: &str) -> String {
-    format!("CREATE (:{label} {{id: $id, grp: $g, hits: 0, emb: vector($v, {DIM}, FLOAT32)}})")
+    create_with_dim(label, DIM)
+}
+
+/// The canonical node builder over any index dimension.
+fn create_with_dim(label: &str, dim: usize) -> String {
+    format!("CREATE (:{label} {{id: $id, grp: $g, hits: 0, emb: vector($v, {dim}, FLOAT32)}})")
 }
 
 fn unfiltered(label: &str) -> String {
@@ -87,8 +97,14 @@ fn filtered(label: &str) -> String {
 /// One indexed row: the `create(label)` parameter contract, shared by every
 /// corpus in this file.
 fn insert(c: &mut Connection, label: &str, id: i64, v: Value, g: Value) {
+    insert_dim(c, label, DIM, id, v, g);
+}
+
+/// [`insert`] for an index of another dimension.
+fn insert_dim(c: &mut Connection, label: &str, dim: usize, id: i64, v: Value, g: Value) {
     let p = common::params(&[("id", Value::Int(id)), ("v", v), ("g", g)]);
-    c.query_with_params(&create(label), p).unwrap();
+    c.query_with_params(&create_with_dim(label, dim), p)
+        .unwrap();
 }
 
 fn populate(c: &mut Connection, label: &str, rng: &mut Rng, n: i64) {
@@ -296,6 +312,90 @@ fn an_uncommitted_write_declines_to_the_exact_scan() {
         take_vector_companion_serves(PENDING),
         1,
         "the control is served"
+    );
+}
+
+/// This test's dedicated label: the served counter keys on the name, so each
+/// companion test indexes its own.
+const REDIM: &str = "CompanionRedimDoc";
+
+/// A dropped index retires its pair's caches, so re-creating the index on the
+/// same label and property with another dimension serves the companion again.
+/// A surviving slot of the old dimension would decline every search forever
+/// (the serve gate's dimension check) and the recreated BINARY index would
+/// silently fall back to the exact scan (ADR-0424, ADR-0705).
+#[test]
+fn a_recreated_index_of_another_dimension_is_served_by_the_companion() {
+    enable_companion();
+    let db = Database::open(":memory:").unwrap();
+    let mut c = db.connect().unwrap();
+    let doc = |dim: usize, x: f64| {
+        Value::List(
+            (0..dim)
+                .map(|i| Value::Float(f64::from((x + i as f64 * 0.25) as f32)))
+                .collect::<Vec<_>>()
+                .into(),
+        )
+    };
+    let query = |dim: usize, x: f64| {
+        Value::List(
+            (0..dim)
+                .map(|i| Value::Float(f64::from((x - i as f64 * 0.5) as f32)))
+                .collect::<Vec<_>>()
+                .into(),
+        )
+    };
+    let search = |c: &mut Connection, q: Value| {
+        let p = common::params(&[("q", q), ("k", Value::Int(5))]);
+        common::answer(c, &unfiltered(REDIM), &p)
+    };
+
+    // A 4-dimension index builds and serves its companion.
+    c.query(&vector_index(REDIM, 4, "cosine", 100.0)).unwrap();
+    for id in 0..40 {
+        insert_dim(
+            &mut c,
+            REDIM,
+            4,
+            id,
+            doc(4, id as f64),
+            Value::String("a".into()),
+        );
+    }
+    take_vector_companion_serves(REDIM);
+    let dim4 = search(&mut c, query(4, 3.0));
+    assert!(!dim4.is_empty());
+    assert!(
+        take_vector_companion_serves(REDIM) > 0,
+        "the dim-4 companion served"
+    );
+
+    // Drop and re-create the index with another dimension on the same pair.
+    c.query("DROP INDEX doc_e").unwrap();
+    c.query(&vector_index(REDIM, 8, "cosine", 100.0)).unwrap();
+    for id in 40..80 {
+        insert_dim(
+            &mut c,
+            REDIM,
+            8,
+            id,
+            doc(8, id as f64),
+            Value::String("a".into()),
+        );
+    }
+    take_vector_companion_serves(REDIM);
+    let q = query(8, 43.0);
+    let served = search(&mut c, q.clone());
+    assert!(
+        take_vector_companion_serves(REDIM) > 0,
+        "the re-created index of another dimension engages the companion"
+    );
+    // The served answer is the exact one.
+    let p = common::params(&[("q", q), ("k", Value::Int(5))]);
+    assert_eq!(
+        served,
+        common::declined_answer(&mut c, &unfiltered(REDIM), &p),
+        "the companion's answer is the exact answer"
     );
 }
 

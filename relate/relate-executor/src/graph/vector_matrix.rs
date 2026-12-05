@@ -18,16 +18,21 @@
 //!   snapshot is at or after the matrix's and every pending dirty write is
 //!   newer than that snapshot. Anything else — an older pinned snapshot, a
 //!   view with uncommitted writes of its own, a relationship index, a
-//!   multi-label index, a query of another dimension, or a carrier whose
-//!   coordinates do not pack into `f32` exactly — takes the `Value` scan.
-//!   A first build also declines while the store's head is past the
-//!   reader's snapshot: a write that landed before the slot was registered
-//!   was never dirty-marked, so a build behind the head could publish rows
-//!   stale for every later reader.
+//!   multi-label index, or a carrier whose coordinates do not pack into
+//!   `f32` exactly — takes the `Value` scan. A slot built for another
+//!   dimension is another index's (a drop and re-create on the pair) and is
+//!   rebuilt for the reader. A first build also declines while the store's
+//!   head is past the reader's snapshot: a write that landed before the
+//!   slot was registered was never dirty-marked, so a build behind the head
+//!   could publish rows stale for every later reader.
 //!
 //! Scores are bit-identical to the `Value` scan: rows hold only `f32`-exact
 //! coordinates, and [`crate::vector_similarity::similarity_row`] widens each
 //! to the same `f64` and accumulates in the same lanes and order.
+//!
+//! Cancellation (`ADR-0111`) is polled at a fixed cadence through a build,
+//! like the companion's chunks: a cancelled statement stops before the
+//! build publishes, leaving the slot as it was.
 //!
 //! Lock order: the matrix lock, then (briefly) the dirty lock. The write
 //! hooks take only the dirty lock, while a `nodes` guard may be held. No
@@ -39,12 +44,13 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, RwLock};
 
-use relate_core::{NodeId, Value};
+use relate_core::{check_cancelled, CancelToken, NodeId, Result, Value};
 
 use super::access::visible_version;
 #[cfg(feature = "test-hooks")]
 use super::build_counter::SharedCounter;
 use super::vector_dirty::DirtyWrites;
+use super::vector_slot::{slot_access, SlotAccess};
 use super::Graph;
 use crate::vector_similarity::value_coords;
 use relate_model::VectorCoordKind;
@@ -74,6 +80,11 @@ fn note_served(label: &str) {
 
 #[cfg(not(feature = "test-hooks"))]
 fn note_served(_label: &str) {}
+
+/// Nodes packed between cancellation polls in a build: the same cadence as
+/// the companion's chunks, so a cancelled statement stops within a bounded
+/// slice of the scan.
+const BUILD_POLL_CHUNK: usize = 4096;
 
 /// One `(label, property)` pair's matrix and the writes it has not seen.
 #[derive(Debug, Default)]
@@ -201,19 +212,13 @@ impl VectorMatrix {
         self.rows.truncate(last * self.dim);
     }
 
-    /// Whether this matrix can be brought current for a `dim`-length
-    /// query read at snapshot `ts`: the dimensions match and the rows
-    /// were built at or before the reader's snapshot. [`serves`] adds the
-    /// no-inexact-carrier conjunct on top; the refresh decline arm is
-    /// this predicate's negation — one spelling for both.
-    fn can_refresh(&self, dim: usize, ts: u64) -> bool {
-        self.dim == dim && self.built_ts <= ts
-    }
-
-    /// Whether a reader at `ts` sees exactly these rows, given no pending
-    /// write at or before `ts` (the slot's half of the check).
+    /// Whether a reader at `ts` sees exactly these rows: the shared slot
+    /// policy says refresh (same dimension, built at or before the
+    /// snapshot — the matrix has no drift mark) and no carrier declined to
+    /// pack.
     fn serves(&self, dim: usize, ts: u64) -> bool {
-        self.can_refresh(dim, ts) && self.inexact.is_empty()
+        slot_access(self.dim, self.built_ts, dim, ts, false) == SlotAccess::Refresh
+            && self.inexact.is_empty()
     }
 }
 
@@ -305,10 +310,12 @@ impl Graph {
         key: &str,
         ts: u64,
         dim: usize,
+        cancel: Option<&CancelToken>,
         scan: impl FnOnce(&VectorMatrix) -> R,
-    ) -> Option<R> {
-        let lid = self.label_id(label)?;
-        let kid = self.prop_key_id(key)?;
+    ) -> Result<Option<R>> {
+        let (Some(lid), Some(kid)) = (self.label_id(label), self.prop_key_id(key)) else {
+            return Ok(None);
+        };
         // Register the slot before any build reads the graph, so a write
         // that lands during the build is recorded as dirty.
         let slot: Arc<VectorMatrixSlot> =
@@ -319,7 +326,7 @@ impl Graph {
             if let Some(m) = matrix.as_ref() {
                 if slot.serves_reader(m, dim, ts) {
                     note_served(label);
-                    return Some(scan(m));
+                    return Ok(Some(scan(m)));
                 }
             }
         }
@@ -327,51 +334,67 @@ impl Graph {
         // The mutation only: build or refresh under the write lock.
         {
             let mut matrix = slot.matrix.write().expect("vector matrix lock poisoned");
-            match matrix.as_mut() {
-                // A matrix this reader cannot bring current — one built
-                // past its snapshot, or for another dimension. Never
-                // rewind, never evict a valid matrix — this reader scans
-                // `Value`s.
-                Some(m) if !m.can_refresh(dim, ts) => return None,
-                Some(m) => {
-                    for id in slot.take_pending_at(ts) {
-                        let packed = self.pack_node(id, lid, kid, ts, dim);
-                        m.apply(id, packed);
-                    }
-                    m.built_ts = ts;
+            let rebuild = match matrix
+                .as_ref()
+                .map(|m| slot_access(m.dim, m.built_ts, dim, ts, false))
+            {
+                // Another dimension is another index's slot (a drop and
+                // re-create on the pair).
+                None | Some(SlotAccess::Rebuild) => true,
+                // A reader older than a valid same-dimension matrix never
+                // rewinds it; it scans `Value`s.
+                Some(SlotAccess::Refuse) => return Ok(None),
+                Some(SlotAccess::Refresh) => false,
+            };
+            if rebuild {
+                // A build at `ts` is only exact when `ts` covers every
+                // write whose hook could have run: a write that landed
+                // before the slot was registered was never
+                // dirty-marked, so a first build behind the store's
+                // head could publish rows stale for every later
+                // reader. Decline; a reader at the head builds fresh.
+                if self.read_ts() > ts {
+                    return Ok(None);
                 }
-                None => {
-                    // A build at `ts` is only exact when `ts` covers every
-                    // write whose hook could have run: a write that landed
-                    // before the slot was registered was never
-                    // dirty-marked, so a first build behind the store's
-                    // head could publish rows stale for every later
-                    // reader. Decline; a reader at the head builds fresh.
-                    if self.read_ts() > ts {
-                        return None;
+                // The build polls the statement's cancellation at a fixed
+                // cadence and returns the typed error before publishing
+                // anything, like the companion's build (ADR-0111).
+                let mut m = VectorMatrix::new(dim, ts);
+                for (at, id) in self
+                    .node_ids_with_label_at(label, ts)
+                    .into_iter()
+                    .enumerate()
+                {
+                    if at % BUILD_POLL_CHUNK == 0 {
+                        check_cancelled(cancel)?;
                     }
-                    let mut m = VectorMatrix::new(dim, ts);
-                    for id in self.node_ids_with_label_at(label, ts) {
-                        let packed = self.pack_node(id, lid, kid, ts, dim);
-                        m.apply(id, packed);
-                    }
-                    // The build read every carrier at `ts`: writes up to
-                    // `ts` are reflected, newer ones stay pending.
-                    slot.take_pending_at(ts);
-                    *matrix = Some(m);
+                    let packed = self.pack_node(id, lid, kid, ts, dim);
+                    m.apply(id, packed);
                 }
+                // The build read every carrier at `ts`: writes up to
+                // `ts` are reflected, newer ones stay pending.
+                slot.take_pending_at(ts);
+                *matrix = Some(m);
+            } else if let Some(m) = matrix.as_mut() {
+                for id in slot.take_pending_at(ts) {
+                    let packed = self.pack_node(id, lid, kid, ts, dim);
+                    m.apply(id, packed);
+                }
+                m.built_ts = ts;
             }
         }
 
         // Serve under the read lock, re-checked: a concurrent refresh past
         // `ts` in the gap declines to the `Value` scan.
         let matrix = slot.matrix.read().expect("vector matrix lock poisoned");
-        let m = matrix.as_ref()?;
+        let Some(m) = matrix.as_ref() else {
+            return Ok(None);
+        };
         if !slot.serves_reader(m, dim, ts) {
-            return None;
+            return Ok(None);
         }
         note_served(label);
-        Some(scan(m))
+        Ok(Some(scan(m)))
     }
 }
 
@@ -459,6 +482,45 @@ mod tests {
         assert!(m.serves(2, 1));
         assert!(!m.serves(3, 1), "another dimension");
         assert!(!m.serves(2, 0), "an older snapshot");
+    }
+
+    /// A cancelled statement aborts a build with the typed error and
+    /// publishes nothing: the slot keeps no matrix a later reader could
+    /// serve stale (the companion's build has the twin test).
+    #[test]
+    fn a_cancelled_build_returns_the_typed_error_and_publishes_nothing() {
+        use std::collections::BTreeMap;
+
+        let g = Graph::default();
+        g.begin_write().unwrap();
+        for seed in [1.0f64, 10.0] {
+            let emb = Value::List(
+                (0..4)
+                    .map(|i| Value::Float(seed + i as f64))
+                    .collect::<Vec<_>>()
+                    .into(),
+            );
+            g.create_node(
+                vec!["Doc".into()],
+                BTreeMap::from([("emb".to_string(), emb)]),
+            )
+            .unwrap();
+        }
+        g.commit_write();
+        let ts = g.commit_ts();
+        let token = relate_core::CancelToken::new();
+        token.cancel();
+        let out = g.with_vector_matrix("Doc", "emb", ts, 4, Some(&token), |m| m.rows().count());
+        assert!(
+            matches!(out, Err(ref e) if e == &relate_core::Error::cancelled()),
+            "the cancelled build returns the typed error, got {out:?}"
+        );
+        let pair = (g.label_id("Doc").unwrap(), g.prop_key_id("emb").unwrap());
+        let slot = g.indexes.vector_matrices.get(&pair).unwrap();
+        assert!(
+            slot.matrix.read().unwrap().is_none(),
+            "a cancelled build publishes nothing"
+        );
     }
 
     #[test]

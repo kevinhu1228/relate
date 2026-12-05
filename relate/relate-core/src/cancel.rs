@@ -78,6 +78,21 @@ impl CancelToken {
     }
 }
 
+/// The one cancellation poll for an optional handle: `Ok(())` while the
+/// statement runs, the typed cancellation error once a caller (or the
+/// statement deadline) cancelled. `None` is a statement that does not
+/// participate in cancellation (tests, diagnostics, the internal write
+/// views) and is never cancelled. Every site that holds the optional form
+/// reads this — the executor view's `check_cancelled` and the vector
+/// companion's build loop — so the policy has one spelling beside
+/// [`CancelToken::check`].
+pub fn check_cancelled(token: Option<&CancelToken>) -> crate::Result<()> {
+    match token {
+        Some(token) => token.check(),
+        None => Ok(()),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -91,5 +106,19 @@ mod tests {
         assert!(clone.is_cancelled());
         clone.cancel();
         assert!(token.is_cancelled());
+    }
+
+    /// The optional-handle poll: no token never cancels, and a cancelled
+    /// token yields the typed error.
+    #[test]
+    fn the_optional_poll_reads_its_token() {
+        assert!(check_cancelled(None).is_ok());
+        let token = CancelToken::new();
+        assert!(check_cancelled(Some(&token)).is_ok());
+        token.cancel();
+        assert_eq!(
+            check_cancelled(Some(&token)).unwrap_err(),
+            crate::Error::cancelled()
+        );
     }
 }

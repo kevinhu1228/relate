@@ -391,10 +391,7 @@ impl<'a> ExecGraph<'a> {
     /// [`Self::cancel_token`].
     #[inline]
     pub(crate) fn check_cancelled(&self) -> Result<()> {
-        match self.cancel {
-            Some(token) => token.check(),
-            None => Ok(()),
-        }
+        relate_core::check_cancelled(self.cancel)
     }
 
     /// The statement's bare [`CancelToken`] handle — the cancellation

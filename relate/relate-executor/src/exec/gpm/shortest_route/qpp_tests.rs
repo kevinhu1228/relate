@@ -427,3 +427,43 @@ fn batched_fan_with_qpp_interior_and_where_matches_gpm() {
         }
     }
 }
+
+#[test]
+fn filtered_partition_qpp_interior_and_absorbing_false_where_match_gpm() {
+    let g = Graph::default();
+    // 0 -> 1 (ok=false) -> 2 (ok=true) -> 3 (ok=true)
+    // 0 -> 4 (ok=true) -> 5 (ok=true) -> 3 (ok=true)
+    // With post-path WHERE (PartitionArm::Filtered), TrailWalk must enforce both
+    // qpp_endpoints_admitted and admits_interior.
+    exec_autocommit(
+        &g,
+        "CREATE (n0:N {id: 0, ok: true, v: 1}),
+                (n1:N {id: 1, ok: false, v: 2}),
+                (n2:N {id: 2, ok: true, v: 3}),
+                (n3:N {id: 3, ok: true, v: 10}),
+                (n4:N {id: 4, ok: true, v: 2}),
+                (n5:N {id: 5, ok: true, v: 5}),
+                (n6:N {id: 6, ok: false, v: 20}),
+                (n0)-[:R {w: 1}]->(n1),
+                (n1)-[:R {w: 2}]->(n3),
+                (n0)-[:R {w: 1}]->(n4),
+                (n4)-[:R {w: 2}]->(n5),
+                (n5)-[:R {w: 3}]->(n3),
+                (n0)-[:R {w: 1}]->(n6)",
+    )
+    .unwrap();
+
+    for q in [
+        // Post-path WHERE forces PartitionArm::Filtered (TrailWalk) on pair & fan anchors.
+        "MATCH p = ALL SHORTEST (a:N {id: 0}) ((u:N WHERE u.ok = true)-[r:R]->(v:N WHERE v.ok = true)){1,4} (b:N {id: 3}) WHERE length(p) >= 2 RETURN a.id, b.id, [n IN nodes(p) | n.id]",
+        "MATCH p = ALL SHORTEST (a:N {id: 0}) ((u:N WHERE u.ok = true)-[r:R]->(v:N WHERE v.ok = true)){1,4} (b:N) WHERE length(p) >= 1 AND b.id <> 99 RETURN a.id, b.id, [n IN nodes(p) | n.id]",
+        "MATCH p = ALL SHORTEST (a:N {id: 0}) ((u:N)-[r:R]->(v:N) WHERE u.ok = true AND v.ok = true AND u.v < v.v){1,4} (b:N) WHERE length(p) >= 2 RETURN a.id, b.id, [n IN nodes(p) | n.id]",
+        "MATCH p = ANY SHORTEST (a:N {id: 0}) ((u:N)-[r:R]->(v:N) WHERE u.ok = true AND v.ok = true){0,4} (b:N) WHERE length(p) >= 0 RETURN a.id, b.id, [n IN nodes(p) | n.id]",
+        // Absorbing-false AND in QPP WHERE must not split and trigger 1/0 on promoted side.
+        "MATCH p = ALL SHORTEST (a:N {id: 0}) ((u:N)-[r:R]->(v:N) WHERE false AND (u.id / 0 = 1)){1,3} (b:N) RETURN a.id, b.id, length(p)",
+        "MATCH p = ALL SHORTEST (a:N {id: 0}) ((u:N)-[r:R]->(v:N) WHERE (u.id / 0 = 1) AND false){1,3} (b:N) RETURN a.id, b.id, length(p)",
+    ] {
+        let counts = parity(&g, q);
+        assert!(counts.route_runs > 0, "must engage route: {q}");
+    }
+}

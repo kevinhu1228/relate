@@ -881,12 +881,7 @@ fn profile_qpp_where_and_non_pair_anchors_use_shortest_route() {
         let result = conn.query(query).unwrap();
         assert_eq!(result.rows, expected_rows, "{label}: rows mismatch");
         let tree = plan(&result);
-        let shortest = tree
-            .children
-            .iter()
-            .find(|c| c.operator.to_lowercase().contains("shortest"))
-            .or_else(|| tree.children.first())
-            .expect("the shortest operator");
+        let shortest = common::plan::find_node(tree, "Expand").expect("the expand operator");
         let metrics = shortest.metrics.expect("the PROFILE metrics");
         assert!(
             metrics.reads.node_reads > 0,

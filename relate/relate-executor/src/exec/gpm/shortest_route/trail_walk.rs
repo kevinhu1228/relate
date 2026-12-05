@@ -75,6 +75,9 @@ impl<'r, 'a> TrailWalk<'r, 'a> {
         if self.trail.len() == length {
             return self.offer_if_end(self.start, length, out);
         }
+        if !self.route.qpp_endpoints_admitted(self.start, self.end)? {
+            return Ok(false);
+        }
         let mut levels = vec![Level {
             hops: self.route.search.hops(self.start)?,
             next: 0,
@@ -123,6 +126,10 @@ impl<'r, 'a> TrailWalk<'r, 'a> {
                     // serves both exits.
                     break;
                 }
+                continue;
+            }
+            if !self.route.search.admits_interior(next)? {
+                self.leave();
                 continue;
             }
             let hops = self.route.search.hops(next)?;

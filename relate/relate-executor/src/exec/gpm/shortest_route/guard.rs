@@ -441,7 +441,7 @@ fn qpp_hop<'p>(
             return None;
         }
         let mut conjuncts = Vec::new();
-        flatten_and(where_expr, &mut conjuncts);
+        crate::exec::pushdown::and_conjuncts(where_expr, &mut conjuncts);
         for conjunct in conjuncts {
             let mut vars = HashSet::new();
             expr_vars(conjunct, &mut vars);
@@ -476,20 +476,6 @@ fn qpp_hop<'p>(
             edge_where,
         },
     ))
-}
-
-fn flatten_and<'p>(expr: &'p Expr, out: &mut Vec<&'p Expr>) {
-    if let Expr::Binary {
-        op: BinaryOp::And,
-        left,
-        right,
-    } = expr
-    {
-        flatten_and(left, out);
-        flatten_and(right, out);
-    } else {
-        out.push(expr);
-    }
 }
 
 /// Compile a 1-hop QPP inner node pattern (plus any promoted QPP-level

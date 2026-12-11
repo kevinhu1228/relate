@@ -56,7 +56,10 @@ const result = conn.query("RETURN 1 AS n");
 ```
 
 `Database.open(uri, { readOnly: true })` loads once and refuses writes
-and checkpoints (ADR-0136) — a missing store is an error. Omitting the
+and checkpoints (ADR-0136) — a missing store is an error. The handle is
+frozen at open: commits a writer makes afterwards are not visible to it,
+so a long-lived reader reopens for a fresh view, or queries a
+`relate serve --read-only=live` process, which tails the writer's WAL. Omitting the
 options keeps the writable open, which creates a missing store at open.
 
 **Choosing a store form (ADR-0136).** A native **directory** store admits

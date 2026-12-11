@@ -91,6 +91,9 @@ shared (acyclic) reference binds at each place it appears.
   bundle admits one process at a time, so the read-only open throws
   `RelateError` (`kind: "StorageError"`, message `storage locked: <path>`)
   until the writer closes.
+- **A read-only handle is frozen at open** — it does not see commits the
+  writer makes afterwards. Reopen for a fresh view, or serve the store with
+  `relate serve --read-only=live` (it tails the writer's WAL) and query that.
 - A result map key containing an interior NUL is refused with an error (the C ABI looks keys up NUL-terminated); string values keep their NULs.
 - **Native library resolution** — the platform optional-dependency
   (`@relate/<platform>-<arch>`) is the normal path;

@@ -528,6 +528,8 @@ CREATE VECTOR INDEX idx FOR (n:Label) ON (n.embedding)
   OPTIONS {indexConfig: {`vector.dimensions`: 384, `vector.similarity_function`: 'cosine'}};
 CREATE VECTOR INDEX idx FOR (n:Label) ON (n.embedding) WITH [n.category];
 CREATE FULLTEXT INDEX idx FOR (n:Label) ON EACH [n.title, n.body];
+CREATE FULLTEXT INDEX en FOR (n:Label) ON EACH [n.title, n.body]
+  OPTIONS {indexConfig: {`fulltext.analyzer`: 'english'}};
 CREATE POINT INDEX idx FOR (n:Label) ON (n.location);
 ```
 
@@ -540,7 +542,13 @@ pattern form: `CREATE VECTOR INDEX idx FOR ()-[r:TYPE]-() ON
 
 `WITH [...]` declares the additional properties a vector search may filter
 on (see SEARCH). `CREATE FULLTEXT INDEX` indexes one or more string
-properties for full-text search.
+properties for full-text search. The default analyzer does no stemming
+(`deploy` does not match `Deploying`); set the `fulltext.analyzer` index
+config key to stem — `english` drops stop words and Porter-stems, and
+`CALL db.index.fulltext.listAvailableAnalyzers()` lists every admitted name.
+`SHOW INDEXES` reports the index's analyzer in its `options` column
+(`options.indexConfig.\`fulltext.analyzer\``). The query syntax and the
+analyzers' effects are under CALL procedures.
 
 ### DROP INDEX
 

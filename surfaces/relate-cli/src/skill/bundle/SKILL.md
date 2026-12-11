@@ -213,6 +213,8 @@ Schema:
 CREATE INDEX idx FOR (n:Person) ON (n.name);
 CREATE VECTOR INDEX vidx FOR (n:Doc) ON (n.embedding) WITH [n.topic];
 CREATE FULLTEXT INDEX ft FOR (n:Doc) ON EACH [n.title, n.body];
+CREATE FULLTEXT INDEX ft_en FOR (n:Doc) ON EACH [n.title, n.body]
+  OPTIONS {indexConfig: {`fulltext.analyzer`: 'english'}};  -- stems; default does not
 CREATE CONSTRAINT c FOR (p:Person) REQUIRE p.id IS UNIQUE;
 SHOW INDEXES; SHOW CONSTRAINTS; SHOW FUNCTIONS;
 CALL db.schema.nodeTypeProperties(); CALL db.schema.relTypeProperties();
@@ -220,6 +222,15 @@ CALL db.schema.visualization();
 CALL db.ontology.get();             -- needs RELATE_PREVIEW=ontology
 DROP INDEX idx;
 ```
+
+Full-text: the default analyzer does no stemming (`deploy` misses `Deploying`);
+set `fulltext.analyzer` (e.g. `english`) in `OPTIONS {indexConfig: {...}}` —
+`CALL db.index.fulltext.listAvailableAnalyzers()` lists the names and `SHOW
+INDEXES` shows the one in use. Query strings: bare terms are OR, `"a b"` is a
+phrase, `a AND b` / `NOT a` (uppercase), `field:term`, `term*`, `term~`,
+`term^B`; the Lucene `+`/`-` modifiers and grouping parentheses are refused
+with a syntax error (escape or quote them). Full grammar:
+`docs/reference/cypher-syntax.md`. There is no snippet/highlight output yet.
 
 Extensions beyond openCypher: label expressions (`n:A|B&!C`), quantified
 path patterns and selectors (`SHORTEST 1`, `ANY`, `TRAIL`), `SEARCH`

@@ -19,12 +19,10 @@ use relate_core::{NodeId, RelId, Result};
 
 use crate::exec::candidates::expect_enumerated_candidate;
 use crate::row::Row;
-use crate::shortest::class_walk::ClassWalk;
 
 use super::super::selector::tie_break;
 use super::super::sink::MatchedSink;
 use super::guard::Keep;
-use super::ladder::LadderGate;
 use super::route::Route;
 
 /// Fixed bytes charged per retained candidate beyond its sequences.
@@ -39,48 +37,35 @@ pub(super) fn select_k(
     keep: Keep,
     out: &mut MatchedSink<'_, '_>,
 ) -> Result<()> {
-    let max = route.walk_max();
-    let mut walk = ClassWalk::new(&route.search, s, e);
-    // Trails emitted (`Paths`) or non-empty classes completed (`Groups`).
-    let mut taken = 0usize;
-    let mut gate = LadderGate::skipping_to_closed((s, e), route.shape.min, max);
-    while let Some(length) = gate.next(route)? {
-        // Whether this class completed the selection: `k` trails (or
-        // groups) taken. A halted sink ends the walk through the one
-        // exit test below.
-        let full = match keep {
-            Keep::Groups(k) => {
-                let mut any = false;
+    super::ladder::sweep_classes(route, (s, e), keep, |length, budget, walk| {
+        let class_trails = match budget {
+            None => {
+                let mut emitted = 0usize;
                 walk.each_trail(length, |trail, _| {
-                    any = true;
+                    emitted += 1;
                     route.offer_trail(s, e, trail, srow, out)?;
                     Ok(route.halted())
                 })?;
-                taken += usize::from(any);
-                taken >= k
+                emitted
             }
-            Keep::Paths(k) => {
-                let mut heap = Retained::new(k - taken);
+            Some(remaining) => {
+                let mut heap = Retained::new(remaining);
                 walk.each_trail(length, |trail, nodes| {
                     heap.offer(route, trail, nodes)?;
                     Ok(false)
                 })?;
                 let members = heap.drain_sorted();
-                taken += members.len();
                 for member in &members {
                     if route.halted() {
                         break;
                     }
                     route.offer_trail(s, e, &member.trail, srow, out)?;
                 }
-                taken >= k
+                members.len()
             }
         };
-        if full || route.halted() || walk.unreachable() || walk.complete() {
-            break;
-        }
-    }
-    Ok(())
+        Ok(super::ladder::ClassStep::Tally(class_trails as u128))
+    })
 }
 
 /// One retained trail with the key the selector orders by.

@@ -274,7 +274,7 @@ fn an_exhausted_start_ball_leaves_the_end_ball_growing() {
     } = build(&[&[][..]; 344], &rels);
     let view = ExecGraph::read(&g);
     let s = search(&view, Direction::Outgoing, u32::MAX);
-    let mut walk = ClassWalk::new(&s, n[0], n[3]);
+    let mut walk = ClassWalk::try_new(&s, n[0], n[3]).unwrap();
     walk.each_trail(100, |_, _| Ok(false)).unwrap();
     let (end, start) = walk.radii();
     assert!(start < 100, "the spur runs out");
@@ -294,7 +294,7 @@ fn an_exhausted_end_ball_stops_the_start_ball() {
     } = build(&[&[][..]; 404], &rels);
     let view = ExecGraph::read(&g);
     let s = search(&view, Direction::Outgoing, u32::MAX);
-    let mut walk = ClassWalk::new(&s, n[0], n[3]);
+    let mut walk = ClassWalk::try_new(&s, n[0], n[3]).unwrap();
     walk.each_trail(300, |_, _| Ok(false)).unwrap();
     let (end, start) = walk.radii();
     assert!(end < 10, "the end ball runs out at its component");

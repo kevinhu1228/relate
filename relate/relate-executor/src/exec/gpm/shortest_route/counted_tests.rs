@@ -9,8 +9,6 @@ use crate::exec::test_support::{build, exec_autocommit, Built};
 use crate::graph::Graph;
 use crate::overlay::ExecGraph;
 use crate::shortest::dag::{CountOutcome, ShortestCount};
-use crate::shortest::Search;
-use crate::store::RelTypes;
 
 use super::counted::{take_counted_runs, without_shortest_count};
 use super::fixtures::{gpm, run, sorted};
@@ -171,21 +169,10 @@ fn u128_count_and_overflow_are_handled_cleanly() {
     // 64 layers => 2^64 fits in u128 (exceeds i64).
     let b64 = diamond_graph(64);
     let view64 = ExecGraph::read(&b64.graph);
-    let search64 = Search {
-        graph: &view64,
-        types: RelTypes::Any,
-        dir: relate_ir::Direction::Outgoing,
-        min: 1,
-        max: u32::MAX,
-        all: true,
-        skip: None,
-        scratch: Default::default(),
-        bfs: None,
-        interior: None,
-        rels: None,
-        edges: None,
-        is_reversed: false,
-    };
+    let search64 = crate::shortest::test_support::keeping(
+        &crate::shortest::test_support::search(&view64, relate_ir::Direction::Outgoing, u32::MAX),
+        true,
+    );
     let start64 = b64.nodes[0];
     let end64 = *b64.nodes.last().unwrap();
     assert_eq!(
@@ -199,21 +186,10 @@ fn u128_count_and_overflow_are_handled_cleanly() {
     // 129 layers => 2^129 overflows u128 cleanly to CountOutcome::Overflow.
     let b129 = diamond_graph(129);
     let view129 = ExecGraph::read(&b129.graph);
-    let search129 = Search {
-        graph: &view129,
-        types: RelTypes::Any,
-        dir: relate_ir::Direction::Outgoing,
-        min: 1,
-        max: u32::MAX,
-        all: true,
-        skip: None,
-        scratch: Default::default(),
-        bfs: None,
-        interior: None,
-        rels: None,
-        edges: None,
-        is_reversed: false,
-    };
+    let search129 = crate::shortest::test_support::keeping(
+        &crate::shortest::test_support::search(&view129, relate_ir::Direction::Outgoing, u32::MAX),
+        true,
+    );
     let start129 = b129.nodes[0];
     let end129 = *b129.nodes.last().unwrap();
     assert_eq!(

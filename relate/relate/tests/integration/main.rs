@@ -267,6 +267,7 @@ mod set_label_target;
 mod set_map_null_rhs;
 mod set_scalar_target;
 mod shortest_path_end_predicate;
+mod shortest_qpp_boolean_where;
 mod shortest_rel_predicates;
 mod show_catalog_shape;
 mod show_commands;

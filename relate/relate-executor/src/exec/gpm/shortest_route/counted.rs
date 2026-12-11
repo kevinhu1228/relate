@@ -34,7 +34,6 @@ use crate::exec::kernels::program::compile_node_in_scope;
 use crate::exec::pushdown::{conjuncts_hold, residual_ok, Residual};
 use crate::hash_seed::IdMap;
 use crate::row::Row;
-use crate::shortest::class_walk::ClassWalk;
 use crate::shortest::dag::{CountOutcome, Layer, ShortestCount};
 use crate::shortest::Search;
 use crate::UsedSet;
@@ -44,7 +43,6 @@ use super::cross_clause_fan::is_var_neq;
 use super::fan_drivers::{FanConsumer, FanSource};
 use super::fold::{rewrite_length_expr, SYNTH_LEN_VAR};
 use super::guard::{route_shape, Keep, Spelling};
-use super::ladder::LadderGate;
 use super::route::{PartitionArm, Route};
 use super::RouteCaches;
 
@@ -119,18 +117,24 @@ pub(super) fn run_counted_route<'a>(
         return Ok(CountedOutcome::Declined);
     };
     let halt = Cell::new(false);
-    let Some(route) = Route::try_new_with(ctx, path, row, shape, residual, &halt, caches) else {
+    let Some(route) = Route::try_new_with(
+        ctx,
+        path,
+        row,
+        shape,
+        residual,
+        &halt,
+        caches,
+        super::route::TrailFeed::TrailFree,
+    ) else {
         return Ok(CountedOutcome::Declined);
     };
     let Some(length_residual) = route.admits_counted(path) else {
         return Ok(CountedOutcome::Declined);
     };
-    let outcome = route.run_counted(needs_row, length_residual, on_partition)?;
-    if outcome == CountedOutcome::Taken {
-        super::note_route_run();
-        note_counted_run();
-    }
-    Ok(outcome)
+    super::note_route_run();
+    note_counted_run();
+    route.run_counted(needs_row, length_residual, on_partition)
 }
 
 /// Precompiled per-partition filter for the trail-free counted driver:
@@ -556,55 +560,15 @@ impl Route<'_> {
         filter: &mut CountedFilter<'_>,
         on_partition: PartitionCallback<'_>,
     ) -> Result<()> {
-        let max = self.walk_max();
-        let mut walk = ClassWalk::new(&self.search, s, e);
-        let mut taken = 0usize;
-        let mut gate = LadderGate::skipping_to_closed((s, e), self.shape.min, max);
-        while let Some(length) = gate.next(self)? {
-            let full = match keep {
-                Keep::Groups(k) => {
-                    let mut class_count: u128 = 0;
-                    let mut class_overflow = false;
-                    walk.each_trail(length, |_, _| {
-                        match class_count.checked_add(1) {
-                            Some(next) => class_count = next,
-                            None => {
-                                class_overflow = true;
-                                return Ok(true);
-                            }
-                        }
-                        Ok(false)
-                    })?;
-                    if class_overflow {
-                        overflowed.set(true);
-                        self.halt.set(true);
-                        return Ok(());
-                    }
-                    if class_count > 0 {
-                        self.emit_counted(s, e, srow, length, class_count, filter, on_partition)?;
-                        taken += 1;
-                    }
-                    taken >= k
-                }
-                Keep::Paths(k) => {
-                    let need = (k - taken) as u128;
-                    let mut class_count: u128 = 0;
-                    walk.each_trail(length, |_, _| {
-                        class_count += 1;
-                        Ok(class_count >= need)
-                    })?;
-                    if class_count > 0 {
-                        self.emit_counted(s, e, srow, length, class_count, filter, on_partition)?;
-                        taken += class_count as usize;
-                    }
-                    taken >= k
-                }
+        super::ladder::sweep_classes(self, (s, e), keep, |length, budget, walk| {
+            let Some(class_count) = count_class(walk, length, budget)? else {
+                overflowed.set(true);
+                self.halt.set(true);
+                return Ok(super::ladder::ClassStep::Stop);
             };
-            if full || self.halted() || walk.unreachable() || walk.complete() {
-                break;
-            }
-        }
-        Ok(())
+            self.emit_counted(s, e, srow, length, class_count, filter, on_partition)?;
+            Ok(super::ladder::ClassStep::Tally(class_count))
+        })
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -672,5 +636,33 @@ impl Route<'_> {
             self.halt.set(true);
         }
         Ok(())
+    }
+}
+
+/// Count trails in one length class under `budget` (`None` = count all trails
+/// in the class, returning `Ok(None)` on `u128` overflow; `Some(remaining)` =
+/// stop once `remaining` trails are counted).
+fn count_class(
+    walk: &mut crate::shortest::class_walk::ClassWalk<'_, '_>,
+    length: u32,
+    budget: Option<usize>,
+) -> Result<Option<u128>> {
+    match budget {
+        None => {
+            let mut count: Option<u128> = Some(0);
+            walk.each_trail(length, |_, _| {
+                count = count.and_then(|c| c.checked_add(1));
+                Ok(count.is_none())
+            })?;
+            Ok(count)
+        }
+        Some(remaining) => {
+            let mut count = 0usize;
+            walk.each_trail(length, |_, _| {
+                count += 1;
+                Ok(count >= remaining)
+            })?;
+            Ok(Some(count as u128))
+        }
     }
 }

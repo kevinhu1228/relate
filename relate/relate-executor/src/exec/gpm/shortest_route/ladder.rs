@@ -109,6 +109,51 @@ impl LadderGate {
     }
 }
 
+/// Outcome of one length-class step inside [`sweep_classes`]: either the class
+/// produced `Tally(n)` trails/members (advancing `keep` by `keep.advance(n)`)
+/// or the caller requested an immediate `Stop` (e.g. `u128` count overflow).
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum ClassStep {
+    Tally(u128),
+    Stop,
+}
+
+/// Drive a `(s, e)` length-class walk through [`LadderGate::skipping_to_closed`]
+/// under `keep`, passing each class its remaining `keep.class_budget(taken)`
+/// and stopping once `taken >= keep.target()`, `route.halted()`, the step
+/// returns [`ClassStep::Stop`], or no more classes exist.
+pub(super) fn sweep_classes(
+    route: &Route<'_>,
+    (s, e): (NodeId, NodeId),
+    keep: super::guard::Keep,
+    mut step: impl FnMut(
+        u32,
+        Option<usize>,
+        &mut crate::shortest::class_walk::ClassWalk<'_, '_>,
+    ) -> Result<ClassStep>,
+) -> Result<()> {
+    let max = route.walk_max();
+    let Some(mut walk) = crate::shortest::class_walk::ClassWalk::try_new(&route.search, s, e)
+    else {
+        return Err(Error::internal(
+            "shortest-path route: class walk requires bidirectional growth",
+        ));
+    };
+    let mut gate = LadderGate::skipping_to_closed((s, e), route.shape.min, max);
+    let mut taken = 0usize;
+    let target = keep.target();
+    while let Some(length) = gate.next(route)? {
+        let ClassStep::Tally(tally) = step(length, keep.class_budget(taken), &mut walk)? else {
+            break;
+        };
+        taken += keep.advance(tally);
+        if taken >= target || route.halted() || walk.no_more_classes() {
+            break;
+        }
+    }
+    Ok(())
+}
+
 /// The length of the shortest closed trail through `s`, read without building
 /// any trail; `None` when no trail leaves `s` and returns to it within the
 /// search's bounds.

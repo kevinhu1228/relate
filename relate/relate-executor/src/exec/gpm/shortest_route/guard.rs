@@ -5,8 +5,8 @@ use std::collections::HashSet;
 
 use relate_core::Value;
 use relate_ir::{
-    label_expr_vars, pattern_prop_key, Expr, MatchMode, NodePattern, PathMode, PathPattern,
-    PathSelector, PatternElement, QuantifiedPathPattern, RelPattern,
+    pattern_prop_key, Expr, MatchMode, NodePattern, PathMode, PathPattern, PathSelector,
+    PatternElement, QuantifiedPathPattern, RelPattern,
 };
 use relate_names::NamedToken;
 
@@ -85,6 +85,36 @@ pub(super) enum Keep {
     Groups(usize),
 }
 
+impl Keep {
+    /// Target quota (`k` paths or `k` non-empty length classes).
+    pub(super) fn target(self) -> usize {
+        match self {
+            Self::Paths(k) | Self::Groups(k) => k,
+        }
+    }
+
+    /// How much one finished length class with `class_trails` emitted trails
+    /// advances the `taken` counter. For `Keep::Paths`, the caller bounds
+    /// `class_trails` to the remaining `usize` quota.
+    pub(super) fn advance(self, class_trails: u128) -> usize {
+        match self {
+            Self::Groups(_) => usize::from(class_trails > 0),
+            Self::Paths(_) => usize::try_from(class_trails)
+                .expect("Keep::Paths class count is bounded by the remaining usize quota"),
+        }
+    }
+
+    /// Per-class trail cap for `taken` already emitted: `None` for
+    /// `Keep::Groups` (every trail in the class counts), `Some(remaining)` for
+    /// `Keep::Paths`.
+    pub(super) fn class_budget(self, taken: usize) -> Option<usize> {
+        match self {
+            Self::Groups(_) => None,
+            Self::Paths(target) => Some(target.saturating_sub(taken)),
+        }
+    }
+}
+
 /// What a routed pattern's selector asks of a partition: the one shortest
 /// trail, every shortest trail, or a count above one (ADR-0607).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -106,6 +136,13 @@ impl Selection {
             Selection::Count(keep) => Some(keep),
             Selection::Single | Selection::AllShortest => None,
         }
+    }
+
+    /// Whether this is a counted multi-path or group selector (`SHORTEST k`
+    /// with `k > 1`, or `SHORTEST k GROUPS`), distinct from single-path and
+    /// `ALL SHORTEST` selectors.
+    fn counts_more_than_one(self) -> bool {
+        matches!(self, Self::Count(Keep::Paths(n) | Keep::Groups(n)) if n > 1)
     }
 }
 
@@ -171,6 +208,7 @@ pub(super) struct QppInner<'p> {
     pub(super) head: InnerNode<'p>,
     pub(super) tail: InnerNode<'p>,
     pub(super) edge_where: Vec<&'p Expr>,
+    pub(super) growth: crate::shortest::Growth,
 }
 
 /// The three elements of a routed pattern and its selector kind.
@@ -200,6 +238,16 @@ pub(super) struct Shape<'p> {
     /// other), carried so the route's unbounded cap reads the admitted
     /// mode instead of restating the admission.
     pub match_mode: MatchMode,
+}
+
+impl Shape<'_> {
+    /// Expansion-direction policy for this routed shape: `Growth::BothWays`
+    /// unless a 1-hop QPP inner predicate requires strictly forward growth.
+    pub(super) fn growth(&self) -> crate::shortest::Growth {
+        self.qpp_inner
+            .as_ref()
+            .map_or(crate::shortest::Growth::BothWays, |inner| inner.growth)
+    }
 }
 
 /// The one guard: the selectors, match and path modes, and pattern shape of
@@ -258,7 +306,7 @@ pub(super) fn route_shape<'p>(
         }
         PathSelector::All => return None,
     };
-    let mut hop = routed_hop(
+    let hop = routed_hop(
         path,
         filters,
         selection,
@@ -267,12 +315,6 @@ pub(super) fn route_shape<'p>(
         row,
         ctx.value_scope(),
     )?;
-    // 1-hop QPP single-path selectors (`ANY SHORTEST`, `SHORTEST 1`, `ANY 1`)
-    // route through `Keep::Paths(1)` so equal-length ties keep deterministic
-    // ADR-0203 tie-break parity with GPM (matching bare `ANY`).
-    if hop.qpp_inner.is_some() && hop.selection == Selection::Single {
-        hop.selection = Selection::Count(Keep::Paths(1));
-    }
     if explicit_walk && hop.selection.counted().is_some() {
         return None;
     }
@@ -397,6 +439,19 @@ fn routed_hop<'p>(
         }
         _ => return None,
     };
+    // 1-hop QPP single-path selectors (`ANY SHORTEST`, `SHORTEST 1`, `ANY 1`)
+    // route through `Keep::Paths(1)` so equal-length ties keep deterministic
+    // ADR-0203 tie-break parity with GPM (matching bare `ANY`). Normalizing
+    // here ensures the guard below inspects the final selection.
+    let mut selection = selection;
+    if let Some(inner) = &qpp_inner {
+        if selection == Selection::Single {
+            selection = Selection::Count(Keep::Paths(1));
+        }
+        if !inner.growth.allows_backward() && selection.counts_more_than_one() {
+            return None;
+        }
+    }
     Some(Shape {
         start,
         rel,
@@ -439,9 +494,9 @@ fn qpp_hop<'p>(
     {
         return None;
     }
-    let buckets = match &qpp.where_clause {
+    let (buckets, growth) = match &qpp.where_clause {
         Some(where_expr) => qpp_where_buckets(where_expr, (head, rel, tail), row, value_scope)?,
-        None => WhereBuckets::default(),
+        None => (WhereBuckets::default(), crate::shortest::Growth::BothWays),
     };
     let WhereBuckets {
         head: head_extra,
@@ -456,6 +511,7 @@ fn qpp_hop<'p>(
             head,
             tail,
             edge_where,
+            growth,
         },
     ))
 }
@@ -507,18 +563,19 @@ struct WhereBuckets<'p> {
     edge: Vec<&'p Expr>,
 }
 
-/// Split a QPP-level `WHERE` into its [`WhereBuckets`]; `None` when it reads
-/// a name that is neither a QPP element variable nor row-bound (the walker's
-/// completion check owns that). Promotion into a node filter reorders
-/// conjuncts relative to GPM's in-order, short-circuiting evaluation, so it
-/// happens only when no conjunct of the `WHERE` can raise; otherwise every
-/// conjunct stays in the edge admission, in GPM's order.
+/// Split a QPP-level `WHERE` into its [`WhereBuckets`] and required search
+/// [`Growth`](crate::shortest::Growth); `None` when it reads a name that is
+/// neither a QPP element variable nor row-bound (the walker's completion
+/// check owns that). Promotion into a node filter reorders conjuncts relative
+/// to GPM's in-order, short-circuiting evaluation, so it happens only when no
+/// conjunct of the `WHERE` can raise; otherwise a boolean-property predicate
+/// stays unsplit in `edge` with [`Growth::Forward`](crate::shortest::Growth::Forward).
 fn qpp_where_buckets<'p>(
     where_expr: &'p Expr,
     (head, rel, tail): (&'p NodePattern, &'p RelPattern, &'p NodePattern),
     row: &Row,
     value_scope: crate::eval::ValueScope<'_>,
-) -> Option<WhereBuckets<'p>> {
+) -> Option<(WhereBuckets<'p>, crate::shortest::Growth)> {
     let own = qpp_own_vars(head, rel, tail);
     if !inner_predicates_cannot_raise(head, rel, tail) {
         return None;
@@ -544,7 +601,18 @@ fn qpp_where_buckets<'p>(
         .iter()
         .all(|c| crate::exec::expr_safety::cannot_raise_over(c, &own))
     {
-        return None;
+        if matches!(rel.direction, relate_ir::Direction::Both)
+            || !crate::exec::expr_safety::is_boolean_prop_predicate(where_expr, &own)
+        {
+            return None;
+        }
+        // Keep can-raise boolean-property predicates in `edge` (never promote
+        // into `head`/`tail` interior admission, which also inspects terminal
+        // target nodes) and restrict search growth strictly forward from start
+        // on strictly directed traversals (undirected back-edges could run
+        // admission before GPM's relationship-reuse check).
+        buckets.edge.push(where_expr);
+        return Some((buckets, crate::shortest::Growth::Forward));
     }
     for conjunct in conjuncts {
         let mut vars = HashSet::new();
@@ -569,7 +637,7 @@ fn qpp_where_buckets<'p>(
             buckets.edge.push(conjunct);
         }
     }
-    Some(buckets)
+    Some((buckets, crate::shortest::Growth::BothWays))
 }
 
 /// Compile a 1-hop QPP inner node pattern (plus any promoted QPP-level
@@ -609,74 +677,7 @@ fn compile_inner_node_plan(
     }
 }
 
-/// Whether an inner node pattern's expressions (properties, inline WHERE,
-/// and label expression) read only its own variable or variables already bound in `row`.
-fn reads_only_own_or_bound(np: &NodePattern, row: &Row) -> bool {
-    let mut vars = HashSet::new();
-    if let Some(props) = &np.properties {
-        expr_vars(props, &mut vars);
-    }
-    if let Some(w) = &np.where_clause {
-        expr_vars(w, &mut vars);
-    }
-    if let Some(le) = &np.label_expr {
-        label_expr_vars(le, &mut vars);
-    }
-    vars_read_only_own_or_bound(&vars, np.variable.as_ref(), row)
-}
-
-/// The relationship pattern's inline predicate variables: the free names
-/// its property map and inline `WHERE` read — the one collection the
-/// guard's admissibility check and the admission's row-invariance fact
-/// share (ADR-0776), so one policy reads one spelling.
-pub(super) fn rel_inline_vars(rel: &RelPattern) -> HashSet<String> {
-    let mut vars = HashSet::new();
-    if let Some(props) = &rel.properties {
-        expr_vars(props, &mut vars);
-    }
-    if let Some(w) = &rel.where_clause {
-        expr_vars(w, &mut vars);
-    }
-    vars
-}
-
-/// Whether `name` matches one of `own`.
-fn is_own_name(name: &str, own: &[&relate_names::SmallName]) -> bool {
-    own.iter().any(|v| *v == name)
-}
-
-/// Whether every collected name is one of `own`: the own-name half of
-/// [`vars_read_only_own_or_bound`] — the ADR-0776 invariance question's
-/// narrower rule, shared by both relationship and QPP edge-admission compile
-/// sites so one policy reads one spelling.
-pub(super) fn vars_read_only_own(vars: &HashSet<String>, own: &[&relate_names::SmallName]) -> bool {
-    vars.iter().all(|name| is_own_name(name.as_str(), own))
-}
-
-/// Whether every collected name is `own` (when the element carries one)
-/// or already bound in `row`: the one own-or-bound rule the guard's
-/// element checks and the fold lowering read (ADR-0776). An empty
-/// collection is vacuously decidable, whatever `own`.
-pub(super) fn vars_read_only_own_or_bound(
-    vars: &HashSet<String>,
-    own: Option<&relate_names::SmallName>,
-    row: &Row,
-) -> bool {
-    let bound = row_bound(row);
-    let own_slice = own.as_slice();
-    vars.iter()
-        .all(|name| is_own_name(name.as_str(), own_slice) || bound(name.as_str()))
-}
-
-/// Whether a relationship pattern's own inline predicates — its property
-/// map and inline `WHERE` — read only the rel's own variable or names
-/// already bound in `row` (ADR-0776): the route can then decide them per
-/// relationship during the search. The node spelling above covers a
-/// node pattern's three surfaces; this one the rel's two — a rel
-/// carries no label expression, so the surfaces genuinely differ.
-fn rel_predicates_admissible(rel: &RelPattern, row: &Row) -> bool {
-    vars_read_only_own_or_bound(&rel_inline_vars(rel), rel.variable.as_ref(), row)
-}
+use super::predicate_scope::{reads_only_own_or_bound, rel_predicates_admissible};
 
 /// Whether `head` and `tail` of a 1-hop QPP are self-contained single-node
 /// patterns whose group variables do not collide with each other, the outer

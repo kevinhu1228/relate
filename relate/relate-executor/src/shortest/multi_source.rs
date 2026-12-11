@@ -69,10 +69,13 @@ impl Search<'_, '_> {
     /// ends once none is left. An origin's own node is reached at depth 0
     /// and never reported, as in the layered search.
     ///
-    /// `targets` are distinct node ids, ascending. The last level the
-    /// bound allows is not pushed out of the frontier: only a target's
-    /// arrival matters there, so each target reads its own neighbours'
-    /// lanes instead (work in the targets' degrees, not the frontier's).
+    /// `targets` are distinct node ids, ascending. Under
+    /// [`Growth::BothWays`](super::Growth::BothWays), the last level the bound
+    /// allows is not pushed out of the frontier: only a target's arrival
+    /// matters there, so each target reads its own neighbours' lanes instead
+    /// (work in the targets' degrees, not the frontier's). Under
+    /// [`Growth::Forward`](super::Growth::Forward), the final level is pushed
+    /// forward like every earlier level so targets never pull backward.
     ///
     /// A first arrival is a shortest walk, hence a trail, so each reported
     /// distance is the length of the shortest trail the layered search
@@ -96,8 +99,10 @@ impl Search<'_, '_> {
         let mut sweep = Sweep::seed(self, span, origins, active, targets)?;
         let mut depth = 0;
         while sweep.active != 0 && !sweep.frontier_nodes.is_empty() && depth < self.max {
-            // The final level the bound allows is pulled, never pushed.
-            if depth + 1 == self.max {
+            // The final level the bound allows is pulled, never pushed —
+            // unless `Growth::Forward` forbids backward predicate evaluation
+            // from targets that may not be reachable from the origins.
+            if depth + 1 == self.max && self.growth.allows_backward() {
                 sweep.pull_final()?;
             } else {
                 sweep.push_level()?;

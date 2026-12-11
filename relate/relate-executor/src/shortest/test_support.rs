@@ -27,6 +27,8 @@ pub(crate) fn search<'a, 'g>(graph: &'a ExecGraph<'g>, dir: Direction, max: u32)
         rels: None,
         edges: None,
         is_reversed: false,
+        growth: super::Growth::BothWays,
+        tallies: None,
     }
 }
 

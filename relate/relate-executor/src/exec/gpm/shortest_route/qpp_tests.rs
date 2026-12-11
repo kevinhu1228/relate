@@ -10,7 +10,7 @@ use crate::exec::test_support::{exec_autocommit, try_exec_cypher_params};
 use crate::graph::Graph;
 
 use super::fixtures::{
-    parity, parity_params, rich_mixed_graph, DirectionExt, EndpointCase, InnerPlanKind,
+    declines, parity, parity_params, rich_mixed_graph, DirectionExt, EndpointCase, InnerPlanKind,
 };
 
 #[test]
@@ -203,19 +203,6 @@ fn same_outcome(g: &Graph, q: &str) -> super::fixtures::Counts {
     counts
 }
 
-/// A pattern the route declines — a fan or loop anchor over a QPP, whose
-/// ends the route's sweep would emit in its own order, not GPM's — still
-/// answers exactly as GPM does.
-fn declines(g: &Graph, q: &str) {
-    let (routed, counts) = super::fixtures::run(g, q);
-    assert_eq!(counts.route_runs, 0, "expected decline for {q}");
-    assert_eq!(
-        super::fixtures::sorted(routed),
-        super::fixtures::gpm(g, q),
-        "{q}"
-    );
-}
-
 #[test]
 fn non_pair_qpp_anchors_match_gpm() {
     let g = rich_mixed_graph();
@@ -333,9 +320,9 @@ fn probe_qpp_where_and_edge_cases() {
         "u.id <> v.id",
         "u.age > 10 OR v.age > 30",
         "false",
+        "NOT (u.age < 15) AND v.age IS NOT NULL",
     ];
     let walker_wheres = [
-        "NOT (u.age < 15) AND v.age IS NOT NULL",
         "u.age IN [15, 25, 30, 40]",
         "startNode(r) = u",
         "endNode(r) = v",
@@ -568,11 +555,6 @@ fn a_qpp_where_never_prunes_a_hop_ahead_of_a_raising_predicate() {
         (
             hop,
             format!("{pair}) WHERE (NOT u.x) = (v.ok = true) AND v.ok = true){{1,3}} (e:N {{id: 1}}) RETURN length(p)"),
-        ),
-        // A connective with a non-boolean operand raises the same way.
-        (
-            hop,
-            format!("{pair}) WHERE (u.x AND v.ok) AND v.ok = true){{1,3}} (e:N {{id: 1}}) RETURN length(p)"),
         ),
         // A raising inner predicate: an edge conjunct (`r.w <> 999`) or a
         // promoted head conjunct (`u.ok = true`) that is false must not

@@ -22,8 +22,7 @@ use super::filters::{PathFilter, RouteFilters};
 use super::guard::{Keep, Shape};
 use super::k_select;
 use super::ladder::LadderGate;
-use super::memoised_verdicts;
-use super::qpp_filter::{bind_qpp_inner, build_edge_admission, QppFilters};
+use super::qpp_filter::{bind_qpp_inner, QppFilters};
 use super::rel_admission;
 use super::trail_walk;
 use super::RouteCaches;
@@ -83,6 +82,52 @@ pub(super) struct Route<'a> {
     qpp_filters: Option<Rc<QppFilters<'a>>>,
 }
 
+impl Drop for Route<'_> {
+    fn drop(&mut self) {
+        let (walks, hops) = self.caches.tallies.take();
+        crate::exec::count_neighbor_walks(walks);
+        crate::exec::count_hop_expands(hops);
+    }
+}
+
+impl PartitionArm {
+    /// Choose the partition driver arm for `shape`, post-lowering path filter,
+    /// and trail feed, or `None` when the route must decline to the walker.
+    ///
+    /// Declines:
+    /// - any QPP shape carrying an unlowered whole-path filter;
+    /// - any count selector under an unlowered whole-path filter;
+    /// - a trail-materializing count selector under `Growth::Forward`
+    ///   (`SHORTEST 1` / `ANY 1` normalized to `Count(Paths(1))`, which would
+    ///   otherwise enter `ClassWalk`'s reversed end ball; `k > 1` is already
+    ///   declined by `guard::route_shape`, while trail-free `counted.rs` /
+    ///   `fold.rs` serve `Paths(1)` via forward BFS).
+    fn decide(shape: &Shape<'_>, has_path_filter: bool, feed: TrailFeed) -> Option<Self> {
+        if shape.qpp_inner.is_some() && has_path_filter {
+            return None;
+        }
+        match (shape.selection.counted(), has_path_filter) {
+            (Some(_), true) => None,
+            (Some(_), false)
+                if feed == TrailFeed::Materialized && !shape.growth().allows_backward() =>
+            {
+                None
+            }
+            (Some(keep), false) => Some(Self::Counted(keep)),
+            (None, true) => Some(Self::Filtered),
+            (None, false) => Some(Self::Plain),
+        }
+    }
+}
+
+/// Whether a route entry materializes individual trails (`try_new`) or only
+/// consumes trail-free counts/lengths (`counted.rs`, `fold.rs`).
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum TrailFeed {
+    Materialized,
+    TrailFree,
+}
+
 impl<'a> Route<'a> {
     /// The fallible constructor: `None` is the route declining the pattern
     /// — the decision happens here, before the sink exists in the caller's
@@ -105,12 +150,14 @@ impl<'a> Route<'a> {
             sink.residual(),
             sink.halt_cell(),
             caches,
+            TrailFeed::Materialized,
         )
     }
 
     /// Construct a route from an explicit residual and halt cell, shared by
     /// the trail-emitting sink entry ([`Self::try_new`]) and the trail-free
     /// consumer-aware entry ([`super::counted`]).
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn try_new_with(
         ctx: ExecCtx<'a>,
         path: &'a PathPattern,
@@ -119,6 +166,7 @@ impl<'a> Route<'a> {
         residual: &'a crate::exec::pushdown::Residual<'a>,
         halt: &'a Cell<bool>,
         caches: &'a RouteCaches,
+        feed: TrailFeed,
     ) -> Option<Self> {
         let mut filters = RouteFilters::split(path, &shape, residual);
         // The route's per-relationship admission (ADR-0776): the
@@ -131,44 +179,24 @@ impl<'a> Route<'a> {
         // of the filtered trail walk.
         let prepared = rel_admission::prepare(ctx, path, &shape, row, caches, filters.path.take());
         filters.path = prepared.filter;
-        // One fact, one stage: the QPP decline and the arm decision both
-        // read the post-lowering filter. (A quantified group cannot ride
-        // the function spellings — validation rejects a quantified
-        // pattern inside `shortestPath()`/`allShortestPaths()` — so a
-        // fully-lowered filter with a QPP interior has no spelling
-        // today; the gate reads the same fact the arm does regardless.)
-        if shape.qpp_inner.is_some() && filters.path.is_some() {
-            return None;
+        let arm = PartitionArm::decide(&shape, filters.path.is_some(), feed)?;
+        // A predicate the search cannot decide against the rows it binds
+        // enumerates instead (see `predicates_decidable`). Check before
+        // building the search or QPP closures so we never discard a built route.
+        if let Some(filter) = filters.path.as_ref() {
+            if !Self::predicates_decidable(path, &shape, row, filter) {
+                return None;
+            }
         }
-        // A count selector under a whole-path predicate would have to
-        // pick its `k` among the trails that satisfy it; the
-        // length-class walk carries the per-relationship admission
-        // (ADR-0776) but not a per-trail predicate, so enumeration
-        // answers that shape.
-        let arm = match (shape.selection.counted(), filters.path.is_some()) {
-            (Some(_), true) => return None,
-            (Some(keep), false) => PartitionArm::Counted(keep),
-            (None, true) => PartitionArm::Filtered,
-            (None, false) => PartitionArm::Plain,
+        let growth = shape.growth();
+        let (qpp_filters, interior, edges) = match shape.qpp_inner.as_ref() {
+            Some(inner) => {
+                let prepared =
+                    super::qpp_filter::QppSearch::prepare(ctx, inner, shape.rel, row, caches);
+                (Some(prepared.filters), prepared.interior, prepared.edges)
+            }
+            None => (None, None, None),
         };
-        let qpp_filters = shape
-            .qpp_inner
-            .as_ref()
-            .map(|inner| Rc::new(QppFilters::prepare(ctx, inner)));
-        let interior = qpp_filters
-            .as_ref()
-            .filter(|filters| !filters.is_unconstrained())
-            .map(|filters| {
-                let filters = Rc::clone(filters);
-                memoised_verdicts(move |id: NodeId| filters.admits_node(ctx, id, row))
-            });
-        let edges = shape
-            .qpp_inner
-            .as_ref()
-            .filter(|inner| !inner.edge_where.is_empty())
-            .map(|inner| {
-                build_edge_admission(ctx, inner, shape.rel, row, caches.next_admission_id())
-            });
         let rel = shape.rel;
         let search = Search {
             graph: ctx.graph,
@@ -186,8 +214,10 @@ impl<'a> Route<'a> {
             rels: prepared.admission,
             edges,
             is_reversed: false,
+            growth,
+            tallies: Some(&caches.tallies),
         };
-        let route = Self {
+        Some(Self {
             ctx,
             path,
             row,
@@ -201,15 +231,7 @@ impl<'a> Route<'a> {
             unbounded_cap: OnceCell::new(),
             path_rung: Cell::new(None),
             emitted: Cell::new(0),
-        };
-        // A predicate the search cannot decide against the rows it binds
-        // enumerates instead (see `predicates_decidable`).
-        route
-            .filters
-            .path
-            .as_ref()
-            .is_none_or(|filter| route.predicates_decidable(filter))
-            .then_some(route)
+        })
     }
 
     /// The route's unbounded DFS cap, resolved once — the
@@ -299,13 +321,18 @@ impl<'a> Route<'a> {
     /// that satisfies it — so [`Self::run`] declines such a pattern to
     /// enumeration, which applies the predicate to the complete row instead of
     /// guessing at a partial one.
-    fn predicates_decidable(&self, filter: &PathFilter<'_>) -> bool {
-        let mut probe = self.row.clone();
+    fn predicates_decidable(
+        path: &PathPattern,
+        shape: &Shape<'_>,
+        row: &Row,
+        filter: &PathFilter<'_>,
+    ) -> bool {
+        let mut probe = row.clone();
         // Text render: the probe row's names are String.
         let element_names: Vec<String> = [
-            self.shape.start.variable.as_ref(),
-            self.shape.rel.variable.as_ref(),
-            self.shape.end.variable.as_ref(),
+            shape.start.variable.as_ref(),
+            shape.rel.variable.as_ref(),
+            shape.end.variable.as_ref(),
         ]
         .into_iter()
         .flatten()
@@ -313,7 +340,7 @@ impl<'a> Route<'a> {
         .collect();
         for name in element_names
             .into_iter()
-            .chain(self.path.path_names().map(|name| name.to_string()))
+            .chain(path.path_names().map(|name| name.to_string()))
         {
             if !probe.contains_key(&name) {
                 probe.insert(name, Value::Null);
@@ -629,7 +656,7 @@ impl<'a> Route<'a> {
             }
         }
         out.offer(self.ctx, row, || trail.iter().copied().collect())?;
-        self.emitted.set(self.emitted.get() + 1);
+        self.note_emitted();
         Ok(true)
     }
 

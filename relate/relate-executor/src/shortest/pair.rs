@@ -62,6 +62,14 @@ impl Search<'_, '_> {
     }
 }
 
+/// Single home of the shallow-intersection dispatch rule shared by
+/// [`pair`] and [`pair_distance`]: a directed, bidirectional-allowed
+/// search with `min >= 1` and `max <= 3`.
+#[inline]
+fn shallow_eligible(s: &Search<'_, '_>) -> bool {
+    s.growth.allows_backward() && s.dir != Direction::Both && s.min >= 1 && s.max <= 3
+}
+
 /// Shortest trail length from `start` to `end` (1 to `max`) without
 /// allocating a `Vec<RelId>` trail; `None` when unreachable.
 fn pair_distance(s: &Search<'_, '_>, start: NodeId, end: NodeId) -> Result<Option<u32>> {
@@ -72,7 +80,7 @@ fn pair_distance(s: &Search<'_, '_>, start: NodeId, end: NodeId) -> Result<Optio
     if s.max == 0 {
         return Ok(None);
     }
-    if s.dir != Direction::Both && s.min >= 1 && s.max <= 3 {
+    if shallow_eligible(s) {
         shallow_distance(s, start, end)
     } else {
         bidir_distance(s, start, end)
@@ -135,9 +143,8 @@ fn bidir_distance(s: &Search<'_, '_>, start: NodeId, end: NodeId) -> Result<Opti
 }
 
 /// One shortest trail from `start` to `end`, start first, of length 1 to
-/// `max`; `None` when there is none. The only home of the dispatch rule:
-/// the shallow intersection for a directed pattern with `min` 1 and `max`
-/// ≤ 3, the bidirectional BFS otherwise.
+/// `max`; `None` when there is none. Dispatches via [`shallow_eligible`] to
+/// the shallow intersection or bidirectional BFS.
 ///
 /// Precondition: `start` ≠ `end` and `min` ≤ 1. There the first meet at the
 /// shortest length is always a trail, which the bidirectional search's stop
@@ -151,7 +158,7 @@ pub(super) fn pair(s: &Search<'_, '_>, start: NodeId, end: NodeId) -> Result<Opt
     if s.max == 0 {
         return Ok(None);
     }
-    if s.dir != Direction::Both && s.min >= 1 && s.max <= 3 {
+    if shallow_eligible(s) {
         shallow(s, start, end)
     } else {
         bidir(s, start, end)
@@ -399,10 +406,12 @@ fn bidir_drive<T>(
                 break;
             }
             let gate = best.as_ref().map(|m| m.len);
-            let front_first = super::cheaper_frontier(
-                (front.layer_edges(), front.q.len(), df),
-                (back.layer_edges(), back.q.len(), db),
-            );
+            let front_first = s.growth.prefers_front(|| {
+                super::cheaper_frontier(
+                    (front.layer_edges(), front.q.len(), df),
+                    (back.layer_edges(), back.q.len(), db),
+                )
+            });
             let found = if front_first {
                 front.expand_layer(&back, hop_buf, gate)?
             } else {

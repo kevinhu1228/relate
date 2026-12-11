@@ -14,7 +14,7 @@ use crate::ctx::ExecCtx;
 use crate::exec::pushdown::expr_ready;
 use crate::pattern_walk::{
     admitted, binding, bound_node, node_candidates, node_candidates_capped,
-    point_candidates_capped, Admitted, Capped, NodeBinding,
+    node_candidates_for_want, point_candidates_capped, Admitted, Capped, NodeBinding,
 };
 use crate::shortest::dag::TrailOrder;
 use crate::shortest::Search;
@@ -246,6 +246,14 @@ impl Probed {
             Probed::Over(_) | Probed::Within(_) => None,
         }
     }
+
+    /// The funnel ask for listing this side in full, or `None` for a scan side.
+    fn listing_ask(self) -> Option<Ask> {
+        match self {
+            Probed::Over(ask) => Some(ask),
+            Probed::Scan { .. } | Probed::Within(_) => None,
+        }
+    }
 }
 
 /// The funnel entry a side is asked through — the vocabulary of
@@ -324,23 +332,23 @@ impl Route<'_> {
         let anchor = match probed {
             // Both past the bound: the fan runs from the shorter side,
             // which needs both lists in full.
-            (Probed::Over(start_ask), Probed::Over(end_ask)) => Self::listed(
-                self.listed_side(start, start_ask)?,
-                self.listed_side(end, end_ask)?,
+            (Probed::Over(start_ask), Probed::Over(end_ask)) => self.listed(
+                self.listed_side(start, Some(start_ask))?,
+                self.listed_side(end, Some(end_ask))?,
             ),
-            (Probed::Within(starts), Probed::Within(ends)) => Self::listed(starts, ends),
+            (Probed::Within(starts), Probed::Within(ends)) => self.listed(starts, ends),
             // One listed side against a side with no list (over the bound,
             // or scan territory): the fan runs from the listed side, or
             // nothing when the listed side is empty — the same empty-side
             // policy either way. The end side drives only when its list is
-            // bounded: one full-depth fan per property match must not beat
-            // the start scan's one ball per start (a non-selective map
-            // makes the backward fan pay |ends| balls).
+            // bounded and growth permits backward expansion; under
+            // `Growth::Forward`, an over-bound start is listed up to
+            // `SEEK_LIST_LIMIT` rather than fanning backward from `ends`.
             (Probed::Within(starts), far @ (Probed::Over(_) | Probed::Scan { .. })) => {
                 self.fan_or_empty(starts, Way::Forward, far.scan_side(end))?
             }
             (far @ (Probed::Over(_) | Probed::Scan { .. }), Probed::Within(ends)) => {
-                self.fan_or_empty(ends, Way::Backward, far.scan_side(start))?
+                self.end_driven(far, ends, start)?
             }
             // Neither side has a list: the start candidates fan forward —
             // through the same empty-side policy, so an empty scan is the
@@ -424,27 +432,53 @@ impl Route<'_> {
         })
     }
 
+    /// Choose fan direction from this route's [`Growth`](crate::shortest::Growth)
+    /// policy: backward only when both preferred and allowed.
+    fn fan_way(&self, preferred: Way) -> Way {
+        match preferred {
+            Way::Backward if self.search.growth.allows_backward() => Way::Backward,
+            _ => Way::Forward,
+        }
+    }
+
+    /// Anchor an over-bound or scan start against a bounded end side: an empty
+    /// end side is the empty pair in either direction; otherwise drive backward
+    /// from `ends` when growth permits, or list the start side up to
+    /// `SEEK_LIST_LIMIT` and hand both sides to [`Self::listed`].
+    fn end_driven(&self, far: Probed, ends: Side, start: &NodePattern) -> Result<Anchor> {
+        if ends.ids().is_empty() {
+            return Ok(Self::empty_pair());
+        }
+        match self.fan_way(Way::Backward) {
+            Way::Backward => self.fan_or_empty(ends, Way::Backward, far.scan_side(start)),
+            Way::Forward => {
+                let starts = self.listed_side(start, far.listing_ask())?;
+                Ok(self.listed(starts, ends))
+            }
+        }
+    }
+
     /// Both endpoints as listed sides: the pair product while it is within
-    /// [`SEEK_PAIR_LIMIT`], else a fan from the shorter side (fewer
-    /// full-depth balls), the other side being its far set. An empty side
-    /// makes the product empty.
-    fn listed(starts: Side, ends: Side) -> Anchor {
+    /// [`SEEK_PAIR_LIMIT`], else a fan from the preferred shorter side (unless
+    /// [`Self::fan_way`] constrains growth to forward), the other side being
+    /// its far set. An empty side makes the product empty.
+    fn listed(&self, starts: Side, ends: Side) -> Anchor {
         let (s, e) = (starts.ids().len(), ends.ids().len());
         if s == 0 || e == 0 {
             Self::empty_pair()
         } else if Anchor::fits_pair(&starts, &ends) {
             Anchor::Pair { starts, ends }
-        } else if e < s {
-            Anchor::Fan {
-                far: far_set(starts.ids()),
-                origins: ends,
-                way: Way::Backward,
-            }
         } else {
+            let preferred = if e < s { Way::Backward } else { Way::Forward };
+            let way = self.fan_way(preferred);
+            let (origins, far_side) = match way {
+                Way::Forward => (starts, ends),
+                Way::Backward => (ends, starts),
+            };
             Anchor::Fan {
-                far: far_set(ends.ids()),
-                origins: starts,
-                way: Way::Forward,
+                far: far_set(far_side.ids()),
+                origins,
+                way,
             }
         }
     }
@@ -548,28 +582,42 @@ impl Route<'_> {
         bound_node(np, self.row)
     }
 
-    /// A probed-over side's full list, through the capped funnel: a side
-    /// matching more than `limit` nodes is refused with the typed capacity
-    /// error (ADR-0567) — never truncated, never listed unbounded. The
-    /// funnel's contract is ascending and deduplicated, so the list needs
-    /// no re-sorting. The ask is the one the probe handed over
-    /// ([`Probed::Over`]): the listing re-asks through the same entry,
-    /// never a re-derived sizing.
-    fn listed_side(&self, np: &NodePattern, ask: Ask) -> Result<Side> {
+    /// A side's full list, bounded by `SEEK_LIST_LIMIT` (ADR-0567): an
+    /// over-bound probe hands `Some(ask)` so the listing re-asks through the
+    /// same entry; a scan side hands `None` and streams at most `limit + 1`
+    /// candidates without materializing an unbounded population. Any side
+    /// exceeding `limit` fails with the typed capacity refusal.
+    fn listed_side(&self, np: &NodePattern, ask: Option<Ask>) -> Result<Side> {
         let limit = list_limit();
-        let capped = self.asked(np, ask, limit)?.ok_or_else(|| {
-            Error::internal("shortest-path route: a probed side lost its point seek")
-        })?;
-        Ok(match capped {
-            Capped::Within(ids) => Side::Many(ids),
-            // Over the bound: the first count past it is `limit + 1`.
-            Capped::Over => {
-                return Err(Error::capacity_seek_candidates(
-                    limit as u64 + 1,
-                    limit as u64,
-                ))
+        let capped = match ask {
+            Some(ask) => self.asked(np, ask, limit)?.ok_or_else(|| {
+                Error::internal("shortest-path route: a probed side lost its point seek")
+            })?,
+            None => {
+                let ExecCtx { graph, params, .. } = self.ctx;
+                let ids = node_candidates_for_want(
+                    graph,
+                    np,
+                    self.row,
+                    params,
+                    &self.filters.endpoint,
+                    Some(limit + 1),
+                )?;
+                if ids.len() > limit {
+                    Capped::Over
+                } else {
+                    Capped::Within(ids)
+                }
             }
-        })
+        };
+        match capped {
+            Capped::Within(ids) => Ok(Side::Many(ids)),
+            // Over the bound: the first count past it is `limit + 1`.
+            Capped::Over => Err(Error::capacity_seek_candidates(
+                limit as u64 + 1,
+                limit as u64,
+            )),
+        }
     }
 
     /// The ask-to-entry dispatch, the one table ([`Ask`]'s two

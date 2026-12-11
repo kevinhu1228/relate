@@ -19,7 +19,8 @@ use crate::row::Row;
 use crate::shortest::RelAdmission;
 
 use super::filters::PathFilter;
-use super::guard::{rel_inline_vars, vars_read_only_own, vars_read_only_own_or_bound, Shape};
+use super::guard::Shape;
+use super::predicate_scope::{predicates_row_invariant, vars_read_only_own_or_bound};
 use super::{memoised_verdicts, RouteCaches};
 
 /// Which universal fold a lowered conjunct is (ADR-0776): the
@@ -149,18 +150,17 @@ fn build<'a>(
 /// ([`crate::eval::row_stable`]) is likewise row-varying: its verdicts
 /// differ per row, so its reach sets cannot be shared.
 fn own_vars_only(rel: &RelPattern, folds: &[LoweredFold<'_>]) -> bool {
-    let rel_vars = rel_inline_vars(rel);
-    let pattern_ok = vars_read_only_own(&rel_vars, rel.variable.as_ref().as_slice())
-        && [rel.properties.as_ref(), rel.where_clause.as_ref()]
+    let rel_binders = rel.variable.as_ref().map(|v| [v]);
+    let pattern_ok = predicates_row_invariant(
+        [rel.properties.as_ref(), rel.where_clause.as_ref()]
             .into_iter()
-            .flatten()
-            .all(crate::eval::row_stable);
+            .flatten(),
+        rel_binders.as_ref().map_or(&[], <[_; 1]>::as_slice),
+    );
     pattern_ok
-        && folds.iter().all(|fold| {
-            let mut vars = HashSet::new();
-            expr_vars(fold.body, &mut vars);
-            vars_read_only_own(&vars, &[&fold.ident]) && crate::eval::row_stable(fold.body)
-        })
+        && folds
+            .iter()
+            .all(|fold| predicates_row_invariant(std::iter::once(fold.body), &[&fold.ident]))
 }
 
 /// The pattern's inline rel `WHERE` over one relationship — the strict

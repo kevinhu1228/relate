@@ -37,6 +37,7 @@ mod fold_acc;
 mod guard;
 mod k_select;
 mod ladder;
+mod predicate_scope;
 mod qpp_filter;
 mod reach_cache;
 mod rel_admission;
@@ -65,6 +66,9 @@ pub(crate) struct RouteCaches {
     /// Reusable bidirectional BFS scratchpad hoisted across this clause's
     /// input rows.
     pub(super) bfs: RefCell<crate::shortest::BfsScratch>,
+    /// Clause-hoisted PROFILE read tallies filled by `shortest` and flushed
+    /// once per route run on drop.
+    pub(super) tallies: crate::shortest::SearchTallies,
     /// The serial ids of this clause's routes' per-relationship
     /// admissions (ADR-0776): the reach cache names one route's
     /// admission by the id it was minted, so the identity is
@@ -143,6 +147,8 @@ mod k_tests;
 mod parity_tests;
 #[cfg(test)]
 mod postfilter_tests;
+#[cfg(test)]
+mod qpp_growth_tests;
 #[cfg(test)]
 mod qpp_tests;
 #[cfg(test)]
@@ -308,8 +314,8 @@ fn run_route<'a>(
     let Some(route) = Route::try_new(ctx, path, row, shape, &sink, caches) else {
         return Ok(false);
     };
-    route.run(&mut sink)?;
-    caches.served.set(true);
     note_route_run();
+    caches.served.set(true);
+    route.run(&mut sink)?;
     Ok(true)
 }

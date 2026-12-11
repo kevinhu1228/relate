@@ -282,18 +282,20 @@ impl Search<'_, '_> {
             if next > u64::from(self.max) {
                 return Ok(None);
             }
-            let start_first = super::cheaper_frontier(
-                (
-                    from_start.layer_edges(self),
-                    from_start.frontier.len(),
-                    from_start.depth,
-                ),
-                (
-                    from_end.layer_edges(&back),
-                    from_end.frontier.len(),
-                    from_end.depth,
-                ),
-            );
+            let start_first = self.growth.prefers_front(|| {
+                super::cheaper_frontier(
+                    (
+                        from_start.layer_edges(self),
+                        from_start.frontier.len(),
+                        from_start.depth,
+                    ),
+                    (
+                        from_end.layer_edges(&back),
+                        from_end.frontier.len(),
+                        from_end.depth,
+                    ),
+                )
+            });
             let meets = if start_first {
                 self.grow_to_meets(&mut from_start, &from_end)?
             } else {

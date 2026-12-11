@@ -232,16 +232,21 @@ pub(crate) struct ClassWalk<'a, 'g> {
 }
 
 impl<'a, 'g> ClassWalk<'a, 'g> {
-    /// The enumerator of `search`'s trails from `start` to `end`.
-    pub(crate) fn new(search: &'a Search<'a, 'g>, start: NodeId, end: NodeId) -> Self {
-        Self {
+    /// The enumerator of `search`'s trails from `start` to `end`, or `None`
+    /// when `search.growth` forbids backward expansion (a `ClassWalk` relies on
+    /// an end-anchored reversed distance ball for pruning).
+    pub(crate) fn try_new(search: &'a Search<'a, 'g>, start: NodeId, end: NodeId) -> Option<Self> {
+        if !search.growth.allows_backward() {
+            return None;
+        }
+        Some(Self {
             search,
             start,
             end,
             ball: Ball::recording(search.reversed(), end),
             start_ball: Ball::counting(search.clone(), start),
             cut: true,
-        }
+        })
     }
 
     /// Grow the two balls, the smaller frontier first, until their radii sum
@@ -307,6 +312,12 @@ impl<'a, 'g> ClassWalk<'a, 'g> {
     /// longest trail instead of the relationship count.
     pub(crate) fn complete(&self) -> bool {
         !self.cut
+    }
+
+    /// Whether no further length class can produce a trail (either `(start, end)`
+    /// is proven unreachable or the last walk proved no longer trail exists).
+    pub(crate) fn no_more_classes(&self) -> bool {
+        self.unreachable() || self.complete()
     }
 
     /// Whether a hop onto `next` with `remaining` relationships to go can

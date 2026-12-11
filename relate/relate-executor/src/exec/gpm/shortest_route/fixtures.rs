@@ -203,6 +203,14 @@ pub(super) fn parity(g: &Graph, q: &str) -> Counts {
     parity_params(g, q, &BTreeMap::new())
 }
 
+/// Assert that the route declines `q` (`route_runs == 0`) while the GPM
+/// fallback still answers identically to forced GPM (order-insensitive).
+pub(super) fn declines(g: &Graph, q: &str) {
+    let (routed, counts) = run(g, q);
+    assert_eq!(counts.route_runs, 0, "expected decline for {q}");
+    assert_eq!(sorted(routed), gpm(g, q), "{q}");
+}
+
 /// [`parity`] with statement parameters.
 pub(super) fn parity_params(g: &Graph, q: &str, params: &BTreeMap<String, Value>) -> Counts {
     let (routed, counts) = counting(|| try_exec_cypher_params(g, q, params));

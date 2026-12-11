@@ -119,9 +119,16 @@ pub(crate) fn try_fold_shortest_return(ctx: &FoldCtx<'_>) -> Result<Option<Folde
         if !shape.selection.all() {
             return Ok(None);
         }
-        let Some(route) =
-            Route::try_new_with(exec_ctx, path, &probe, shape, &residual, &halt, &caches)
-        else {
+        let Some(route) = Route::try_new_with(
+            exec_ctx,
+            path,
+            &probe,
+            shape,
+            &residual,
+            &halt,
+            &caches,
+            super::route::TrailFeed::TrailFree,
+        ) else {
             return Ok(None);
         };
         if route.admits_counted(path).is_none() {

@@ -26,7 +26,7 @@
 //! every followed relationship is one cancellation check (ADR-0111,
 //! ADR-0757), and every followed relationship one counted expansion.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashSet;
 use std::rc::Rc;
 
@@ -237,6 +237,57 @@ impl<'a> EdgeAdmission<'a> {
     }
 }
 
+/// Expansion-direction policy for shortest-path searches.
+///
+/// `BothWays` allows bidirectional BFS, shallow intersection, backward fan
+/// anchoring, and final-level pull in multi-source sweeps. `Forward` restricts
+/// every strategy to expand strictly forward from `start` so fallible QPP
+/// predicates never inspect nodes unreachable from `start`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum Growth {
+    #[default]
+    BothWays,
+    Forward,
+}
+
+impl Growth {
+    /// Whether backward expansion from `end` / targets is permitted.
+    #[inline]
+    pub(crate) fn allows_backward(self) -> bool {
+        matches!(self, Self::BothWays)
+    }
+
+    /// Whether the next BFS step should expand the forward frontier: always
+    /// `true` under [`Growth::Forward`], otherwise delegated to `cheaper`.
+    #[inline]
+    pub(super) fn prefers_front(self, cheaper: impl FnOnce() -> bool) -> bool {
+        !self.allows_backward() || cheaper()
+    }
+}
+
+/// Clause-hoisted PROFILE read tallies accumulated inside `shortest` and
+/// flushed once per route run by `exec::gpm::shortest_route`, keeping
+/// `shortest` free of any dependency on `crate::exec`.
+#[derive(Default)]
+pub(crate) struct SearchTallies {
+    walks: Cell<u64>,
+    hops: Cell<u64>,
+}
+
+impl SearchTallies {
+    #[inline]
+    fn record(&self, walks: u64, hops: u64) {
+        self.walks.set(self.walks.get().saturating_add(walks));
+        self.hops.set(self.hops.get().saturating_add(hops));
+    }
+
+    /// Take and reset the accumulated `(neighbor_walks, hop_expands)` pair.
+    #[inline]
+    pub(crate) fn take(&self) -> (u64, u64) {
+        (self.walks.replace(0), self.hops.replace(0))
+    }
+}
+
 /// What one pattern's searches follow. Every search returns trails of at
 /// least one relationship and assumes `min` ≤ 1 (ADR-0189 sends larger
 /// minimums to enumeration): callers answer `min` = 0 with the zero-length
@@ -282,6 +333,12 @@ pub(crate) struct Search<'a, 'g> {
     /// direction (flipped by [`Self::reversed`]), so [`Self::admits_edge`]
     /// orients `(from, to)` back to `(head, tail)`.
     pub is_reversed: bool,
+    /// Expansion-direction policy: `BothWays` for raise-free predicates,
+    /// `Forward` when a QPP predicate may raise on unreachable nodes.
+    pub growth: Growth,
+    /// Optional clause-hoisted PROFILE read tallies shared across derived
+    /// searches (`reversed`) and flushed once per route run by the caller.
+    pub tallies: Option<&'a SearchTallies>,
 }
 
 impl Search<'_, '_> {
@@ -433,13 +490,22 @@ impl Search<'_, '_> {
             .try_for_each_hop_batch(node, dir, &self.types, buf, |hops| {
                 self.graph.cancel_ticks_n(hops.len())?;
                 note_expands(hops.len());
-                if !self.filters_rels() && !self.filters_edges() {
-                    return f(hops);
-                }
-                for hop in hops {
-                    if self.admits_rel(hop.rid)? && self.admits_edge(node, hop.rid, hop.peer)? {
-                        f(std::slice::from_ref(hop))?;
+                let walks = hops.len() as u64;
+                let admitted = if !self.filters_rels() && !self.filters_edges() {
+                    f(hops)?;
+                    walks
+                } else {
+                    let mut count = 0u64;
+                    for hop in hops {
+                        if self.admits_rel(hop.rid)? && self.admits_edge(node, hop.rid, hop.peer)? {
+                            count += 1;
+                            f(std::slice::from_ref(hop))?;
+                        }
                     }
+                    count
+                };
+                if let Some(t) = self.tallies {
+                    t.record(walks, admitted);
                 }
                 Ok(())
             })

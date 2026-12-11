@@ -205,16 +205,33 @@ pub(crate) fn cannot_fail_on(expr: &Expr, row: &Row, graph: &ExecGraph<'_>) -> b
     }
 }
 
-/// Whether evaluating the predicate `conjunct` can never raise, over whatever
-/// the caller calls `own` (its element variables; no row in hand): a
-/// boolean-typed expression — a boolean literal or null, `AND` / `OR` /
-/// `XOR` of such, or an equality / ordering comparison between literals,
-/// parameters and properties of an own variable (a comparison of
-/// incomparable values is null, never an error). A bare variable or
-/// property in predicate position raises on a non-boolean; so do unary
-/// operators, `IN`, arithmetic, regex, functions and subqueries, and a
-/// property of an outer binding.
-pub(crate) fn cannot_raise_over(conjunct: &Expr, own: &dyn Fn(&str) -> bool) -> bool {
+/// How a predicate expression may fail when evaluated over a single hop's
+/// own variables (`own`).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PredicateSafety {
+    /// Never raises a runtime error regardless of property types.
+    RaiseFree,
+    /// May only raise `InvalidArgumentType` on a non-boolean own-variable
+    /// property value (`x.ok`, `NOT x.bad`, and `AND`/`OR`/`XOR` over them).
+    BoolPropOnly,
+    /// May raise arbitrary runtime errors (division by zero, arithmetic type
+    /// errors, external variable reads, etc.).
+    Fallible,
+}
+
+impl PredicateSafety {
+    fn combine(self, other: Self) -> Self {
+        match (self, other) {
+            (Self::Fallible, _) | (_, Self::Fallible) => Self::Fallible,
+            (Self::BoolPropOnly, _) | (_, Self::BoolPropOnly) => Self::BoolPropOnly,
+            (Self::RaiseFree, Self::RaiseFree) => Self::RaiseFree,
+        }
+    }
+}
+
+/// Single recursive classifier over `Expr` from which both
+/// [`cannot_raise_over`] and [`is_boolean_prop_predicate`] are derived.
+fn classify_predicate(expr: &Expr, own: &dyn Fn(&str) -> bool) -> PredicateSafety {
     fn operand(e: &Expr, own: &dyn Fn(&str) -> bool) -> bool {
         match e {
             e if e.is_seek_const() => true,
@@ -225,13 +242,34 @@ pub(crate) fn cannot_raise_over(conjunct: &Expr, own: &dyn Fn(&str) -> bool) -> 
             _ => false,
         }
     }
-    match conjunct {
-        Expr::Null | Expr::Bool(_) => true,
+    match expr {
+        Expr::Null | Expr::Bool(_) => PredicateSafety::RaiseFree,
+        Expr::Property { .. } => {
+            if property_root(expr).is_some_and(|v| v.with_str(own)) {
+                PredicateSafety::BoolPropOnly
+            } else {
+                PredicateSafety::Fallible
+            }
+        }
+        Expr::Unary {
+            op: UnaryOp::IsNull | UnaryOp::IsNotNull,
+            expr,
+        } => {
+            if operand(expr, own) {
+                PredicateSafety::RaiseFree
+            } else {
+                PredicateSafety::Fallible
+            }
+        }
+        Expr::Unary {
+            op: UnaryOp::Not,
+            expr,
+        } => classify_predicate(expr, own),
         Expr::Binary {
             op: BinaryOp::And | BinaryOp::Or | BinaryOp::Xor,
             left,
             right,
-        } => cannot_raise_over(left, own) && cannot_raise_over(right, own),
+        } => classify_predicate(left, own).combine(classify_predicate(right, own)),
         Expr::Binary {
             op:
                 BinaryOp::Eq
@@ -242,9 +280,37 @@ pub(crate) fn cannot_raise_over(conjunct: &Expr, own: &dyn Fn(&str) -> bool) -> 
                 | BinaryOp::Gte,
             left,
             right,
-        } => operand(left, own) && operand(right, own),
-        _ => false,
+        } => {
+            if operand(left, own) && operand(right, own) {
+                PredicateSafety::RaiseFree
+            } else {
+                PredicateSafety::Fallible
+            }
+        }
+        _ => PredicateSafety::Fallible,
     }
+}
+
+/// Whether evaluating the predicate `conjunct` can never raise, over whatever
+/// the caller calls `own` (its element variables; no row in hand): a
+/// boolean-typed expression — a boolean literal or null, `IS NULL` / `IS NOT
+/// NULL`, `NOT` / `AND` / `OR` / `XOR` of such, or an equality / ordering
+/// comparison between literals, parameters and properties of an own variable
+/// (a comparison of incomparable values is null, never an error). A bare
+/// variable or property in predicate position raises on a non-boolean; so do
+/// `IN`, arithmetic, regex, functions and subqueries, and a property of an
+/// outer binding.
+pub(crate) fn cannot_raise_over(conjunct: &Expr, own: &dyn Fn(&str) -> bool) -> bool {
+    classify_predicate(conjunct, own) == PredicateSafety::RaiseFree
+}
+
+/// Whether `expr` is a boolean-valued predicate built only from raise-free
+/// predicates ([`cannot_raise_over`]) and own-variable property reads
+/// (`x.ok`, `NOT x.bad`, and `AND`/`OR`/`XOR` combinations). Such predicates
+/// can only raise `InvalidArgumentType` on a non-boolean property value, so
+/// evaluating strictly forward from `start` preserves exact error semantics.
+pub(crate) fn is_boolean_prop_predicate(expr: &Expr, own: &dyn Fn(&str) -> bool) -> bool {
+    classify_predicate(expr, own) != PredicateSafety::Fallible
 }
 
 #[cfg(test)]

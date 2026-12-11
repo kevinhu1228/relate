@@ -3,7 +3,6 @@
 use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
 use std::collections::HashSet;
-use std::ops::ControlFlow;
 
 use relate_core::{CancelToken, Namespace, NodeId, RelId, Result, TransactionClock, Value};
 use relate_planner::LogicalPlan;
@@ -811,110 +810,6 @@ impl<'a> ExecGraph<'a> {
         }
         out
     }
-
-    /// Stream live node ids in `range` in chunks of at most `chunk_size`,
-    /// optionally filtered to `label_id`. Neither the `IdVec` read lock nor
-    /// the write-scratch `RefCell` borrow is held across `f`.
-    pub(crate) fn for_each_node_chunk_in_range(
-        &self,
-        range: NodeScanRange,
-        chunk_size: usize,
-        label_id: Option<u32>,
-        mut f: impl FnMut(&[NodeId]) -> Result<ControlFlow<()>>,
-    ) -> Result<()> {
-        let Some(cell) = self.scratch else {
-            return self.base.for_each_node_chunk_in_range_at(
-                range,
-                self.pinned_ts,
-                chunk_size,
-                label_id,
-                |chunk| match f(chunk) {
-                    Ok(ControlFlow::Continue(())) => ControlFlow::Continue(()),
-                    Ok(ControlFlow::Break(())) => ControlFlow::Break(Ok(())),
-                    Err(e) => ControlFlow::Break(Err(e)),
-                },
-            );
-        };
-
-        let (ts, skip_in_dense, mut overlay_tail) = {
-            let s = cell.borrow();
-            let mut skip: HashSet<NodeId> =
-                HashSet::with_capacity(s.batch.deleted_nodes.len() + s.batch.nodes.len());
-            skip.extend(s.batch.deleted_nodes.iter().copied());
-            skip.extend(s.batch.nodes.keys().copied());
-            let mut tail = Vec::new();
-            if range.include_overflow {
-                let label_name = label_id.map(|lid| self.base.label_name(lid));
-                for (&id, node) in &s.batch.nodes {
-                    if !s.batch.deleted_nodes.contains(&id)
-                        && label_name
-                            .as_deref()
-                            .is_none_or(|name| node.labels.iter().any(|l| l == name))
-                    {
-                        tail.push(id);
-                    }
-                }
-            }
-            (s.snapshot_ts(), skip, tail)
-        };
-        overlay_tail.sort_unstable();
-        overlay_tail.dedup();
-
-        let step = chunk_size.max(1);
-        let mut buf = Vec::with_capacity(step);
-        let mut halted = false;
-        self.base
-            .for_each_node_chunk_in_range_at(range, ts, step, label_id, |chunk| {
-                if let Err(e) = self.cancel_tick() {
-                    return ControlFlow::Break(Err(e));
-                }
-                buf.clear();
-                buf.extend_from_slice(chunk);
-                if !skip_in_dense.is_empty() {
-                    buf.retain(|id| !skip_in_dense.contains(id));
-                }
-                if buf.is_empty() {
-                    return ControlFlow::Continue(());
-                }
-                match f(&buf) {
-                    Ok(ControlFlow::Continue(())) => ControlFlow::Continue(()),
-                    Ok(ControlFlow::Break(())) => {
-                        halted = true;
-                        ControlFlow::Break(Ok(()))
-                    }
-                    Err(e) => ControlFlow::Break(Err(e)),
-                }
-            })?;
-
-        if !halted && range.include_overflow {
-            for slice in overlay_tail.chunks(step) {
-                self.cancel_tick()?;
-                if let ControlFlow::Break(()) = f(slice)? {
-                    break;
-                }
-            }
-        }
-        Ok(())
-    }
-
-    /// Stream every live node id across the full store in chunks of at most
-    /// `chunk_size`, stopping early on `ControlFlow::Break(())`.
-    pub(crate) fn for_each_node_chunk(
-        &self,
-        chunk_size: usize,
-        f: impl FnMut(&[NodeId]) -> Result<ControlFlow<()>>,
-    ) -> Result<()> {
-        self.for_each_node_chunk_in_range(
-            NodeScanRange {
-                start: 0,
-                end: self.base.node_scan_span(),
-                include_overflow: true,
-            },
-            chunk_size,
-            None,
-            f,
-        )
-    }
 }
 
 mod adjacency;
@@ -954,6 +849,7 @@ mod allocator_exhaustion_tests;
 pub(crate) mod batch_commit_tests;
 #[cfg(test)]
 mod budget_tests;
+mod id_scan;
 #[cfg(test)]
 mod materialize_tests;
 #[cfg(test)]

@@ -21,11 +21,19 @@ pub(crate) fn drop_id_order_over_node_scan(clauses: &mut [Clause]) {
         group_by: None,
         items,
         order,
-        ..
+        skip,
+        limit,
     }] = clauses
     else {
         return;
     };
+    // Keep `ORDER BY id(n) ASC` when both `SKIP` and `LIMIT` are present so
+    // the executor routes the page into its bounded `TopKWindow` and takes the
+    // O(1) dense `SKIP` jump (REL8-3014); a `SKIP`-only query has no bounded
+    // window, so dropping the sort still avoids an unbounded sort.
+    if skip.is_some() && limit.is_some() {
+        return;
+    }
     let Some(var) = whole_population_node_var(matching) else {
         return;
     };

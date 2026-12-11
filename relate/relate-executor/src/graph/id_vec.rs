@@ -525,33 +525,55 @@ impl<T> IdVec<T> {
         keys
     }
 
-    /// Fill `out` with up to `chunk_size` dense ids in `*cursor..end` whose
-    /// slot satisfies `keep`, advancing `*cursor` past the scanned prefix.
-    /// Acquires `slots.read()` once and drops it before returning, so the
-    /// caller can process `out` without holding the store lock.
-    pub(super) fn fill_chunk_in_range(
+    /// Fill `out` with up to `chunk_size` dense ids in ascending (`*cursor..bound`)
+    /// or descending (`bound..*cursor`) order whose slot satisfies `keep`,
+    /// advancing `*cursor` past the scanned slice. Acquires `slots.read()` once
+    /// and drops it before returning.
+    pub(super) fn fill_chunk_in_range_dir(
         &self,
         cursor: &mut usize,
-        end: usize,
+        bound: usize,
         chunk_size: usize,
+        descending: bool,
         mut keep: impl FnMut(&T) -> bool,
         out: &mut Vec<i64>,
     ) {
         out.clear();
         let target = chunk_size.max(1);
         let store = self.slots.read().expect("id store lock");
-        let limit = end.min(store.dense.len());
-        while *cursor < limit && out.len() < target {
-            let idx = *cursor;
-            *cursor += 1;
-            if store.dense[idx].as_ref().is_some_and(&mut keep) {
-                let id = i64::try_from(idx).expect("a dense id fits i64");
-                out.push(id);
+        let dense_len = store.dense.len();
+        if descending {
+            let mut idx = (*cursor).min(dense_len);
+            while idx > bound && out.len() < target {
+                idx -= 1;
+                if store.dense[idx].as_ref().is_some_and(&mut keep) {
+                    out.push(i64::try_from(idx).expect("a dense id fits i64"));
+                }
+            }
+            *cursor = idx;
+        } else {
+            let limit = bound.min(dense_len);
+            while *cursor < limit && out.len() < target {
+                let idx = *cursor;
+                *cursor += 1;
+                if store.dense[idx].as_ref().is_some_and(&mut keep) {
+                    out.push(i64::try_from(idx).expect("a dense id fits i64"));
+                }
+            }
+            if *cursor >= limit {
+                *cursor = (*cursor).max(bound);
             }
         }
-        if *cursor >= limit {
-            *cursor = (*cursor).max(end);
-        }
+    }
+
+    /// Whether the overflow side-map currently holds any entry.
+    pub(super) fn has_overflow(&self) -> bool {
+        !self
+            .slots
+            .read()
+            .expect("id store lock")
+            .overflow
+            .is_empty()
     }
 
     /// Collect all overflow side-map ids satisfying `keep` into `out`,
@@ -760,7 +782,7 @@ mod tests {
         let empty: IdVec<u64> = IdVec::new();
         let mut cursor = 0;
         let mut out = Vec::new();
-        empty.fill_chunk_in_range(&mut cursor, empty.span(), 1024, |_| true, &mut out);
+        empty.fill_chunk_in_range_dir(&mut cursor, empty.span(), 1024, false, |_| true, &mut out);
         assert!(out.is_empty());
         assert_eq!(cursor, 0);
         empty.collect_overflow(|_| true, &mut out);
@@ -785,7 +807,14 @@ mod tests {
             let mut seen = Vec::new();
             let mut buf = Vec::with_capacity(1024);
             while cursor < span {
-                ids.fill_chunk_in_range(&mut cursor, span, 1024, |v| *v % 2 == 1, &mut buf);
+                ids.fill_chunk_in_range_dir(
+                    &mut cursor,
+                    span,
+                    1024,
+                    false,
+                    |v| *v % 2 == 1,
+                    &mut buf,
+                );
                 assert!(buf.len() <= 1024);
                 seen.extend_from_slice(&buf);
             }

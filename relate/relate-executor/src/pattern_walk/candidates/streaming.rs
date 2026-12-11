@@ -40,7 +40,9 @@ fn stream_with_tail(
             )
         },
         |stream| match stream {
-            CandidateStream::AllNodes | CandidateStream::LabelUnion(_) => 0,
+            CandidateStream::AllNodes
+            | CandidateStream::IdRange(_)
+            | CandidateStream::LabelUnion(_) => 0,
             CandidateStream::Ids(ids) => ids.len(),
         },
     )

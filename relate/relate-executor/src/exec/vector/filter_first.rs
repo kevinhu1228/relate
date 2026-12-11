@@ -106,7 +106,9 @@ fn engages(ctx: ExecCtx<'_>, stream: &CandidateStream, label: &str, dim: usize) 
             let population = ctx.graph.base().label_count(label) as f64;
             (ids.len() as f64) <= retained_fraction_bound(dim) * population
         }
-        CandidateStream::AllNodes | CandidateStream::LabelUnion(_) => true,
+        CandidateStream::AllNodes
+        | CandidateStream::IdRange(_)
+        | CandidateStream::LabelUnion(_) => true,
     }
 }
 
@@ -286,7 +288,9 @@ fn companion_engages(ctx: ExecCtx<'_>, stream: &CandidateStream, label: &str, di
             let population = ctx.graph.base().label_count(label) as f64;
             (ids.len() as f64) <= companion_retained_fraction_bound(dim) * population
         }
-        CandidateStream::AllNodes | CandidateStream::LabelUnion(_) => false,
+        CandidateStream::AllNodes
+        | CandidateStream::IdRange(_)
+        | CandidateStream::LabelUnion(_) => false,
     }
 }
 

@@ -4,16 +4,23 @@
 use relate_ir::{var_prop, Expr, OrderItem, Projection};
 use relate_names::SmallName;
 
-use super::expr_safety::{cannot_fail_over_node, id_call_variable};
+use super::expr_safety::{cannot_fail_over_node, collect_safe_element_vars, id_call_variable};
 use crate::graph::Extremum;
 
-/// What a start-node candidate stream is ordered by — the first sort key of
-/// a window the walk may stop once it is full.
+/// What a start-node or relationship candidate stream is ordered by — the first
+/// sort key of a window the walk may stop once it is full.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum OrderBasis {
-    /// `id(var)` ascending: the order an id-ordered label scan delivers. A
-    /// full window stops the scan at once — no later id enters it.
-    Id(SmallName),
+    /// `id(var)` ascending (`Min`) or descending (`Max`): the order an
+    /// id-ordered node or relationship scan delivers. A full window stops the
+    /// scan at once — no later id enters it. `extra_vars` names any other
+    /// variables projected by safe element expressions (e.g. `a`, `b` in
+    /// `MATCH (a)-[r]->(b) RETURN id(r), id(a), id(b) ORDER BY id(r)`).
+    Id {
+        var: SmallName,
+        direction: Extremum,
+        extra_vars: Vec<SmallName>,
+    },
     /// `var.key` from its smallest (`Min`) or largest (`Max`) end: the order a range index walk
     /// delivers its buckets in. A full window stops the walk at a bucket
     /// boundary, where every later candidate is strictly worse on the first
@@ -29,7 +36,7 @@ impl OrderBasis {
     /// The node variable the basis orders.
     pub(crate) fn var(&self) -> &SmallName {
         match self {
-            OrderBasis::Id(var) | OrderBasis::Property { var, .. } => var,
+            OrderBasis::Id { var, .. } | OrderBasis::Property { var, .. } => var,
         }
     }
 }
@@ -41,9 +48,9 @@ impl OrderBasis {
 /// item and every key is an expression over the one node that cannot fail:
 /// the stream stops reading rows past the page, so an expression that could
 /// raise on one of them keeps the full scan. A first key `id(var)` ascending
-/// is an id basis (further keys are not tolerated: ties on an id do not
-/// exist, so none appear); a first key `var.key` either way is a property
-/// basis, and later keys break ties inside a bucket.
+/// or descending is an id basis (further keys are not tolerated: ties on an
+/// id do not exist, so none appear); a first key `var.key` either way is a
+/// property basis, and later keys break ties inside a bucket.
 pub(crate) fn order_basis_of(
     order: &[OrderItem],
     items: &[Projection],
@@ -53,23 +60,53 @@ pub(crate) fn order_basis_of(
         return None;
     }
     let first = order.first()?;
-    let (var, basis) = match (id_call_variable(&first.expr), var_prop(&first.expr)) {
-        (Some(var), _) if first.ascending && order.len() == 1 => (var, OrderBasis::Id(var.clone())),
-        (None, Some((var, key))) => (
-            var,
-            OrderBasis::Property {
-                var: var.clone(),
-                key: key.clone(),
-                direction: if first.ascending {
-                    Extremum::Min
-                } else {
-                    Extremum::Max
-                },
-            },
-        ),
-        _ => return None,
+    let direction = if first.ascending {
+        Extremum::Min
+    } else {
+        Extremum::Max
     };
+    if let Some(var) = id_call_variable(&first.expr) {
+        return id_basis_of(var, direction, items, order);
+    }
+    let (var, key) = var_prop(&first.expr)?;
+    property_basis_of(var, key, direction, items, order)
+}
+
+fn id_basis_of(
+    var: &SmallName,
+    direction: Extremum,
+    items: &[Projection],
+    order: &[OrderItem],
+) -> Option<OrderBasis> {
+    if order.len() != 1 {
+        return None;
+    }
+    let mut extra_vars = Vec::new();
+    for item in items {
+        if !collect_safe_element_vars(&item.expr, var, &mut extra_vars) {
+            return None;
+        }
+    }
+    Some(OrderBasis::Id {
+        var: var.clone(),
+        direction,
+        extra_vars,
+    })
+}
+
+fn property_basis_of(
+    var: &SmallName,
+    key: &SmallName,
+    direction: Extremum,
+    items: &[Projection],
+    order: &[OrderItem],
+) -> Option<OrderBasis> {
     let safe = |expr: &Expr| cannot_fail_over_node(expr, var);
-    (items.iter().all(|item| safe(&item.expr)) && order.iter().all(|key| safe(&key.expr)))
-        .then_some(basis)
+    (items.iter().all(|item| safe(&item.expr)) && order.iter().all(|k| safe(&k.expr))).then(|| {
+        OrderBasis::Property {
+            var: var.clone(),
+            key: key.clone(),
+            direction,
+        }
+    })
 }

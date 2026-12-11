@@ -105,6 +105,10 @@ impl<'k, 'a> TopKWindow<'k, 'a> {
         }
     }
 
+    pub(crate) fn is_empty(&self) -> bool {
+        self.heap.is_empty()
+    }
+
     /// Offer one projected row (its keys already parked). Both charges are
     /// settled **before** the window mutates: the prospective total is
     /// computed by peeking the entry the push would evict, so a refusal —

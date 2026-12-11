@@ -410,6 +410,7 @@ where
                     Ok(None)
                 }
             }
+            CandidateStream::IdRange(_) => Ok(None),
             CandidateStream::AllNodes => {
                 let span = ctx.graph.base().node_scan_span();
                 let Some((workers, chunk_size)) =

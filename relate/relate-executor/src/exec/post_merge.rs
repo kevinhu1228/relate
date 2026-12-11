@@ -144,7 +144,7 @@ pub(crate) struct Landed {
 #[derive(Clone, Copy)]
 pub(crate) enum LandedTail {
     Collected { distinct_ran: bool },
-    Window,
+    Window { remaining_skip: usize },
     Page,
 }
 
@@ -174,7 +174,7 @@ impl LandedTail {
     fn runs_distinct_pass(&self, class: &ProjectionClass<'_>) -> bool {
         class.fields.distinct
             && match self {
-                LandedTail::Window => true,
+                LandedTail::Window { .. } => true,
                 LandedTail::Collected { distinct_ran } => !distinct_ran,
                 LandedTail::Page => false,
             }
@@ -220,7 +220,7 @@ pub(crate) enum OutputContainer<'k, 'a> {
     /// the page this window produced, and [`LandedTail::finish`] applies it
     /// to the window's output. Filtering here would take the page from the
     /// filtered rows instead.
-    Window { window: TopKWindow<'k, 'a> },
+    Window { window: WindowState<'k, 'a> },
     /// The pass-through's output page (ADR-0660), its stage order owned by
     /// [`PageState`]. [`Self::is_full`] answers the page-full stop: the
     /// funnel stops the producer there, so it generates nothing further.
@@ -313,6 +313,12 @@ impl<'k> LandedRows<'k> {
         self.out
     }
 
+    /// Whether no rows have landed yet and no first-seen `DISTINCT` filter is
+    /// attached (the condition under which an O(1) dense `SKIP` jump is sound).
+    fn is_untouched_plain(&self) -> bool {
+        self.out.is_empty() && self.distinct.is_none()
+    }
+
     fn retained_bytes(&self) -> u64 {
         self.retained.total()
             + self
@@ -362,6 +368,83 @@ impl PageState<'_, '_> {
     fn retained_bytes(&self) -> u64 {
         self.rows.retained_bytes()
     }
+
+    fn jump_skip(&mut self, available: usize) -> usize {
+        if self.rows.is_untouched_plain() {
+            self.page.jump_skip(available)
+        } else {
+            0
+        }
+    }
+}
+
+/// The bounded top-k window's own state: the immutable-capacity [`TopKWindow`]
+/// beside its `limit` floor and remaining `SKIP` budget for O(1) dense-scan
+/// jumps (REL8-3014). Storing `limit` and `skip_left` makes `keep = skip_left +
+/// limit` hold by construction with no shadow capacity or invariant panic.
+pub(crate) struct WindowState<'k, 'a> {
+    keys: &'k super::order::OrderKeys<'a>,
+    limit: std::num::NonZeroUsize,
+    window: TopKWindow<'k, 'a>,
+    /// Remaining `SKIP` slots eligible for an O(1) dense-scan jump and still
+    /// to apply in `LandedTail::finish`.
+    skip_left: usize,
+}
+
+impl<'k, 'a> WindowState<'k, 'a> {
+    fn new(
+        keys: &'k super::order::OrderKeys<'a>,
+        keep: std::num::NonZeroUsize,
+        skip: usize,
+    ) -> Self {
+        let limit = std::num::NonZeroUsize::new(keep.get().saturating_sub(skip))
+            .expect("top-k window keep always exceeds its skip budget");
+        Self {
+            keys,
+            limit,
+            window: TopKWindow::new(keys, keep),
+            skip_left: skip,
+        }
+    }
+
+    fn jump_skip(&mut self, available: usize) -> usize {
+        if !self.window.is_empty() || self.skip_left == 0 {
+            return 0;
+        }
+        let jumped = self.skip_left.min(available);
+        if jumped == 0 {
+            return 0;
+        }
+        self.skip_left -= jumped;
+        let next_keep = self.limit.saturating_add(self.skip_left);
+        self.window = TopKWindow::new(self.keys, next_keep);
+        jumped
+    }
+
+    fn land(&mut self, graph: &ExecGraph<'_>, row: Row) -> Result<()> {
+        self.window.push(graph, row)
+    }
+
+    fn land_keyed(
+        &mut self,
+        graph: &ExecGraph<'_>,
+        fill: impl FnOnce(&mut Vec<Value>) -> Result<()>,
+        build: impl FnOnce(Vec<Value>) -> Result<Row>,
+    ) -> Result<()> {
+        self.window.push_keyed(graph, fill, build)
+    }
+
+    fn is_full(&self) -> bool {
+        self.window.is_full()
+    }
+
+    fn finish(self) -> Vec<Row> {
+        self.window.finish()
+    }
+
+    fn retained_bytes(&self) -> u64 {
+        self.window.retained_bytes()
+    }
 }
 
 impl<'k, 'a> OutputContainer<'k, 'a> {
@@ -369,9 +452,13 @@ impl<'k, 'a> OutputContainer<'k, 'a> {
     /// for a caller that has already resolved [`ProjectionClass::window_keep`],
     /// so no caller re-derives the window decision to check the variant it
     /// asked for.
-    pub(crate) fn window(class: &'k ProjectionClass<'a>, keep: std::num::NonZeroUsize) -> Self {
+    pub(crate) fn window(
+        class: &'k ProjectionClass<'a>,
+        keep: std::num::NonZeroUsize,
+        skip: usize,
+    ) -> Self {
         OutputContainer::Window {
-            window: TopKWindow::new(&class.order_keys, keep),
+            window: WindowState::new(&class.order_keys, keep, skip),
         }
     }
 
@@ -388,7 +475,7 @@ impl<'k, 'a> OutputContainer<'k, 'a> {
         'a: 'k,
     {
         Ok(match class.window_keep(bounds) {
-            Some(keep) => Self::window(class, keep),
+            Some(keep) => Self::window(class, keep, bounds.skip),
             None => OutputContainer::Collected {
                 rows: LandedRows::open(graph, class)?,
             },
@@ -440,11 +527,25 @@ impl<'k, 'a> OutputContainer<'k, 'a> {
     /// the one variant-to-tail mapping, so no funnel re-derives it.
     pub(crate) fn tail(&self) -> LandedTail {
         match self {
-            OutputContainer::Window { .. } => LandedTail::Window,
+            OutputContainer::Window { window } => LandedTail::Window {
+                remaining_skip: window.skip_left,
+            },
             OutputContainer::Page { .. } => LandedTail::Page,
             OutputContainer::Collected { rows } => LandedTail::Collected {
                 distinct_ran: rows.distinct.is_some(),
             },
+        }
+    }
+
+    /// Consume up to `available` leading `SKIP` slots in O(1) when an
+    /// unfiltered, guaranteed-dense id-ordered producer can jump ahead of the
+    /// stream. Returns the number of rows jumped (0 if the container cannot
+    /// skip ahead, e.g. `DISTINCT` or already non-empty).
+    pub(crate) fn jump_skip(&mut self, available: usize) -> usize {
+        match self {
+            OutputContainer::Window { window } => window.jump_skip(available),
+            OutputContainer::Page { page } => page.jump_skip(available),
+            OutputContainer::Collected { .. } => 0,
         }
     }
 
@@ -461,7 +562,7 @@ impl<'k, 'a> OutputContainer<'k, 'a> {
         match self {
             // The selection sees every row: the trailing WHERE filters the
             // window's output, in the finish tail.
-            OutputContainer::Window { window } => window.push(graph, row)?,
+            OutputContainer::Window { window } => window.land(graph, row)?,
             OutputContainer::Collected { rows } => rows.land(graph, row)?,
             OutputContainer::Page { page } => page.land(graph, params, row)?,
         }
@@ -479,7 +580,7 @@ impl<'k, 'a> OutputContainer<'k, 'a> {
         build: impl FnOnce(Vec<Value>) -> Result<Row>,
     ) -> Result<()> {
         match self {
-            OutputContainer::Window { window } => window.push_keyed(graph, fill, build),
+            OutputContainer::Window { window } => window.land_keyed(graph, fill, build),
             OutputContainer::Collected { .. } | OutputContainer::Page { .. } => {
                 let mut keys = Vec::new();
                 fill(&mut keys)?;
@@ -546,7 +647,7 @@ impl<'k, 'a> OutputContainer<'k, 'a> {
             OutputContainer::Collected { rows: charged } => charged.adopt(graph, rows),
             OutputContainer::Window { mut window } => {
                 for row in rows {
-                    window.push(graph, row)?;
+                    window.land(graph, row)?;
                 }
                 Ok(window.finish())
             }
@@ -642,6 +743,11 @@ impl LandedTail {
         }
         let page_bounds = if class.eager_paged {
             PageBounds::unpaged()
+        } else if let LandedTail::Window { remaining_skip } = self {
+            PageBounds {
+                skip: remaining_skip,
+                limit: bounds.limit,
+            }
         } else {
             bounds
         };

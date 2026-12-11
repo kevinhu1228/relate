@@ -63,19 +63,83 @@ fn property_root(expr: &Expr) -> Option<&SmallName> {
     }
 }
 
-/// A literal, or a property of `var`: the operands of a comparison that
-/// cannot raise on a node `var` binds.
-fn literal_or_property_of(expr: &Expr, var: &SmallName) -> bool {
-    is_literal(expr) || property_root(expr) == Some(var)
+/// The single element variable referenced by a bare variable, single-hop
+/// property read, or `id(var)` call — shared by [`cannot_fail_over_node`] and
+/// [`collect_safe_element_vars`].
+fn element_var(expr: &Expr) -> Option<&SmallName> {
+    match expr {
+        Expr::Variable(name) => Some(name),
+        Expr::Property { .. } => property_root(expr),
+        Expr::Function { .. } => id_call_variable(expr),
+        _ => None,
+    }
 }
 
 /// Whether `expr` cannot raise on any row of a scan that binds `var` to a
 /// node: a literal, `var`, a property of `var`, or `id(var)`. No row in hand,
 /// so the one variable the scan itself binds is the only one trusted.
 pub(crate) fn cannot_fail_over_node(expr: &Expr, var: &SmallName) -> bool {
-    literal_or_property_of(expr, var)
-        || matches!(expr, Expr::Variable(name) if name == var)
-        || id_call_variable(expr) == Some(var)
+    is_literal(expr) || element_var(expr) == Some(var)
+}
+
+/// Whether `expr` cannot raise on any row whose referenced variables are all
+/// guaranteed live graph elements (nodes or relationships). Appends any
+/// referenced variable other than `primary` into `extra_vars` so the scan
+/// site can verify every extra variable is bound by the pattern itself.
+pub(crate) fn collect_safe_element_vars(
+    expr: &Expr,
+    primary: &SmallName,
+    extra_vars: &mut Vec<SmallName>,
+) -> bool {
+    if is_literal(expr) {
+        return true;
+    }
+    let Some(name) = element_var(expr) else {
+        return false;
+    };
+    if name != primary && !extra_vars.contains(name) {
+        extra_vars.push(name.clone());
+    }
+    true
+}
+
+/// Whether a `MATCH … WHERE` predicate cannot raise on any row whose pattern
+/// binds every variable in `vars` to a live node or relationship.
+pub(crate) fn where_cannot_fail_over_vars(
+    predicate: &Expr,
+    vars: &[&SmallName],
+    params: &BTreeMap<String, Value>,
+) -> bool {
+    let operand_ok = |expr: &Expr| -> bool {
+        is_literal(expr)
+            || matches!(expr, Expr::Parameter(_) if expr.seek_value(params).is_some())
+            || property_root(expr).is_some_and(|v| vars.contains(&v))
+            || id_call_variable(expr).is_some_and(|v| vars.contains(&v))
+    };
+    match predicate {
+        Expr::Binary {
+            op: BinaryOp::And | BinaryOp::Or,
+            left,
+            right,
+        } => {
+            where_cannot_fail_over_vars(left, vars, params)
+                && where_cannot_fail_over_vars(right, vars, params)
+        }
+        Expr::Binary { op, left, right }
+            if is_pred_op(*op) && !matches!(op, BinaryOp::In | BinaryOp::Regex) =>
+        {
+            operand_ok(left) && operand_ok(right)
+        }
+        Expr::Unary {
+            op: UnaryOp::Not,
+            expr,
+        } => where_cannot_fail_over_vars(expr, vars, params),
+        Expr::Unary {
+            op: UnaryOp::IsNull | UnaryOp::IsNotNull,
+            expr,
+        } => operand_ok(expr),
+        _ => false,
+    }
 }
 
 /// Whether evaluating `expr` cannot raise on any row the body's own
@@ -117,61 +181,39 @@ pub(crate) fn cannot_fail_over_bound_names(
 }
 
 /// Whether a `MATCH … WHERE` predicate cannot raise on any node `var` scans:
-/// a boolean combination (`AND`, `OR`, `NOT`) of null tests and comparisons
-/// (`=`, `<>`, `<`, `>`, `<=`, `>=`, `STARTS WITH`, `ENDS WITH`, `CONTAINS`)
-/// between literals and properties of `var` (a comparison of incomparable
-/// values is null, never an error).
-pub(crate) fn where_cannot_fail(predicate: &Expr, var: &SmallName) -> bool {
-    match predicate {
-        Expr::Binary {
-            op: BinaryOp::And | BinaryOp::Or,
-            left,
-            right,
-        } => where_cannot_fail(left, var) && where_cannot_fail(right, var),
-        // The comparison vocabulary, less `IN` and `=~`: a list test over a
-        // non-list and a bad pattern both raise.
-        Expr::Binary { op, left, right }
-            if is_pred_op(*op) && !matches!(op, BinaryOp::In | BinaryOp::Regex) =>
-        {
-            literal_or_property_of(left, var) && literal_or_property_of(right, var)
-        }
-        Expr::Unary {
-            op: UnaryOp::Not,
-            expr,
-        } => where_cannot_fail(expr, var),
-        Expr::Unary {
-            op: UnaryOp::IsNull | UnaryOp::IsNotNull,
-            expr,
-        } => literal_or_property_of(expr, var),
-        _ => false,
-    }
+/// delegates to [`where_cannot_fail_over_vars`] over `&[var]`.
+pub(crate) fn where_cannot_fail(
+    predicate: &Expr,
+    var: &SmallName,
+    params: &BTreeMap<String, Value>,
+) -> bool {
+    where_cannot_fail_over_vars(predicate, &[var], params)
 }
 
 /// The one eligibility test for stopping a node scan early: the clause is a
-/// single bare node pattern binding `var`, and its `WHERE`, if any, cannot
-/// raise on a row past the page. The ladder reads it to route the clause to
-/// the walker, and the walker's stop reads it again, so a clause the walker
-/// runs for another reason never stops over a filter that could raise.
+/// single bare node pattern binding `var`, and its `WHERE` (clause or inline),
+/// if any, cannot raise on a row past the page. The ladder reads it to route
+/// the clause to the walker, and the walker's stop reads it again, so a clause
+/// the walker runs for another reason never stops over a filter that could
+/// raise.
 pub(crate) fn is_bare_node_scan_of(
     patterns: &[PathPattern],
     where_clause: Option<&Expr>,
     var: &SmallName,
+    params: &BTreeMap<String, Value>,
 ) -> bool {
     let [path] = patterns else {
         return false;
     };
-    let [node] = path.nodes.as_slice() else {
+    let Some(node) = super::one_path::single_node_classic_shape(path) else {
         return false;
     };
     node.variable.as_ref() == Some(var)
-        && path.rels.is_empty()
-        && !path.has_path_name()
-        && path.where_clause.is_none()
-        && path.selector.is_none()
-        && path.mode.is_none()
         && node.properties.is_none()
-        && node.where_clause.is_none()
-        && where_clause.is_none_or(|predicate| where_cannot_fail(predicate, var))
+        && [node.where_clause.as_ref(), where_clause]
+            .into_iter()
+            .flatten()
+            .all(|predicate| where_cannot_fail(predicate, var, params))
 }
 
 /// Whether evaluating `expr` against `row` cannot raise: a literal, a bound
@@ -332,7 +374,12 @@ mod tests {
         else {
             panic!("the first clause is a MATCH");
         };
-        is_bare_node_scan_of(patterns, where_clause.as_ref(), &SmallName::from("n"))
+        is_bare_node_scan_of(
+            patterns,
+            where_clause.as_ref(),
+            &SmallName::from("n"),
+            &BTreeMap::new(),
+        )
     }
 
     #[test]
@@ -348,10 +395,10 @@ mod tests {
     }
 
     #[test]
-    fn an_element_pattern_where_keeps_its_own_path() {
-        // The engine fork sends it to the GPM walk, which has no node-scan
-        // stop, so the clause is not a scan the walker may stop.
-        assert!(!stoppable("MATCH (n:N WHERE n.k > 3) RETURN n"));
+    fn an_element_pattern_where_obeys_the_same_raise_safety() {
+        // Single-node inline WHERE routes through the classic walker (REL8-3014),
+        // so a raise-free inline predicate may stop while a fallible one cannot.
+        assert!(stoppable("MATCH (n:N WHERE n.k > 3) RETURN n"));
         assert!(!stoppable("MATCH (n:N WHERE 1 / (n.k - 1) > 0) RETURN n"));
     }
 

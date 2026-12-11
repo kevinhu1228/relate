@@ -52,13 +52,27 @@ pub(crate) enum PathFilters<'a> {
     },
 }
 
+/// The one shape predicate for a single-node path that the classic walker owns
+/// (including an inline node `WHERE` predicate, without path-level GPM features
+/// or a path variable). Consulted by both [`PathFilters::resolve`] and
+/// `expr_safety::is_bare_node_scan_of` so the engine fork and scan-stop gate
+/// cannot drift.
+pub(crate) fn single_node_classic_shape(path: &PathPattern) -> Option<&relate_ir::NodePattern> {
+    let [node] = path.nodes.as_slice() else {
+        return None;
+    };
+    (path.rels.is_empty() && !path.has_path_name() && !path.has_path_level_gpm()).then_some(node)
+}
+
 impl<'a> PathFilters<'a> {
     pub(crate) fn resolve(
         graph: &ExecGraph<'_>,
         path: &'a PathPattern,
         match_mode: MatchMode,
     ) -> Self {
-        if match_mode == MatchMode::RepeatableElements || path.needs_gpm() {
+        if match_mode == MatchMode::RepeatableElements
+            || (path.needs_gpm() && single_node_classic_shape(path).is_none())
+        {
             PathFilters::Gpm {
                 table: GpmFilters::resolve(graph, path),
                 caches: RouteCaches::default(),

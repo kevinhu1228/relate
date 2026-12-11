@@ -26,7 +26,7 @@ use relate_ir::{Direction, NodePattern, PathPattern};
 
 use crate::ctx::ExecCtx;
 use crate::exec::order_basis::OrderBasis;
-use crate::exec::ordered_source::{ordered_arm, StartSource};
+use crate::exec::ordered_source::{ordered_arm, ordered_node_id_arm, StartSource};
 use crate::overlay::ExecGraph;
 use crate::pattern_walk::{
     bind_path_length, bind_pattern_node, node_candidates_for_want, rel_list_binding, Binding,
@@ -181,6 +181,17 @@ pub(crate) fn match_resolved_path(
             sink,
         )?
     {
+        return Ok(());
+    }
+    if super::rel_id_scan::try_walk_rel_id_scan(
+        ctx,
+        path,
+        rel_filters,
+        residual,
+        &row,
+        &used,
+        sink,
+    )? {
         return Ok(());
     }
     // LABS-801: the path's rel-type filters arrive resolved — the caller
@@ -346,45 +357,28 @@ pub(crate) fn match_node(
     } = *pm;
     let np = &path.nodes[idx];
     let start_scan = idx == 0 && path.rels.is_empty();
-    // The start-node window question, decided once (ADR-0853): a clause that
-    // is one start-node scan under a top-k window names the order it may
-    // stop in. A property basis reads the range index in key order when one
-    // serves it; otherwise the candidate funnel runs as always.
-    let window = (start_scan && forced.is_none())
-        .then(|| sink.window_basis())
-        .flatten();
-    let walk = window
-        .as_ref()
-        .and_then(|basis| ordered_arm(graph, np, &row, residual.conjuncts, basis));
-    let mut source = match (walk, forced) {
-        (Some(walk), _) => StartSource::Walk(walk),
-        (None, Some(id)) => match forced_candidate(np, probe, id) {
-            Some(ids) => StartSource::Ids(ids),
-            None => return Ok(()),
-        },
-        (None, None) => {
-            let plain_want = start_scan.then(|| sink.plain_want()).flatten();
-            StartSource::Ids(node_candidates_for_want(
-                graph,
-                np,
-                &row,
-                params,
-                residual.conjuncts,
-                plain_want,
-            )?)
-        }
+    let Some((mut source, window)) = resolve_start_source(
+        graph, np, &row, params, residual, probe, forced, start_scan, sink,
+    )?
+    else {
+        return Ok(());
     };
     // When a full window ends the loop: a walk at each bucket boundary
     // (`window` is its property basis); an id-ordered window on every
-    // candidate of a scan whose ids ascend strictly (checked, never assumed
-    // — an index seek or a bound start need not), since no later id enters
-    // the window. `window_basis` already proved the basis variable is this
-    // node's own.
+    // candidate of a chunked `NodeIdWalk` or a scan whose ids ascend strictly
+    // (checked, never assumed — an index seek or a bound start need not),
+    // since no later id enters the window. `window_basis` already proved the
+    // basis variable is this node's own.
     let stop_at_bucket = matches!(source, StartSource::Walk(_));
     let stop_at_candidate = match (&source, &window) {
-        (StartSource::Ids(ids), Some(OrderBasis::Id(_))) => {
-            ids.windows(2).all(|pair| pair[0] < pair[1])
-        }
+        (StartSource::NodeIdWalk(_), Some(OrderBasis::Id { .. })) => true,
+        (
+            StartSource::Ids(ids),
+            Some(OrderBasis::Id {
+                direction: crate::graph::Extremum::Min,
+                ..
+            }),
+        ) => ids.windows(2).all(|pair| pair[0] < pair[1]),
         _ => false,
     };
     // The residual's ready conjuncts, derived once for the whole candidate
@@ -442,6 +436,11 @@ pub(crate) fn match_node(
         ) {
             return Ok(false);
         }
+        if let Some(inline_where) = np.where_clause.as_ref() {
+            if !crate::eval::predicate_holds(graph, &row2, inline_where, params)? {
+                return Ok(false);
+            }
+        }
         if !super::pushdown::conjuncts_hold(graph, &row2, &ready, params)? {
             return Ok(false);
         }
@@ -459,18 +458,75 @@ pub(crate) fn match_node(
     };
     while let Some(chunk) = source.next_chunk(graph)? {
         for id in chunk {
-            if stop_at_candidate && sink.order_saturated() {
+            if stop_at_candidate && sink.scan_caps().order_saturated() {
                 return Ok(());
             }
             if visit(id, sink)? {
                 return Ok(());
             }
         }
-        if stop_at_bucket && sink.order_saturated() {
+        if stop_at_bucket && sink.scan_caps().order_saturated() {
             break;
         }
     }
     Ok(())
+}
+
+/// Resolve the start-node candidate stream for `match_node` (ADR-0853 /
+/// REL8-3014): ordered property walk, ordered node-id walk (with optional
+/// exactness-window `SKIP` jump), forced rel-seek anchor, or general candidate
+/// funnel. Returns `Ok(None)` when a forced anchor fails admission.
+#[allow(clippy::too_many_arguments)]
+fn resolve_start_source(
+    graph: &ExecGraph<'_>,
+    np: &NodePattern,
+    row: &Row,
+    params: &BTreeMap<String, Value>,
+    residual: &Residual<'_>,
+    probe: &FarProbe,
+    forced: Option<NodeId>,
+    start_scan: bool,
+    sink: &dyn BindingSink,
+) -> Result<Option<(StartSource, Option<OrderBasis>)>> {
+    let caps = sink.scan_caps();
+    let window = (start_scan && forced.is_none())
+        .then(|| sink.node_window_basis())
+        .flatten();
+    let walk = window
+        .as_ref()
+        .and_then(|basis| ordered_arm(graph, np, row, residual.conjuncts, basis));
+    let id_window = window
+        .as_ref()
+        .filter(|_| walk.is_none() && forced.is_none());
+    let id_walk = id_window.and_then(|basis| {
+        let mut walk = ordered_node_id_arm(graph, np, row, residual.conjuncts, params, basis)?;
+        if residual.conjuncts.is_empty() && np.is_unconstrained() {
+            if let Some(span) = graph.exact_dense_node_span() {
+                walk.skip_dense(caps.claim_dense_skip(span));
+            }
+        }
+        Some(walk)
+    });
+    let source = match (walk, id_walk, forced) {
+        (Some(walk), _, _) => StartSource::Walk(walk),
+        (None, Some(id_walk), _) => StartSource::NodeIdWalk(id_walk),
+        (None, None, Some(id)) => match forced_candidate(np, probe, id) {
+            Some(ids) => StartSource::Ids(ids),
+            None => return Ok(None),
+        },
+        (None, None, None) => {
+            let plain_want = start_scan.then_some(caps.plain_want).flatten();
+            StartSource::Ids(node_candidates_for_want(
+                graph,
+                np,
+                row,
+                params,
+                residual.conjuncts,
+                plain_want,
+            )?)
+        }
+    };
+    Ok(Some((source, window)))
 }
 
 #[allow(clippy::too_many_arguments)]

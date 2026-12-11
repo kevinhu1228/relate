@@ -43,8 +43,6 @@ pub(crate) struct BoundedSink<'a> {
     projection: SinkProjection<'a>,
     params: &'a BTreeMap<String, Value>,
     offered: Cell<u64>,
-    /// The tail stages the container ran, carried across the seam.
-    tail: LandedTail,
 }
 
 impl<'a> BoundedSink<'a> {
@@ -56,27 +54,27 @@ impl<'a> BoundedSink<'a> {
         projection: SinkProjection<'a>,
         params: &'a BTreeMap<String, Value>,
     ) -> Self {
-        let tail = container.tail();
         Self {
             container: RefCell::new(container),
             projection,
             params,
             offered: Cell::new(0),
-            tail,
         }
     }
 
     /// The sink's landing — the container's rows and the tail facts it ran,
     /// schemas shared — beside the number of rows the producer offered it.
     pub(crate) fn finish(self) -> Landing<'a> {
-        let mut rows = self.container.into_inner().finish();
+        let container = self.container.into_inner();
+        let tail = container.tail();
+        let mut rows = container.finish();
         Row::share_schemas(&mut rows);
         Landing {
             offered: self.offered.get(),
             consumed: 0,
             kind: LandingKind::Rows {
                 rows,
-                source: RowSource::SinkLanded(self.tail),
+                source: RowSource::SinkLanded(tail),
             },
         }
     }
@@ -107,6 +105,14 @@ impl RowFold for BoundedSink<'_> {
 
     fn order_saturated(&self) -> bool {
         self.container.borrow().window_is_full()
+    }
+
+    fn page_full(&self) -> bool {
+        self.container.borrow().is_full()
+    }
+
+    fn claim_dense_skip(&self, available: usize) -> usize {
+        self.container.borrow_mut().jump_skip(available)
     }
 
     fn offer(&self, graph: &ExecGraph<'_>, row: Row) -> Result<()> {
@@ -271,7 +277,7 @@ pub(crate) fn open_sink<'a>(
         None => return Ok(None),
     };
     let container = match landing {
-        SinkLanding::Window(keep) => OutputContainer::window(class, keep),
+        SinkLanding::Window(keep) => OutputContainer::window(class, keep, bounds.skip),
         SinkLanding::Page => OutputContainer::page(graph, class, bounds)?,
     };
     let projection = projection.take().expect("checked Some on entry");

@@ -27,8 +27,28 @@ use crate::pattern_walk::UsedRels;
 use crate::row::Row;
 
 use super::match_cap::MatchCap;
-use super::pattern_policies::{MatchTail, Matched};
+use super::pattern_policies::{MatchTail, Matched, RowFold};
 use super::pushdown::{residual_ok, Residual};
+
+/// Cheap, copyable fold/cap handle a [`BindingSink`] exposes to start-scan
+/// loops without per-candidate AST walks or clones.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct ScanCaps<'a> {
+    /// Single-input folding sink attached to the clause, when any.
+    pub(crate) fold: Option<&'a dyn RowFold>,
+    /// Plain `SKIP+LIMIT` row bound (no `ORDER BY`, no `DISTINCT`).
+    pub(crate) plain_want: Option<usize>,
+}
+
+impl ScanCaps<'_> {
+    pub(crate) fn order_saturated(&self) -> bool {
+        self.fold.is_some_and(RowFold::order_saturated)
+    }
+
+    pub(crate) fn claim_dense_skip(&self, available: usize) -> usize {
+        self.fold.map_or(0, |fold| fold.claim_dense_skip(available))
+    }
+}
 
 /// One delivery path for a complete binding: collect it, or probe and
 /// stop. The halt fact has ONE channel — the [`BindingSink::halted`]
@@ -40,26 +60,13 @@ pub(crate) trait BindingSink {
     fn offer(&mut self, graph: &ExecGraph<'_>, row: Row, used: &UsedRels) -> Result<()>;
     fn halted(&self) -> bool;
 
-    /// Whether the clause's fold is a full window: a start-node loop over
-    /// the stream [`Self::window_basis`] named can stop, since no later
-    /// candidate enters it (an id basis at once, a property basis at a
-    /// bucket boundary — the caller asks only there). Meaningful only once
-    /// `window_basis` answered `Some`; the default, a sink with no such
-    /// fold, never stops the loop.
-    fn order_saturated(&self) -> bool {
-        false
+    /// Cheap fold and plain-cap handle for per-candidate stop checks.
+    fn scan_caps(&self) -> ScanCaps<'_> {
+        ScanCaps::default()
     }
 
-    /// The order of the clause's top-k window when a candidate stream of that
-    /// order can stop it (see [`Self::order_saturated`]); `None` for a sink
-    /// with no such window.
-    fn window_basis(&self) -> Option<OrderBasis> {
-        None
-    }
-
-    /// Plain `SKIP+LIMIT` row bound (no `ORDER BY`, no `DISTINCT`), or `None`
-    /// when unbounded or ordered.
-    fn plain_want(&self) -> Option<usize> {
+    /// Static bare-node `OrderBasis` resolved once before a start-node walk.
+    fn node_window_basis(&self) -> Option<OrderBasis> {
         None
     }
 }
@@ -115,19 +122,18 @@ impl BindingSink for CollectSink<'_, '_, '_, '_> {
     }
 
     fn halted(&self) -> bool {
-        self.cap.as_ref().is_some_and(|cap| cap.full())
+        self.cap.as_ref().is_some_and(|cap| cap.full()) || self.tail.page_full()
     }
 
-    fn order_saturated(&self) -> bool {
-        self.tail.order_saturated()
+    fn scan_caps(&self) -> ScanCaps<'_> {
+        ScanCaps {
+            fold: self.tail.fold(),
+            plain_want: self.cap.as_ref().and_then(|cap| cap.plain_want()),
+        }
     }
 
-    fn window_basis(&self) -> Option<OrderBasis> {
+    fn node_window_basis(&self) -> Option<OrderBasis> {
         self.tail.window_basis()
-    }
-
-    fn plain_want(&self) -> Option<usize> {
-        self.cap.as_ref().and_then(|cap| cap.plain_want())
     }
 }
 
@@ -235,8 +241,11 @@ impl BindingSink for &PathProbe<'_> {
         self.halt.get()
     }
 
-    fn plain_want(&self) -> Option<usize> {
-        Some(1)
+    fn scan_caps(&self) -> ScanCaps<'_> {
+        ScanCaps {
+            plain_want: Some(1),
+            ..ScanCaps::default()
+        }
     }
 }
 
@@ -332,25 +341,18 @@ impl BindingSink for PathSink<'_, '_, '_, '_> {
         }
     }
 
-    fn order_saturated(&self) -> bool {
+    fn scan_caps(&self) -> ScanCaps<'_> {
         match self {
-            PathSink::Probe(_) | PathSink::Stream { .. } => false,
-            PathSink::Collect(sink) => sink.order_saturated(),
+            PathSink::Probe(probe) => probe.scan_caps(),
+            PathSink::Collect(sink) => sink.scan_caps(),
+            PathSink::Stream { .. } => ScanCaps::default(),
         }
     }
 
-    fn window_basis(&self) -> Option<OrderBasis> {
+    fn node_window_basis(&self) -> Option<OrderBasis> {
         match self {
+            PathSink::Collect(sink) => sink.node_window_basis(),
             PathSink::Probe(_) | PathSink::Stream { .. } => None,
-            PathSink::Collect(sink) => sink.window_basis(),
-        }
-    }
-
-    fn plain_want(&self) -> Option<usize> {
-        match self {
-            PathSink::Probe(probe) => probe.plain_want(),
-            PathSink::Collect(sink) => sink.plain_want(),
-            PathSink::Stream { .. } => None,
         }
     }
 }

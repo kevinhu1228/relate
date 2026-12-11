@@ -553,6 +553,14 @@ impl PageCursor {
     pub(crate) fn is_exhausted(&self) -> bool {
         self.limit_left == Some(0)
     }
+
+    /// Consume up to `available` leading `SKIP` slots in O(1) when the producer
+    /// jumps over a guaranteed-dense span of rows. Returns the count jumped.
+    pub(crate) fn jump_skip(&mut self, available: usize) -> usize {
+        let jumped = self.skip_left.min(available);
+        self.skip_left -= jumped;
+        jumped
+    }
 }
 
 /// The clause's page bounds: how many leading rows `SKIP` drops and how

@@ -74,7 +74,7 @@ pub(crate) mod expand;
 pub(crate) mod expand_into;
 #[cfg(test)]
 mod expand_into_tests;
-mod expr_safety;
+pub(crate) mod expr_safety;
 #[cfg(test)]
 mod expression_budget_charge_tests;
 pub(crate) mod implicit_keys;
@@ -140,6 +140,7 @@ pub(crate) mod order_basis;
 pub(crate) mod ordered_source;
 pub(crate) mod parallel;
 mod parallel_budget;
+mod rel_id_scan;
 // The one engine fork (`match_one_path`) every per-path consumer routes
 // through — the driver's pattern loop (match_clause), the hub join's
 // plain-side enumeration, and the exists probe's dispatch — hoisted

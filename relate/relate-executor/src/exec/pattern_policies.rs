@@ -515,10 +515,23 @@ pub(crate) trait RowFold {
     /// Whether this consumer is a full window, so that no row offered later
     /// from a stream arriving in [`Self::window_basis`]'s order can enter
     /// it. The walk's start-node loop reads it to stop scanning
-    /// ([`BindingSink::order_saturated`]); the default, a consumer with no
+    /// (`ScanCaps::order_saturated`); the default, a consumer with no
     /// such window, never stops it.
     fn order_saturated(&self) -> bool {
         false
+    }
+
+    /// Whether this consumer is a pass-through `Page` whose `LIMIT` is spent
+    /// and needs no more rows from the producer.
+    fn page_full(&self) -> bool {
+        false
+    }
+
+    /// Consume up to `available` leading `SKIP` slots in O(1) when an
+    /// unfiltered, guaranteed-dense id-ordered producer jumps ahead of the
+    /// stream. Returns the number of rows jumped (default 0).
+    fn claim_dense_skip(&self, _available: usize) -> usize {
+        0
     }
 
     /// A finished container a rung built (the batch chain, the contracted
@@ -631,20 +644,32 @@ impl MatchTail<'_> {
         }
     }
 
-    /// Whether the clause's fold is a full window — the walk may stop
-    /// enumerating candidates. The static shape test ([`Self::window_basis`])
-    /// was decided once, before the walk began; this asks only fullness.
-    pub(crate) fn order_saturated(&self) -> bool {
+    pub(crate) fn page_full(&self) -> bool {
         self.single_input_fold()
-            .is_some_and(|(_, fold)| fold.order_saturated())
+            .is_some_and(|(_, fold)| fold.page_full())
+    }
+
+    /// Single-input, single-pattern folding sink attached to this tail, if any.
+    /// Multi-pattern clauses (`MATCH (c), (a)-[r]->(b)`) fan out across later
+    /// patterns, so a single pattern's candidate loop may not stop on window
+    /// saturation or claim an O(1) dense `SKIP` jump.
+    pub(crate) fn fold(&self) -> Option<&dyn RowFold> {
+        self.single_input_fold()
+            .and_then(|(reduce, fold)| (reduce.patterns.len() == 1).then_some(fold))
     }
 
     /// The order of the clause's top-k window, when its start-node scan may
     /// stop early.
     pub(crate) fn window_basis(&self) -> Option<OrderBasis> {
         let (reduce, fold) = self.single_input_fold()?;
-        fold.window_basis()
-            .filter(|basis| is_bare_node_scan_of(reduce.patterns, reduce.where_clause, basis.var()))
+        fold.window_basis().filter(|basis| {
+            is_bare_node_scan_of(
+                reduce.patterns,
+                reduce.where_clause,
+                basis.var(),
+                reduce.params,
+            )
+        })
     }
 
     /// One accepted row into a collector's output — the shared back half

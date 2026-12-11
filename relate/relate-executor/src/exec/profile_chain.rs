@@ -231,4 +231,12 @@ impl RowFold for CountingFold<'_> {
     fn order_saturated(&self) -> bool {
         self.inner.order_saturated()
     }
+
+    fn page_full(&self) -> bool {
+        self.inner.page_full()
+    }
+
+    fn claim_dense_skip(&self, available: usize) -> usize {
+        self.inner.claim_dense_skip(available)
+    }
 }

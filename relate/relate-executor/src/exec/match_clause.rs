@@ -222,16 +222,41 @@ pub(crate) fn run_match_operator_ladder(
     // A bare node scan under an ordered window belongs to the walker: its
     // start-node loop stops once the window is full, where a finished-
     // container rung would build a row for every candidate first.
-    let ordered_scan = fold.is_some_and(|fold| {
+    /// Why the walker claims this clause ahead of finished-container rungs.
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum WalkerClaim {
+        None,
+        /// Bare node scan under an ordered top-k window (`ordered_source`).
+        OrderedNodeScan,
+        /// Single-hop relationship id-ordered or id-range scan (`rel_id_scan`).
+        RelIdScan,
+    }
+    let walker_claim = if fold.is_some_and(|fold| {
         ordered_source::is_ordered_node_scan(
             ctx.graph,
             &rows,
             optional,
             patterns,
             where_clause,
+            ctx.params,
             fold,
         )
-    });
+    }) {
+        WalkerClaim::OrderedNodeScan
+    } else if super::rel_id_scan::claims_clause(
+        ctx.graph,
+        &rows,
+        optional,
+        patterns,
+        where_clause,
+        ctx.params,
+        fold,
+    ) {
+        WalkerClaim::RelIdScan
+    } else {
+        WalkerClaim::None
+    };
+    let ordered_scan = walker_claim != WalkerClaim::None;
     let mut rung_rows = Vec::new();
     let emit = |batch: Vec<Row>| -> Result<()> {
         if let Some(fold) = fold {
@@ -553,6 +578,21 @@ impl RowFold for TrackedFold<'_> {
 
     fn order_saturated(&self) -> bool {
         self.inner.order_saturated()
+    }
+
+    fn page_full(&self) -> bool {
+        self.inner.page_full()
+    }
+
+    fn offer_container(&self, graph: &ExecGraph<'_>, rows: Vec<Row>) -> Result<()> {
+        if !rows.is_empty() {
+            self.emitted.set(true);
+        }
+        self.inner.offer_container(graph, rows)
+    }
+
+    fn claim_dense_skip(&self, available: usize) -> usize {
+        self.inner.claim_dense_skip(available)
     }
 }
 

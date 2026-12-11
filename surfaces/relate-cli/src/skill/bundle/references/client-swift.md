@@ -159,6 +159,7 @@ try CypherValue.Vector(mlMultiArray)                  // a Core ML output, any s
 - **Metadata type names** — `QueryNotification`, `NotificationSeverity`,
   `NotificationCategory`, `DatabaseNamespace` (not `Notification` /
   `Namespace`, which collide with Foundation and SwiftUI).
+- **Read-only means a frozen snapshot** — the handle does not see later commits from a writer, and this client has no live (follow) mode (only the Rust engine and the CLI have). Reopen for a fresh view, or query `relate serve --read-only=live`, which tails the writer's WAL.
 - **Bundle bytes are read-only input** (ADR-0835) — `Database(bundleBytes:)`
   (`Data` or `[UInt8]`, no copy) opens the store a `.rl` bundle's bytes
   carry as a read-only view: no host file, no lock, no filesystem touch;

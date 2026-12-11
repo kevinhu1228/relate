@@ -40,7 +40,7 @@ resolution. No release download or custom extraction occurs at runtime.
 | Type / member | Contract |
 | --- | --- |
 | `RelateDatabase.InMemory`, `DefaultNamespace` | `:memory:` and `neo4j`. |
-| `Open(location)`, `OpenInMemory()`, `OpenReadOnly(location)` | Open/create a store, create an isolated memory store, or open an existing store without writes. Empty/null locations fail. |
+| `Open(location)`, `OpenInMemory()`, `OpenReadOnly(location)` | Open/create a store, create an isolated memory store, or open an existing store without writes. Empty/null locations fail. A read-only open is a frozen snapshot: it loads once and does not see commits a writer makes afterwards, and this client has no live (follow) mode — only the Rust engine and the CLI do. A long-lived reader reopens for a fresh view, or queries a `relate serve --read-only=live` process, which tails the writer's WAL. |
 | `OpenAsync(location, cancellationToken)` | Schedules `Open` on the thread pool. Cancellation applies before execution. |
 | `OpenBytes(bundleBytes)`, `OpenBytesAsync(bundleBytes, cancellationToken)` | The ephemeral `.rl` bundle-bytes grammar (ADR-0835); see [below](#opening-from-rl-bundle-bytes-adr-0835). |
 | `CloneFromBytes(bundleBytes, destination)`, `CloneFromBytesAsync(bundleBytes, destination, cancellationToken)` | The durable-target bundle-bytes grammar (ADR-0835); nothing is opened — call `Open(destination)` for the clone. |

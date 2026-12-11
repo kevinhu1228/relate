@@ -118,6 +118,7 @@ EXPLAIN marks an eligible filtered search `filter-first: eligible`);
   Open, query and close through one `ThreadPoolExecutor(max_workers=1)` with
   `loop.run_in_executor`; the query call releases the GIL. See
   `docs/api/python/examples/asyncio_host.py`.
+- **Read-only means a frozen snapshot** — the handle does not see later commits from a writer, and this client has no live (follow) mode (only the Rust engine and the CLI have). Reopen for a fresh view, or query `relate serve --read-only=live`, which tails the writer's WAL.
 - **One writer process per database**; `read_only=True` opens are
   unlimited beside a writer for a **directory** store only — a `.rl`
   bundle admits one process at a time, so a reader beside a live writer

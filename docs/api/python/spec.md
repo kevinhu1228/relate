@@ -13,7 +13,7 @@ conn.execute("RETURN 1 AS n")
 `relate::Database`. Pass `read_only=True` (`connect`, `Connection`, and
 `Database`) to load once and refuse writes and checkpoints (ADR-0136) — a
 missing store is an error; the default stays writable and creates a missing
-store at open. A native **directory** store admits one writer plus any
+store at open. A read-only open is a frozen snapshot: it loads once and does not see commits a writer makes afterwards, and this client has no live (follow) mode — only the Rust engine and the CLI do. A long-lived reader reopens for a fresh view, or queries a `relate serve --read-only=live` process, which tails the writer's WAL. A native **directory** store admits one writer plus any
 number of `read_only=True` readers in other processes; a single-file
 **`.rl`** bundle admits one process at a time (ADR-0136), so a read-only open
 beside a live writer raises `OperationalError` (kind `StorageError`, message

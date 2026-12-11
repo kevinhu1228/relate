@@ -46,6 +46,7 @@ drop is the implicit rollback).
 
 ## Gotchas
 
+- **Read-only means a frozen snapshot** — the handle does not see later commits from a writer, and this client has no live (follow) mode (only the Rust engine and the CLI have). Reopen for a fresh view, or query `relate serve --read-only=live`, which tails the writer's WAL.
 - **`await init()` before any use** — it fetches `relate_bg.wasm`
   relative to the module. Bundlers that move assets need the URL handed in
   explicitly. With Vite:

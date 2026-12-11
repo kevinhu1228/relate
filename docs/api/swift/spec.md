@@ -156,6 +156,8 @@ extension RelateError {
 }
 ```
 
+A read-only `Database` (`init(readOnlyPath:)`, `readOnly: true`) is a frozen snapshot: it loads once and does not see commits a writer makes afterwards, and this client has no live (follow) mode — only the Rust engine and the CLI do. A long-lived reader reopens for a fresh view, or queries a `relate serve --read-only=live` process, which tails the writer's WAL.
+
 ### Names
 
 The result-metadata types are `QueryNotification`, `NotificationSeverity`,

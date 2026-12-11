@@ -20,7 +20,7 @@ try (Database db = Database.open(":memory:");        // AutoCloseable
 
 `Database.openReadOnly(uri)` loads once and refuses writes and checkpoints
 (ADR-0136) — a missing store is an error. `Database.open(uri)` stays
-writable and creates a missing store at open. A `.rl` bundle's bytes open
+writable and creates a missing store at open. A read-only open is a frozen snapshot: it loads once and does not see commits a writer makes afterwards, and this client has no live (follow) mode — only the Rust engine and the CLI do. A long-lived reader reopens for a fresh view, or queries a `relate serve --read-only=live` process, which tails the writer's WAL. A `.rl` bundle's bytes open
 or clone with no host file at all — `Database.openBytes(byte[])` /
 `Database.cloneFromBytes(byte[], String)` (ADR-0835), see
 [Bundle bytes](#bundle-bytes-adr-0835).

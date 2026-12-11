@@ -31,7 +31,7 @@ result, err := conn.QueryParams("RETURN $n AS n", map[string]any{"n": 1})
 `OpenReadOnly` loads once and refuses writes, checkpoints, and creation
 (ADR-0136) — a missing store is an error. `Open` stays writable: it creates
 a missing store at open, in both target forms (a Native directory and a
-`.rl` bundle).
+`.rl` bundle). A read-only open is a frozen snapshot: it loads once and does not see commits a writer makes afterwards, and this client has no live (follow) mode — only the Rust engine and the CLI do. A long-lived reader reopens for a fresh view, or queries a `relate serve --read-only=live` process, which tails the writer's WAL.
 
 ## Bundle bytes (ADR-0835)
 

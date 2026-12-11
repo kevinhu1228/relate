@@ -43,6 +43,7 @@ bookmark, _ := conn.Commit()                    // "" when nothing committed
 
 ## Gotchas
 
+- **Read-only means a frozen snapshot** — the handle does not see later commits from a writer, and this client has no live (follow) mode (only the Rust engine and the CLI have). Reopen for a fresh view, or query `relate serve --read-only=live`, which tails the writer's WAL.
 - **A folder store that names its codec opens with no codec argument** —
   the C ABI registers the installed `kind: codec` extensions at its first
   path open, so a store whose `relate.yaml` declares `folder.codec` (or

@@ -12,12 +12,12 @@ tags:
   - output
 title: An opt-in flattened TOON mode — graph values as columns, never a change to `--mode toon`
 REFERENCES:
-  - "[[adr/0239-toon-output-mode]]"
-  - "[[adr/0403-row-cap]]"
-  - "[[adr/0407-agent-mode-output]]"
-  - "[[adr/0426-agent-mode-piped-default]]"
-  - "[[adr/0555-stream-rows]]"
-  - "[[adr/0876-plain-run-notifications]]"
+  - "[[adr/0239-format-flag-spelling-and-toon-mode]]"
+  - "[[adr/0403-in-band-truncation-records]]"
+  - "[[adr/0407-agent-mode-override-ladder]]"
+  - "[[adr/0426-toon-piped-default-for-agent-runs]]"
+  - "[[adr/0555-operators-stream-rows-never-accumulate]]"
+  - "[[adr/0876-schema-ddl-notifications-on-plain-runs]]"
 ---
 
 # ADR-0899: An opt-in flattened TOON mode — graph values as columns, never a change to `--mode toon`

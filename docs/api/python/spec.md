@@ -694,7 +694,9 @@ Dropping the last reference on a foreign thread is safe. `close()` refuses on a
 foreign thread with the same typed error, and the deferred cleanup — the native
 `Drop`-time checkpoint, the ADR-0646 close shape (`checkpoint_if_pending`) —
 then runs from that thread; no unraisable exception is
-emitted.
+emitted. The same holds at interpreter exit: a connection whose opening thread
+has ended, still referenced when the interpreter finalizes, is released
+silently — nothing is printed and the exit status is unchanged (GH #1803).
 
 The GIL is released around the engine calls that move a whole store (GH
 #1017): the query call (`execute` / `execute_arrow`), the store open behind

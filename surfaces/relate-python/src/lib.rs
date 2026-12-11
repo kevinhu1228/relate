@@ -177,6 +177,19 @@ impl Database {
         if self.owner == std::thread::current().id() {
             return Ok(());
         }
+        // A connection finalized at interpreter exit after its owning thread
+        // ended (GH #1803): the typed error below normalizes a `PyErr`, and
+        // pyo3 panics when it attaches to an interpreter that is no longer
+        // initialized (`Py_IsInitialized` is already 0 while `Py_Finalize`
+        // clears modules). A plain lazy `RuntimeError` is never normalized
+        // here, and the Python package maps it to `OperationalError` like
+        // any other native failure; `__del__` discards it.
+        // SAFETY: `Py_IsInitialized` is callable with or without the GIL.
+        if unsafe { pyo3::ffi::Py_IsInitialized() } == 0 {
+            return Err(pyo3::exceptions::PyRuntimeError::new_err(
+                "Relate connection finalized after its opening thread ended",
+            ));
+        }
         Err(binding_err_to_py(
             py,
             BindingErrorKind::WrongThread,

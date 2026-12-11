@@ -2021,7 +2021,9 @@ The plan representation is the `PlanNode` tree:
   body's operators (EXPLAIN and PROFILE both): each body clause renders
   as a child behind the pipeline's data-flow child, carrying no metrics
   of its own — the body runs inside the operator's batch, so its work is
-  the operator's record. A plain `CALL { … }` keeps the opaque node) is
+  the operator's record. A plain `CALL { … }` body and a top-level
+  conditional's `WHEN` branches and `ELSE` render the same way, in written
+  order (ADR-0901)) is
   `None` on every EXPLAIN node and stamped on every clause-granularity
   node the dispatch loop executed on a PROFILE run (ADR-0344). `kernel`
   (`Option<KernelRung>`, LABS-1117) names the traversal rung that served
@@ -2131,9 +2133,10 @@ The plan representation is the `PlanNode` tree:
     parses them and rejects any half-state. Build one with
     `PlanNode::with_fused(parent, metrics)`; `PlanNode::fused()` reads it
     back.
-  - `ChildRole::Body { parent }` (REL8-2047) — the root of a batched
-    `CALL { … } IN TRANSACTIONS` body subtree the `CallSubquery` operator
-    renders as its children, `parent` the operator's id. On the wire
+  - `ChildRole::Body { parent }` (ADR-0681, ADR-0901) — the root of a
+    `CALL { … }` body subtree (batched or plain) the `CallSubquery`
+    operator renders as its children, or of one `WHEN`/`ELSE` branch
+    subtree of a `Conditional`; `parent` is the operator's id. On the wire
     (`to_value`) the fact is `args.BodyOf` (the parent id), and the agent
     plan document carries it as `body_of` (`null` where absent);
     `PlanNode::body_of()` reads it back.

@@ -440,8 +440,8 @@ pub(super) fn part_tree(
 /// Attach a clause node's children in the one order the pipeline and the
 /// wire contract require: the data-flow child first (the previous clause's
 /// subtree — the wire's input-rows fact reads it), then the fused MATCH's
-/// virtual steps, then a batched `CALL { … } IN TRANSACTIONS` body's own
-/// stages. The position rule lives here once, so `part_tree`'s loop stays
+/// virtual steps, then the clause's body queries (a `CALL { … }` body, a
+/// conditional's branches). The position rule lives here once, so `part_tree`'s loop stays
 /// the per-clause assembly and the eager-buffer notification can read the
 /// input child's estimate by name rather than through the children
 /// vector.
@@ -469,12 +469,12 @@ fn attach_clause_children(
             node.metrics,
         ));
     }
-    // REL8-2047: the `CALL { … } IN TRANSACTIONS` body's operators ride as
-    // the node's plan children, behind the pipeline's data-flow child —
-    // the body's own stages through the same [`stage_tree`] assembler,
-    // with no records of its own, so EXPLAIN and PROFILE both show what
-    // each batch runs.
-    if let Some(body) = clause.in_transactions_body() {
+    // ADR-0681 and ADR-0901: a `CALL { … }` body's operators and a
+    // conditional's branch queries ride as the node's plan children,
+    // behind the pipeline's data-flow child — each body's own stages
+    // through the same [`stage_tree`] assembler, with no records of its
+    // own, so EXPLAIN and PROFILE both show what the clause runs.
+    for body in clause.plan_body_queries() {
         let body_node =
             stage_tree(body, StagePos::stage(1), None, stats, cursor).with_body(node.id);
         node.children.push(body_node);

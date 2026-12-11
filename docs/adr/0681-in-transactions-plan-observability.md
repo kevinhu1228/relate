@@ -107,3 +107,7 @@ remained invisible:
 - The redo-log reserved bytes are a proxy: the durable WAL record adds
   framing beyond the payload, and a later storage ADR that exposes the
   committed byte count exactly supersedes the figure here.
+
+## Later references
+
+[ADR-0901](./0901-conditional-branches-render-as-plan-children.md) renders a top-level conditional's branches as plan children by this ADR's body mechanism and proposes the same for a plain `CALL { … }` body; until that decision is accepted a plain `CALL { … }` keeps the opaque node described above.

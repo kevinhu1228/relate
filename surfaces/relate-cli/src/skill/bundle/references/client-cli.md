@@ -114,10 +114,12 @@ after I approve. If it answers `not_enabled`, tell me I can run
 - **Fused plan children** — in the `{"plan": …}` machine modes a seek-started
   `MATCH` nests display-only children marked by `FusedInto` (ADR-0622);
   skip them when counting executed operators. They carry no `Rows`/`TimeNs`/`DbHits`.
-- **Batched body children** — a `CALL { … } IN TRANSACTIONS` nests its body's
-  operators marked by `BodyOf` (REL8-2047); they run inside the operator's
-  batch, so skip them too when counting executed operators, and they carry no
-  metric block either.
+- **Body children** — a `CALL { … }` (batched or plain) nests its body's
+  operators, and a `WHEN … THEN … ELSE` `Conditional` nests one subtree per
+  branch, all marked by `BodyOf` (ADR-0681, ADR-0901); they run inside the
+  parent operator, so skip them when counting executed operators, and they carry
+  no metric block either. A plan-based read-only gate walks them to see a write
+  inside a branch or a `CALL` body.
 - **Memo counters** — a `PROFILE` table gains a `Memo` column (`hits/probes`,
   `*` when a memo gave up) only when the statement used an expression memo; the
   machine modes carry `MemoProbes`/`MemoHits`/`MemoInserts`/`MemoRefused`/

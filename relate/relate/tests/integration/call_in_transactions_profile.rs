@@ -1,6 +1,7 @@
 //! ADR-0681: the `CALL { … } IN TRANSACTIONS` observability tests — the
 //! body's operators as the `CallSubquery` node's plan children (a plain
-//! `CALL { … }` stays opaque) and PROFILE's batch facts on the operator
+//! `CALL { … }` body renders the same way since ADR-0901, pinned in
+//! `plan_body_children.rs`) and PROFILE's batch facts on the operator
 //! (the committed counters of a clean run, the rolled-back count of a
 //! failed batch under `ON ERROR CONTINUE`). Split from
 //! `call_in_transactions.rs` (its statement-semantics tests) so neither
@@ -17,10 +18,9 @@ use common::rows::{first_column_ints, scalar};
 
 /// REL8-2047: the batched call's body renders as the `CallSubquery`
 /// operator's plan children — what each batch runs, visible in EXPLAIN
-/// before any row runs — behind the pipeline's data-flow child, while a
-/// plain `CALL { … }` keeps the opaque node (its body is not a batch the
-/// plan names). The pre-order id rule holds across the new subtree: the
-/// operator precedes every body child.
+/// before any row runs — behind the pipeline's data-flow child. The
+/// pre-order id rule holds across the new subtree: the operator precedes
+/// every body child.
 #[test]
 fn explain_renders_the_batched_body_as_plan_children() {
     let mut c = connection();
@@ -67,17 +67,6 @@ fn explain_renders_the_batched_body_as_plan_children() {
         node.executed_children()
             .all(|child| child.operator != "Create"),
         "the body subtree is not an executed child"
-    );
-
-    // A plain `CALL { … }` stays opaque: no body operators among its
-    // children.
-    let result = c
-        .query("EXPLAIN UNWIND range(1, 3) AS id CALL (id) { CREATE (:PC {i: id}) }")
-        .unwrap();
-    let node = find_node(plan(&result), "CallSubquery").expect("the plain call");
-    assert!(
-        node.children.iter().all(|child| child.operator != "Create"),
-        "the plain call renders no body operators: {node:?}"
     );
 }
 

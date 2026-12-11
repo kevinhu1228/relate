@@ -500,6 +500,22 @@ impl Clause {
         }
     }
 
+    /// The queries a clause's plan renders as body-role children — the one
+    /// reading the plan tree's body rule derives from: a `CALL { … }`
+    /// body, batched or plain, and a top-level conditional's `WHEN`
+    /// branches in written order followed by its `ELSE`; empty on every
+    /// other clause.
+    pub fn plan_body_queries(&self) -> Vec<&Query> {
+        match self {
+            Clause::CallSubquery { query, .. } => vec![query],
+            Clause::Conditional {
+                branches,
+                else_query,
+            } => body_descent::conditional_arm_queries(branches, else_query.as_deref()).collect(),
+            _ => Vec::new(),
+        }
+    }
+
     /// Whether this clause is a void procedure call by its written tail —
     /// a `CALL` with no `YIELD`. The compile-time 42N25 check rejects a
     /// non-void call without `YIELD` anywhere inside a query — top-level

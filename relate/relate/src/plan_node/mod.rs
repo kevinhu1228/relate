@@ -120,9 +120,10 @@ pub enum ChildRole {
     /// travel together inside [`FusedChild`], so the half-states are
     /// unrepresentable.
     Fused(FusedChild),
-    /// The root of a batched `CALL { … } IN TRANSACTIONS` body subtree the
-    /// `CallSubquery` operator renders as its children (REL8-2047), its
-    /// parent's operator id: the body runs inside the operator's batch, so
+    /// The root of a display-only body subtree its parent operator renders
+    /// as a child (ADR-0681, ADR-0901): a `CALL { … }` body (batched or
+    /// plain) under its `CallSubquery`, or one branch of a `Conditional`.
+    /// `parent` is that operator's id: the body runs inside the operator, so
     /// its work is that operator's record, never a per-body-operator one.
     Body { parent: usize },
 }
@@ -504,10 +505,10 @@ impl PlanNode {
         self
     }
 
-    /// Mark the node the root of a batched `CALL { … } IN TRANSACTIONS`
-    /// body subtree (REL8-2047), naming its `CallSubquery` parent — the
-    /// body arm's one stamp, the [`Self::with_fused`] idiom, so no caller
-    /// writes the `role` field directly.
+    /// Mark the node the root of a body subtree (ADR-0681, ADR-0901) —
+    /// a `CALL { … }` body or a `Conditional` branch — naming its parent
+    /// operator: the body arm's one stamp, the [`Self::with_fused`] idiom,
+    /// so no caller writes the `role` field directly.
     pub fn with_body(mut self, parent: usize) -> PlanNode {
         self.role = Some(ChildRole::Body { parent });
         self
@@ -524,8 +525,9 @@ impl PlanNode {
         }
     }
 
-    /// The `CallSubquery` parent operator's id, when this node is a
-    /// batched body subtree's root (REL8-2047) — the `role`'s body arm,
+    /// The parent operator's id (a `CallSubquery` or `Conditional`), when
+    /// this node is a body subtree's root (ADR-0681, ADR-0901) — the
+    /// `role`'s body arm,
     /// exhaustive for the same reason as [`Self::fused`].
     pub fn body_of(&self) -> Option<usize> {
         match self.role {
@@ -537,9 +539,10 @@ impl PlanNode {
     /// Whether this node is an executed child of its parent — the one
     /// child-role rule both walks read. Two child roles are skipped: a
     /// display-only fused breakdown step (ADR-0622), whose measured pair
-    /// is a phase of the fused parent's clause totals, and a batched
-    /// `CALL { … } IN TRANSACTIONS` body's operator root (REL8-2047),
-    /// whose work is the `CallSubquery` operator's batch record. The wire
+    /// is a phase of the fused parent's clause totals, and a body
+    /// subtree's operator root (a `CALL { … }` body or a conditional
+    /// branch, ADR-0681/ADR-0901), whose work is its parent operator's
+    /// record. The wire
     /// twin is `PlanNodeWire::is_executed_child`.
     fn is_executed_child(&self) -> bool {
         self.role.is_none()

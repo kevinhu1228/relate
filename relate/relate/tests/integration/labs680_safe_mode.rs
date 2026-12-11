@@ -154,3 +154,30 @@ fn safe_mode_off_admits_every_guarded_shape() {
             .unwrap_or_else(|e| panic!("{query} must be admitted without safe mode: {e}"));
     }
 }
+
+/// `EXPLAIN` executes nothing, so safe mode never refuses it, whatever the
+/// statement it plans; `PROFILE` runs the statement and stays checked.
+#[test]
+fn explain_is_never_refused_but_profile_and_plain_runs_are() {
+    let db = safe_db();
+    let mut conn = db.connect().unwrap();
+
+    for body in ["MATCH (p:Plant) RETURN p", "CREATE (n)"] {
+        let explained = conn.execute(&format!("EXPLAIN {body}"));
+        assert!(explained.is_ok(), "EXPLAIN {body}: {explained:?}");
+        assert!(explained.unwrap().rows.is_empty());
+    }
+
+    for statement in [
+        "PROFILE MATCH (p:Plant) RETURN p",
+        "MATCH (p:Plant) RETURN p",
+        "PROFILE CREATE (n)",
+    ] {
+        let error = query_error(&db, statement);
+        assert!(error.contains("SafeModeViolation"), "{statement}: {error}");
+    }
+
+    // EXPLAIN planned nothing into the graph.
+    let count = conn.execute("MATCH (n) RETURN count(n) AS n").unwrap();
+    assert_eq!(count.rows[0][0].as_int(), Some(0));
+}

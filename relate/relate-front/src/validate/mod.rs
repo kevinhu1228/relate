@@ -80,7 +80,7 @@
 use relate_core::PreviewFeatures;
 use relate_error::{EngineError, ErrorKind};
 use relate_model::HasSpan;
-use relate_parser::{Clause, Expr, ExprKind, Statement};
+use relate_parser::{Clause, Expr, ExprKind, PreambleMode, Statement};
 
 mod aggregation;
 mod boolean_position;
@@ -535,6 +535,14 @@ pub(crate) fn validate_statement_tree_with_policy(
     policy: StatementPolicy,
     options: ValidateOptions,
 ) -> Result<(), EngineError> {
+    // An `EXPLAIN` statement executes nothing, so the safe-mode shape rules
+    // (which refuse shapes that *run* badly) do not apply to it; `PROFILE`
+    // runs the statement and stays checked. The typed preamble decides, never
+    // the statement's text.
+    let policy = StatementPolicy {
+        safe_mode: policy.safe_mode && stmt.preamble != PreambleMode::Explain,
+        ..policy
+    };
     validate_nesting_depth(stmt)?;
     // The CALL call-site rules apply to the top-level statement's parts here,
     // and to every nested body at its own site below: a `CALL { … }` body

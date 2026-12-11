@@ -28,6 +28,8 @@ struct SpawnSpec<'a> {
     database: &'a str,
     namespace: &'a str,
     mode: OpenMode,
+    /// The store's safe mode (`relate serve --safe`, ADR-0477).
+    safe_mode: bool,
 }
 
 impl Default for SpawnSpec<'_> {
@@ -36,6 +38,7 @@ impl Default for SpawnSpec<'_> {
             database: ":memory:",
             namespace: "",
             mode: OpenMode::Writable,
+            safe_mode: false,
         }
     }
 }
@@ -69,7 +72,11 @@ impl StdioSession {
     /// test process itself holds writable. The stdio transport skips auth
     /// entirely (ADR-0232 §1), so no credential applies.
     fn spawn_store(spec: SpawnSpec<'_>) -> Self {
-        let db = Database::open_with(spec.database, OpenOptions::with_mode(spec.mode))
+        let options = OpenOptions {
+            safe_mode: spec.safe_mode,
+            ..OpenOptions::with_mode(spec.mode)
+        };
+        let db = Database::open_with(spec.database, options)
             .unwrap_or_else(|e| panic!("open {}: {e}", spec.database));
         let config = McpServerConfig {
             namespace: spec.namespace.to_string(),
@@ -691,3 +698,39 @@ fn stdio_follow_serves_the_writers_commits() {
 // module drove them through the pure `Database::open_with` engine API as
 // duplicates (LABS-392 round 1, F-1-10's follow-up); `relate serve`'s
 // own e2e pins that the serve command surfaces the same open failures.
+
+/// Safe mode over `read_cypher` (ADR-0477): an unbounded read is refused,
+/// its `EXPLAIN` is not (it executes nothing), and a bounded read runs.
+#[test]
+fn stdio_safe_read_cypher_refuses_an_unbounded_read_but_explains_it() {
+    let mut session = StdioSession::spawn_store(SpawnSpec {
+        safe_mode: true,
+        ..SpawnSpec::default()
+    });
+    session.initialize();
+
+    let refused = session.call_tool(
+        2,
+        "read_cypher",
+        json!({"statement": "MATCH (p:Plant) RETURN p"}),
+    );
+    assert_eq!(refused["result"]["isError"], json!(true));
+    assert!(
+        tool_text(&refused).contains("SafeModeViolation"),
+        "{refused}"
+    );
+
+    let explained = session.call_tool(
+        3,
+        "read_cypher",
+        json!({"statement": "EXPLAIN MATCH (p:Plant) RETURN p"}),
+    );
+    assert_eq!(explained["result"]["isError"], json!(false), "{explained}");
+
+    let bounded = session.call_tool(
+        4,
+        "read_cypher",
+        json!({"statement": "MATCH (p:Plant) RETURN p LIMIT 5"}),
+    );
+    assert_eq!(bounded["result"]["isError"], json!(false), "{bounded}");
+}

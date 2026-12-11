@@ -626,6 +626,8 @@ fn test_safe_refuses_agent_shapes_and_legitimate_controls_pass() {
     for (query, shape) in [
         ("MATCH (n) RETURN n", "unbounded read"),
         ("CREATE (n)", "without a label"),
+        // PROFILE runs the statement, so it stays checked.
+        ("PROFILE MATCH (n) RETURN n", "unbounded read"),
     ] {
         let (status, _stdout, stderr) = run_cli(Opts::new(&["--safe", query]));
         assert_eq!(status.code(), Some(6), "{query}: {stderr}");
@@ -643,6 +645,9 @@ fn test_safe_refuses_agent_shapes_and_legitimate_controls_pass() {
 
     // The named controls pass with safe mode on.
     for query in [
+        // EXPLAIN executes nothing, so it is never refused, whatever it plans.
+        "EXPLAIN MATCH (n) RETURN n",
+        "EXPLAIN CREATE (n)",
         "CREATE (n:Person)",
         "CREATE ()-[r:X]->()",
         "MATCH (n) RETURN n LIMIT 10",

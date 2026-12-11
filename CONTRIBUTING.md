@@ -50,6 +50,28 @@ what you tried, and where it fell short. Coverage is broad — check the
 [guides](docs/guides/) and the [references](docs/reference/) first; the
 answer may already exist.
 
+## Community clients
+
+Relate does not take new language clients into this repository. The in-tree
+clients are the existing ones: JavaScript, Java, Go, Swift, .NET and
+Python. A client for another language (OCaml, Elixir, and so on) is a
+project of its own:
+
+- **Host it in your own repository**, and publish it to your language's own
+  registry. You own its releases, issues and versioning.
+- **Wrap the C ABI only.** Build on the typed C ABI
+  ([`docs/api/c/`](docs/api/c/), [`docs/reference/c-ffi.md`](docs/reference/c-ffi.md)).
+  Don't add a parallel protocol or a second binding path to the engine.
+  If the ABI lacks something your client needs, file an issue describing
+  the use case.
+- **Get listed.** Open a
+  [GitHub issue](https://github.com/relatedb/relate/issues) with the link
+  to your repository. We link it from the "Community clients" section of
+  the [README](README.md#community-clients) and from the website docs.
+
+Listing is a pointer, not an endorsement: community clients are maintained
+by their authors, not by the Relate team.
+
 ## Using AI tools
 
 You're welcome to use AI tools, including coding agents, to write bug

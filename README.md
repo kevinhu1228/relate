@@ -377,6 +377,19 @@ const result = JSON.parse(db.execute("RETURN 1 AS n", null));
 Durable browser storage via OPFS: `await RelateDb.open("opfs://graph")` —
 runs in a dedicated worker only. Spec: [`docs/api/wasm/`](docs/api/wasm/).
 
+### Community clients
+
+The clients above (JavaScript, Java, Go, Swift, .NET, Python) are the only
+ones maintained in this repository. A client for any other language is
+built over the typed [C ABI](docs/api/c/) and lives in its own repository
+and package registry; the list below links the ones their authors have
+asked us to include.
+
+No community clients are listed yet. To list yours, open a
+[GitHub issue](https://github.com/relatedb/relate/issues) with the
+repository link; the policy is in
+[CONTRIBUTING.md](CONTRIBUTING.md#community-clients).
+
 ## CLI reference
 
 ### Commands

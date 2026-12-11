@@ -15,6 +15,7 @@ pub mod ce_messages;
 mod convert;
 mod convert_walk;
 pub mod deadline;
+mod declared_returns;
 /// The builtin-name determinism rows — the statement-fixedness answer
 /// and the aggregate-argument pair — the one home the planner, the
 /// executor's registry and the front's aggregate-argument probe all
@@ -65,6 +66,7 @@ pub use cancellable_lock::{CancellableGuard, CancellableLock, OnPanic};
 pub use convert::{
     column_type_name, cypher_to_value, plan_value_to_cypher, value_to_cypher, MAX_PLAN_WIRE_DEPTH,
 };
+pub use declared_returns::{declared_return, static_call_return, DeclaredReturn, ListReturn};
 pub use determinism::{is_aggregate_nondeterministic, is_statement_volatile};
 pub use dynamic::{
     dynamic_label_names, dynamic_property_key, DynamicAccessError, DynamicNameToken,
@@ -81,7 +83,7 @@ pub use error_kinds::{
     duplicate_variable_detail, undefined_variable_detail, unknown_function_detail, ErrorKind,
     TckErrorClass,
 };
-pub use list_returns::{builtin_returns_list, list_return, list_returning_names, ListReturn};
+pub use list_returns::{builtin_returns_list, list_returning_names};
 pub use literal::{
     binary_operator_kind, negate_float, negate_number, shape_kind, unary_operator_kind,
     DecidedShape, LiteralValueKind, TOSTRING_TYPE_ERROR_DETAIL,
@@ -118,7 +120,7 @@ pub use query_threads::{resolve_query_threads, with_query_threads, QUERY_THREADS
 /// resolved position (ADR-0824).
 pub use relate_model::{Position, Span};
 pub use static_input_types::{
-    static_call_return, static_input_rejection, static_input_signature, static_input_signatures,
+    static_input_rejection, static_input_signature, static_input_signatures,
     static_path_element_rejection, StaticArgKind, StaticInputSignature,
 };
 pub use temporal::{QueryClockGuard, Temporal, TransactionClock};

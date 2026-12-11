@@ -611,54 +611,59 @@ pub(super) fn derived_type_in(expr: &Expr, env: TypeEnv<'_>) -> Option<DerivedTy
 /// table.
 fn call_return_type(name: &str, args: &[Expr], env: TypeEnv<'_>) -> Option<DerivedType> {
     // The one list-argument returns, through the one core classifier
-    // (`relate_core::list_return`): `ListReturn::decorate` owns the
+    // (`relate_core::declared_return`'s `OfList` rows): `ListReturn::decorate` owns the
     // distinction — `head()`/`last()`'s uniform element (a heterogeneous
     // list, an undecided element or a non-list argument leaves the
     // return undecided; live answers `head([1, 'a'])` per row) and
     // `tail()`'s element-decorated list (`tail(['a', 'b'])` is a
     // `List<String>`, live 2026.10.2).
-    if let Some(rule) = relate_core::list_return(name) {
-        let [list] = args else {
-            return None;
-        };
-        return element_type(list, env).map(|element| DerivedType::Kind(rule.decorate(*element)));
-    }
-    // `coalesce()`: the union of every argument's decided type. An
-    // undecided argument, a null one (the result may be null, and null
-    // is boolean-compatible), a boolean one, or a kind outside the
-    // lattice (live answers `coalesce([1], 2)` per row) leaves the
-    // return undecided-or-admitted.
-    if name == "coalesce" {
-        let mut union = None;
-        for arg in args {
-            match derived_type_in(arg, env)? {
-                DerivedType::Kind(kind @ (StaticArgKind::Null | StaticArgKind::Boolean)) => {
-                    return Some(DerivedType::Kind(kind));
-                }
-                DerivedType::Kind(kind) => {
-                    let member = TypeUnion::of_kind(&kind)?;
-                    union = Some(union.map_or(member, |union: TypeUnion| union.union(member)));
-                }
-                DerivedType::Union(members) => {
-                    if members.contains(TypeMember::Boolean) {
-                        return Some(DerivedType::Kind(StaticArgKind::Boolean));
-                    }
-                    union = Some(union.map_or(members, |union: TypeUnion| union.union(members)));
-                }
-                // A whole map — a LOAD CSV row or a literal's entries —
-                // is outside the lattice; so are a property read and its
-                // collect listing — the reference's own expression
-                // inference over them is ADR-0803's recorded residual,
-                // so the union stays undecided.
-                DerivedType::CsvRow
-                | DerivedType::MapEntries(_)
-                | DerivedType::PropertyDomain
-                | DerivedType::PropertyDomainCandidates => return None,
-            }
+    match relate_core::declared_return(name) {
+        Some(relate_core::DeclaredReturn::OfList(rule)) => {
+            let [list] = args else {
+                return None;
+            };
+            element_type(list, env).map(|element| DerivedType::Kind(rule.decorate(*element)))
         }
-        return union.map(DerivedType::Union);
+        Some(relate_core::DeclaredReturn::Fixed(kind)) => Some(DerivedType::Kind(kind)),
+        Some(relate_core::DeclaredReturn::UnionOfArgs) => coalesce_type(args, env),
+        None => None,
     }
-    relate_core::static_call_return(name).map(DerivedType::Kind)
+}
+
+/// `coalesce()`: the union of every argument's decided type. An
+/// undecided argument, a null one (the result may be null, and null
+/// is boolean-compatible), a boolean one, or a kind outside the
+/// lattice (live answers `coalesce([1], 2)` per row) leaves the
+/// return undecided-or-admitted.
+fn coalesce_type(args: &[Expr], env: TypeEnv<'_>) -> Option<DerivedType> {
+    let mut union = None;
+    for arg in args {
+        match derived_type_in(arg, env)? {
+            DerivedType::Kind(kind @ (StaticArgKind::Null | StaticArgKind::Boolean)) => {
+                return Some(DerivedType::Kind(kind));
+            }
+            DerivedType::Kind(kind) => {
+                let member = TypeUnion::of_kind(&kind)?;
+                union = Some(union.map_or(member, |union: TypeUnion| union.union(member)));
+            }
+            DerivedType::Union(members) => {
+                if members.contains(TypeMember::Boolean) {
+                    return Some(DerivedType::Kind(StaticArgKind::Boolean));
+                }
+                union = Some(union.map_or(members, |union: TypeUnion| union.union(members)));
+            }
+            // A whole map — a LOAD CSV row or a literal's entries —
+            // is outside the lattice; so are a property read and its
+            // collect listing — the reference's own expression
+            // inference over them is ADR-0803's recorded residual,
+            // so the union stays undecided.
+            DerivedType::CsvRow
+            | DerivedType::MapEntries(_)
+            | DerivedType::PropertyDomain
+            | DerivedType::PropertyDomainCandidates => return None,
+        }
+    }
+    union.map(DerivedType::Union)
 }
 
 /// The uniform element type of a list expression: a list literal's

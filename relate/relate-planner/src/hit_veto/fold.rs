@@ -365,7 +365,7 @@ fn list_item_kinds(
 /// and the name-declared one: the `collect` aggregate's decorated list
 /// over each of its argument's decided kinds (relate-core's one return
 /// rule, the front's `aggregate_return` twin); the one list-argument
-/// returns through the one core classifier (`relate_core::list_return`)
+/// returns through the one core classifier (`relate_core::declared_return`)
 /// — the return the rule spells for the argument's element kind
 /// through `ListReturn::decorate`: `head`/`last`'s element, and
 /// `tail()`'s element-preserving return (the argument's own decorated
@@ -380,24 +380,25 @@ fn call_arg_kinds(
     params: &BTreeMap<String, Value>,
     budget: &mut CompFoldBudget,
 ) -> Vec<StaticArgKind> {
-    match (args, relate_core::list_return(name)) {
+    match (args, relate_core::declared_return(name)) {
         ([arg], _) if relate_ir::classify_aggregate(name) == Some(AggregateKind::Collect) => {
             pinned_arg_kinds(arg, pins, params, budget)
                 .into_iter()
                 .map(|kind| StaticArgKind::collect_of(Some(kind)))
                 .collect::<Vec<_>>()
         }
-        ([list], Some(rule)) => pinned_arg_kinds(list, pins, params, budget)
-            .into_iter()
-            .filter_map(|kind| {
-                kind.element()
-                    .cloned()
-                    .map(|element| rule.decorate(element))
-            })
-            .collect::<Vec<_>>(),
-        _ => relate_core::static_call_return(name)
-            .into_iter()
-            .collect::<Vec<_>>(),
+        ([list], Some(relate_core::DeclaredReturn::OfList(rule))) => {
+            pinned_arg_kinds(list, pins, params, budget)
+                .into_iter()
+                .filter_map(|kind| {
+                    kind.element()
+                        .cloned()
+                        .map(|element| rule.decorate(element))
+                })
+                .collect::<Vec<_>>()
+        }
+        (_, Some(relate_core::DeclaredReturn::Fixed(kind))) => vec![kind],
+        _ => Vec::new(),
     }
 }
 

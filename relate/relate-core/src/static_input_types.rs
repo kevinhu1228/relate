@@ -2,7 +2,8 @@
 //! table the reference engine's semantic analysis reads: the
 //! [`StaticArgKind`] lattice (a list decorated with its uniform element
 //! kind, the three entity kinds a pattern binds, the fixed call-declared
-//! kinds, the caller-parameter shapes) and [`static_call_return`]. The
+//! kinds, the caller-parameter shapes); the declared returns read it from
+//! [`crate::declared_return`]. The
 //! per-builtin argument signature table — the rows judging these kinds
 //! — lives in the private sibling [`crate::static_input_table`], whose
 //! public surface ([`static_input_signature`], [`static_input_rejection`])
@@ -16,7 +17,7 @@
 //! only a row decides (a property read) keeps the runtime type error.
 //! Live Neo4j 2026.10.1 answers every row in these tables that way.
 //! The argument-decided returns are typed: a list's element through
-//! [`crate::list_return`] (`head([1])` is `Integer`) and the `collect`
+//! [`crate::declared_return`] (`head([1])` is `Integer`) and the `collect`
 //! aggregate's decorated list through [`StaticArgKind::collect_of`].
 //! What the reference engine types but these tables deliberately do not
 //! (each an honest under-approximation, answered per row instead): the
@@ -342,49 +343,6 @@ pub use crate::static_input_table::{
     static_path_element_rejection, StaticInputSignature,
 };
 
-/// The declared return type the reference engine's semantic analysis knows
-/// for a call by its name alone, whatever its arguments spell — the
-/// temporal family (constructors, clock spellings and value accessors,
-/// the one classification [`crate::temporal::builtin_temporal_kind`]
-/// owns) plus the fixed scalar and element-decorated list returns below.
-/// `None` for every other call — including `timestamp()`, whose `INTEGER`
-/// return live does *not* know statically (`toUpper(timestamp())` is its
-/// runtime `TypeError`), the argument-shape-dependent returns
-/// (`collect`, `elementId`, `reverse`; `collect`'s decorated list is
-/// typed argument-decided through [`StaticArgKind::collect_of`], the
-/// header's typed half), and the one list-argument names
-/// (`head`/`last`/`tail`), whose returns the [`crate::list_return`]
-/// classifier decides from the argument.
-pub fn static_call_return(name: &str) -> Option<StaticArgKind> {
-    if let Some(kind) = crate::temporal::builtin_temporal_kind(name) {
-        return Some(StaticArgKind::Temporal(kind));
-    }
-    Some(match name {
-        "e" | "pi" | "rand" => StaticArgKind::Float,
-        // The string-returning builtins: live types each `String` by name
-        // alone, whatever the argument spells (probed 2026.09), so
-        // `WHERE toUpper(n.x)` rejects at compile time like `toString`.
-        // `valueType`/`toStringOrNull` stay undeclared: a declared return
-        // would answer a malformed call's type mismatch before its arity
-        // error, which the live engine reports first.
-        "randomuuid" | "tostring" | "toupper" | "tolower" | "upper" | "lower" | "trim"
-        | "ltrim" | "rtrim" | "btrim" | "replace" | "substring" | "left" | "right"
-        | "normalize" => StaticArgKind::String,
-        "tointeger" => StaticArgKind::Integer,
-        "tofloat" => StaticArgKind::Float,
-        "toboolean" => StaticArgKind::Boolean,
-        "char_length" | "character_length" | "size" | "count" => StaticArgKind::Integer,
-        // `keys()`'s return is value-independent: the reference types it
-        // `List<String>` whatever the argument spells, an unknown map
-        // included (probed 2026.10.2), so the row judges no argument.
-        "labels" | "keys" => StaticArgKind::List(Some(Box::new(StaticArgKind::String))),
-        "nodes" => StaticArgKind::List(Some(Box::new(StaticArgKind::Node))),
-        "relationships" => StaticArgKind::List(Some(Box::new(StaticArgKind::Relationship))),
-        "point" => StaticArgKind::Point,
-        _ => return None,
-    })
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -612,61 +570,6 @@ mod tests {
              List<List<Date>>, List<List<Time>>, List<List<LocalTime>>, \
              List<List<LocalDateTime>> or List<List<DateTime>>"
         );
-    }
-
-    /// The declared-return table answers exactly the live-verified rows,
-    /// and refuses the two recorded exclusions (`timestamp`, `reverse`).
-    #[test]
-    fn declared_returns_match_the_live_answers() {
-        assert_eq!(
-            static_call_return("date"),
-            Some(StaticArgKind::Temporal(TemporalKind::Date))
-        );
-        assert_eq!(
-            static_call_return("date.realtime"),
-            Some(StaticArgKind::Temporal(TemporalKind::Date))
-        );
-        assert_eq!(static_call_return("e"), Some(StaticArgKind::Float));
-        assert_eq!(static_call_return("count"), Some(StaticArgKind::Integer));
-        assert_eq!(
-            static_call_return("labels"),
-            Some(StaticArgKind::List(Some(Box::new(StaticArgKind::String))))
-        );
-        // The `keys` row: value-independent — the fixed `List<String>`
-        // return whatever the argument spells, judging no argument.
-        let keys = static_call_return("keys").expect("the keys row");
-        assert_eq!(
-            keys,
-            StaticArgKind::List(Some(Box::new(StaticArgKind::String)))
-        );
-        assert_eq!(keys.camel_name(), "List<String>");
-        assert_eq!(static_call_return("point"), Some(StaticArgKind::Point));
-        // The recorded exclusions: live answers these only at runtime.
-        assert_eq!(static_call_return("timestamp"), None);
-        assert_eq!(static_call_return("reverse"), None);
-        assert_eq!(static_call_return("head"), None);
-        // The string-returning builtins answer `String` by lower-cased name.
-        for name in [
-            "toupper",
-            "tolower",
-            "upper",
-            "lower",
-            "trim",
-            "ltrim",
-            "rtrim",
-            "btrim",
-            "replace",
-            "substring",
-            "left",
-            "right",
-            "normalize",
-        ] {
-            assert_eq!(
-                static_call_return(name),
-                Some(StaticArgKind::String),
-                "{name}"
-            );
-        }
     }
 
     /// A parameter value's kind: the element decoration is dropped (live

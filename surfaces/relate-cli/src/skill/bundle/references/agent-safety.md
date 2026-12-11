@@ -114,7 +114,9 @@ transaction. `--read-only` is the fence for that.
 - Directory backup: `relate clone ./mydata ./my-clone`. This opens the
   directory read-only, writes a checkpoint only into the new directory, and
   exits. It can run beside a writer. The clone is the LSN visible at open
-  and does not follow later commits. Refused for `:memory:`.
+  and does not follow later commits. Refused for `:memory:`. It copies
+  Relate stores only; a Neo4j `.dump` is refused (restore it into a temporary
+  Neo4j and `relate pull` it, see the pull reference).
 - Move a directory to a single file and back: `relate clone ./mydata
   ./backup.rl`, later `relate clone ./backup.rl ./restored`
   (ADR-0282). Read-only source, destination must not exist, codec

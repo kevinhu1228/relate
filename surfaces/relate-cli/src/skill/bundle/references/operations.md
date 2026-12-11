@@ -23,7 +23,9 @@ imported by copying it to `<dir>/graph.json` before opening.
 - Directory backup: `relate clone ./db ./db-clone`. The source stays
   read-only, including beside a writer, and the clone is a new directory at
   the LSN visible on open. It does not follow later commits. Refused for
-  `:memory:`.
+  `:memory:`. `clone` copies Relate stores only: a Neo4j `.dump` is refused
+  with a named error — restore it into a temporary Neo4j and `relate pull` it
+  (see the pull reference).
 - Directory ↔ bundle moves: `relate clone ./db ./backup.rl` exports a
   directory to a single-file bundle; `relate clone ./backup.rl
   ./restored` imports a bundle into a fresh directory (ADR-0282). Each

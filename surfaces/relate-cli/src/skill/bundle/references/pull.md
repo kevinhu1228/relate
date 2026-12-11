@@ -40,3 +40,24 @@ represent — a byte array (`Base64`), an `Unsupported` value, an unparseable
 payload, or an untagged cell — fails the pull with exit 1 and a
 `typed wire decode failed: …` error naming the element id and property key.
 The full source-type → stored-type table is in `docs/api/cli/spec.md`.
+
+## From a Neo4j dump file
+
+Relate does not read `.dump` files (an archive of Neo4j's internal record-store
+files, no published format), and `relate clone` refuses one with an error that
+says so. Restore the dump into a throwaway Neo4j and pull from it:
+
+```bash
+docker volume create neo4j-import
+docker run -i --rm -v neo4j-import:/data neo4j:2026.10.2-community \
+  neo4j-admin database load --from-stdin --overwrite-destination neo4j < graph.dump
+docker run -d --name neo4j-import -p 127.0.0.1:7474:7474 -v neo4j-import:/data \
+  -e NEO4J_AUTH=neo4j/<random-password> neo4j:2026.10.2-community
+# wait until it answers, put NEO4J_URI=http://localhost:7474, NEO4J_USERNAME,
+# NEO4J_PASSWORD in neo4j.env, then copy the whole graph:
+relate pull --from neo4j.env \
+  --query 'MATCH (n) RETURN n; MATCH (a)-[r]->(b) RETURN a, r, b' --database ./store
+```
+
+Full recipe, readiness wait, the CSV route to `relate import`, and cleanup:
+`docs/guides/neo4j-dump-import.md`.

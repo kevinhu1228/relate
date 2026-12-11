@@ -24,12 +24,20 @@ use std::collections::{btree_map::Entry, BTreeMap, BTreeSet};
 
 use relate_core::{Error, Result};
 use relate_markdown as md;
-use relate_model::folder_codec::EncodeNode;
+use relate_model::folder_codec::{
+    EncodeNode, MAX_COMPONENT_BYTES, MAX_FILE_NAME_BYTES, MAX_FOLDER_PATH_BYTES,
+};
 use relate_model::CypherValue;
 use serde_json::Value as Json;
 
 use super::record::LearnedSchema;
-use super::refusal_text;
+use super::{refusal_text, NODE_FILE_SUFFIX};
+
+/// The file-stem budget the derive crossing reserves (ADR-0875):
+/// [`MAX_FILE_NAME_BYTES`] minus the node-file suffix, leaving room
+/// inside [`MAX_COMPONENT_BYTES`] for both `.md` and the host's atomic
+/// temp suffix.
+const MAX_STEM_BYTES: usize = MAX_FILE_NAME_BYTES - NODE_FILE_SUFFIX.len();
 
 /// The label-key rule's one carrier table (ADR-0806): identity —
 /// `(label fold, name fold)`, the vault's one identity relation
@@ -142,12 +150,106 @@ fn key_choice_refusal(carrier: Carrier<'_>, message: String, label: &str) -> Err
 /// sanitizer applied to a key value, its refusal rendered once
 /// through the one key-choice constructor [`key_choice_refusal`] —
 /// naming the carrier, carrying the one remedy suffix. The primary
-/// key choice crosses it to *derive* a name (the planned filename);
-/// the mirror check ([`check_key_mirror`]) crosses it against the
-/// carrier's planned name.
-pub(super) fn sanitize_key_name(carrier: Carrier<'_>, label: &str, value: &str) -> Result<String> {
+/// key choice crosses it through [`derive_key_name`]; the mirror check
+/// ([`check_key_mirror`]) crosses it against the carrier's planned name.
+fn sanitize_key_name(carrier: Carrier<'_>, label: &str, value: &str) -> Result<String> {
     md::sanitize_name_path(value)
         .map_err(|e| key_choice_refusal(carrier, format!("{carrier}: {}", refusal_text(&e)), label))
+}
+
+/// The checkpoint's one derive crossing (ADR-0875): sanitizes the key
+/// value and ensures the final segment stays within [`MAX_STEM_BYTES`]
+/// so the written file and its atomic temp name fit inside
+/// [`MAX_COMPONENT_BYTES`].
+pub(super) fn derive_key_name(carrier: Carrier<'_>, label: &str, value: &str) -> Result<String> {
+    let name = sanitize_key_name(carrier, label, value)?;
+    let stem_len = name
+        .rsplit('/')
+        .next()
+        .expect("a split of a non-empty name yields a final segment")
+        .len();
+    if stem_len > MAX_STEM_BYTES {
+        return Err(key_choice_refusal(
+            carrier,
+            format!(
+                "{carrier}: the sanitized key value of :{label} is a {stem_len}-byte file stem, \
+                 over the {MAX_STEM_BYTES}-byte stem budget the {MAX_COMPONENT_BYTES}-byte \
+                 filesystem component cap leaves for the file and its temp name"
+            ),
+            label,
+        ));
+    }
+    Ok(name)
+}
+
+/// The body-property key refusal's one constructor (ADR-0875): both
+/// codec sides refuse a key property that belongs to the label's
+/// resolved body list through this helper.
+pub(super) fn refuse_body_property_key(carrier: Carrier<'_>, label: &str, key_name: &str) -> Error {
+    key_choice_refusal(
+        carrier,
+        format!(
+            "{carrier}: the key property '{key_name}' of label :{label} is a body property of \
+             that label; body properties are prose sections, never identity"
+        ),
+        label,
+    )
+}
+
+fn rename_key_refusal(
+    carrier: Carrier<'_>,
+    label: &str,
+    key_name: &str,
+    reason: impl std::fmt::Display,
+) -> Error {
+    key_choice_refusal(
+        carrier,
+        format!("{carrier} of label {label} {reason}; rename its '{key_name}' value"),
+        label,
+    )
+}
+
+/// The plan's one path-budget refusal (ADR-0875): refuses a composed
+/// vault path past [`MAX_FOLDER_PATH_BYTES`] before the apply runs.
+pub(super) fn path_budget_refusal(
+    carrier: Carrier<'_>,
+    label: &str,
+    key_name: &str,
+    path_len: usize,
+) -> Error {
+    rename_key_refusal(
+        carrier,
+        label,
+        key_name,
+        format_args!(
+            "plans a {path_len}-byte vault path, over the {MAX_FOLDER_PATH_BYTES}-byte vault \
+             path budget"
+        ),
+    )
+}
+
+/// The plan's one reserved-view refusal (ADR-0406 §4, ADR-0875):
+/// refuses a key value that would render onto a regenerated view file.
+pub(super) fn view_name_refusal(
+    carrier: Carrier<'_>,
+    label: &str,
+    key_name: &str,
+    path: &str,
+) -> Error {
+    rename_key_refusal(
+        carrier,
+        label,
+        key_name,
+        format_args!("would render to the reserved view file '{path}'"),
+    )
+}
+
+/// The one label-less refusal shared by commit checks and the
+/// checkpoint plan (ADR-0875).
+pub(super) fn labelless_node_refusal(node_id: i64) -> Error {
+    md::vault_unsupported(format!(
+        "node {node_id} has no label; the markdown vault requires at least one label per node"
+    ))
 }
 
 /// The one key-mirror check every carrier of a keyed label crosses

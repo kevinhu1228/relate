@@ -13,18 +13,21 @@ use std::collections::{BTreeMap, BTreeSet};
 use relate_core::{Error, Result};
 use relate_markdown as md;
 use relate_model::folder_codec::{
-    EncodeInput, EncodeNode, EncodeRel, FolderFile, FolderPatch, NodeKey,
+    EncodeInput, EncodeNode, EncodeRel, FolderFile, FolderPatch, NodeKey, MAX_FOLDER_PATH_BYTES,
 };
 use relate_model::{CypherValue, IndexMap};
 use serde_json::Value as Json;
 
-use super::label_keys::{extract_key_value, sanitize_key_name, Carrier, LabelKeyPlan};
+use super::label_keys::{
+    derive_key_name, extract_key_value, labelless_node_refusal, path_budget_refusal,
+    refuse_body_property_key, view_name_refusal, Carrier, LabelKeyPlan,
+};
 use super::record::{LearnedSchema, MarkdownRecord};
 use super::vault::path_is_view;
 use super::views;
 use super::{
     infer_key_for_checkpoint, refusal_text, vault_key, MarkdownBodyProperties, NodePlan, Placement,
-    VAULT_LABEL,
+    NODE_FILE_SUFFIX, VAULT_LABEL,
 };
 
 /// The checkpoint's wall clock, read once by the orchestrator — the
@@ -42,10 +45,10 @@ fn checkpoint_millis() -> Result<u64> {
 /// The node's primary label: the alphabetically first label — the one
 /// spelling consulted by the learned-key retention, the key inference,
 /// and the plan loop (never insertion order, which a rewrite can
-/// change between the three). `None` for a label-less node: the
-/// pre-passes skip it; the plan loop is the one that fails it closed
-/// with the authored error.
-fn primary_label(node: &EncodeNode) -> Option<&str> {
+/// change between the three). `None` for a label-less node: both the
+/// commit gate (`MarkdownCodec::check`) and the plan loop (`key_choice`)
+/// fail it closed through [`labelless_node_refusal`].
+pub(super) fn primary_label(node: &EncodeNode) -> Option<&str> {
     node.labels.iter().min().map(String::as_str)
 }
 
@@ -61,17 +64,17 @@ fn json_props(
         .map_err(|e| md::vault_unsupported(format!("{what}: invalid graph property {e}")))
 }
 
-/// The learned schema, regenerated from the census (ADR-0406 §2): known
-/// keys stay (dropped for labels the graph no longer holds), the
-/// rel-type vocabulary is the union of what was learned and what the
-/// graph now holds, and labels the schema does not know (bootstrap,
-/// drift) get the same deterministic key inference load uses — `name`,
-/// then `title`, then the alphabetically first string property every
-/// node of the label carries.
+/// The learned schema, regenerated from the census (ADR-0406 §2,
+/// ADR-0875): known keys stay (dropped for labels the graph no longer
+/// holds), the rel-type vocabulary is the union of what was learned and
+/// what the graph now holds, and labels the schema does not know
+/// (bootstrap, drift) get the same deterministic key inference load
+/// uses — skipping each label's body properties.
 fn regenerate_learned(
     previous: &LearnedSchema,
     nodes: &[EncodeNode],
     rels: &[EncodeRel],
+    bodies: &MarkdownBodyProperties,
 ) -> Result<LearnedSchema> {
     let mut learned = previous.clone();
     for rel in rels {
@@ -105,219 +108,172 @@ fn regenerate_learned(
             })
             .collect::<Result<Vec<_>>>()?;
         let entries: Vec<&BTreeMap<String, Json>> = entries.iter().collect();
-        learned
-            .keys
-            .insert(label.to_string(), infer_key_for_checkpoint(&entries));
+        learned.keys.insert(
+            label.to_string(),
+            infer_key_for_checkpoint(&entries, bodies, label),
+        );
     }
     Ok(learned)
 }
 
 /// The plan phase's two path views, one carrier naming the policy each
-/// carries — both under the vault's one identity fold, never
-/// same-typed positionals a caller could swap: the walked vault's
-/// existing paths (the root-file existence refusal's membership view)
-/// and the in-progress plan's decided paths (the collision view).
+/// carries — both under the vault's one identity fold: the walked
+/// vault's existing paths and the in-progress plan's decided paths
+/// (whose [`Self::claim`] owns the test-and-insert in one call).
 struct PlanPaths<'a> {
     existing_folded: &'a BTreeSet<String>,
-    planned_folded: &'a BTreeSet<String>,
+    planned_folded: &'a mut BTreeSet<String>,
+}
+
+impl PlanPaths<'_> {
+    fn claim(&mut self, folded: &str, collision: impl FnOnce() -> String) -> Result<()> {
+        if self.planned_folded.contains(folded) {
+            return Err(md::vault_unsupported(collision()));
+        }
+        self.planned_folded.insert(folded.to_owned());
+        Ok(())
+    }
 }
 
 /// Plan every node's file: the learned key property → filename, the
 /// reserved-view refusal, the :Vault root round-trip, and the collision
-/// check. Returns the per-node plans. A short fold over
-/// [`plan_node`]'s decisions — the load side's phase extraction
-/// (parse → canonicalize) mirrored on the write side — node order
-/// preserved; the host's exclusion gate judges the planned paths
-/// (ADR-0804, ADR-0877). The plan reads only
-/// path-set membership, never the walked bytes; the planned-path set
-/// is this loop's own state — `plan_node` decides against it
-/// read-only, and the fold records each plan beside its `plans` entry.
+/// check.
 fn plan_node_files(
     nodes: &[EncodeNode],
     learned: &LearnedSchema,
     existing_folded: &BTreeSet<String>,
+    bodies: &MarkdownBodyProperties,
 ) -> Result<BTreeMap<i64, NodePlan>> {
     let mut plans: BTreeMap<i64, NodePlan> = BTreeMap::new();
-    // The planned paths, case-folded with the load side's own fold
-    // (ADR-0406 §2): load drops a case-only duplicate at canonicalization,
-    // so the write side must refuse the same collision the read side
-    // would silently resolve — an exact-string set would let `Ada` and
-    // `ada` of one label both render (and overwrite each other on
-    // case-insensitive filesystems).
     let mut planned_folded: BTreeSet<String> = BTreeSet::new();
     let mut label_keys = LabelKeyPlan::of(learned);
     for node in nodes {
-        let paths = PlanPaths {
+        let mut paths = PlanPaths {
             existing_folded,
-            planned_folded: &planned_folded,
+            planned_folded: &mut planned_folded,
         };
-        let plan = plan_node(node, &mut label_keys, &paths)?;
-        planned_folded.insert(md::fold_case(&plan.path));
+        let plan = plan_node(node, &mut label_keys, &mut paths, bodies)?;
         plans.insert(node.id, plan);
     }
     Ok(plans)
 }
 
 /// One node's key choice: the primary label, the learned key property's
-/// name and string value, and the sanitized vault name derived from it.
+/// name and string value, the sanitized vault name derived from it, and
+/// the sorted extra labels beyond the primary.
 struct KeyChoice<'a> {
     primary: &'a str,
     key_name: String,
     key_value: &'a str,
     name: String,
+    extra_labels: Vec<String>,
 }
 
-/// The node's key-choice pass: primary-label resolution, the key
-/// property lookup (the plan's one fold-resolved view through
-/// [`LabelKeyPlan::key_for`] — missing vs non-string, through the one
-/// extraction [`super::label_keys::extract_key_value`] the extra-label
-/// enforcement shares), and the name sanitization — the three
-/// refusals that fire on the choice of key property. The primary key
-/// sanitizes to *derive* its name (the planned filename) through the
-/// one shared sanitize step ([`super::label_keys::sanitize_key_name`]);
-/// an extra-label carrier sanitizes inside the label-key mirror check
-/// while comparing against the planned name — the one distinction
-/// between the two crossings of the same step.
-fn key_choice<'a>(node: &'a EncodeNode, label_keys: &LabelKeyPlan) -> Result<KeyChoice<'a>> {
-    let primary = primary_label(node).ok_or_else(|| {
-        md::vault_unsupported(format!(
-            "node {} has no label; the markdown vault requires at least one label per node",
-            node.id
-        ))
-    })?;
-    // The by-label inference pass keyed every labeled node, so every
-    // primary resolves in the plan's fold view and the missing-key
-    // case is the authored error below, never a silent default.
+fn key_choice<'a>(
+    node: &'a EncodeNode,
+    label_keys: &LabelKeyPlan,
+    bodies: &MarkdownBodyProperties,
+) -> Result<KeyChoice<'a>> {
+    let primary = primary_label(node).ok_or_else(|| labelless_node_refusal(node.id))?;
     let key_name = label_keys
         .key_for(primary)
         .expect("the by-label inference pass keyed every labeled node")
         .to_string();
+    if bodies.is_body_property(primary, &key_name) {
+        return Err(refuse_body_property_key(
+            Carrier::Node(node.id),
+            primary,
+            &key_name,
+        ));
+    }
     let key_value = extract_key_value(node, primary, &key_name)?;
-    let name = sanitize_key_name(Carrier::Node(node.id), primary, key_value)?;
+    let name = derive_key_name(Carrier::Node(node.id), primary, key_value)?;
+    let mut extra_labels = node.labels.clone();
+    extra_labels.retain(|label| label.as_str() != primary);
+    extra_labels.sort();
     Ok(KeyChoice {
         primary,
         key_name,
         key_value,
         name,
+        extra_labels,
     })
 }
 
-/// One node's plan decision — the plan loop's per-node body as one
-/// named pass, the policy gates in their fixed order: the
-/// primary-label resolution, the key-property extraction and type
-/// gate, the name/label sanitization, the placement decision (the
-/// :Vault root round-trip or a sanitized label directory, each arm
-/// validating its own precondition), the reserved-view refusal, the
-/// fold-collision refusal, and the label-key registration and
-/// validation ([`LabelKeyPlan::enforce`], ADR-0806). Returns the node's [`NodePlan`]; read-only over the
-/// plan's two path views ([`PlanPaths`]) — the fold that calls this
-/// records each plan beside the set.
+fn planned_path(dir: Option<&str>, name: &str) -> String {
+    match dir {
+        Some(dir) => format!("{dir}/{name}{NODE_FILE_SUFFIX}"),
+        None => format!("{name}{NODE_FILE_SUFFIX}"),
+    }
+}
+
+fn placement(
+    carrier: Carrier<'_>,
+    primary: &str,
+    name: &str,
+    paths: &PlanPaths<'_>,
+) -> Result<(Placement, String)> {
+    if super::is_root_label(primary) {
+        let path = planned_path(None, name);
+        if !paths.existing_folded.contains(&md::fold_case(&path)) {
+            return Err(md::vault_unsupported(format!(
+                "{carrier} has the reserved root label :{VAULT_LABEL} but no existing root \
+                 file; the engine never writes to the vault root — give it a real label \
+                 directory"
+            )));
+        }
+        Ok((Placement::Root, path))
+    } else {
+        let dir = md::sanitize_label(primary)
+            .map_err(|e| md::vault_unsupported(format!("{carrier}: {}", refusal_text(&e))))?;
+        if super::is_root_label(&dir) {
+            return Err(md::vault_unsupported(format!(
+                "{carrier} of label {primary} sanitizes to the reserved root directory \
+                 '{VAULT_LABEL}'; rename the label"
+            )));
+        }
+        let path = planned_path(Some(&dir), name);
+        Ok((Placement::Label { dir }, path))
+    }
+}
+
 fn plan_node(
     node: &EncodeNode,
     label_keys: &mut LabelKeyPlan,
-    paths: &PlanPaths<'_>,
+    paths: &mut PlanPaths<'_>,
+    bodies: &MarkdownBodyProperties,
 ) -> Result<NodePlan> {
     let KeyChoice {
         primary,
         key_name,
         key_value,
         name,
-    } = key_choice(node, label_keys)?;
-    // The placement decision, made once (ADR-0406 §2): the engine never
-    // writes to the vault root — a :Vault node round-trips only into
-    // the exact root path it loaded from, decided by provenance (the
-    // walked root file), never the ambient directory shape. The root
-    // round-trip asks the codec's one root-label home — the same fold
-    // the load's collision refusal asks — so a user-created
-    // `:vault`/`:VAULT` node round-trips through the root like any
-    // `:Vault` node, never into a `vault/` directory the next open
-    // would refuse. Every other label takes a sanitized directory of
-    // its own — a backticked label can carry characters that are
-    // illegal in a path segment (`/`, `:`, …); plain identifier labels
-    // sanitize to themselves — and speaks the load's identity: the
-    // canonical spelling the vault key, the sidecar's id/rel maps and
-    // the embedding keys all agree with what the next open derives.
-    // Each arm validates its own precondition: the root arm refuses a
-    // node whose root file is gone, the label arm refuses a label
-    // whose *sanitized* directory folds to the reserved root spelling —
-    // its files would render into a `Vault/` directory the next open
-    // refuses (the load's root-label collision), a
-    // checkpoint-to-unopenable loop.
-    let root_roundtrip = super::is_root_label(primary);
-    let (placement, path) = if root_roundtrip {
-        let path = format!("{name}.md");
-        if !paths.existing_folded.contains(&md::fold_case(&path)) {
-            return Err(md::vault_unsupported(format!(
-                "node {} has the reserved root label :{VAULT_LABEL} but no existing root file; \
-                 the engine never writes to the vault root — give it a real label directory",
-                node.id
-            )));
-        }
-        (Placement::Root, path)
-    } else {
-        let dir = md::sanitize_label(primary).map_err(|e| {
-            md::vault_unsupported(format!("node {}: {}", node.id, refusal_text(&e)))
-        })?;
-        if super::is_root_label(&dir) {
-            return Err(md::vault_unsupported(format!(
-                "node {} of label {primary} sanitizes to the reserved root directory \
-                 '{VAULT_LABEL}'; rename the label",
-                node.id
-            )));
-        }
-        let path = format!("{dir}/{name}.md");
-        (Placement::Label { dir }, path)
-    };
-    // A node whose file would land on a reserved view name is
-    // refused here — judged on the planned path's final segment,
-    // through the same case fold the walk applies, so a nested key
-    // like `sub/index` (→ `Person/sub/index.md`) and a case variant
-    // like a `Index` key are caught exactly like a top-level one: the
-    // regenerated view would overwrite them at the same path and the
-    // node would silently disappear at the next open (ADR-0406 §4 —
-    // the walk skips the reserved names at every level).
-    if path_is_view(&path) {
-        return Err(md::vault_unsupported(format!(
-            "node {} of label {primary} would render to the reserved view file \
-             '{path}'; rename its '{key_name}' value",
-            node.id
-        )));
+        extra_labels,
+    } = key_choice(node, label_keys, bodies)?;
+    let carrier = Carrier::Node(node.id);
+    let (placement, path) = placement(carrier, primary, &name, paths)?;
+    if path.len() > MAX_FOLDER_PATH_BYTES {
+        return Err(path_budget_refusal(carrier, primary, &key_name, path.len()));
     }
-    // The path is a one-to-one encoding of the vault key, so the
-    // folded planned-path set is the single sufficient collision
-    // check (O(log n), not a scan of every planned key) — for root
-    // files and label files alike, exact and case-only collisions
-    // both included.
-    if paths.planned_folded.contains(&md::fold_case(&path)) {
-        return Err(md::vault_unsupported(format!(
+    if path_is_view(&path) {
+        return Err(view_name_refusal(carrier, primary, &key_name, &path));
+    }
+    paths.claim(&md::fold_case(&path), || {
+        format!(
             "two nodes of label {primary} share the key value '{key_value}'; the vault \
              filename would collide"
-        )));
-    }
+        )
+    })?;
     let vault_key = vault_key(placement.link_label(), &name);
-    let mut labels = node.labels.clone();
-    labels.sort();
-    // `split_first` slices the primary off its extras once — the same
-    // slice feeds the label-key enforcement and the plan's own
-    // `extra_labels`: the sort puts the primary (the
-    // alphabetically-first label `key_choice` chose) first, and
-    // `key_choice` refused label-less nodes, so the slice is never
-    // empty; the assert pins the primary at the one site that knows
-    // the sort order.
-    let (sorted, extra_labels) = labels
-        .split_first()
-        .expect("key_choice refused label-less nodes");
-    debug_assert_eq!(sorted.as_str(), primary);
-    label_keys.enforce(node, primary, &name, extra_labels)?;
-    let plan = NodePlan {
+    label_keys.enforce(node, primary, &name, &extra_labels)?;
+    Ok(NodePlan {
         primary: primary.to_string(),
         placement,
         name,
         vault_key,
-        extra_labels: extra_labels.to_vec(),
+        extra_labels,
         path,
-    };
-    Ok(plan)
+    })
 }
 
 /// Outgoing link lists by source node id, then relationship type.
@@ -451,11 +407,13 @@ pub(super) fn encode(
         .collect();
     let existing_folded: BTreeSet<String> =
         existing.keys().map(|path| md::fold_case(path)).collect();
-    let learned = regenerate_learned(&record.learned, nodes, rels)?;
-    let bodies = super::resolve_bodies(explicit_bodies, &record.bodies)?;
-    let recorded = super::recorded_bodies(explicit_bodies, &record.bodies);
+    let super::ResolvedBodies {
+        materialized: bodies,
+        recorded,
+    } = super::resolve_bodies(explicit_bodies, &record.bodies)?;
+    let learned = regenerate_learned(&record.learned, nodes, rels, &bodies)?;
 
-    let plans = plan_node_files(nodes, &learned, &existing_folded)?;
+    let plans = plan_node_files(nodes, &learned, &existing_folded, &bodies)?;
     let links_by_start = build_links(rels, &plans)?;
     let (mut planned, embeddings) = render_node_files(
         nodes,

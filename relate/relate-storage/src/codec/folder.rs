@@ -31,7 +31,8 @@ use super::committed_ontology::{read_committed, read_committed_guarded, Committe
 use super::convert::{props_to_cypher_json, props_to_exchange};
 use super::exclude::VaultExclusions;
 use super::paths::{
-    check_patch_path, fold_path, is_hidden_name, is_printable_name, is_reserved_root_file,
+    check_patch_path, check_write_path, fold_path, is_hidden_name, is_printable_name,
+    is_reserved_root_file, PathRefusal,
 };
 use super::sidecar::{
     check_open_guard, file_name, pending_journal_paths, read_manifest_core, recover, FileStat,
@@ -714,7 +715,22 @@ fn encode_graph(
 /// patch path`, `check: the needed path`): the family's patch-path rule,
 /// then none of the store's own files.
 fn check_codec_path(class: &FolderFiles<'_>, role: &str, path: &str) -> Result<()> {
-    if let Err(reason) = check_patch_path(path) {
+    check_codec_path_with(class, role, path, check_patch_path)
+}
+
+/// [`check_codec_path`] for a path a patch writes — also enforces the
+/// write-side path and component length budgets (ADR-0875).
+fn check_codec_write_path(class: &FolderFiles<'_>, role: &str, path: &str) -> Result<()> {
+    check_codec_path_with(class, role, path, check_write_path)
+}
+
+fn check_codec_path_with(
+    class: &FolderFiles<'_>,
+    role: &str,
+    path: &str,
+    check: fn(&str) -> std::result::Result<(), PathRefusal>,
+) -> Result<()> {
+    if let Err(reason) = check(path) {
         return Err(folder_error(
             class.name(),
             format!("{role} '{path}' is not a plain path inside the folder: {reason}"),
@@ -728,7 +744,7 @@ fn check_codec_path(class: &FolderFiles<'_>, role: &str, path: &str) -> Result<(
     }
     // A codec whose walk skips hidden files never writes one: the journal's
     // recovery enumerates staged files under the same scope.
-    if !class.walks_hidden_files() && path.rsplit('/').next().is_some_and(is_hidden_name) {
+    if !class.walks_hidden_files() && is_hidden_name(file_name(path)) {
         return Err(folder_error(
             class.name(),
             format!("{role} '{path}' is a hidden file, and the codec does not walk hidden files"),

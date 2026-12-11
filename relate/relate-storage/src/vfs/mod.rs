@@ -472,9 +472,14 @@ pub(crate) fn random_bytes_16() -> Result<[u8; 16]> {
     Ok(bytes)
 }
 
+/// The width of [`hex_16`]'s output — 16 bytes as two characters each —
+/// consulted by the encoder capacity, the decoder length check, and
+/// [`TEMP_SUFFIX_BYTES`].
+const HEX_16_CHARS: usize = 32;
+
 /// Render 16 bytes as 32 lowercase hex characters.
 pub(crate) fn hex_16(bytes: [u8; 16]) -> String {
-    let mut out = String::with_capacity(32);
+    let mut out = String::with_capacity(HEX_16_CHARS);
     for byte in bytes {
         write!(out, "{byte:02x}").expect("writing to String cannot fail");
     }
@@ -496,7 +501,7 @@ pub(crate) fn decode_hex_16(text: &str) -> Option<[u8; 16]> {
             _ => None,
         }
     }
-    if text.len() != 32 {
+    if text.len() != HEX_16_CHARS {
         return None;
     }
     let mut bytes = [0u8; 16];
@@ -521,8 +526,16 @@ pub(crate) fn is_lower_hex_32(text: &str) -> bool {
 
 const TEMP_ATTEMPTS: usize = 8;
 
+/// The temp-name mark shared by [`TEMP_SUFFIX_BYTES`] and [`temp_path`].
+const TEMP_MARK: &str = ".tmp-";
+
+/// The byte length of the temporary-name suffix [`temp_path`] appends,
+/// pinned against `relate_model::folder_codec::ATOMIC_TEMP_SUFFIX_BYTES`.
+#[cfg(test)]
+const TEMP_SUFFIX_BYTES: usize = TEMP_MARK.len() + HEX_16_CHARS;
+
 fn temp_path(path: &str) -> Result<String> {
-    Ok(format!("{path}.tmp-{}", random_hex_16()?))
+    Ok(format!("{path}{TEMP_MARK}{}", random_hex_16()?))
 }
 
 fn cleanup_temp(vfs: &dyn Vfs, tmp: &str, original: Error) -> Error {

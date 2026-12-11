@@ -156,24 +156,29 @@ impl LinkEvidence {
     }
 }
 
-/// Infer the per-label key property (ADR-0406 §2) — through the one
-/// inference both sides of the codec consult (`super::infer_key_for_load`):
-/// a load-side entry carries its own file name, so a candidate's value
-/// must sanitize to that very name (the file is the identity); the
-/// fallback key name is `name` with the value taken from the path.
-fn infer_keys(parsed: &[ParsedFile]) -> BTreeMap<String, String> {
+/// Resolve the per-label key properties (ADR-0406 §2, ADR-0875): start
+/// from the learned schema's keys and infer only labels it does not
+/// know, skipping each label's body properties.
+fn infer_keys(
+    parsed: &[ParsedFile],
+    bodies: &MarkdownBodyProperties,
+    learned: &BTreeMap<String, String>,
+) -> BTreeMap<String, String> {
     let mut by_label: BTreeMap<&str, Vec<&ParsedFile>> = BTreeMap::new();
     for file in parsed {
         by_label.entry(&file.label).or_default().push(file);
     }
-    let mut keys = BTreeMap::new();
+    let mut keys = learned.clone();
     for (label, files) in by_label {
+        if learned.contains_key(label) {
+            continue;
+        }
         let properties: Vec<&BTreeMap<String, Json>> =
             files.iter().map(|file| &file.doc.properties).collect();
         let names: Vec<&str> = files.iter().map(|file| file.name.as_str()).collect();
         keys.insert(
             label.to_string(),
-            super::infer_key_for_load(&properties, &names),
+            super::infer_key_for_load(&properties, &names, bodies, label),
         );
     }
     keys
@@ -298,10 +303,7 @@ fn parse_and_canonicalize_files(
 
     // The per-label key property: learned schema first, inference for
     // labels it does not know (drift), default `name` from the path.
-    let mut keys = learned.keys.clone();
-    for (label, inferred) in infer_keys(&parsed) {
-        keys.entry(label).or_insert(inferred);
-    }
+    let mut keys = infer_keys(&parsed, bodies, &learned.keys);
 
     let (parsed, label_folds) = canonicalize_by_fold(parsed, learned);
 
@@ -317,6 +319,7 @@ fn parse_and_canonicalize_files(
     if let Some(ontology) = committed {
         ontology.bind_keys(&label_folds, &mut keys, learned);
     }
+    label_keys::refuse_body_property_keys(&parsed, &keys, bodies)?;
     Ok(CanonicalVault {
         files: parsed,
         keys,
@@ -458,8 +461,10 @@ pub(super) fn decode(
         .collect::<Result<Vec<_>>>()?;
     let vault_ontology = ontology::vault_ontology(ontology)?;
     let mut learned = record.learned.clone();
-    let bodies = super::resolve_bodies(explicit_bodies, &record.bodies)?;
-    let recorded = super::recorded_bodies(explicit_bodies, &record.bodies);
+    let super::ResolvedBodies {
+        materialized: bodies,
+        recorded,
+    } = super::resolve_bodies(explicit_bodies, &record.bodies)?;
     let mut canonical =
         parse_and_canonicalize_files(&frontmatter, &mut learned, &bodies, vault_ontology.as_ref())?;
     let stage = enforce_label_keys(

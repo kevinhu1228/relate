@@ -8,8 +8,7 @@ use super::*;
 /// list's two properties, a Person carrying only the later one, and a
 /// Book carrying its per-label list.
 fn body_graph() -> Graph {
-    let graph = Graph::default();
-    for (id, labels, properties) in [
+    graph_of(&[
         (
             1,
             vec!["Person".to_string()],
@@ -33,19 +32,7 @@ fn body_graph() -> Graph {
                 ("review", string("Kept the spice flowing.")),
             ]),
         ),
-    ] {
-        graph
-            .load_checkpoint_node(Node {
-                id,
-                labels: Arc::new(labels),
-                properties,
-            })
-            .unwrap();
-    }
-    graph.set_next_node_id(4);
-    graph.set_next_rel_id(1);
-    graph.set_commit_ts(7);
-    graph
+    ])
 }
 
 fn body_store(dir: &std::path::Path, bodies: Option<MarkdownBodyProperties>) -> StoreTarget {
@@ -226,5 +213,139 @@ fn a_body_property_config_on_a_non_markdown_store_fails_the_install() {
         err.to_string()
             .contains("the configuration would be ignored"),
         "{err}"
+    );
+}
+
+#[test]
+fn the_key_inference_skips_the_labels_body_properties() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = body_store(
+        dir.path(),
+        Some(MarkdownBodyProperties::parse("Design=architecture").unwrap()),
+    );
+    let graph = single_node_graph(
+        vec!["Design".to_string()],
+        props(&[
+            (
+                "architecture",
+                string("A layered design with many concerns."),
+            ),
+            ("id", string("d1")),
+        ]),
+    );
+    crate::checkpoint(&store, &graph, None).unwrap();
+    let file = String::from_utf8(read_to_vec(&*store.vfs(), "Design/d1.md").unwrap()).unwrap();
+    assert_eq!(
+        file,
+        "---\ntype: Design\nid: d1\n---\n\nA layered design with many concerns.\n"
+    );
+    assert_eq!(
+        record(&read_manifest(&store).unwrap().unwrap())
+            .learned
+            .keys,
+        BTreeMap::from([("Design".to_string(), "id".to_string())])
+    );
+    drop(store);
+    let fresh = body_store(dir.path(), None);
+    let (loaded, _) = crate::open_store::<relate_executor::Graph>(&fresh).unwrap();
+    let design = loaded
+        .all_node_ids_at(u64::MAX)
+        .into_iter()
+        .map(|id| loaded.node_at(id, u64::MAX).unwrap())
+        .find(|node| node.labels.as_ref().first().is_some_and(|l| l == "Design"))
+        .expect("the reopen loaded the Design node");
+    assert_eq!(design.properties.get("id"), Some(&string("d1")));
+    assert_eq!(
+        design.properties.get("architecture"),
+        Some(&string("A layered design with many concerns."))
+    );
+}
+
+#[test]
+fn a_label_whose_only_string_is_a_body_property_refuses_at_the_plan() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = body_store(dir.path(), None);
+    let graph = single_node_graph(
+        vec!["Note".to_string()],
+        props(&[
+            (
+                "body",
+                string("A long note body that is prose, not a filename."),
+            ),
+            ("rank", int(3)),
+        ]),
+    );
+    refused_key_choice_at_the_plan(
+        &store,
+        &graph,
+        "Note",
+        "node 1 has no 'name' property for the :Note it carries",
+    );
+}
+
+#[test]
+fn a_body_property_named_like_the_key_refuses_at_the_plan_and_the_open() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = MarkdownBodyProperties::parse("Note=name").unwrap();
+    let store = body_store(dir.path(), Some(config.clone()));
+    let graph = single_node_graph(
+        vec!["Note".to_string()],
+        props(&[("name", string("Some prose body.")), ("rank", int(1))]),
+    );
+    refused_key_choice_at_the_plan(
+        &store,
+        &graph,
+        "Note",
+        "the key property 'name' of label :Note is a body property",
+    );
+
+    drop(store);
+    let note = dir.path().join("Note");
+    std::fs::create_dir_all(&note).unwrap();
+    std::fs::write(
+        note.join("x.md"),
+        "---\ntype: Note\n---\n\nHand-authored prose.\n",
+    )
+    .unwrap();
+    let fresh = body_store(dir.path(), Some(config));
+    refused_at_the_open(
+        &fresh,
+        "Note/x.md: the key property 'name' of label :Note is a body property",
+    );
+}
+
+#[test]
+fn a_stale_learned_key_does_not_mask_a_walked_labels_body_key() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = body_store(dir.path(), None);
+    let graph = graph_of(&[
+        (
+            1,
+            vec!["Archive".to_string()],
+            props(&[("name", string("a")), ("body", string("prose."))]),
+        ),
+        (
+            2,
+            vec!["Note".to_string()],
+            props(&[("name", string("n")), ("body", string("prose."))]),
+        ),
+    ]);
+    crate::checkpoint(&store, &graph, None).unwrap();
+    let mut manifest = read_manifest(&store).unwrap().unwrap();
+    edit_record(&mut manifest, |rec| {
+        rec.learned.keys = BTreeMap::from([
+            ("Archive".to_string(), "body".to_string()),
+            ("Note".to_string(), "body".to_string()),
+        ]);
+    });
+    manifest.files.remove("Archive/a.md");
+    write_manifest(&store, &manifest);
+    std::fs::remove_file(dir.path().join("Archive").join("a.md")).unwrap();
+    drop(store);
+
+    let fresh = body_store(dir.path(), None);
+    refused_at_the_open(
+        &fresh,
+        "Note/n.md: the key property 'body' of label :Note is a body property",
     );
 }

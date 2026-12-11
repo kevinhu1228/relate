@@ -8,12 +8,16 @@
 //! `_`, leading dots are prefixed away (a vault must not grow hidden
 //! files), trailing dots and spaces are trimmed, and Windows device
 //! names are defused. The output composes to NFC — the engine's one
-//! canonical on-disk spelling. Sanitization is lossy: a name that
+//! canonical on-disk spelling — and never exceeds the filesystem
+//! component cap ([`MAX_COMPONENT_BYTES`]): a segment that would is an
+//! authored refusal, never a truncated or hashed name. Sanitization is
+//! lossy: a name that
 //! needed it no longer equals its property value, and the reverse
 //! mapping is not attempted (the lpgfs import tool's documented
 //! stance).
 
 use relate_core::Result;
+use relate_model::folder_codec::MAX_COMPONENT_BYTES;
 
 use crate::vault_error;
 
@@ -74,7 +78,15 @@ pub fn sanitize_label(raw: &str) -> Result<String> {
     if name.starts_with('.') || is_windows_device_name(&name) {
         name.insert(0, REPLACEMENT);
     }
-    Ok(compose(&name))
+    let composed = compose(&name);
+    if composed.len() > MAX_COMPONENT_BYTES {
+        return Err(vault_error(format!(
+            "a name segment composes to {} bytes, over the {MAX_COMPONENT_BYTES}-byte \
+             filesystem component cap",
+            composed.len()
+        )));
+    }
+    Ok(composed)
 }
 
 /// Sanitize a whole name path (`a/b` stays two segments); every segment
@@ -187,5 +199,19 @@ mod tests {
         );
         // Already-composed input is unchanged.
         assert_eq!(sanitize_label("Ad\u{00F6}e").unwrap(), "Ad\u{00F6}e");
+    }
+
+    #[test]
+    fn a_segment_over_the_component_cap_fails_closed() {
+        assert_eq!(sanitize_label(&"a".repeat(255)).unwrap().len(), 255);
+        let err = sanitize_label(&"a".repeat(256)).unwrap_err();
+        assert!(
+            err.to_string().contains("filesystem component cap"),
+            "{err}"
+        );
+        assert!(sanitize_label(&"ö".repeat(128)).is_err());
+        assert_eq!(sanitize_label(&"ö".repeat(127)).unwrap().len(), 254);
+        assert!(sanitize_name_path(&format!("ok/{}", "a".repeat(256))).is_err());
+        assert!(sanitize_label(&format!(".{}", "a".repeat(254))).is_err());
     }
 }

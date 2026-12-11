@@ -10,6 +10,7 @@ use std::fmt;
 
 use relate_core::STORE_CONFIG_FILE;
 use relate_markdown as md;
+use relate_model::folder_codec::{MAX_COMPONENT_BYTES, MAX_FILE_NAME_BYTES, MAX_FOLDER_PATH_BYTES};
 
 use super::sidecar::SidecarSpelling;
 use crate::codec::committed_ontology::{ONTOLOGY_JSON, ONTOLOGY_YAML};
@@ -136,6 +137,8 @@ pub(in crate::codec) enum PathRefusal {
         segment: String,
         reason: SegmentRefusal,
     },
+    /// The whole folder-relative path exceeds [`MAX_FOLDER_PATH_BYTES`].
+    PathTooLong(usize),
     /// A store-reserved root file.
     Reserved,
 }
@@ -147,16 +150,20 @@ pub(in crate::codec) enum SegmentRefusal {
     TrailingDotOrSpace,
     DeviceName,
     ShortName,
+    TooLong { len: usize, cap: usize },
 }
 
 impl fmt::Display for SegmentRefusal {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(match self {
-            SegmentRefusal::ControlByte => "carries a control byte",
-            SegmentRefusal::TrailingDotOrSpace => "ends in a dot or a space",
-            SegmentRefusal::DeviceName => "names a Windows device",
-            SegmentRefusal::ShortName => "is a Windows 8.3 short-name form",
-        })
+        match self {
+            SegmentRefusal::ControlByte => f.write_str("carries a control byte"),
+            SegmentRefusal::TrailingDotOrSpace => f.write_str("ends in a dot or a space"),
+            SegmentRefusal::DeviceName => f.write_str("names a Windows device"),
+            SegmentRefusal::ShortName => f.write_str("is a Windows 8.3 short-name form"),
+            SegmentRefusal::TooLong { len, cap } => {
+                write!(f, "is {len} bytes, over the {cap}-byte cap")
+            }
+        }
     }
 }
 
@@ -171,12 +178,35 @@ impl fmt::Display for PathRefusal {
                 write!(f, "segment '{name}' names the engine directory")
             }
             PathRefusal::Segment { segment, reason } => write!(f, "segment '{segment}' {reason}"),
+            PathRefusal::PathTooLong(len) => write!(
+                f,
+                "is {len} bytes, over the {MAX_FOLDER_PATH_BYTES}-byte folder path budget"
+            ),
             PathRefusal::Reserved => f.write_str("it names a store-reserved file"),
         }
     }
 }
 
-/// Why a store-relative path a member asks the host to write or delete
+/// Validate `path` under [`check_patch_path`]'s rules and return the
+/// canonical segments [`check_store_path`] already computed so
+/// [`check_write_path`] can apply its length budgets without re-splitting.
+fn checked_segments(path: &str) -> Result<Vec<&str>, PathRefusal> {
+    let segments = check_store_path(path)?;
+    for segment in &segments {
+        if let Some(reason) = segment_refusal(segment) {
+            return Err(PathRefusal::Segment {
+                segment: (*segment).to_string(),
+                reason,
+            });
+        }
+    }
+    if is_reserved_root_file(path) {
+        return Err(PathRefusal::Reserved);
+    }
+    Ok(segments)
+}
+
+/// Why a store-relative path a member asks the host to read or delete
 /// is refused, or `Ok` when it names a plain visible file inside the
 /// store on every filesystem: a canonical root-relative path (the VFS's
 /// own [`root_relative_segments`](crate::vfs::root_relative_segments)
@@ -187,17 +217,43 @@ impl fmt::Display for PathRefusal {
 /// would alias to another file (a trailing `.` or space, a device name,
 /// an 8.3 short name's `~<digit>`), and no store-reserved root file.
 pub(in crate::codec) fn check_patch_path(path: &str) -> Result<(), PathRefusal> {
-    let segments = check_store_path(path)?;
-    for segment in &segments {
-        if let Some(reason) = segment_refusal(segment) {
+    checked_segments(path).map(|_| ())
+}
+
+/// [`check_patch_path`] plus the write-side length budgets (ADR-0875):
+/// whole path within [`MAX_FOLDER_PATH_BYTES`], directory segments
+/// within [`MAX_COMPONENT_BYTES`], and the final file name within
+/// [`MAX_FILE_NAME_BYTES`] (reserving the atomic temp suffix). Applies
+/// to writes only — reads and deletes stay on [`check_patch_path`] so
+/// an existing store carrying an out-of-budget file can still read or
+/// delete it to recover.
+pub(in crate::codec) fn check_write_path(path: &str) -> Result<(), PathRefusal> {
+    let segments = checked_segments(path)?;
+    if path.len() > MAX_FOLDER_PATH_BYTES {
+        return Err(PathRefusal::PathTooLong(path.len()));
+    }
+    let (&file, dirs) = segments
+        .split_last()
+        .expect("a canonical path has a segment");
+    for segment in dirs {
+        if segment.len() > MAX_COMPONENT_BYTES {
             return Err(PathRefusal::Segment {
-                segment: segment.to_string(),
-                reason,
+                segment: (*segment).to_string(),
+                reason: SegmentRefusal::TooLong {
+                    len: segment.len(),
+                    cap: MAX_COMPONENT_BYTES,
+                },
             });
         }
     }
-    if is_reserved_root_file(path) {
-        return Err(PathRefusal::Reserved);
+    if file.len() > MAX_FILE_NAME_BYTES {
+        return Err(PathRefusal::Segment {
+            segment: file.to_string(),
+            reason: SegmentRefusal::TooLong {
+                len: file.len(),
+                cap: MAX_FILE_NAME_BYTES,
+            },
+        });
     }
     Ok(())
 }
@@ -328,9 +384,8 @@ fn segment_refusal(segment: &str) -> Option<SegmentRefusal> {
         return Some(SegmentRefusal::TrailingDotOrSpace);
     }
     let stem = segment
-        .split('.')
-        .next()
-        .expect("split yields at least one piece")
+        .split_once('.')
+        .map_or(segment, |(stem, _)| stem)
         .trim_end_matches(' ');
     if is_device_name(stem) {
         return Some(SegmentRefusal::DeviceName);
@@ -421,6 +476,44 @@ mod tests {
         ] {
             assert!(check_patch_path(path).is_err(), "{path:?} must be refused");
         }
+    }
+
+    #[test]
+    fn over_long_write_paths_and_segments_are_refused_while_deletes_stay_allowed() {
+        let ok_file = format!("dir/{}", "a".repeat(MAX_FILE_NAME_BYTES));
+        assert_eq!(check_write_path(&ok_file), Ok(()));
+        let long_file = format!("dir/{}", "a".repeat(MAX_FILE_NAME_BYTES + 1));
+        assert!(matches!(
+            check_write_path(&long_file),
+            Err(PathRefusal::Segment {
+                reason: SegmentRefusal::TooLong {
+                    cap: MAX_FILE_NAME_BYTES,
+                    ..
+                },
+                ..
+            })
+        ));
+        assert_eq!(check_patch_path(&long_file), Ok(()));
+        let ok_dir = format!("{}/f.md", "d".repeat(MAX_COMPONENT_BYTES));
+        assert_eq!(check_write_path(&ok_dir), Ok(()));
+        let long_dir = format!("{}/f.md", "d".repeat(MAX_COMPONENT_BYTES + 1));
+        assert!(matches!(
+            check_write_path(&long_dir),
+            Err(PathRefusal::Segment {
+                reason: SegmentRefusal::TooLong {
+                    cap: MAX_COMPONENT_BYTES,
+                    ..
+                },
+                ..
+            })
+        ));
+        assert_eq!(check_patch_path(&long_dir), Ok(()));
+        let deep = format!("{}end.md", "ab/".repeat(200));
+        assert!(matches!(
+            check_write_path(&deep),
+            Err(PathRefusal::PathTooLong(_))
+        ));
+        assert_eq!(check_patch_path(&deep), Ok(()));
     }
 
     /// A journal key the store path rule refuses: every spelling that

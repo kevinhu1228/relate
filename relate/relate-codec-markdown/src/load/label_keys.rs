@@ -16,8 +16,8 @@ use std::collections::BTreeMap;
 use relate_core::Result;
 
 use super::super::label_keys::{
-    claim_identity, distinct_extra_labels, duplicate_carrier, mirror_key_property, Carrier,
-    ClaimTable,
+    claim_identity, distinct_extra_labels, duplicate_carrier, mirror_key_property,
+    refuse_body_property_key, Carrier, ClaimTable,
 };
 use super::ids::StubCarriers;
 use super::ParsedFile;
@@ -238,6 +238,30 @@ pub(super) fn enforce_stub_label_keys(
             carried,
             &file.name,
         )?;
+    }
+    Ok(())
+}
+
+/// The body-property key resolution stage (ADR-0875): refuses when any
+/// walked file's resolved key property is one of its label's body
+/// properties. Walking `parsed` directly means stale sidecar keys for
+/// absent labels are never visited and can never mask walked labels.
+pub(super) fn refuse_body_property_keys(
+    parsed: &[ParsedFile],
+    keys: &BTreeMap<String, String>,
+    bodies: &super::super::MarkdownBodyProperties,
+) -> Result<()> {
+    for file in parsed {
+        let Some(key) = keys.get(&file.label) else {
+            continue;
+        };
+        if bodies.is_body_property(&file.label, key) {
+            return Err(refuse_body_property_key(
+                Carrier::File(file.path.as_str()),
+                &file.label,
+                key,
+            ));
+        }
     }
     Ok(())
 }

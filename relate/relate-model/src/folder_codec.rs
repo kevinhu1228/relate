@@ -26,6 +26,28 @@ pub use codec::{
     CodecState, DecodeInput, Decoded, EncodeInput, Encoded, FolderCodec,
 };
 
+/// The filesystem component cap every folder codec produces within
+/// (ADR-0875): 255 UTF-8 bytes, the `NAME_MAX` of ext4, APFS and NTFS.
+pub const MAX_COMPONENT_BYTES: usize = 255;
+
+/// The byte length the host's atomic file writer appends to a file
+/// name while staging a write (`".tmp-"` plus 32 lowercase hex digits),
+/// pinned against the storage VFS's producer by unit test. A codec's
+/// final file-name segment must leave room for it so `atomic_write`
+/// never trips `ENAMETOOLONG` mid-apply.
+pub const ATOMIC_TEMP_SUFFIX_BYTES: usize = 37;
+
+/// The largest final file-name segment a folder codec may emit
+/// (ADR-0875): [`MAX_COMPONENT_BYTES`] minus
+/// [`ATOMIC_TEMP_SUFFIX_BYTES`].
+pub const MAX_FILE_NAME_BYTES: usize = MAX_COMPONENT_BYTES - ATOMIC_TEMP_SUFFIX_BYTES;
+
+/// The whole folder-relative path budget every folder codec produces
+/// within (ADR-0875): 512 UTF-8 bytes — generous for real folder
+/// nesting and safely under macOS's 1024-byte `PATH_MAX` (root
+/// included), so deeply nested keys refuse before the apply runs.
+pub const MAX_FOLDER_PATH_BYTES: usize = 512;
+
 /// One file of the folder: its `/`-separated folder-relative path and its
 /// exact bytes (base64 on the wire).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

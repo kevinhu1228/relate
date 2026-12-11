@@ -233,6 +233,10 @@ impl CommitTicket {
         if touch.nodes().next().is_none() {
             return Ok(AdmittedRedo::ungated(ops));
         }
+        // A read-only or draining handle (an ephemeral open among them,
+        // whose durable source was released) refuses the write before
+        // running the folder check against it.
+        crate::ensure_writable(shared)?;
         if shared.graph.commit_ts() != snapshot_ts {
             return Err(Error::conflict());
         }

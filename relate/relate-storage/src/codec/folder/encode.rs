@@ -12,8 +12,9 @@ use relate_model::folder_codec::{
 };
 
 use super::{
-    check_codec_path, check_identity, codec_failure, encode_graph, folder_error, rel_identities,
-    require_open, FolderCheckpoint, FolderFiles, FolderOpen, LoadedFolder, RelKey,
+    check_codec_path, check_codec_write_path, check_identity, codec_failure, encode_graph,
+    folder_error, rel_identities, require_open, FolderCheckpoint, FolderFiles, FolderOpen,
+    LoadedFolder, RelKey,
 };
 use crate::codec::catalog::{self, CatalogWire};
 use crate::codec::model::SnapshotContents;
@@ -422,7 +423,7 @@ fn plan_files(
     }
     let mut written = BTreeSet::new();
     for FolderFile { path, bytes } in writes {
-        check_codec_path(class, PATCH_PATH, &path)?;
+        check_codec_write_path(class, PATCH_PATH, &path)?;
         refuse_excluded(class, &path)?;
         if deleted.contains(&path) || !written.insert(path.clone()) {
             return Err(folder_error(
@@ -527,7 +528,7 @@ fn refuse_folded_collisions(
 fn plan_views(class: &FolderFiles<'_>, writes: Vec<FolderFile>) -> Result<GuardedFiles> {
     let mut views = GuardedFiles::new();
     for FolderFile { path, bytes } in writes {
-        check_codec_path(class, PATCH_PATH, &path)?;
+        check_codec_write_path(class, PATCH_PATH, &path)?;
         refuse_excluded(class, &path)?;
         if views.insert(path.clone(), bytes).is_some() {
             return Err(folder_error(

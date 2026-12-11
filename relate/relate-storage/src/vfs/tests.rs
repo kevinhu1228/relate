@@ -585,6 +585,20 @@ fn random_hex_16_is_unique_canonical_token() {
     assert_ne!(first, second);
 }
 
+#[test]
+fn the_temp_suffix_constant_matches_the_temp_name_shape_and_protocol() {
+    let path = "Person/Ada.md";
+    let tmp = temp_path(path).unwrap();
+    assert_eq!(tmp.len() - path.len(), TEMP_SUFFIX_BYTES);
+    assert_eq!(
+        TEMP_SUFFIX_BYTES,
+        relate_model::folder_codec::ATOMIC_TEMP_SUFFIX_BYTES
+    );
+    assert!(tmp
+        .strip_prefix(path)
+        .is_some_and(|suffix| suffix.starts_with(TEMP_MARK)));
+}
+
 /// `exists` fails closed: a path whose stat is denied is an `Err`, not
 /// "absent"; a missing path is `Ok(false)`.
 #[cfg(unix)]

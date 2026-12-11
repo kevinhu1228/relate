@@ -166,6 +166,13 @@ impl MarkdownBodyProperties {
             .unwrap_or(&self.default)
     }
 
+    /// Whether `property` is one of `label`'s resolved body properties
+    /// (ADR-0460, ADR-0875) — the one membership fact shared by key
+    /// inference, checkpoint key choice, and load-side key validation.
+    fn is_body_property(&self, label: &str, property: &str) -> bool {
+        self.resolve(label).iter().any(|name| name == property)
+    }
+
     /// The wire-minimal default: no default list and no per-label
     /// entries — the field a sidecar manifest omits.
     fn is_default(&self) -> bool {
@@ -200,17 +207,13 @@ fn parse_body_name_list(names: &str) -> Option<Vec<String>> {
         .collect()
 }
 
-/// The configuration the sidecar records (ADR-0460): the explicit
-/// open-time configuration verbatim, else the previously recorded form —
-/// the **pre-materialization** form, so an unchanged vault's sidecar
-/// compares equal (a pre-0460 sidecar stays untouched) and unconfigured
-/// stores keep omitting the field. The pipelines parse and render with
-/// the materialized view [`resolve_bodies`] returns.
-fn recorded_bodies(
-    explicit: Option<&MarkdownBodyProperties>,
-    previous: &MarkdownBodyProperties,
-) -> MarkdownBodyProperties {
-    explicit.unwrap_or(previous).clone()
+/// The body-property configuration's two resolved forms (ADR-0460),
+/// derived together by [`resolve_bodies`]: the materialized view the
+/// parse, inference and render consult, and the pre-materialization
+/// form the sidecar records.
+struct ResolvedBodies {
+    materialized: MarkdownBodyProperties,
+    recorded: MarkdownBodyProperties,
 }
 
 /// The one resolution of the body-property configuration both sides of
@@ -222,12 +225,16 @@ fn recorded_bodies(
 /// silently dropping bodies at the next checkpoint.
 fn resolve_bodies(
     explicit: Option<&MarkdownBodyProperties>,
-    recorded: &MarkdownBodyProperties,
-) -> Result<MarkdownBodyProperties> {
-    let mut bodies = recorded_bodies(explicit, recorded);
-    bodies.validate()?;
-    bodies.materialize_legacy_default();
-    Ok(bodies)
+    previous: &MarkdownBodyProperties,
+) -> Result<ResolvedBodies> {
+    let recorded = explicit.unwrap_or(previous).clone();
+    let mut materialized = recorded.clone();
+    materialized.validate()?;
+    materialized.materialize_legacy_default();
+    Ok(ResolvedBodies {
+        materialized,
+        recorded,
+    })
 }
 
 /// The reserved implicit label root-level `.md` files load under
@@ -258,6 +265,10 @@ const DEFAULT_KEY_PROPERTY: &str = "name";
 fn vault_key(label: &str, name: &str) -> String {
     format!("{label}/{name}")
 }
+
+/// The suffix every planned node file carries (ADR-0875): both the
+/// stem-budget reservation and the plan's path composition consult it.
+const NODE_FILE_SUFFIX: &str = ".md";
 
 /// The plan's one placement value: where the node's file lives in the
 /// vault, decided exactly once in the plan loop. The single carrier of
@@ -319,17 +330,16 @@ struct NodePlan {
 }
 
 /// The one key-property inference core for labels the learned schema
-/// does not know (ADR-0406 §2): `name`, then `title`, then the
-/// alphabetically first property every entry carries as a string — so
-/// a new label arriving via a query and one arriving via a new vault
-/// file get the same deterministic key. The two policies over that
-/// shared candidate iteration are the named wrappers below, so a
-/// caller's signature states which policy it selects — never a
-/// nullable mode switch. None fits → [`DEFAULT_KEY_PROPERTY`] (the
-/// plan loop's authored missing-key error fires for labels with no
-/// usable key).
+/// does not know (ADR-0406 §2, ADR-0875): `name`, then `title`, then
+/// the alphabetically first property every entry carries as a string —
+/// skipping every property in `label`'s resolved body list (ADR-0460
+/// prose is never identity). The two policies over that shared
+/// candidate iteration are the named wrappers below. None fits →
+/// [`DEFAULT_KEY_PROPERTY`].
 fn infer_key(
     properties: &[&BTreeMap<String, Json>],
+    bodies: &MarkdownBodyProperties,
+    label: &str,
     value_fits: impl Fn(&str, usize) -> bool,
 ) -> String {
     let mut candidates: Vec<&str> = vec![DEFAULT_KEY_PROPERTY, "title"];
@@ -339,6 +349,9 @@ fn infer_key(
     }
     candidates.extend(declared);
     for candidate in candidates {
+        if bodies.is_body_property(label, candidate) {
+            continue;
+        }
         let fits = properties.iter().enumerate().all(|(index, props)| {
             props
                 .get(candidate)
@@ -356,16 +369,25 @@ fn infer_key(
 /// is the identity, so a candidate's value must sanitize to its own
 /// file name — `file_names` is one parallel slice, matched once per
 /// call, never per entry.
-fn infer_key_for_load(properties: &[&BTreeMap<String, Json>], file_names: &[&str]) -> String {
-    infer_key(properties, |value, index| {
+fn infer_key_for_load(
+    properties: &[&BTreeMap<String, Json>],
+    file_names: &[&str],
+    bodies: &MarkdownBodyProperties,
+    label: &str,
+) -> String {
+    infer_key(properties, bodies, label, |value, index| {
         md::sanitize_name_path(value).is_ok_and(|sanitized| sanitized == file_names[index])
     })
 }
 
 /// The checkpoint side's policy over the shared core: any string-valued
 /// property fits.
-fn infer_key_for_checkpoint(properties: &[&BTreeMap<String, Json>]) -> String {
-    infer_key(properties, |_, _| true)
+fn infer_key_for_checkpoint(
+    properties: &[&BTreeMap<String, Json>],
+    bodies: &MarkdownBodyProperties,
+    label: &str,
+) -> String {
+    infer_key(properties, bodies, label, |_, _| true)
 }
 
 /// A relationship's canonical identity (ADR-0406 §5's stable-id
@@ -388,12 +410,13 @@ fn rel_identity(
     format!("{source_key}\u{1}{rel_type}\u{1}{target_key}\u{1}{props}")
 }
 
-/// The markdown vault codec (ADR-0406, ADR-0877): the built-in folder
-/// codec, with the open's explicit body-property configuration
-/// (ADR-0460) when it carried one. It reads `.md` files and asks for the
-/// ontology; it refuses at checkpoint only — a commit is never checked —
-/// walks visible files only, generates the `index.md` and `log.md`
-/// views, and its loaded graph is not checked against the graph type.
+/// The markdown vault codec (ADR-0406, ADR-0875, ADR-0877): the built-in
+/// folder codec, with the open's explicit body-property configuration
+/// (ADR-0460) when it carried one. It reads `.md` files, asks for the
+/// ontology, checks commits for label-less nodes (`RefusalPoint::Commit`,
+/// ADR-0837 §1, ADR-0875), walks visible files only, generates the
+/// `index.md` and `log.md` views, and leaves the open-time graph check
+/// to the open's tail.
 #[derive(Debug)]
 pub struct MarkdownCodec {
     info: CodecInfo,
@@ -406,7 +429,7 @@ impl MarkdownCodec {
             info: CodecInfo {
                 file_extensions: vec!["md".to_string()],
                 wants_ontology: true,
-                refusal_point: RefusalPoint::Checkpoint,
+                refusal_point: RefusalPoint::Commit,
                 walks_hidden_files: false,
                 view_file_names: vec![md::INDEX_VIEW.to_string(), md::LOG_VIEW.to_string()],
                 checks_loaded_graph: false,
@@ -491,9 +514,14 @@ impl FolderCodec for MarkdownCodec {
         &self,
         _paths: &[String],
         _files: &[FolderFile],
-        _delta: &GraphDelta,
+        delta: &GraphDelta,
         _ontology: Option<&CodecOntology>,
     ) -> std::result::Result<CheckAnswer, FolderCodecError> {
+        for node in &delta.nodes {
+            if checkpoint::primary_label(node).is_none() {
+                return Err(refusal(label_keys::labelless_node_refusal(node.id)));
+            }
+        }
         Ok(CheckAnswer::Admit)
     }
 

@@ -9,7 +9,7 @@
 
 use super::*;
 use crate::codec::folder::FolderFiles;
-use crate::codec::sidecar::{SidecarManifest, VaultWalk, ENGINE_DIR, MANIFEST};
+use crate::codec::sidecar::{SidecarManifest, VaultWalk, ENGINE_DIR, JOURNAL_DIR, MANIFEST};
 use crate::codec::SnapshotCodecKind;
 use crate::vfs::read_to_vec;
 use crate::CodecOpenConfig;
@@ -80,6 +80,79 @@ pub(super) fn props(entries: &[(&str, Value)]) -> Arc<PropertyMap> {
 
 fn no_props() -> Arc<PropertyMap> {
     PropertyMap::share(BTreeMap::new())
+}
+
+pub(super) fn graph_of(nodes: &[(i64, Vec<String>, Arc<PropertyMap>)]) -> Graph {
+    let graph = Graph::default();
+    for (id, labels, properties) in nodes {
+        graph
+            .load_checkpoint_node(Node {
+                id: *id,
+                labels: Arc::new(labels.clone()),
+                properties: Arc::clone(properties),
+            })
+            .unwrap();
+    }
+    graph.set_next_node_id(nodes.iter().map(|(id, _, _)| *id).max().unwrap_or(0) + 1);
+    graph.set_next_rel_id(1);
+    graph.set_commit_ts(7);
+    graph
+}
+
+pub(super) fn single_node_graph(labels: Vec<String>, properties: Arc<PropertyMap>) -> Graph {
+    graph_of(&[(1, labels, properties)])
+}
+
+fn vault_is_untouched(store: &StoreTarget) {
+    let files = node_files(store);
+    assert!(
+        files.is_empty(),
+        "the plan-time refusal left files behind: {:?}",
+        files.keys().collect::<Vec<_>>()
+    );
+    assert!(
+        !store.vfs().exists(MANIFEST).unwrap(),
+        "the plan-time refusal left a published sidecar behind"
+    );
+    assert!(
+        !store.vfs().exists(JOURNAL_DIR).unwrap(),
+        "the plan-time refusal left a staged journal behind"
+    );
+}
+
+fn refused_at_the_plan(store: &StoreTarget, graph: &Graph, needle: &str) -> String {
+    let text = crate::checkpoint(store, graph, None)
+        .unwrap_err()
+        .to_string();
+    assert!(text.contains(needle), "expected {needle:?}, got: {text}");
+    vault_is_untouched(store);
+    text
+}
+
+pub(super) fn refused_key_choice_at_the_plan(
+    store: &StoreTarget,
+    graph: &Graph,
+    label: &str,
+    needle: &str,
+) {
+    let text = refused_at_the_plan(store, graph, needle);
+    assert!(
+        text.ends_with(&relate_codec_markdown::key_property_remedy(label)),
+        "missing key-choice remedy for :{label}: {text}"
+    );
+}
+
+pub(super) fn committed_at_the_plan(store: &StoreTarget, graph: &Graph, path: &str) {
+    crate::checkpoint(store, graph, None).unwrap();
+    assert!(store.vfs().exists(path).unwrap(), "missing {path}");
+}
+
+pub(super) fn refused_at_the_open(store: &StoreTarget, needle: &str) {
+    let text = crate::open_store::<relate_executor::Graph>(store)
+        .map(|_| ())
+        .unwrap_err()
+        .to_string();
+    assert!(text.contains(needle), "expected {needle:?}, got: {text}");
 }
 
 pub(super) fn person_graph() -> Graph {
@@ -466,6 +539,7 @@ mod exclude;
 mod legacy_adoption;
 /// The load-path suite.
 mod load;
+mod name_cap;
 mod normalization;
 mod ontology_file;
 /// The refusal suite: explicit opens over foreign stores, checkpoint

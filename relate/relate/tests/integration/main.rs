@@ -173,6 +173,7 @@ mod load_csv_remote;
 mod located_position;
 mod map_literal_string_key;
 mod map_projection_target;
+mod markdown_admission_e2e;
 mod markdown_exclude_e2e;
 mod markdown_legacy_vault;
 mod markdown_vault_e2e;

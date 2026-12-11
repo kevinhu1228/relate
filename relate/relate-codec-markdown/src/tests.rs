@@ -199,3 +199,44 @@ fn the_key_mirror_keeps_a_value_that_sanitizes_to_its_filename() {
         Some("Ad\u{00F6}e2")
     );
 }
+
+#[test]
+fn check_declares_commit_refusal_point_and_refuses_labelless_nodes() {
+    let codec = MarkdownCodec::new(None);
+    assert_eq!(codec.info().refusal_point, RefusalPoint::Commit);
+
+    let labeled = GraphDelta {
+        nodes: vec![relate_model::folder_codec::EncodeNode {
+            id: 1,
+            key: None,
+            labels: vec!["Person".to_string()],
+            props: relate_model::IndexMap::new(),
+        }],
+        rels: Vec::new(),
+        endpoints: Vec::new(),
+        deleted: Vec::new(),
+    };
+    assert_eq!(
+        codec.check(&[], &[], &labeled, None).unwrap(),
+        CheckAnswer::Admit
+    );
+
+    let labelless = GraphDelta {
+        nodes: vec![relate_model::folder_codec::EncodeNode {
+            id: 7,
+            key: None,
+            labels: Vec::new(),
+            props: relate_model::IndexMap::new(),
+        }],
+        rels: Vec::new(),
+        endpoints: Vec::new(),
+        deleted: Vec::new(),
+    };
+    let err = codec.check(&[], &[], &labelless, None).unwrap_err();
+    assert!(
+        matches!(&err, FolderCodecError::Codec(refusal)
+            if refusal.kind == relate_model::folder_codec::CodecErrorKind::Unsupported
+                && refusal.message.contains("node 7 has no label")),
+        "{err:?}"
+    );
+}

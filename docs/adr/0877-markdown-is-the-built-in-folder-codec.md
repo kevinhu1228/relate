@@ -130,3 +130,11 @@ cannot become an installed extension.
 - Shipping markdown as an extension later would be a packaging change —
   the crate gains a stdio entry point — and a breaking one that needs its
   own decision.
+
+## Later references
+
+- [ADR-0875](./0875-markdown-vault-inference-and-label-guards.md) moves
+  `MarkdownCodec`'s refusal point in §1 from `checkpoint` to `commit`
+  ([ADR-0837](./0837-folder-codec-commit-gate-and-ontology.md) §1) so
+  `MarkdownCodec::check` refuses label-less nodes before the WAL append
+  without adding any markdown branch to the host.

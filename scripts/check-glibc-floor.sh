@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Gate the shipped Linux binary's glibc floor.
 #
-# The release promises glibc 2.35 or newer (docs/api/cli/spec.md,
+# The release promises glibc 2.34 or newer (docs/api/cli/spec.md,
 # "Platform requirements"), so no versioned symbol the binary requires may
 # ask for a newer glibc. This reads the highest GLIBC_x.y symbol version in
 # the binary's dynamic symbol versions with `readelf --version-info` and
@@ -12,7 +12,7 @@
 set -euo pipefail
 
 # The documented floor (docs/api/cli/spec.md, "Platform requirements").
-floor_version=2.35
+floor_version=2.34
 floor="GLIBC_$floor_version"
 
 if [[ $# -ne 1 ]]; then

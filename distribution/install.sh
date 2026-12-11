@@ -44,12 +44,12 @@ LEGACY_MANIFEST_CEILING=0.14.0
 # "Platform requirements"), the same value scripts/check-glibc-floor.sh
 # enforces per release artifact and the APT/RPM builders declare. The
 # harness's section-0 guard holds the three copies together.
-GLIBC_FLOOR=2.35
+GLIBC_FLOOR=2.34
 
 # What both glibc refusals offer: the distro floor the promise names and
 # the two ways around an unsupported system. One string, so a change to
 # either lands in both messages.
-GLIBC_ADVICE='(Debian 12+, Ubuntu 22.04+, Fedora 36+). Build from source (https://github.com/relatedb/relate) or use the Python wheel: pip install relate-db'
+GLIBC_ADVICE='(Debian 12+, Ubuntu 22.04+, Fedora 35+, RHEL 9+, Amazon Linux 2023). Build from source (https://github.com/relatedb/relate) or use the Python wheel: pip install relate-db'
 
 # The release-metadata URL (ADR-0250 §1): the static releases.json on the
 # project file host, the same document the CLI's upgrade reads.

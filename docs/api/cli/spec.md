@@ -13,10 +13,10 @@ cargo run -p relate-cli -- --help
 Release binaries ship for Linux (x86-64 and arm64), macOS (amd64 and
 arm64) and Windows (x86-64).
 
-`relate-linux-amd64` runs on any x86-64 Linux with glibc 2.35 or newer
-(Debian 12+, Ubuntu 22.04+, Fedora 36+) and kernel 3.2 or newer — the glibc
+`relate-linux-amd64` runs on any x86-64 Linux with glibc 2.34 or newer
+(Debian 12+, Ubuntu 22.04+, Fedora 35+, RHEL 9+, Amazon Linux 2023) and kernel 3.2 or newer — the glibc
 floor is whatever the artifact's symbol versions require, never above the
-`GLIBC_2.35` cap, and the kernel its ELF ABI tag names. It is built in the
+`GLIBC_2.34` cap, and the kernel its ELF ABI tag names. It is built in the
 pinned `rust:1.99-bookworm`
 container (Debian 12 with glibc 2.36) for the x86-64 baseline ISA — the
 build pins `-C target-cpu=x86-64` in `.cargo/config.toml` (reviewed
@@ -30,16 +30,16 @@ container's note-less link (or a note listing baseline only), while a
 note listing x86-64-v2/v3/v4 fails the release with or without it — and
 `scripts/check-glibc-floor.sh relate-linux-amd64` derives the artifact's
 floor from its `readelf --version-info` symbol versions, fails the release
-when it exceeds `GLIBC_2.35`, and hands the derived value to the APT and
+when it exceeds `GLIBC_2.34`, and hands the derived value to the APT and
 RPM builders.
 
-`relate-linux-arm64` runs on any arm64 Linux with glibc 2.35 or newer
-(Debian 12+, Ubuntu 22.04+, Fedora 36+): it is cross-compiled in the same
+`relate-linux-arm64` runs on any arm64 Linux with glibc 2.34 or newer
+(Debian 12+, Ubuntu 22.04+, Fedora 35+, RHEL 9+, Amazon Linux 2023): it is cross-compiled in the same
 pinned `rust:1.99-bookworm` container — a Linux leg built on a moving
 runner links against that runner's glibc and ships above the floor, which
 is exactly what the arm64 binary once did — and the same
 `scripts/check-glibc-floor.sh relate-linux-arm64` gate fails the release
-above `GLIBC_2.35`, handing the arm64 APT lane its own derived floor,
+above `GLIBC_2.34`, handing the arm64 APT lane its own derived floor,
 never the x86-64 leg's value.
 
 The shipped Linux natives carry the same floor: `librelate_ffi.so` —

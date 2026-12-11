@@ -736,3 +736,44 @@ fn bbox_refuses_a_wrong_argument_count() {
         );
     }
 }
+
+/// The geographic distance's two legs (surface, height) combine through
+/// `pythagoras`, not libm `hypot`: the edge cases agree with `f64::hypot`
+/// (the libm call raised the glibc floor, REL8-3444).
+#[test]
+fn the_leg_combination_agrees_with_hypot_on_the_edge_cases() {
+    let combine = |x: f64, y: f64| pythagoras(&[x, y], &[0.0, 0.0]);
+    assert_eq!(combine(0.0, 0.0), 0.0);
+    assert_eq!(combine(3.0, 4.0), 5.0);
+    assert_eq!(combine(-3.0, 4.0), 5.0);
+    assert_eq!(combine(f64::INFINITY, 1.0), f64::INFINITY);
+    assert_eq!(combine(1.0, f64::NEG_INFINITY), f64::INFINITY);
+    assert!(combine(f64::NAN, 1.0).is_nan());
+    assert!(combine(1.0, f64::NAN).is_nan());
+    // Subnormal legs neither flush to zero nor lose the larger leg.
+    let tiny = f64::MIN_POSITIVE / 4.0;
+    assert_eq!(combine(tiny, 0.0), tiny);
+    assert!(combine(tiny, tiny) > tiny);
+    // Extreme legs do not overflow the intermediate squares.
+    assert_eq!(combine(1.0e308, 0.0), 1.0e308);
+    assert!(combine(1.0e308, 1.0e308).is_finite());
+}
+
+proptest::proptest! {
+    /// Over ordinary operands the leg combination is within a few ulps of
+    /// the plain `sqrt(x² + y²)` — it never drifts the printed distance by more than the
+    /// last digits.
+    #[test]
+    fn the_leg_combination_stays_within_a_few_ulps_of_the_plain_sqrt(
+        x in -1.0e9f64..1.0e9,
+        y in -1.0e9f64..1.0e9,
+    ) {
+        let got = pythagoras(&[x, y], &[0.0, 0.0]);
+        // The plain sqrt of the sum of squares: exact enough in this range
+        // (no overflow), and free of the libm `hypot` symbol the geographic
+        // distance avoids.
+        let want = (x * x + y * y).sqrt();
+        let ulp = want.next_up() - want;
+        proptest::prop_assert!((got - want).abs() <= 4.0 * ulp, "{x} {y}: {got} vs {want}");
+    }
+}

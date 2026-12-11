@@ -507,13 +507,16 @@ fn great_circle(a: &[f64; 2], b: &[f64; 2]) -> f64 {
 /// Geodesic distance over the ellipsoid-free sphere, with the height axis
 /// treated as orthogonal to the surface distance (Neo4j's
 /// `GeographicCalculator.distance`). The average height is halved before
-/// adding so two extreme heights cannot overflow; `f64::hypot` is the
-/// overflow-safe, NaN-propagating primitive for the two legs.
+/// adding so two extreme heights cannot overflow; the two legs combine
+/// through [`pythagoras`], the scaled, NaN-propagating sum of squares the
+/// Cartesian distance uses — not `f64::hypot`, whose libm symbol is
+/// versioned `GLIBC_2.35` and alone raised the Linux artifacts' glibc floor
+/// above 2.34 (Amazon Linux 2023, RHEL 9).
 fn geographic_distance(a: &relate_core::PointValue, b: &relate_core::PointValue) -> f64 {
     let (a3, b3) = (xyz(a), xyz(b));
     let avg_height = a3[2] / 2.0 + b3[2] / 2.0;
     let surface = (EARTH_RADIUS_METERS + avg_height) * great_circle(&xy(a), &xy(b));
-    surface.hypot(a3[2] - b3[2])
+    pythagoras(&[surface, a3[2] - b3[2]], &[0.0, 0.0])
 }
 
 /// The one null policy of the point predicates: a null among the leading

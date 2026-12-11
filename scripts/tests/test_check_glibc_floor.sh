@@ -48,7 +48,7 @@ Version symbols section '.gnu.version' entry 0 offset 0x0000000000003a44:
   000:   0 (*local*)       2 (GLIBC_2.2.5)   3 (GLIBC_2.38)
 REPORT
 gate_case "the gate fails a binary above the documented floor" refusal \
-	"check-glibc-floor: $above: requires GLIBC_2.38, above the documented floor GLIBC_2.35" \
+	"check-glibc-floor: $above: requires GLIBC_2.38, above the documented floor GLIBC_2.34" \
 	"$above"
 
 # --- no GLIBC_ symbol versions -----------------------------------------

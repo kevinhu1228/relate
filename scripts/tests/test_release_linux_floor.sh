@@ -5,7 +5,7 @@
 # container — a Linux leg on the bare ubuntu-latest runner links against
 # the runner's moving glibc (2.39 when #1138 was filed), which is how the
 # shipped @relate/relate-linux-x64 library and the arm64 CLI binary came
-# to require GLIBC_2.39 above the 2.35 the CLI spec promises — gates the
+# to require GLIBC_2.39 above the 2.35 the CLI spec then promised — gates the
 # shipped ELF with scripts/check-glibc-floor.sh, and the arm64 APT lane
 # stamps its own arch's derived floor, never the amd64 leg's value (a
 # floor that binary never had).

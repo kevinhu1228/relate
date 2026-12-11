@@ -508,7 +508,7 @@ jobs:
   # cli-linux-amd64 above: a leg that builds on the ubuntu-latest runner
   # links against the runner's moving glibc (2.39 when #1138 was filed),
   # so relate-linux-arm64 demanded GLIBC_2.39 while the documented floor
-  # stayed 2.35 — and the arm64 APT lane stamped the amd64 leg's derived
+  # then stood at 2.35 — and the arm64 APT lane stamped the amd64 leg's derived
   # floor into its .deb metadata, a floor that binary never had. The
   # pinned rust:1.99-bookworm container caps this leg's symbol floor the
   # same way, cross-compiled with the distro's aarch64 toolchain. No ISA
@@ -888,7 +888,7 @@ jobs:
       # a Linux leg here would link against the moving ubuntu-latest
       # glibc, above the documented floor (cli-linux-amd64's header
       # comment — the shipped @relate/relate-linux-x64 library required
-      # GLIBC_2.39 while the floor stayed 2.35, #1138).
+      # GLIBC_2.39 while the floor then stood at 2.35, #1138).
       matrix:
         include:
           - { target: x86_64-apple-darwin,        runner: macos-15-intel }
@@ -959,12 +959,12 @@ jobs:
   # cli-linux-amd64: on the ubuntu-latest runner the x86-64 .so linked
   # against the runner's glibc 2.39 and shipped symbol versions above the
   # documented floor (#1138 — @relate/relate-linux-x64 1.4.0 and 1.5.0
-  # required GLIBC_2.39, above the 2.35 the CLI spec promises), and every
+  # required GLIBC_2.39, above the 2.35 the CLI spec then promised), and every
   # Linux client repacks this job's artifact: the npm platform packages,
   # the Java natives (ADR-0490) and the NuGet RIDs. The pinned
   # rust:1.99-bookworm container's glibc caps the artifact's symbol floor;
   # the cross leg uses the distro's aarch64 toolchain; and the gate below
-  # fails the release when the shipped .so exceeds GLIBC_2.35 — the same
+  # fails the release when the shipped .so exceeds the documented floor — the same
   # floor, script and container as the CLI lanes (docs/api/cli/spec.md,
   # "Platform requirements"). The .a needs no separate gate: the same
   # container link produced it.

@@ -1,6 +1,6 @@
 //! The codec's own unit tests: the body-property grammar, the answer
-//! mapping of its pipelines' failures, and the legacy relationship
-//! identity.
+//! mapping of its pipelines' failures, the legacy relationship
+//! identity, and the label-key mirror fill policy.
 
 use super::*;
 
@@ -124,5 +124,78 @@ fn legacy_rel_identities_refuse_properties_that_do_not_encode() {
             if refusal.kind == relate_model::folder_codec::CodecErrorKind::Malformed
                 && refusal.message.contains("relationship 'KNOWS' from 'Ada' to 'Grace'")),
         "{err:?}"
+    );
+}
+
+/// The load's key mirror keeps a value that sanitizes to its filename
+/// (REL8-3416): the sanitizer's output is the filename's spelling,
+/// never the property's, so a value carrying characters the filename
+/// cannot (`:`) survives the mirror instead of being replaced by the
+/// sanitized stem — the replacement the next checkpoint would bake
+/// into the file. A missing key still fills from the name segment, a
+/// value sanitizing elsewhere still refuses naming the file, and a
+/// value left decomposed by a copy tool composes to the engine's one
+/// NFC spelling (ADR-0647's heal) — the one canonicalization the kept
+/// value takes.
+#[test]
+fn the_key_mirror_keeps_a_value_that_sanitizes_to_its_filename() {
+    let mirror = |properties: &mut BTreeMap<String, Json>, name: &str, path: &str| {
+        label_keys::mirror_key_property(properties, "Movie", "title", name, path)
+    };
+    // A present value that sanitizes to the name passes the check and
+    // stays exactly as written — `:` and all.
+    let mut kept = BTreeMap::from([(
+        "title".to_string(),
+        Json::String("Zenon: Girl of the 21st Century".to_string()),
+    )]);
+    mirror(
+        &mut kept,
+        "Zenon_ Girl of the 21st Century",
+        "Movie/Zenon_ Girl of the 21st Century.md",
+    )
+    .unwrap();
+    assert_eq!(
+        kept.get("title").and_then(Json::as_str),
+        Some("Zenon: Girl of the 21st Century")
+    );
+    // A missing key takes the name segment — the file is the identity.
+    let mut filled = BTreeMap::new();
+    mirror(
+        &mut filled,
+        "Zenon_ Girl of the 21st Century",
+        "Movie/Zenon_ Girl of the 21st Century.md",
+    )
+    .unwrap();
+    assert_eq!(
+        filled.get("title").and_then(Json::as_str),
+        Some("Zenon_ Girl of the 21st Century")
+    );
+    // A value that sanitizes elsewhere still refuses, naming the file.
+    let mut mismatched = BTreeMap::from([(
+        "title".to_string(),
+        Json::String("Different: Title".to_string()),
+    )]);
+    let err = mirror(
+        &mut mismatched,
+        "Zenon_ Girl of the 21st Century",
+        "Movie/Zenon_ Girl of the 21st Century.md",
+    )
+    .unwrap_err();
+    assert!(
+        err.to_string()
+            .contains("does not match its filename 'Zenon_ Girl of the 21st Century'"),
+        "{err}"
+    );
+    // A decomposed value (the copy-tool spelling) is kept in the
+    // engine's one NFC spelling — the heal the checkpoint's rename
+    // completes (ADR-0647), never a replace with the name segment.
+    let mut decomposed = BTreeMap::from([(
+        "title".to_string(),
+        Json::String("Ado\u{0308}e2".to_string()),
+    )]);
+    mirror(&mut decomposed, "Ad\u{00F6}e2", "Movie/Ad\u{00F6}e2.md").unwrap();
+    assert_eq!(
+        decomposed.get("title").and_then(Json::as_str),
+        Some("Ad\u{00F6}e2")
     );
 }

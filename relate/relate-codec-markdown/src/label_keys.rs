@@ -186,11 +186,19 @@ fn check_key_mirror(
 /// ([`check_key_mirror`], ADR-0806 and ADR-0406 §2's identity rule): a
 /// present key value crosses the check — its refusals rendered naming
 /// the file (the load's carrier designation), with the one key-choice
-/// remedy — a missing key takes the name segment, and either way the
-/// inserted value is the segment's canonical spelling: the file is the
-/// identity (OKF Concept ID), one insert, spelled once. `label` is the
-/// label whose key mirrors here — the file's directory label or the
-/// walked spelling of the label it claims.
+/// remedy — and stays as the file wrote it, with one canonicalization:
+/// composed to the engine's NFC spelling (ADR-0647 — normalization is
+/// canonically equivalent, carries no information, and the vault heals
+/// to the composed form). Every other character the filename's
+/// sanitizer replaces stays as written: the sanitizer's output is the
+/// filename's spelling, never the property's (REL8-3416: replacing a
+/// passing value with the name segment lost every character the
+/// filename cannot carry — `:` in a title — and the next checkpoint
+/// baked the loss into the file). A missing key takes the name
+/// segment, the segment's canonical spelling: the file is the identity
+/// (OKF Concept ID), one insert, spelled once. `label` is the label
+/// whose key mirrors here — the file's directory label or the walked
+/// spelling of the label it claims.
 pub(super) fn mirror_key_property(
     properties: &mut BTreeMap<String, Json>,
     label: &str,
@@ -198,10 +206,11 @@ pub(super) fn mirror_key_property(
     name: &str,
     path: &str,
 ) -> Result<()> {
-    match properties.get(key_name) {
-        None => {}
-        Some(Json::String(value)) => {
-            check_key_mirror(Carrier::File(path), label, key_name, name, value)?
+    let value = match properties.get(key_name) {
+        None => name.to_string(),
+        Some(Json::String(written)) => {
+            check_key_mirror(Carrier::File(path), label, key_name, name, written)?;
+            md::compose(written)
         }
         Some(other) => {
             return Err(key_choice_refusal(
@@ -210,8 +219,8 @@ pub(super) fn mirror_key_property(
                 label,
             ))
         }
-    }
-    properties.insert(key_name.to_string(), Json::String(name.to_string()));
+    };
+    properties.insert(key_name.to_string(), Json::String(value));
     Ok(())
 }
 

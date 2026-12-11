@@ -114,3 +114,8 @@ refused at admission with the AccessMode error before any work is done
 (ADR-0887), so the guarantee is the engine's, not a check of the statement
 text. With a statement timeout it is the embedded contract for untrusted
 stored queries.
+
+An asyncio host calls the synchronous driver through one dedicated owner thread
+per connection (`run_in_executor` on a single-thread executor); the driver
+adds no async API, and the recipe is in the spec's
+[Using the driver from asyncio](spec.md#using-the-driver-from-asyncio).

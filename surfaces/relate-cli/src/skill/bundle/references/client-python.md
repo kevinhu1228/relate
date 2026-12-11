@@ -113,6 +113,10 @@ EXPLAIN marks an eligible filtered search `filter-first: eligible`);
   `.end_node`.
 - **Thread-affine connections** (`threadsafety` 1) — use a connection only
   on the thread that opened it; others get `ProgrammingError`.
+- **asyncio** — no async API: not `asyncio.to_thread` (any worker per call).
+  Open, query and close through one `ThreadPoolExecutor(max_workers=1)` with
+  `loop.run_in_executor`; the query call releases the GIL. See
+  `docs/api/python/examples/asyncio_host.py`.
 - **One writer process per database**; `read_only=True` opens are
   unlimited beside a writer for a **directory** store only — a `.rl`
   bundle admits one process at a time, so a reader beside a live writer

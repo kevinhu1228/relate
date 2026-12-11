@@ -712,6 +712,20 @@ second writable open of a file-backed store is refused by the writer lease
 (ADR-0136), so a shared file store means one owning connection per process (or
 a read-only handle beside a writer).
 
+## Using the driver from asyncio
+
+The driver has no async API; this is a recipe, not a surface. A connection is
+thread-affine, so `asyncio.to_thread` / the loop's default executor (any worker
+per call) fails with `WrongThread`. Own the connection on one dedicated thread
+instead: a `ThreadPoolExecutor(max_workers=1)`, open the connection on it with
+`loop.run_in_executor(executor, relate.connect, path)`, send every statement
+and the final `close()` through the same executor, and `await` the results.
+Tasks calling concurrently queue on the owner thread and run one statement at
+a time. Because the query call releases the GIL (above), the event loop keeps
+running while a statement executes. A second connection (for example a
+read-only handle beside the writer, or a `:memory:` store) is a second
+executor. See [`examples/asyncio_host.py`](examples/asyncio_host.py).
+
 ## Transactions and bookmarks (ADR-0502 §7)
 
 Connections default to autocommit. With `connection.autocommit = False`, the

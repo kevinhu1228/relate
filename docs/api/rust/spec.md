@@ -42,6 +42,12 @@ stderr on last handle drop unless already reported.
 
 ## `Connection`
 
+`Connection` is synchronous and the crate has no async API and links no async
+runtime. An async host moves the connection into a blocking task — a thread,
+or `tokio::task::spawn_blocking` — and moves it back out with the answer, so
+no executor thread waits on a query or an fsync. See the [runnable async-host
+example](examples/async_host.md).
+
 | Method | Contract |
 | --- | --- |
 | `query(cypher)` | Parse, plan, execute. Auto-commit unless `begin` is open. Conflicts (`Error::Conflict`) and memory capacity (`Error::Capacity`) exclude individual waiters; exact WAL size, LSN/timestamp and ordered redo applicability are checked for **all** eligible slots before any group frame is written. Any deterministic preflight failure rejects every eligible waiter without appending; a passing group has one durability barrier and ordered apply. A read already admitted on a pinned safe snapshot may finish after a later physical WAL uncertainty; subsequent queries, including reads and queries in an open transaction, fail admission with `Error::Storage("uncertain WAL outcome…")` until reopen (ADR-0094). At the next node or relationship ID `i64::MAX`, CREATE returns `Error::Execution` before WAL append. Inside an explicit transaction, writes remain in the overlay until `commit` (ADR-0028). |

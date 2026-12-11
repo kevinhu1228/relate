@@ -164,7 +164,10 @@ params=None)`, mirroring `execute`.
   thread that opened it — any other thread gets a `ProgrammingError` (not
   fatal for the owning thread), and a foreign-thread drop is safe. In
   threaded servers, own the connection on one dedicated worker thread (or
-  use `:memory:` per thread).
+  use `:memory:` per thread). From asyncio, that thread is a
+  `ThreadPoolExecutor(max_workers=1)`: open, query and close the connection
+  through `loop.run_in_executor` on it (not `asyncio.to_thread`, whose worker
+  varies per call); the query call releases the GIL.
 - Errors carry the engine's classification on every `relate.Error`:
   `e.neo4j_code`, `e.gql_status`, `e.stage` (`compile`/`runtime`/
   `internal`) and `e.retryable` — retry a transaction only when

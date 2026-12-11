@@ -140,6 +140,31 @@ fn foreign_thread_engine_use_raises_typed_error_not_panic() {
 }
 
 #[test]
+fn foreign_thread_close_refusal_keeps_database_open_for_owner() {
+    let (db, db_keep): (Py<Database>, Py<Database>) = with_py(|py| {
+        let db = new_database(":memory:");
+        let db = Py::new(py, db).unwrap();
+        let keep = db.clone_ref(py);
+        (db, keep)
+    });
+    let refusal =
+        std::thread::spawn(move || Python::attach(|py| db.call_method0(py, "close").unwrap_err()))
+            .join()
+            .unwrap();
+    with_py(|py| {
+        assert_eq!(err_attr(&refusal, py, "kind"), "WrongThread");
+        let mut bound = db_keep.borrow_mut(py);
+        assert!(!bound.closed());
+        bound
+            .execute(py, "CREATE (:T {id: 1})", None, false)
+            .unwrap();
+        assert_eq!(bound.node_count(py).unwrap(), 1);
+        bound.close(py).unwrap();
+        assert!(bound.closed());
+    });
+}
+
+#[test]
 fn foreign_thread_drop_runs_deferred_cleanup_and_persists() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("thread-drop");

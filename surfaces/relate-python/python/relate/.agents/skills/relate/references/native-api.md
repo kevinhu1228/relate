@@ -24,7 +24,7 @@ classmethod copies those bytes into a new store at `dest` (exclusive
 create, suffix-inferred format, kept or transcoded codec) — open `dest`
 afterwards for the writable handle. It also exposes what the DB-API hides:
 
-- lifecycle: `flush()`, `close()`, `reset()`
+- lifecycle: `flush()`, `close()`, `reset()`, `closed`
 - namespace: `namespace()`, `set_namespace(name)`
 - transactions: `begin_transaction()`, `commit_transaction()` (returns the
   bookmark, `relate:<n>`, or `None` when nothing was written),

@@ -40,13 +40,13 @@ _STAT_KEYS = (
 # here.
 
 
-def _map_native_error(exc: RelateNativeError) -> Exception:
+def _map_native_error(exc: RelateNativeError) -> Error:
     """Map a native engine error onto the DB-API exception tree, using the
     ``.kind`` / ``.tck_class`` attributes the native module attaches, and
     carry every native attribute over to the mapped exception. The native
-    module attaches all six to every error it raises; an instance raised
-    by hand (a test double) carries none, and maps by the ``None`` pair
-    to :class:`DatabaseError`, as before."""
+    module attaches every attribute in ``NATIVE_ERROR_ATTRS`` to every error
+    it raises; an instance raised by hand (a test double) carries none, and
+    maps by the ``None`` pair to :class:`DatabaseError`, as before."""
     attrs = {name: getattr(exc, name, None) for name in NATIVE_ERROR_ATTRS}
     mapped = exception_for(attrs["kind"], attrs["tck_class"])(str(exc))
     for name, value in attrs.items():
@@ -54,7 +54,7 @@ def _map_native_error(exc: RelateNativeError) -> Exception:
     return mapped
 
 
-def _map_call_error(exc: Exception) -> Exception:
+def _map_call_error(exc: Exception) -> Error:
     """The single mapping policy for a native call boundary: engine errors
     (``RelateNativeError``) map by their ``.kind`` / ``.tck_class``;
     pyo3 also surfaces native failures as plain ``RuntimeError``, which is
@@ -89,14 +89,11 @@ def _native_statement(op: Callable[[], Any]) -> Any:
         raise ProgrammingError(str(e)) from None
 
 
-def _capture_native_error(op: Callable[[], Any]) -> Optional[Exception]:
+def _capture_native_error(op: Callable[[], Any]) -> Optional[Error]:
     """Run one native call through the canonical :func:`_native` boundary,
-    returning the mapped DB-API exception instead of raising it — for
-    ``close()``, which runs a second step regardless. An error a nested
-    boundary already mapped (the transaction probe inside
-    ``_rollback_open_transaction``) passes ``_native`` through unchanged
-    and is captured as-is — so a probe failure never skips the native
-    close."""
+    returning the mapped DB-API exception instead of raising it. An error a
+    nested boundary already mapped passes ``_native`` through unchanged and
+    is captured as-is."""
     try:
         _native(op)
     except Error as e:
@@ -163,14 +160,14 @@ class Connection:
         preview: Optional[str] = None,
     ):
         self._database = database
-        self._closed = False
         self._autocommit = True
         # Engine errors carry .kind/.tck_class (e.g. an unknown namespace
         # is DatabaseNotFound -> OperationalError). Whether a transaction is
-        # open is the engine's own fact (``transaction_active()``) — the
-        # binding keeps no mirror of it. ``preview`` is the typed opt-in
-        # (ADR-0719), riding the open's union with ``RELATE_PREVIEW`` and
-        # the store's ``relate.yaml``.
+        # open (``transaction_active()``) and whether the handle is closed
+        # (``closed``) are the engine's own facts — the binding keeps no
+        # Python-side mirrors. ``preview`` is the typed opt-in (ADR-0719),
+        # riding the open's union with ``RELATE_PREVIEW`` and the store's
+        # ``relate.yaml``.
         self._db = _native(
             lambda: Database(
                 database, namespace, read_only=read_only, preview=preview
@@ -413,26 +410,21 @@ class Connection:
     def close(self) -> None:
         """Close the connection. Any open transaction is rolled back first
         (per the DB-API), then file-backed databases are flushed to disk.
-        The native close is never skipped — even when the rollback failed —
-        and the Python side only reports done after it ran."""
-        if not self._closed:
-            # Both steps run unconditionally — `or` would short-circuit the
-            # native close whenever the rollback failed. First error wins;
-            # the state settles in the finally before it re-raises.
-            error = _capture_native_error(self._rollback_open_transaction)
-            try:
-                close_error = _capture_native_error(self._db.close)
-            finally:
-                self._closed = True
-            if error is None:
-                error = close_error
-            if error is not None:
-                raise error from None
+        Both steps run; if both fail the rollback error is raised chained
+        from the close error, and ``closed`` reflects the native handle's
+        own liveness."""
+        if not self.closed:
+            rollback_error = _capture_native_error(self._rollback_open_transaction)
+            close_error = _capture_native_error(self._db.close)
+            if rollback_error is not None:
+                raise rollback_error from close_error
+            if close_error is not None:
+                raise close_error from None
 
     @property
     def closed(self) -> bool:
         """Whether this connection is closed."""
-        return self._closed
+        return _native(lambda: self._db.closed)
 
     def __enter__(self) -> "Connection":
         return self
@@ -447,5 +439,5 @@ class Connection:
             pass
 
     def _check_closed(self) -> None:
-        if self._closed:
+        if self.closed:
             raise ProgrammingError("Cannot operate on a closed connection")

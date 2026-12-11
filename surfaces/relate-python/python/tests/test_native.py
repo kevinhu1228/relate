@@ -190,8 +190,10 @@ def test_flush_persists_to_disk(tmp_path):
 def test_close_persists_to_disk(tmp_path):
     path = str(tmp_path / "graph")
     db = Database(path)
+    assert not db.closed
     db.execute("CREATE (:Person {name: 'Alice'})")
     db.close()
+    assert db.closed
 
     db2 = Database(path)
     assert db2.node_count() == 1

@@ -691,11 +691,13 @@ where the previous design leaked a pyo3 `PanicException` (GH #352 / LABS-700).
 The refusal is not fatal: the owning thread keeps the connection usable.
 
 Dropping the last reference on a foreign thread is safe. `close()` refuses on a
-foreign thread with the same typed error, and the deferred cleanup — the native
-`Drop`-time checkpoint, the ADR-0646 close shape (`checkpoint_if_pending`) —
-then runs from that thread; no unraisable exception is
-emitted. The same holds at interpreter exit: a connection whose opening thread
-has ended, still referenced when the interpreter finalizes, is released
+foreign thread with the same typed error, leaving both `Connection.closed` and
+the native `Database.closed` property `False` so the owning thread stays usable
+and can close to release the writer lease. Deferred cleanup on a foreign-thread
+drop — the native `Drop`-time checkpoint, the ADR-0646 close shape
+(`checkpoint_if_pending`) — then runs from that thread; no unraisable exception
+is emitted. The same holds at interpreter exit: a connection whose opening
+thread has ended, still referenced when the interpreter finalizes, is released
 silently — nothing is printed and the exit status is unchanged (GH #1803).
 
 The GIL is released around the engine calls that move a whole store (GH

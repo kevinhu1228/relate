@@ -634,6 +634,13 @@ impl Database {
         self.checkpoint(py)
     }
 
+    /// Whether this database handle has been closed (its engine handles
+    /// released). Reads only handle liveness and never touches the engine.
+    #[getter]
+    fn closed(&self) -> bool {
+        self.engine.is_none()
+    }
+
     /// Checkpoint pending changes (nothing is written when none are
     /// pending, ADR-0646) and close the database. On a foreign thread this
     /// refuses with the typed thread-affinity error; the deferred cleanup

@@ -284,6 +284,14 @@ impl Endpoint {
         }
     }
 
+    /// How the error text names this end.
+    fn noun(self) -> &'static str {
+        match self {
+            Endpoint::Start => "start",
+            Endpoint::End => "end",
+        }
+    }
+
     /// This end's node of a relationship's `(start, end)`.
     fn pick(self, (start, end): (NodeId, NodeId)) -> NodeId {
         match self {
@@ -554,12 +562,37 @@ impl<'c> ConstraintCheck<'c> {
         }
         note_inspect();
         if let Some((end, enforced)) = endpoint {
-            let node = graph.rel_ends(id).map(|ends| end.pick(ends));
-            if node.and_then(|node| graph.node_has_label(node, enforced)) == Some(false) {
-                return Visit::Fail(endpoint_label_error(enforced));
+            if let Some(failure) = self.endpoint_violation(graph, id, *end, enforced) {
+                return Visit::Fail(failure);
             }
         }
         self.check_values(self.values_or_null(|key| graph.rel_prop(id, key)))
+    }
+
+    /// The endpoint-label failure of relationship `id`, when its `end` node
+    /// is readable and lacks `enforced`; an unresolved endpoint raises none.
+    fn endpoint_violation(
+        &self,
+        graph: &ExecGraph<'_>,
+        id: RelId,
+        end: Endpoint,
+        enforced: &str,
+    ) -> Option<RuleFailure> {
+        let node = end.pick(graph.rel_ends(id)?);
+        if graph.node_has_label(node, enforced) != Some(false) {
+            return None;
+        }
+        // `Some(false)` above means the node is readable, so its labels are.
+        let found = graph
+            .node_labels(node)
+            .expect("a node whose label test answered has labels");
+        Some(endpoint_label_error(
+            &self.def.label,
+            end,
+            enforced,
+            id,
+            &found,
+        ))
     }
 
     /// The constrained values read through `prop`, a missing one as `Null`.
@@ -754,9 +787,38 @@ fn node_label_error(label: &str, enforced: &str) -> RuleFailure {
     ))
 }
 
-fn endpoint_label_error(enforced: &str) -> RuleFailure {
-    RuleFailure::Execution(format!(
-        "ConstraintValidationFailed: endpoint label presence verification failed: expected {enforced}"
+/// The endpoint-label failure's message: the relationship type, which end
+/// lacks the enforced label, the relationship's id and the labels the
+/// endpoint node does carry — enough to find the offending edge. The one
+/// spelling both the validator and its full-scan oracle raise.
+fn endpoint_label_message(
+    rel_type: &str,
+    end: Endpoint,
+    enforced: &str,
+    rel_id: RelId,
+    found: &[String],
+) -> String {
+    let found = if found.is_empty() {
+        "no labels".to_string()
+    } else {
+        format!("labels {}", found.join(", "))
+    };
+    format!(
+        "ConstraintValidationFailed: endpoint label presence verification failed: expected {enforced} \
+         on the {} node of relationship type {rel_type} (relationship id {rel_id}; the node has {found})",
+        end.noun()
+    )
+}
+
+fn endpoint_label_error(
+    rel_type: &str,
+    end: Endpoint,
+    enforced: &str,
+    rel_id: RelId,
+    found: &[String],
+) -> RuleFailure {
+    RuleFailure::Execution(endpoint_label_message(
+        rel_type, end, enforced, rel_id, found,
     ))
 }
 

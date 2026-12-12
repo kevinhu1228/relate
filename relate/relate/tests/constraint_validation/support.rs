@@ -11,9 +11,13 @@ pub(crate) fn node_label(label: &str, enforced: &str) -> String {
     format!("ConstraintValidationFailed: node with label {label} must also have label {enforced}")
 }
 
-pub(crate) fn endpoint(enforced: &str) -> String {
+/// The endpoint-label failure on relationship `R` (id 0, the fixtures' one
+/// relationship): the end that lacks the label, the label, and what the
+/// endpoint node carries.
+pub(crate) fn endpoint(end: &str, enforced: &str, found: &str) -> String {
     format!(
-        "ConstraintValidationFailed: endpoint label presence verification failed: expected {enforced}"
+        "ConstraintValidationFailed: endpoint label presence verification failed: expected {enforced} \
+         on the {end} node of relationship type R (relationship id 0; the node has {found})"
     )
 }
 

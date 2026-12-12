@@ -8,7 +8,7 @@ use std::str::FromStr;
 use relate_core::{Error, Result, Value};
 use relate_model::ConstraintType;
 
-use super::super::{parse_constraint_type, validate_constraints};
+use super::super::{endpoint_label_error, parse_constraint_type, validate_constraints, Endpoint};
 use super::harness::*;
 use crate::exec::redo_slice::ValidationSlice;
 use crate::exec::test_support::{
@@ -593,19 +593,27 @@ fn full_scan_oracle(graph: &ExecGraph<'_>) -> Result<()> {
                     continue;
                 }
                 if let Some(label) = &enforced_label {
-                    let endpoint = match kind {
+                    let (end, node) = match kind {
                         Some(
                             ConstraintType::SourceLabel | ConstraintType::SourceLabelExistence,
-                        ) => graph.node_labels(entity.start),
+                        ) => (Some(Endpoint::Start), entity.start),
                         Some(
                             ConstraintType::TargetLabel | ConstraintType::TargetLabelExistence,
-                        ) => graph.node_labels(entity.end),
-                        _ => None,
+                        ) => (Some(Endpoint::End), entity.end),
+                        _ => (None, entity.start),
                     };
-                    if endpoint.is_some_and(|labels| !labels.contains(label)) {
-                        return Err(Error::execution(format!(
-                            "ConstraintValidationFailed: endpoint label presence verification failed: expected {label}"
-                        )));
+                    let found = graph.node_labels(node);
+                    if let (Some(end), Some(found)) = (end, found) {
+                        if !found.contains(label) {
+                            return Err(endpoint_label_error(
+                                &constraint.label,
+                                end,
+                                label,
+                                id,
+                                &found,
+                            )
+                            .into_error());
+                        }
                     }
                 }
                 let values: Vec<_> = constraint

@@ -1566,6 +1566,19 @@ ALTER CURRENT GRAPH TYPE SET GRAPH TYPE SOGraph;
 SHOW CURRENT GRAPH TYPE AS GRAPH;
 ```
 
+A relationship type is declared once in a graph type: `CREATE GRAPH TYPE`
+refuses a second declaration of the same type (`duplicate identifying
+label`), and an endpoint cannot be a label alternation (`(:A|:B)`), so a
+type that legitimately runs between two label pairs cannot be given a
+current graph type. An endpoint rule that data or a write breaks fails with
+`ConstraintValidationFailed: endpoint label presence verification failed`,
+naming the missing label, which end of the relationship lacks it, the
+relationship type, the relationship's `id(r)` and the labels the endpoint node
+carries — for example `expected A on the start node of relationship type R
+(relationship id 0; the node has labels B)` — so `MATCH ()-[r:R]->() WHERE
+id(r) = 0` finds the edge. `CREATE GRAPH TYPE` with an existing name replaces
+that declaration; there is no `DROP GRAPH TYPE`.
+
 Three element-type constructs are registered but not supported in this
 build: a statement using one fails closed with a plain not-supported
 error, and none has an opt-in (ADR-0756). Their semantics, for the day

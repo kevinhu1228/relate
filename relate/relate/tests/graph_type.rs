@@ -107,6 +107,35 @@ fn alter_current_graph_type_set_graph_type_promotes_a_declared_type() {
     );
 }
 
+/// REL8-1113: promoting a type over data whose relationship breaks the
+/// declared endpoint labels names the relationship type, the end, the
+/// relationship's id and the labels the endpoint carries, and a write that
+/// breaks it reports the same.
+#[test]
+fn an_endpoint_label_failure_names_the_type_the_end_the_edge_and_the_labels_found() {
+    let mut c = connection();
+    run(
+        &mut c,
+        "CREATE GRAPH TYPE t AS {(:A => {n :: STRING}), (:B => {n :: STRING}), (:A)-[:R]->(:B)}",
+    );
+    run(&mut c, "CREATE (:B {n: '1'})-[:R]->(:B {n: '2'})");
+    let promoted = err_text(c.query("ALTER CURRENT GRAPH TYPE SET GRAPH TYPE t"));
+    let detail = "expected A on the start node of relationship type R \
+                  (relationship id 0; the node has labels B)";
+    assert!(promoted.contains(detail), "{promoted}");
+
+    run(&mut c, "MATCH (n:B) DETACH DELETE n");
+    run(&mut c, "ALTER CURRENT GRAPH TYPE SET GRAPH TYPE t");
+    let write = err_text(c.query("CREATE (:A {n: '1'})-[:R]->(:A {n: '2'})"));
+    assert!(
+        write.contains(
+            "expected B on the end node of relationship type R \
+             (relationship id 1; the node has labels A)"
+        ),
+        "{write}"
+    );
+}
+
 #[test]
 fn set_graph_type_unknown_name_fails() {
     let mut c = connection();

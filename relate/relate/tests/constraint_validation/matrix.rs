@@ -259,41 +259,41 @@ violations! {
 // `sourceLabel` (graph type) and `sourceLabelExistence` (CREATE CONSTRAINT).
 violations! {
     source_label_create_relationship: [SOURCE_LABEL]
-        => "CREATE (:X)-[:R]->()", endpoint("A");
+        => "CREATE (:X)-[:R]->()", endpoint("start", "A", "labels X");
     source_label_merge_create_branch: [SOURCE_LABEL]
-        => "MERGE (:X)-[:R]->(:Y)", endpoint("A");
+        => "MERGE (:X)-[:R]->(:Y)", endpoint("start", "A", "labels X");
     source_label_remove_start_label: [SOURCE_LABEL, "CREATE (:A)-[:R]->()"]
-        => "MATCH (n:A) REMOVE n:A", endpoint("A");
+        => "MATCH (n:A) REMOVE n:A", endpoint("start", "A", "no labels");
     source_label_recheck_alter_graph_type: ["CREATE (:X)-[:R]->()"]
-        => SOURCE_LABEL, creation_failure(endpoint("A"));
+        => SOURCE_LABEL, creation_failure(endpoint("start", "A", "labels X"));
     source_label_existence_create_relationship: [SOURCE_LABEL_EXISTENCE]
-        => "CREATE (:X)-[:R]->()", endpoint("A");
+        => "CREATE (:X)-[:R]->()", endpoint("start", "A", "labels X");
     source_label_existence_merge_create_branch: [SOURCE_LABEL_EXISTENCE]
-        => "MERGE (:X)-[:R]->(:Y)", endpoint("A");
+        => "MERGE (:X)-[:R]->(:Y)", endpoint("start", "A", "labels X");
     source_label_existence_remove_start_label: [SOURCE_LABEL_EXISTENCE, "CREATE (:A)-[:R]->()"]
-        => "MATCH (n:A) REMOVE n:A", endpoint("A");
+        => "MATCH (n:A) REMOVE n:A", endpoint("start", "A", "no labels");
     source_label_existence_recheck_create_constraint: ["CREATE (:X)-[:R]->()"]
-        => SOURCE_LABEL_EXISTENCE, creation_failure(endpoint("A"));
+        => SOURCE_LABEL_EXISTENCE, creation_failure(endpoint("start", "A", "labels X"));
 }
 
 // `targetLabel` (graph type) and `targetLabelExistence` (CREATE CONSTRAINT).
 violations! {
     target_label_create_relationship: [TARGET_LABEL]
-        => "CREATE ()-[:R]->(:X)", endpoint("B");
+        => "CREATE ()-[:R]->(:X)", endpoint("end", "B", "labels X");
     target_label_merge_create_branch: [TARGET_LABEL]
-        => "MERGE (:Y)-[:R]->(:X)", endpoint("B");
+        => "MERGE (:Y)-[:R]->(:X)", endpoint("end", "B", "labels X");
     target_label_remove_end_label: [TARGET_LABEL, "CREATE ()-[:R]->(:B)"]
-        => "MATCH (n:B) REMOVE n:B", endpoint("B");
+        => "MATCH (n:B) REMOVE n:B", endpoint("end", "B", "no labels");
     target_label_recheck_alter_graph_type: ["CREATE ()-[:R]->(:X)"]
-        => TARGET_LABEL, creation_failure(endpoint("B"));
+        => TARGET_LABEL, creation_failure(endpoint("end", "B", "labels X"));
     target_label_existence_create_relationship: [TARGET_LABEL_EXISTENCE]
-        => "CREATE ()-[:R]->(:X)", endpoint("B");
+        => "CREATE ()-[:R]->(:X)", endpoint("end", "B", "labels X");
     target_label_existence_merge_create_branch: [TARGET_LABEL_EXISTENCE]
-        => "MERGE (:Y)-[:R]->(:X)", endpoint("B");
+        => "MERGE (:Y)-[:R]->(:X)", endpoint("end", "B", "labels X");
     target_label_existence_remove_end_label: [TARGET_LABEL_EXISTENCE, "CREATE ()-[:R]->(:B)"]
-        => "MATCH (n:B) REMOVE n:B", endpoint("B");
+        => "MATCH (n:B) REMOVE n:B", endpoint("end", "B", "no labels");
     target_label_existence_recheck_create_constraint: ["CREATE ()-[:R]->(:X)"]
-        => TARGET_LABEL_EXISTENCE, creation_failure(endpoint("B"));
+        => TARGET_LABEL_EXISTENCE, creation_failure(endpoint("end", "B", "labels X"));
 }
 
 // Error selection: a uniqueness violation is raised at the write that

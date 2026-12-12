@@ -231,18 +231,18 @@
   [surface]
   (case surface
     :bolt {:takes-handlers? true
-           :client  (fn [uri user password handlers]
+           :client  (fn [uri user password handlers & _tx]
                       (c/->BoltClient nil uri user password handlers))
            :probe   c/probe!
            :wait-up c/wait-up!}
     :http {:takes-handlers? false
-           :client        (fn [uri user password handlers]
+           :client        (fn [uri user password handlers & [tx?]]
                             (when (some? handlers)
                               (throw (ex-info (str "the http surface carries its "
                                                    "own op handlers; got a Bolt "
                                                    "handler map")
                                               {:handlers (keys handlers)})))
-                            (hc/->QueryApiClient nil uri user password))
+                            (hc/->QueryApiClient nil uri user password (boolean tx?)))
            :probe         hc/probe!
            :wait-up       hc/wait-up!
            :init-register! hc/init-register!}

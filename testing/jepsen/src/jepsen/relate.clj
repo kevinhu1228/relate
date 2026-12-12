@@ -187,6 +187,9 @@
     :default :bolt
     :parse-fn keyword
     :validate [#{:bolt :http} "Must be bolt or http"]]
+   [nil "--http-tx" (str "http surface only: run every write as a begin/commit pair on the "
+                         "managed-transaction routes (ADR-0237) instead of one auto-commit POST")
+    :default false]
    ;; Credentials and topology.
    [nil "--auth-user USER" "Preset credential user (serve --auth)" :default "jepsen"]
    [nil "--auth-password PASSWORD" "Preset credential password (serve --auth)" :default "jepsen"]
@@ -380,11 +383,12 @@
 (defn- set-test-name
   "The set family's store-directory name: the fault selection's own
   name (the schedule table's row, the poweroff lane's), disambiguated
-  by surface and durability lane — two concurrent lanes must never
-  share a store directory."
-  [surface base-name lane]
+  by surface, transaction mode and durability lane — two concurrent
+  lanes must never share a store directory."
+  [surface http-tx? base-name lane]
   (str base-name
        (when (= :http surface) "-http")
+       (when http-tx? "-tx")
        "-" lane))
 
 (defn- set-lane
@@ -407,6 +411,9 @@
   the certified half, a non-syncing mode for the control, which must
   FAIL that same contract (run-poweroff.sh)."
   [opts]
+  (when (and (:http-tx opts) (not= :http (:surface opts)))
+    (throw (ex-info "--http-tx is an http-surface option (use --surface http)"
+                    {:surface (:surface opts)})))
   (let [surface (:surface opts)
         impl    (cdb/surface-impl surface)
         uri     (surface-uri opts surface)
@@ -429,11 +436,14 @@
              :base-name   (:name schedule)
              :nemesis     (cnem/container-nemesis db-opts)
              :set-checker (lane-checker opts)}))]
-    {:name      (set-test-name surface base-name (:lane opts))
+    {:name      (set-test-name surface (:http-tx opts) base-name (:lane opts))
      :client    ((:client impl) uri (:auth-user opts) (:auth-password opts)
                  ;; surface-impl's :takes-handlers? — not a re-derived
                  ;; surface keyword — decides whether the set handlers ride.
-                 (when (:takes-handlers? impl) set/client-handlers))
+                 (when (:takes-handlers? impl) set/client-handlers)
+                 ;; --http-tx rides only the http client (db.clj ignores
+                 ;; it for bolt, whose constructor has no such slot).
+                 (:http-tx opts))
      :db        (cdb/docker-db db-opts)
      :nemesis   nemesis
      :checker   (checker/compose

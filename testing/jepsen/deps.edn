@@ -47,6 +47,11 @@
   :test {:extra-paths ["test"]
          :jvm-opts ["-Djava.awt.headless=true"]
          :main-opts ["-m" "jepsen.relate.checker-test"]}
+  ;; The HTTP managed-transaction scenarios (REL8-3451): happy path,
+  ;; rollback, concurrent-lease (404/42000) and idle expiry (42N90)
+  ;; over the tx routes, against a live DB node (run-http-tx.sh).
+  :http-tx {:jvm-opts ["-Djava.awt.headless=true"]
+            :main-opts ["-m" "jepsen.relate.http-tx-scenarios"]}
   ;; The conflict-granularity measurement (LABS-652): two concurrent
   ;; explicit txns SETting different properties of the same node.
   :granularity {:jvm-opts ["-Djava.awt.headless=true"]

@@ -222,9 +222,19 @@ verified on the HTTP wire.
   the register workload — auto-commit last-write-wins `SET` on one durable register node
   (created by a setup write after the hermetic wipe), with the final value checked to be
   a plausible write (an acked or uncertain write, or the initial value) and never a
-  ghost or a definitively-rejected write. The HTTP surface is auto-commit per request —
-  explicit transactions over HTTP are a later lane (LABS-647). A definitive non-200
-  answer is `:fail`; a transport-level failure is `:info`.
+  ghost or a definitively-rejected write. By default every write is one auto-commit
+  request; `--http-tx` (below) runs each as a begin/commit pair on the managed-transaction
+  routes instead. A definitive non-200 answer is `:fail`; a transport-level failure is
+  `:info`.
+- **Transaction mode** (`--http-tx`, REL8-3451; `./run-http-tx.sh`): each set add and
+  register write is `POST …/query/v2/tx` (the begin carries the statement) followed by
+  `POST …/tx/{id}/commit` (ADR-0237). The ack is the consumed 200 of the **commit**; a
+  refused begin or commit (lost or expired id, conflict) is a definitive `:fail`; a
+  transport failure anywhere is `:info`. The final read stays auto-commit. The wrapper
+  also runs the deterministic scenarios (`clojure -M:http-tx`): happy path, rollback, a
+  concurrent run/commit/rollback on a leased id answering 404/`42000` (the transaction
+  survives and commits afterwards), and idle expiry answering 404/`42N90` against a DB
+  node started with `RELATE_TX_IDLE_TIMEOUT_SECS=2`.
 - **Identity gate**: the HTTP surface has no server agent string to pin like Bolt's; the
   gate here is the public `GET /` discovery document, which must advertise a query
   endpoint ending `/db/{databaseName}/query/v2` (asserted at client open and in every
@@ -321,6 +331,7 @@ node with the lane's compose env, run the test, tee the log under `runs/`):
 ```sh
 ./run.sh               # set lane, bolt: 5 clients, 70s, kill9 (default)
 ./run-http.sh          # http surface: 5 clients, 70s, kill9
+./run-http-tx.sh       # http tx routes: scenarios, then the workload as begin/commit pairs
 NEMESIS=pause ./run.sh            # pause/unpause + flock pin, 70s
 NEMESIS=sigterm-kill9 ./run.sh    # clean-to-crash cycles, 110s
 NEMESIS=mid-checkpoint ./run.sh   # 5s checkpoints + timed kills, 110s
@@ -424,6 +435,10 @@ Output lands here in the repo (the control container bind-mounts it):
     post-refactor code too.
   - the http surface: [`runs/http-first-green.log`](runs/http-first-green.log) then
     [`runs/http-second-consecutive-green.log`](runs/http-second-consecutive-green.log).
+  - the http transaction routes (REL8-3451):
+    [`runs/http-tx-20261211T233402Z.log`](runs/http-tx-20261211T233402Z.log.gz) — the four
+    scenarios held, then the `--http-tx` set + register workload under kill -9 (254 acked,
+    47 uncertain, 1 definitively failed) was valid.
   - the nemesis widening (LABS-651):
     [`runs/nemesis-pause-green.log`](runs/nemesis-pause-green.log),
     [`runs/nemesis-sigterm-kill9-green.log`](runs/nemesis-sigterm-kill9-green.log.gz),
@@ -480,6 +495,7 @@ Output lands here in the repo (the control container bind-mounts it):
 | `lazyfs/lazyfs-probe.sh` | the host semantics probe (fsynced survives, un-fsynced drops) |
 | `run.sh` | one-shot run, every workload/nemesis/lane combination (env-selected) |
 | `run-http.sh` | one-shot green run, http lane (isolated compose identifiers) |
+| `run-http-tx.sh` | one-shot green run, http transaction lane: scenarios plus the `--http-tx` workload (isolated compose identifiers) |
 | `run-poweroff.sh` | the power-off lane: FUSE guard, probe, full runs, control |
 | `lib/isolation.sh` | the one JEPSEN_SUFFIX → compose-names derivation every wrapper sources |
 | `lanes.sh` | the ordered four-lane durability matrix (control first, full green last) |

@@ -214,23 +214,82 @@ fn moved_past(planned: u64, live: u64) -> bool {
 /// Only [`relate_names::Token::Id`] is a footprint token: an absent name
 /// has no id to stamp, and a name planning left unresolved was never
 /// resolved against this store (ADR-0541's coverage), so neither appears.
+#[derive(Clone, Copy)]
+enum PlanTokenRole {
+    Label,
+    RelType,
+    PropKey,
+}
+
+fn is_uninterned(token: Token) -> bool {
+    token.id().is_none()
+}
+
+fn for_each_plan_token(
+    plan: &LogicalPlan,
+    mut on_token: impl FnMut(PlanTokenRole, &SmallName, Token),
+) {
+    let on_token = std::cell::RefCell::new(&mut on_token);
+    relate_planner::walk_plan(
+        plan,
+        &mut |clause| {
+            let Clause::Match { patterns, .. } = clause else {
+                return;
+            };
+            let mut visit = on_token.borrow_mut();
+            for pattern in patterns {
+                walk_pattern_payloads(pattern, &mut |payload| match payload {
+                    PatternPayload::Node(node) => {
+                        for (name, token) in &node.labels {
+                            visit(PlanTokenRole::Label, name, *token);
+                        }
+                        for (name, token) in &node.prop_keys {
+                            visit(PlanTokenRole::PropKey, name, *token);
+                        }
+                    }
+                    PatternPayload::Relationship(rel) => {
+                        for (name, token) in &rel.types {
+                            visit(PlanTokenRole::RelType, name, *token);
+                        }
+                        for (name, token) in &rel.prop_keys {
+                            visit(PlanTokenRole::PropKey, name, *token);
+                        }
+                    }
+                    PatternPayload::Quantified(_) => {}
+                });
+            }
+        },
+        &mut |expr| {
+            if let Expr::Property { key, key_id, .. } = expr {
+                (on_token.borrow_mut())(PlanTokenRole::PropKey, key, *key_id);
+            }
+        },
+        &mut |_| {},
+    );
+}
+
 pub(crate) fn plan_footprint(plan: &LogicalPlan, stats: &dyn PatternStats) -> PlanFootprint {
     let mut labels: Vec<NamedToken> = Vec::new();
     let mut rel_types: Vec<NamedToken> = Vec::new();
-    // Two accumulators only because the clause and expression callbacks
-    // are two closures; they merge into one list below. The absent flags
-    // split the same way — a shared capture would be two mutable borrows.
-    let mut pattern_keys: Vec<TokenId> = Vec::new();
-    let mut expr_keys: Vec<TokenId> = Vec::new();
+    let mut prop_keys: Vec<TokenId> = Vec::new();
+    let mut absent = false;
+    for_each_plan_token(plan, |role, name, token| {
+        absent |= is_uninterned(token);
+        match role {
+            PlanTokenRole::Label => labels.push((name.clone(), token)),
+            PlanTokenRole::RelType => rel_types.push((name.clone(), token)),
+            PlanTokenRole::PropKey => {
+                if let Some(id) = token.id() {
+                    prop_keys.push(TokenId(id));
+                }
+            }
+        }
+    });
     let mut seeks: Vec<SeekRecord> = Vec::new();
-    let mut pattern_absent = false;
-    let mut expr_absent = false;
     walk_plan_parts(plan, &mut |part| {
         walk_clauses(
             part,
             &mut |clause| {
-                // Only a MATCH reads tokens by id: the write clauses keep
-                // their name arm (ADR-0541 §3) and resolve nothing.
                 let Clause::Match {
                     patterns,
                     where_clause,
@@ -239,26 +298,6 @@ pub(crate) fn plan_footprint(plan: &LogicalPlan, stats: &dyn PatternStats) -> Pl
                 else {
                     return;
                 };
-                for pattern in patterns {
-                    walk_pattern_payloads(pattern, &mut |payload| match payload {
-                        PatternPayload::Node(node) => {
-                            labels.extend(node.labels.iter().cloned());
-                            pattern_keys.extend(key_ids(&node.prop_keys));
-                            pattern_absent |= unresolved_key(&node.prop_keys);
-                        }
-                        PatternPayload::Relationship(rel) => {
-                            rel_types.extend(rel.types.iter().cloned());
-                            pattern_keys.extend(key_ids(&rel.prop_keys));
-                            pattern_absent |= unresolved_key(&rel.prop_keys);
-                        }
-                        PatternPayload::Quantified(_) => {}
-                    });
-                }
-                // The plan's endpoint pricing, in the same clause visit:
-                // each MATCH pattern node's winning [`best_seek`] pick, the
-                // one derivation the planner prices and the plan tree
-                // narrates. The `where` conjuncts are the view the planner
-                // prices windows from ([`where_conjuncts_of`]).
                 let conjuncts = where_conjuncts_of(where_clause.as_ref());
                 for pattern in patterns {
                     for node in &pattern.nodes {
@@ -275,28 +314,12 @@ pub(crate) fn plan_footprint(plan: &LogicalPlan, stats: &dyn PatternStats) -> Pl
                     }
                 }
             },
-            &mut |expr| {
-                if let Expr::Property { key_id, .. } = expr {
-                    expr_keys.extend(key_id.id().map(TokenId));
-                    expr_absent |= key_id.id().is_none();
-                }
-            },
+            &mut |_| {},
             &mut |_| {},
         );
     });
-    let mut prop_keys = pattern_keys;
-    prop_keys.extend(expr_keys);
     prop_keys.sort_unstable_by_key(|id| id.0);
     prop_keys.dedup();
-    // ADR-0687 decision 3: any name the plan reads without a store id —
-    // absent from the interner at plan time or left unresolved — makes
-    // the entry keep ADR-0503's any-commit check.
-    let absent = pattern_absent
-        || expr_absent
-        || labels
-            .iter()
-            .chain(rel_types.iter())
-            .any(|(_, token)| !matches!(token, Token::Id(_)));
     PlanFootprint {
         labels: counted(&labels, |token| stats.label_rows(token)),
         rel_types: counted(&rel_types, |token| stats.rel_type_rows(token)),
@@ -305,6 +328,33 @@ pub(crate) fn plan_footprint(plan: &LogicalPlan, stats: &dyn PatternStats) -> Pl
         buckets: recorded_buckets(plan, stats),
         absent,
     }
+}
+
+pub(crate) fn plan_has_absent_tokens(plan: &LogicalPlan) -> bool {
+    let mut found = false;
+    for_each_plan_token(plan, |_, _, token| {
+        found |= is_uninterned(token);
+    });
+    found
+}
+
+/// Whether any `Token::Absent` in `plan` has been interned since admission;
+/// `Token::Unresolved` already looks up by name at execution time, so only
+/// `Token::Absent` can go stale on a concurrent commit.
+pub(crate) fn any_absent_token_now_interned(
+    plan: &LogicalPlan,
+    resolver: &dyn relate_names::TokenResolver,
+) -> bool {
+    let mut found = false;
+    for_each_plan_token(plan, |_, name, token| {
+        if !found
+            && token == Token::Absent
+            && name.with_str(|text| resolver.resolve(text) != Token::Absent)
+        {
+            found = true;
+        }
+    });
+    found
 }
 
 /// The buckets a plan records: every slot of [`plan_value_buckets`], or
@@ -319,20 +369,6 @@ fn recorded_buckets(
         buckets.clear();
     }
     buckets
-}
-
-/// Whether any key in `keys` carries no plan-time store id (ADR-0687
-/// decision 3).
-fn unresolved_key(keys: &[NamedToken]) -> bool {
-    keys.iter().any(|(_, token)| !matches!(token, Token::Id(_)))
-}
-
-/// The resolved ids of a pattern's property keys (ADR-0541); an absent
-/// or unresolved key has none.
-fn key_ids(keys: &[NamedToken]) -> Vec<TokenId> {
-    keys.iter()
-        .filter_map(|(_, token)| token.id().map(TokenId))
-        .collect()
 }
 
 /// Each token once, beside the count `read` answers for it, in id order —

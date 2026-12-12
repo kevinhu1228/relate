@@ -30,7 +30,7 @@ use crate::Result;
 use crate::{CancelToken, Value};
 
 #[cfg(not(target_arch = "wasm32"))]
-use super::reservation::RetryHost;
+use super::attempt::RetryHost;
 #[cfg(not(target_arch = "wasm32"))]
 use super::QueryOutcome;
 
@@ -142,7 +142,7 @@ impl Connection {
         )?;
         // The asserted thread carries the worker's own stack, so
         // REL8-1120's retry runs in place.
-        Ok(if plan_is_bounded_work(&admission.logical) {
+        Ok(if plan_is_bounded_work(&admission.facts.plan.logical) {
             Route::Inline(admission, RetryHost::ThisThread)
         } else {
             Route::Escalate(admission)

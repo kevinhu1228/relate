@@ -40,6 +40,7 @@ use relate_parser::NormalizedValue;
 use relate_planner::LogicalPlan;
 
 use crate::plan_bytes::entry_bytes;
+use crate::plan_coherence::PlanStamps;
 use crate::plan_footprint::PlanFootprint;
 use crate::plan_grade::PlanGrade;
 use crate::shared::Shared;
@@ -77,30 +78,14 @@ impl StatsGeneration {
         self.current.load(Ordering::Acquire)
     }
 
-    /// Open the next generation: called at each applied commit and at
-    /// graph replacement, under the publication write boundary, and at
-    /// the follower's batch apply, under its *read* apply guard (an
-    /// applying follower shares that guard with readers — the advance
-    /// lands after the batch, before the next poll, the same mid-batch
-    /// window the live planner has always had). The publication read
-    /// guard pairs a stamp with its check: a reader holding one never
-    /// observes a mid-mutation pair on the writer paths.
+    /// Open the next generation: called at each applied commit, follower
+    /// batch apply, and graph replacement under the publication write
+    /// boundary (and under the `token_changes` lock during plan invalidation).
+    /// The publication read guard pairs a stamp with its check so a reader
+    /// holding one never observes a mid-mutation pair.
     pub(crate) fn advance(&self) {
         self.current.fetch_add(1, Ordering::Release);
     }
-}
-
-/// A plan's two freshness stamps, read and carried as one value (ADR-0687):
-/// the stats generation it was compiled at and the full-invalidation epoch.
-/// One value so no call site can pair a generation with another read's
-/// epoch — the module's convention for same-typed facts whose swap would
-/// compile (`AdmitClocks`, `StagedPlan`, `DispatchCtx`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct PlanStamps {
-    /// The stats generation the plan was compiled at.
-    pub(crate) generation: u64,
-    /// The full-invalidation epoch it was compiled at (ADR-0687 decision 4).
-    pub(crate) epoch: u64,
 }
 
 /// How many templates a store keeps — "last-N ≤ 16, not single-element":

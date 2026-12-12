@@ -116,6 +116,25 @@ fn plan_call_names(logical: &LogicalPlan) -> PlanCallNames {
     PlanCallNames { all, ontology }
 }
 
+/// The admission gates between the EXPLAIN early return and dispatch: the
+/// ADR-0308 parameter-completeness check and the SHOW DATABASES + NEXT
+/// restriction.
+pub(crate) fn post_explain_gates(
+    logical: &LogicalPlan,
+    params: &BTreeMap<String, Value>,
+) -> Result<()> {
+    let missing = relate_planner::plan_missing_parameters(logical, params);
+    if !missing.is_empty() {
+        return Err(Error::parameters_missing(missing));
+    }
+    if relate_planner::is_show_databases_with_next(logical) {
+        return Err(Error::execution(
+            "SystemDatabaseRequired: SHOW DATABASES cannot be combined with NEXT",
+        ));
+    }
+    Ok(())
+}
+
 /// The shared form of the gates' `Option<Error>` verdict: `None` admits,
 /// `Some` is the statement's rejection.
 fn passes(verdict: Option<Error>) -> Result<()> {
@@ -142,11 +161,22 @@ impl Connection {
         &self,
         query: Query,
         params: &BTreeMap<String, Value>,
-    ) -> Result<(LogicalPlan, ResultStamp)> {
-        let _read = self.inner.read_guard()?;
+    ) -> Result<(crate::plan_coherence::AdmittedPlan, ResultStamp)> {
+        let read = self.inner.read_guard()?;
+        let stamps = crate::plan_coherence::PlanStamps::read_under_guard(&self.inner, &read);
         let logical = self.plan_under_guard(query, params)?;
         let stamp = self.gates_classify_under_guard(&logical, params)?;
-        Ok((logical, stamp))
+        let has_absent_tokens = crate::plan_footprint::plan_has_absent_tokens(&logical);
+        Ok((
+            crate::plan_coherence::AdmittedPlan::new(
+                std::sync::Arc::new(logical),
+                crate::plan_coherence::PlanCoherence {
+                    stamps,
+                    has_absent_tokens,
+                },
+            ),
+            stamp,
+        ))
     }
 
     /// The planning half of [`Self::plan_gate_classify`], under the

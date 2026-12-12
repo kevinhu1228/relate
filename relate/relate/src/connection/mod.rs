@@ -14,6 +14,7 @@ use crate::query_worker::Heartbeat;
 use crate::{CancelToken, PullKind, QueryResult, Result, Shared, Value};
 
 mod admission;
+mod attempt;
 mod cache;
 mod columns;
 mod outcome;
@@ -23,6 +24,8 @@ mod reservation;
 mod staged;
 mod stats_pump;
 mod stream;
+#[cfg(test)]
+mod test_seams;
 mod txn;
 mod worker;
 

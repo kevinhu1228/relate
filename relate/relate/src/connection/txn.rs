@@ -12,8 +12,7 @@ use std::sync::Arc;
 
 use relate_core::{Error, Result, TransactionClock};
 use relate_executor::{
-    DetachedPin, ExecRequest, QueryResult as ExecResult, SchemaSnapshot, StatementMark, TxMetadata,
-    WriteScratch,
+    DetachedPin, QueryResult as ExecResult, SchemaSnapshot, StatementMark, TxMetadata, WriteScratch,
 };
 use relate_planner::LogicalPlan;
 use relate_storage::PayloadTally;
@@ -569,19 +568,8 @@ impl Connection {
                 .with_ontology_document(txn.ontology_document.as_deref())
                 .with_transaction_clock(txn.clock)
                 .with_transaction_metadata(&txn.metadata);
-            run.target.execute(
-                &view,
-                &ExecRequest {
-                    plan: logical,
-                    params,
-                    query_text: cypher,
-                    principal: self.principal.as_deref(),
-                    batch_commit: None,
-                    // ADR-0344 phase 2: the PROFILE sink, threaded by
-                    // the caller (the dispatch's ctx, already coerced).
-                    plan_metrics: run.profile_metrics,
-                },
-            )
+            let request = self.exec_request(logical, params, cypher, run.profile_metrics);
+            run.target.execute(&view, &request)
         };
         // The statement's redo is the transaction's, and the transaction
         // commits as one WAL record: a transaction already over the cap can

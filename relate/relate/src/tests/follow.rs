@@ -552,3 +552,144 @@ fn a_reload_recovers_past_a_stored_follow_error() {
     crate::follow::reload(&follower.inner).expect("the reload recovers");
     follower.resume_follow();
 }
+
+#[test]
+fn follow_newly_interned_rel_type_is_atomic_with_cached_plan() {
+    use std::collections::BTreeMap;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+
+    let query = "MATCH (p:Project {id: $project})-[:HAS_MEMORY]->(m:MemoryEntry)
+                 OPTIONAL MATCH (m)-[:ABOUT]->(t:Topic)
+                 OPTIONAL MATCH (m)-[:CONCERNS]->(c:Component)
+                 OPTIONAL MATCH (m)-[:SUPERSEDES]->(previous:MemoryEntry)
+                 RETURN p.generation AS generation, m.id AS id, m.lifecycleStatus AS status,
+                        t.id AS topic, c.id AS component, previous.id AS previous
+                 ORDER BY id LIMIT 100";
+
+    for _ in 0..8 {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("db");
+        let uri = path.to_str().unwrap();
+        let writer = Database::open_with(uri, writable()).unwrap();
+        let mut wconn = writer.connect().unwrap();
+        wconn
+            .execute(
+                "CREATE (p:Project {id: 'fixture-primary', generation: 0})
+                 CREATE (te:Topic {id: 'topic-even'}), (to:Topic {id: 'topic-odd'})
+                 CREATE (ce:Component {id: 'component-even'}), (co:Component {id: 'component-odd'})
+                 CREATE (v0:MemoryEntry {id: 'version-0', lifecycleStatus: 'active'})
+                 CREATE (p)-[:HAS_MEMORY]->(v0)
+                 CREATE (v0)-[:ABOUT]->(te)
+                 CREATE (v0)-[:CONCERNS]->(ce)",
+            )
+            .unwrap();
+        writer.checkpoint().unwrap();
+
+        let follower = Arc::new(Database::open_with(uri, following()).unwrap());
+        let mut params = BTreeMap::new();
+        params.insert("project".into(), Value::String("fixture-primary".into()));
+
+        let mut warmup = follower.connect().unwrap();
+        let initial = warmup.query_with_params(query, params.clone()).unwrap();
+        assert_eq!(initial.rows.len(), 1);
+        assert_eq!(initial.rows[0][0], Value::Int(0));
+        assert_eq!(initial.rows[0][5], Value::Null);
+
+        let saw_gen1 = Arc::new(AtomicBool::new(false));
+        let reader_db = Arc::clone(&follower);
+        let reader_flag = Arc::clone(&saw_gen1);
+        let reader_params = params.clone();
+        let reader = thread::spawn(move || {
+            let mut conn = reader_db.connect().unwrap();
+            let started = Instant::now();
+            while started.elapsed() < Duration::from_secs(3) {
+                let res = conn
+                    .query_with_params(query, reader_params.clone())
+                    .unwrap();
+                let gen = res.rows[0][0].clone();
+                if gen == Value::Int(0) {
+                    assert_eq!(res.rows.len(), 1);
+                } else {
+                    assert_eq!(gen, Value::Int(1));
+                    assert_eq!(res.rows.len(), 2);
+                    assert_eq!(res.rows[0][1], Value::String("version-0".into()));
+                    assert_eq!(res.rows[0][2], Value::String("superseded".into()));
+                    assert_eq!(res.rows[0][5], Value::Null);
+                    assert_eq!(res.rows[1][1], Value::String("version-1".into()));
+                    assert_eq!(res.rows[1][2], Value::String("active".into()));
+                    assert_eq!(
+                        res.rows[1][5],
+                        Value::String("version-0".into()),
+                        "generation 1 visible with null predecessor"
+                    );
+                    reader_flag.store(true, Ordering::Release);
+                    return;
+                }
+            }
+            panic!("follower never observed generation 1");
+        });
+
+        thread::sleep(Duration::from_millis(5));
+        wconn.begin().unwrap();
+        wconn
+            .execute(
+                "MATCH (p:Project {id: 'fixture-primary'})-[:HAS_MEMORY]->(v0:MemoryEntry {id: 'version-0'})
+                 MATCH (to:Topic {id: 'topic-odd'}), (co:Component {id: 'component-odd'})
+                 SET p.generation = 1, v0.lifecycleStatus = 'superseded'
+                 CREATE (v1:MemoryEntry {id: 'version-1', lifecycleStatus: 'active'})
+                 CREATE (p)-[:HAS_MEMORY]->(v1)
+                 CREATE (v1)-[:ABOUT]->(to)
+                 CREATE (v1)-[:CONCERNS]->(co)
+                 CREATE (v1)-[:SUPERSEDES]->(v0)",
+            )
+            .unwrap();
+        wconn.commit().unwrap();
+        reader.join().unwrap();
+        assert!(saw_gen1.load(Ordering::Acquire));
+    }
+}
+
+#[test]
+fn follow_gap_reload_between_admission_and_pin_replans_against_new_graph() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("db");
+    let uri = path.to_str().unwrap();
+    let writer = Database::open_with(uri, writable()).unwrap();
+    writer
+        .connect()
+        .unwrap()
+        .execute("CREATE (:Alpha {name: 'a'}), (:Beta {name: 'b'})")
+        .unwrap();
+    writer.checkpoint().unwrap();
+
+    let follower = Database::open_with(uri, following()).unwrap();
+    let query = "MATCH (n:Alpha) RETURN n.name AS name ORDER BY name";
+    let mut reader = follower.connect().unwrap();
+    assert_eq!(
+        reader.query(query).unwrap().rows,
+        vec![vec![Value::String("a".into())]]
+    );
+
+    let out = reader
+        .run_with_between_admit_and_pin(query, std::collections::BTreeMap::new(), || {
+            follower.park_follow();
+            writer
+                .connect()
+                .unwrap()
+                .execute("CREATE (:Alpha {name: 'a2'}), (:Gamma {name: 'g'})")
+                .unwrap();
+            writer.checkpoint().unwrap();
+            follower.resume_follow();
+            wait_count(&follower, "Gamma", 1);
+            assert!(follower.follow_reloads() >= 1);
+        })
+        .unwrap();
+    assert_eq!(
+        out.rows,
+        vec![
+            vec![Value::String("a".into())],
+            vec![Value::String("a2".into())],
+        ]
+    );
+}

@@ -19,6 +19,7 @@ mod open_config;
 mod phase_timing;
 mod plan_bytes;
 mod plan_cache;
+mod plan_coherence;
 mod plan_footprint;
 mod plan_grade;
 mod plan_node;
@@ -548,6 +549,12 @@ impl OpenMode {
     pub fn follows(self) -> bool {
         matches!(self, Self::Follow)
     }
+
+    /// Frozen read-only or ephemeral open — never writable and never follows
+    /// (cannot promote or start a follow thread).
+    pub(crate) fn is_fixed_read_only(self) -> bool {
+        matches!(self, Self::ReadOnly | Self::Ephemeral)
+    }
 }
 
 impl OpenOptions {
@@ -760,7 +767,7 @@ impl Database {
     /// no-op; after `demote` that same handle can `promote` again. A
     /// `ReadOnly` open can never become writable.
     pub fn is_follower(&self) -> bool {
-        self.inner.resolved.opened_as_follow
+        self.inner.resolved.mode.follows()
     }
 
     /// Whether this handle was opened in safe mode (LABS-680, ADR-0477):

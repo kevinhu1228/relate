@@ -652,8 +652,7 @@ impl Database {
         // The knob cluster, stated once: the open path resolves every knob
         // and hands `Shared::new` the whole `OpenResolved` value.
         let resolved = OpenResolved {
-            read_only,
-            opened_as_follow: follow,
+            mode: opts.mode,
             durability_mode,
             logical_graph_size_limit,
             max_traversal_depth,
@@ -760,11 +759,10 @@ fn finish_open(
     if let Some(lease) = _writer_lease {
         *shared.writer_lease.lock()? = Some(lease);
     }
-    crate::resize::start_checkpoint_timer(shared)?;
-    crate::resize::start_durability_timer(shared)?;
-    crate::resize::start_follow_thread(shared)?;
+    crate::shared::start_writer_timers(shared)?;
+    crate::shared::start_follow_thread(shared)?;
     shared.persist_on_drop.store(
-        !shared.resolved.read_only,
+        !shared.resolved.mode.is_read_only(),
         std::sync::atomic::Ordering::Release,
     );
     Ok(())

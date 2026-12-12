@@ -15,7 +15,6 @@ use web_time::Instant;
 
 use relate_front::validate::StatementPolicy;
 use relate_parser::PreambleMode;
-use relate_planner::LogicalPlan;
 
 use super::Connection;
 use crate::gate::ResultStamp;
@@ -95,27 +94,11 @@ pub(super) struct InsertSeed {
 /// the entry's template, the key the execution's plan grade is recorded
 /// against (ADR-0687 decision 6).
 pub(super) struct CacheHit {
-    pub(super) plan: Arc<LogicalPlan>,
+    pub(super) plan: crate::plan_coherence::AdmittedPlan,
     pub(super) stamp: ResultStamp,
     pub(super) effective: BTreeMap<String, Value>,
     pub(super) outcome: crate::PlanCacheOutcome,
     pub(super) template: Arc<str>,
-}
-
-/// How the plan about to run is charged against the workspace pool.
-pub(super) enum PlanMemory {
-    /// A cache hit. The cache ledger already holds the plan.
-    Cached,
-    /// An original compile. `bytes` is reserved on the statement, under
-    /// the admission ceiling, before execution.
-    Statement(u64),
-    /// A parameterized plan. After the statement reservation succeeds,
-    /// the cache ledger takes `pending.bytes` when the ceiling has room.
-    /// Boxed: the pending bundle carries a whole `EntryHandles`, and this
-    /// enum rides inside every `Admission` — keeping the one rare variant
-    /// behind a pointer leaves the bundle whole without pricing every
-    /// admission for it.
-    Cacheable(Box<PendingCache>),
 }
 
 /// The parameterized compile a cacheable miss executes and, when the
@@ -276,13 +259,13 @@ impl Connection {
         spellings: &relate_parser::AuthoredSpellings,
         params: &BTreeMap<String, Value>,
     ) -> Result<CacheHit> {
-        let _read = self.inner.read_guard()?;
+        let read = self.inner.read_guard()?;
         // The effective parameters: the caller's map plus this statement's
         // extracted literal values — the gates below (and every consumer
         // after admission) see the values exactly as a hand-written
         // parameterized statement would.
         let effective = effective_params(params, values);
-        let stamps = self.stamps_under_guard();
+        let stamps = crate::plan_coherence::PlanStamps::read_under_guard(&self.inner, &read);
         let current = stamps.generation;
         // The per-key statistics epoch (ADR-0700), read under the same
         // publication read guard the stamps were taken under.
@@ -358,6 +341,7 @@ impl Connection {
         // below — the two facts that made this hit what it is, derived
         // once, here.
         let mut outcome = stage;
+        let mut has_absent_tokens = footprint.absent;
         match admission {
             HitAdmission::Serve => {}
             HitAdmission::Restamp => {
@@ -399,6 +383,7 @@ impl Connection {
                 let replanned = Arc::new(replanned);
                 let footprint =
                     Arc::new(self.footprint_under_guard(&replanned, &effective, pricing));
+                has_absent_tokens = footprint.absent;
                 crate::plan_cache::lock(&self.inner).update_plan(
                     &template,
                     Arc::clone(&replanned),
@@ -426,7 +411,13 @@ impl Connection {
         // template rides out too: the execution that follows records its
         // plan grade against this entry (ADR-0687 decision 6).
         Ok(CacheHit {
-            plan,
+            plan: crate::plan_coherence::AdmittedPlan::new(
+                plan,
+                crate::plan_coherence::PlanCoherence {
+                    stamps,
+                    has_absent_tokens,
+                },
+            ),
             stamp,
             effective,
             outcome,
@@ -466,12 +457,12 @@ impl Connection {
         };
         let parse = parse_started.elapsed();
         let plan_started = Instant::now();
-        let _read = self.inner.read_guard()?;
+        let read = self.inner.read_guard()?;
         // ADR-0687: the generation and the epoch are read together under
         // one guard, so the entry records one coherent pair. ADR-0700: the
         // statistics stamp comes out of the same planning call, read under
         // that guard before the plan is built.
-        let stamps = self.stamps_under_guard();
+        let stamps = crate::plan_coherence::PlanStamps::read_under_guard(&self.inner, &read);
         let Ok((plan, key_stats_epoch)) = self.plan_stamped_under_guard(
             parsed.query.clone(),
             &effective,
@@ -489,6 +480,10 @@ impl Connection {
             &effective,
             crate::stats::ValuePricing::FromValues,
         ));
+        let coherence = crate::plan_coherence::PlanCoherence {
+            stamps,
+            has_absent_tokens: footprint.absent,
+        };
         let plan_dur = plan_started.elapsed();
         // The entry's handles, built once here: the template converted, a
         // fresh plan's dirty/grade defaults set (a re-plan or an insert
@@ -514,12 +509,14 @@ impl Connection {
             &spellings,
             &handles.footprint,
         );
+        let admitted_plan =
+            crate::plan_coherence::AdmittedPlan::new(Arc::clone(&handles.plan), coherence);
         Ok(Some(ParameterizedCompile {
             preamble: parsed.preamble,
-            logical: Arc::clone(&handles.plan),
+            plan: admitted_plan,
             stamp,
             parse,
-            plan: plan_dur,
+            plan_dur,
             stages: parsed.stages,
             plan_depends_on_params: parsed.hop_params_used,
             effective,
@@ -531,17 +528,6 @@ impl Connection {
                 bytes,
             },
         }))
-    }
-
-    /// The plan's two freshness stamps, read together under the caller's
-    /// publication guard (ADR-0687 decision 4): the stats generation and the
-    /// full-invalidation epoch as one value, so no call site can pair a
-    /// generation with another read's epoch.
-    fn stamps_under_guard(&self) -> crate::plan_cache::PlanStamps {
-        crate::plan_cache::PlanStamps {
-            generation: self.inner.stats_generation.current(),
-            epoch: self.inner.lock_token_changes().epoch(),
-        }
     }
 
     /// Publish a parameterized plan onto the cache. `hold` is the cache
@@ -572,10 +558,10 @@ impl Connection {
 /// whether it is the plan that runs.
 pub(super) struct ParameterizedCompile {
     pub(super) preamble: PreambleMode,
-    pub(super) logical: Arc<LogicalPlan>,
+    pub(super) plan: crate::plan_coherence::AdmittedPlan,
     pub(super) stamp: ResultStamp,
     pub(super) parse: Duration,
-    pub(super) plan: Duration,
+    pub(super) plan_dur: Duration,
     /// The rewritten statement's PARSE fine sub-split (LABS-1120) — the
     /// compile's own parse, riding like the coarse durations do.
     pub(super) stages: relate_front::ParseStages,

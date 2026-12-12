@@ -414,10 +414,13 @@ impl TokenBudget {
     }
 
     /// Reserve `logical` bytes with running-query growth, which may spend
-    /// the tail. Used when a plan does not fit the cache and the statement
-    /// can still carry it without being refused.
-    pub(crate) fn try_hold_grow(&self, logical: u64) -> HoldAttempt {
-        self.try_hold(logical, false)
+    /// the tail. Returns `None` when the budget is off, zero-sized, or
+    /// refuses the growth (the caller already holds its own reservation).
+    pub(crate) fn try_hold_grow(&self, logical: u64) -> Option<PlanHold> {
+        match self.try_hold(logical, false) {
+            HoldAttempt::Held(hold) => Some(hold),
+            HoldAttempt::Off | HoldAttempt::Refused => None,
+        }
     }
 
     fn try_hold(&self, logical: u64, ceiling: bool) -> HoldAttempt {
@@ -618,6 +621,15 @@ pub(crate) fn query_admit_hold() {
     }
     eprintln!("query admit hold: RELATE_QUERY_ADMIT_HOLD_MS={ms}");
     std::thread::sleep(std::time::Duration::from_millis(ms));
+}
+
+/// Reserve workspace for a finished result's retained rows against the
+/// thread-local ledger. Shared by the auto-commit write pre-WAL boundary and
+/// the connection's post-dispatch row-retention step.
+pub(crate) fn reserve_result_rows(
+    rows: &[Vec<crate::Value>],
+) -> crate::Result<relate_core::tokens::WorkspaceCharge> {
+    relate_core::tokens::WorkspaceCharge::retain_with(|| relate_executor::result_rows_bytes(rows))
 }
 
 #[cfg(test)]

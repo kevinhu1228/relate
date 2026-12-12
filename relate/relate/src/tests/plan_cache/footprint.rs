@@ -469,10 +469,9 @@ fn run_in_txn_with_filled_pool(
     let ceiling_fill = budget.occupy_leaving(0).expect("the ceiling has room");
     let capacity = budget.snapshot().expect("the budget is on").capacity;
     let reserved = budget.snapshot().expect("the budget is on").reserved;
-    let tail_fill = match budget.try_hold_grow(capacity - reserved) {
-        crate::token_budget::HoldAttempt::Held(hold) => hold,
-        _ => panic!("the tail fills"),
-    };
+    let tail_fill = budget
+        .try_hold_grow(capacity - reserved)
+        .expect("the tail fills");
     pause.release.wait();
     let result = run.join().expect("the statement thread cannot panic");
     drop(tail_fill);
@@ -535,4 +534,128 @@ fn a_statement_failed_in_the_epilogue_does_not_grade_its_entry() {
     // reservation, answers, so the failure above is the retention's.
     let answered = run_in_txn_with_filled_pool(&db, &statement("w")).unwrap();
     assert_eq!(rows(&answered), vec![vec![Value::String("w".into())]]);
+}
+
+#[test]
+fn admitted_plan_with_newly_interned_absent_rel_type_replans_before_pin() {
+    let db = Database::open(":memory:").unwrap();
+    let mut writer = db.connect().unwrap();
+    writer
+        .execute(
+            "CREATE (p:Project {id: 'fixture-primary', generation: 0})
+             CREATE (v0:MemoryEntry {id: 'version-0', lifecycleStatus: 'active'})
+             CREATE (p)-[:HAS_MEMORY]->(v0)",
+        )
+        .unwrap();
+
+    let query = "MATCH (p:Project {id: $project})-[:HAS_MEMORY]->(m:MemoryEntry)
+                 OPTIONAL MATCH (m)-[:SUPERSEDES]->(previous:MemoryEntry)
+                 RETURN p.generation AS generation, m.id AS id, previous.id AS previous
+                 ORDER BY id";
+    let mut params = std::collections::BTreeMap::new();
+    params.insert("project".into(), Value::String("fixture-primary".into()));
+
+    let mut reader = db.connect().unwrap();
+    let initial = reader.query_with_params(query, params.clone()).unwrap();
+    assert_eq!(
+        rows(&initial),
+        vec![vec![
+            Value::Int(0),
+            Value::String("version-0".into()),
+            Value::Null
+        ]]
+    );
+
+    let out = reader
+        .run_with_between_admit_and_pin(query, params, || {
+            writer.begin().unwrap();
+            writer
+                .execute(
+                    "MATCH (p:Project {id: 'fixture-primary'})-[:HAS_MEMORY]->(v0:MemoryEntry {id: 'version-0'})
+                     SET p.generation = 1, v0.lifecycleStatus = 'superseded'
+                     CREATE (v1:MemoryEntry {id: 'version-1', lifecycleStatus: 'active'})
+                     CREATE (p)-[:HAS_MEMORY]->(v1)
+                     CREATE (v1)-[:SUPERSEDES]->(v0)",
+                )
+                .unwrap();
+            writer.commit().unwrap();
+        })
+        .unwrap();
+    assert_eq!(
+        rows(&out),
+        vec![
+            vec![
+                Value::Int(1),
+                Value::String("version-0".into()),
+                Value::Null,
+            ],
+            vec![
+                Value::Int(1),
+                Value::String("version-1".into()),
+                Value::String("version-0".into()),
+            ],
+        ]
+    );
+}
+
+#[test]
+fn inline_hit_with_newly_interned_absent_label_replans_on_worker() {
+    let db = Database::open(":memory:").unwrap();
+    let mut writer = db.connect().unwrap();
+    writer.execute("CREATE (:Seed)").unwrap();
+
+    let query = "MATCH (n:LateLabel) RETURN count(n) AS c";
+    let mut reader = db.connect().unwrap();
+    assert_eq!(
+        rows(&reader.query(query).unwrap()),
+        vec![vec![Value::Int(0)]]
+    );
+
+    let out = reader
+        .run_with_between_admit_and_pin_inline_hit(query, std::collections::BTreeMap::new(), || {
+            writer.execute("CREATE (:LateLabel)").unwrap();
+        })
+        .unwrap();
+    assert_eq!(rows(&out), vec![vec![Value::Int(1)]]);
+}
+
+#[test]
+fn admitted_plan_stays_fresh_across_unrelated_commit_when_absent_token_stays_absent() {
+    let db = Database::open(":memory:").unwrap();
+    let mut writer = db.connect().unwrap();
+    writer.execute("CREATE (:Seed {id: 1})").unwrap();
+
+    let query = "MATCH (s:Seed) OPTIONAL MATCH (s)-[:NEVER_CREATED]->(x) RETURN s.id, x.id";
+    let params = std::collections::BTreeMap::new();
+    let mut reader = db.connect().unwrap();
+    reader.query(query).unwrap();
+
+    assert!(!reader.plan_stale_after_between(query, &params, || {
+        writer.execute("CREATE (:Other {v: 2})").unwrap();
+    }));
+}
+
+#[test]
+fn admitted_write_plan_with_newly_interned_absent_rel_type_replans_before_pin() {
+    let db = Database::open(":memory:").unwrap();
+    let mut writer1 = db.connect().unwrap();
+    writer1
+        .execute("CREATE (v0:MemoryEntry {id: 'v0'}), (v1:MemoryEntry {id: 'v1'})")
+        .unwrap();
+
+    let write_stmt = "MATCH (m:MemoryEntry)-[:SUPERSEDES]->(prev:MemoryEntry)
+                      SET m.seen = true
+                      RETURN prev.id AS prev";
+    let mut writer2 = db.connect().unwrap();
+    let out = writer2
+        .run_with_between_admit_and_pin(write_stmt, std::collections::BTreeMap::new(), || {
+            writer1
+                .execute(
+                    "MATCH (v1:MemoryEntry {id: 'v1'}), (v0:MemoryEntry {id: 'v0'})
+                         CREATE (v1)-[:SUPERSEDES]->(v0)",
+                )
+                .unwrap();
+        })
+        .unwrap();
+    assert_eq!(rows(&out), vec![vec![Value::String("v0".into())]]);
 }

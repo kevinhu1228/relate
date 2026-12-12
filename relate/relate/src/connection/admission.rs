@@ -18,10 +18,11 @@ use relate_front::validate::StatementPolicy;
 use relate_parser::PreambleMode;
 use relate_planner::{
     is_database_admin_command, plan_contains_dynamic_operands, plan_has_bound_value_dependent_site,
-    LogicalPlan, QueryType,
+    QueryType,
 };
 
-use super::cache::{CacheHit, CacheUse, InsertSeed, Lookup, PlanMemory};
+use super::cache::{CacheHit, CacheUse, InsertSeed, Lookup};
+use super::reservation::PlanOrigin;
 use super::Connection;
 use crate::gate::ResultStamp;
 use crate::plan_bytes::plan_bytes;
@@ -41,11 +42,15 @@ use crate::{Result, Value};
 /// the EXPLAIN render), and the complete split is constructed only at the
 /// stamping tail, where the result header takes it.
 pub(super) struct Admission {
-    /// A variable-length hop bound was read from a bound parameter
-    /// (ADR-0869): the compiled plan holds that value, so it never
-    /// inserts into the plan cache — a hit would serve another statement's
-    /// bound. Beside the dynamic-operand exclusion, which it mirrors.
-    pub(super) plan_depends_on_params: bool,
+    pub(super) facts: AdmittedFacts,
+    /// Where this plan came from and how its bytes are charged against the
+    /// workspace pool.
+    pub(super) origin: PlanOrigin,
+}
+
+/// The immutable execution facts of an admitted statement, borrowed by
+/// dispatch and rendering without destructuring and reassembling fields.
+pub(super) struct AdmittedFacts {
     /// ADR-0221: one measurement around the whole statement body —
     /// parse, plan, gates, dispatch — stamped onto every result.
     pub(super) started: Instant,
@@ -65,11 +70,8 @@ pub(super) struct Admission {
     /// target selection and the notification view all read this one value
     /// instead of re-deriving it from the plan.
     pub(super) admin: bool,
-    /// The plan, shared (ADR-0503): a cache hit hands out the entry's
-    /// plan as a pointer clone — an `Arc`, so the fast path's
-    /// by-value `Admission` moves a pointer, and every `&LogicalPlan`
-    /// consumer derefs through it.
-    pub(super) logical: Arc<LogicalPlan>,
+    /// The admitted plan paired with its coherence stamps (ADR-0503).
+    pub(super) plan: crate::plan_coherence::AdmittedPlan,
     pub(super) stamp: ResultStamp,
     /// The admission's measured timing facts (LABS-832 + LABS-1120) as the
     /// one carrier — the PARSE / PLAN durations, the fine sub-split and
@@ -84,19 +86,6 @@ pub(super) struct Admission {
     /// statement would and the caller merges nothing. `None` on every
     /// other path: the caller's undisturbed map IS the effective one.
     pub(super) effective: Option<BTreeMap<String, Value>>,
-    /// Where this plan's retained bytes are charged. A hit is already on
-    /// the cache ledger. An original compile is charged on the statement.
-    /// A cacheable miss is charged on the cache ledger after the statement
-    /// reservation, when the ceiling has room.
-    pub(super) memory: PlanMemory,
-    /// The cache entry this plan was served from (ADR-0687 decision 6):
-    /// the template key the statement's execution records its plan grade
-    /// against, read after the run so no cache lock spans it. The fold is
-    /// identity-checked against this admission's own `logical` `Arc`, so a
-    /// re-plan landing in between cannot receive the superseded plan's
-    /// reading. `None` on every uncached path — a plan the cache never
-    /// served has no entry to grade.
-    pub(super) cache_template: Option<Arc<str>>,
     /// The statement's authored spellings (ADR-0718), one per extracted
     /// literal, empty on every original-text compile (such a plan never
     /// carries a placeholder — the reserved-prefix caller check excludes
@@ -104,6 +93,43 @@ pub(super) struct Admission {
     /// nothing, so no `None` variant is needed). Shared from the cache
     /// channel that already carried the values.
     pub(super) spellings: Arc<relate_parser::AuthoredSpellings>,
+}
+
+impl AdmittedFacts {
+    /// The one `AdmittedFacts` construction (ADR-0503): derives `admin` once
+    /// from `plan.logical` (ADR-0116 §2) so both admission paths — cache hits
+    /// and the uncached tail — share one spelling and cannot drift.
+    fn stage(
+        clocks: AdmitClocks,
+        preamble: PreambleMode,
+        plan: crate::plan_coherence::AdmittedPlan,
+        stamp: ResultStamp,
+        timing: crate::phase_timing::AdmissionTiming,
+        effective: Option<BTreeMap<String, Value>>,
+        spellings: Arc<relate_parser::AuthoredSpellings>,
+    ) -> Self {
+        let admin = is_database_admin_command(&plan.logical);
+        Self {
+            started: clocks.started,
+            timing_on: clocks.timing_on,
+            preamble,
+            admin,
+            plan,
+            stamp,
+            timing,
+            effective,
+            spellings,
+        }
+    }
+
+    /// Effective parameter map for this statement: the merged auto-parameter
+    /// map when present, otherwise the caller's undisturbed map.
+    pub(super) fn params<'a>(
+        &'a self,
+        caller: &'a BTreeMap<String, Value>,
+    ) -> &'a BTreeMap<String, Value> {
+        self.effective.as_ref().unwrap_or(caller)
+    }
 }
 
 impl Connection {
@@ -319,7 +345,7 @@ impl Connection {
         // its owner (the insert gate, the typed auto-parameter names, the
         // constructor guard, the normalizer's depth cap and the payload
         // boundary's guard close the rest).
-        let literal_rejected = plan_has_bound_value_dependent_site(&plan, &effective);
+        let literal_rejected = plan_has_bound_value_dependent_site(&plan.logical, &effective);
         if literal_rejected {
             // LABS-1120: the hit was rejected for literal-shape safety —
             // the statement runs an original compile, so no cached plan
@@ -331,29 +357,23 @@ impl Connection {
             // caller's — it owns every uncached tail alike.
             return Ok(None);
         }
-        Ok(Some(stage_admission(
-            clocks,
-            StagedPlan {
-                preamble: PreambleMode::Execute,
-                logical: plan,
+        Ok(Some(Admission {
+            facts: AdmittedFacts::stage(
+                clocks,
+                PreambleMode::Execute,
+                plan,
                 stamp,
-                plan_depends_on_params: false,
-            },
-            crate::phase_timing::AdmissionTiming {
-                parse,
-                plan: plan_started.elapsed(),
-                // LABS-1120: the hit path's PARSE window was the lookup
-                // alone, so the fine sub-split is the true zero and the
-                // outcome explains it — the hit verification above rides
-                // the coarse PLAN window instead.
-                stages: relate_front::ParseStages::ZERO,
-                plan_cache: outcome,
-            },
-            Some(effective),
-            PlanMemory::Cached,
-            Some(template),
-            spellings,
-        )))
+                crate::phase_timing::AdmissionTiming {
+                    parse,
+                    plan: plan_started.elapsed(),
+                    stages: relate_front::ParseStages::ZERO,
+                    plan_cache: outcome,
+                },
+                Some(effective),
+                spellings,
+            ),
+            origin: PlanOrigin::Hit { template },
+        }))
     }
 
     /// The uncached admission tail (ADR-0259's parse-and-plan stages, with
@@ -372,63 +392,15 @@ impl Connection {
         clocks: AdmitClocks,
     ) -> Result<Admission> {
         let cache = tail.outcome();
-        let seed = tail.seed();
-        // LABS-610: the traversal-depth admission limit resolved at open
-        // rides the parse so a hop bound above it is a typed syntax error
-        // here, before the walker runs. LABS-680 (ADR-0477): the resolved
-        // safe-mode flag rides the same policy carrier, so the shape rules
-        // refuse an agent-typical statement at the lowering boundary.
-        // LABS-709: the bound parameters ride it too, so a parameter-typed
-        // dynamic label/property key of the wrong type fails here (Neo4j
-        // treats parameters as compile-time constants) rather than hiding
-        // behind a zero-row MATCH.
-        // The policy is derived once and shared by both parses — the
-        // admission's own and the cache insert's re-parse of the
-        // rewritten text — so the two cannot drift (found in review).
         let policy = StatementPolicy {
             safe_mode: self.inner.resolved.safe_mode,
             max_traversal_depth: self.inner.resolved.max_traversal_depth,
         };
-        if let Some(seed) = seed {
-            if let Some(compiled) = self.compile_parameterized(
-                cypher,
-                preview,
-                policy,
-                params,
-                seed,
-                clocks.parse_started,
-            )? {
-                let seed_spellings = Arc::clone(&compiled.pending.spellings);
-                let admission = stage_admission(
-                    clocks,
-                    StagedPlan {
-                        preamble: compiled.preamble,
-                        logical: Arc::clone(&compiled.logical),
-                        stamp: compiled.stamp,
-                        plan_depends_on_params: compiled.plan_depends_on_params,
-                    },
-                    crate::phase_timing::AdmissionTiming {
-                        parse: compiled.parse,
-                        plan: compiled.plan,
-                        stages: compiled.stages,
-                        plan_cache: cache,
-                    },
-                    Some(compiled.effective),
-                    PlanMemory::Cacheable(Box::new(compiled.pending)),
-                    None,
-                    // The seed's spellings, shared with the pending the
-                    // same Arc way the hit shares its payload's: the
-                    // compiled plan runs with them (its columns carry the
-                    // placeholders), the insert remembers them.
-                    seed_spellings,
-                );
-                if cache_insert_eligible(&admission, cypher) {
-                    return Ok(admission);
-                }
-                // The parameterized plan is not what this statement runs.
-                // Drop it and compile the original text below. `preamble`
-                // is `Copy`, so the original tail still has its clock.
-                drop(admission);
+        if let UncachedTail::SeededMiss(seed) = tail {
+            if let Some(admission) =
+                self.seeded_admission(cypher, preview, policy, params, seed, clocks)?
+            {
+                return Ok(admission);
             }
         }
         // ADR-0699: the guarded front-end parse — the store predicate is
@@ -440,29 +412,68 @@ impl Connection {
         // LABS-832: the PLAN phase — binding, logical planning and the
         // admission classification, measured always-on.
         let plan_started = Instant::now();
-        let (logical, stamp) = self.plan_gate_classify(parsed.query, params)?;
-        let plan = plan_started.elapsed();
-        let logical = Arc::new(logical);
-        let bytes = plan_bytes(&logical);
-        Ok(stage_admission(
-            clocks,
-            StagedPlan {
-                preamble: mode,
-                logical,
+        let (admitted_plan, stamp) = self.plan_gate_classify(parsed.query, params)?;
+        let plan_dur = plan_started.elapsed();
+        let bytes = plan_bytes(&admitted_plan.logical);
+        Ok(Admission {
+            facts: AdmittedFacts::stage(
+                clocks,
+                mode,
+                admitted_plan,
                 stamp,
-                plan_depends_on_params: parsed.hop_params_used,
-            },
-            crate::phase_timing::AdmissionTiming {
-                parse,
-                plan,
-                stages: parsed.stages,
-                plan_cache: cache,
-            },
-            None,
-            PlanMemory::Statement(bytes),
-            None,
-            Arc::new(Vec::new()),
-        ))
+                crate::phase_timing::AdmissionTiming {
+                    parse,
+                    plan: plan_dur,
+                    stages: parsed.stages,
+                    plan_cache: cache,
+                },
+                None,
+                Arc::new(Vec::new()),
+            ),
+            origin: PlanOrigin::Statement(bytes),
+        })
+    }
+
+    fn seeded_admission(
+        &self,
+        cypher: &str,
+        preview: relate_core::PreviewFeatures,
+        policy: StatementPolicy,
+        params: &BTreeMap<String, Value>,
+        seed: InsertSeed,
+        clocks: AdmitClocks,
+    ) -> Result<Option<Admission>> {
+        let Some(compiled) = self.compile_parameterized(
+            cypher,
+            preview,
+            policy,
+            params,
+            seed,
+            clocks.parse_started,
+        )?
+        else {
+            return Ok(None);
+        };
+        let plan_depends_on_params = compiled.plan_depends_on_params;
+        let seed_spellings = Arc::clone(&compiled.pending.spellings);
+        let admission = Admission {
+            facts: AdmittedFacts::stage(
+                clocks,
+                compiled.preamble,
+                compiled.plan,
+                compiled.stamp,
+                crate::phase_timing::AdmissionTiming {
+                    parse: compiled.parse,
+                    plan: compiled.plan_dur,
+                    stages: compiled.stages,
+                    plan_cache: crate::PlanCacheOutcome::Miss,
+                },
+                Some(compiled.effective),
+                seed_spellings,
+            ),
+            origin: PlanOrigin::Cacheable(Box::new(compiled.pending)),
+        };
+        Ok(cache_insert_eligible(&admission, cypher, plan_depends_on_params).then_some(admission))
     }
 
     /// ADR-0699: the one front-end parse with the store predicate, shared
@@ -551,14 +562,6 @@ enum UncachedTail {
 }
 
 impl UncachedTail {
-    /// The insert seed, present only on the seeded-miss arm.
-    fn seed(self) -> Option<InsertSeed> {
-        match self {
-            Self::SeededMiss(seed) => Some(seed),
-            Self::RejectedHit | Self::Bypassed => None,
-        }
-    }
-
     /// The plan-cache outcome the tail stamps.
     fn outcome(&self) -> crate::PlanCacheOutcome {
         match self {
@@ -566,49 +569,6 @@ impl UncachedTail {
             Self::Bypassed => crate::PlanCacheOutcome::Bypassed,
         }
     }
-}
-
-/// The one `Admission` construction (ADR-0503): both admission paths —
-/// the cache hit and the uncached tail — end here, so the bundle's
-/// invariants (the admin fact derived once from the plan, ADR-0116 §2)
-/// have one spelling and the struct cannot drift between paths.
-fn stage_admission(
-    clocks: AdmitClocks,
-    staged: StagedPlan,
-    timing: crate::phase_timing::AdmissionTiming,
-    effective: Option<BTreeMap<String, Value>>,
-    memory: PlanMemory,
-    cache_template: Option<Arc<str>>,
-    spellings: Arc<relate_parser::AuthoredSpellings>,
-) -> Admission {
-    Admission {
-        started: clocks.started,
-        timing_on: clocks.timing_on,
-        preamble: staged.preamble,
-        admin: is_database_admin_command(&staged.logical),
-        logical: staged.logical,
-        stamp: staged.stamp,
-        plan_depends_on_params: staged.plan_depends_on_params,
-        timing,
-        effective,
-        memory,
-        cache_template,
-        spellings,
-    }
-}
-
-/// The staged plan's facts `stage_admission` carries beside its clocks
-/// and timing — the resolved preamble mode, the plan itself, its result
-/// stamp, and the preview set the admission read — bundled so the
-/// constructor stays under `clippy::too_many_arguments` (the
-/// `DispatchCtx` convention). The same facts `Admission` records, under
-/// the names it records them by.
-struct StagedPlan {
-    preamble: PreambleMode,
-    logical: Arc<LogicalPlan>,
-    stamp: ResultStamp,
-    /// A hop bound was read from a bound parameter (ADR-0869).
-    plan_depends_on_params: bool,
 }
 
 /// ADR-0503's insert eligibility, read from the finished admission — the
@@ -632,11 +592,15 @@ struct StagedPlan {
 /// check. Such statements stay uncached, never silently unvalidated. A plan
 /// that read a variable-length hop bound from a bound parameter
 /// (ADR-0869) never inserts either: the bound is folded into the plan.
-pub(super) fn cache_insert_eligible(admission: &Admission, cypher: &str) -> bool {
-    admission.preamble == PreambleMode::Execute
+pub(super) fn cache_insert_eligible(
+    admission: &Admission,
+    cypher: &str,
+    plan_depends_on_params: bool,
+) -> bool {
+    admission.facts.preamble == PreambleMode::Execute
         && cypher.len() <= MAX_CACHED_STATEMENT_BYTES
-        && admission.stamp.qtype == QueryType::Read
-        && !admission.stamp.write_route
-        && !plan_contains_dynamic_operands(&admission.logical)
-        && !admission.plan_depends_on_params
+        && admission.facts.stamp.qtype == QueryType::Read
+        && !admission.facts.stamp.write_route
+        && !plan_contains_dynamic_operands(&admission.facts.plan.logical)
+        && !plan_depends_on_params
 }

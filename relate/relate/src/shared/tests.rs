@@ -63,7 +63,9 @@ fn check_healthy_fails_closed_when_poisoned_while_recording_the_error() {
     let db = Database::open(":memory:").unwrap();
     let shared = db.shared();
     poison_with(&shared.follow_health, |slot| {
-        *slot = FollowHealth::Transient(Error::storage("injected follow error"));
+        *slot = FollowHealth::Live(LiveHealth::Transient(Error::storage(
+            "injected follow error",
+        )));
     });
     let err = shared.check_healthy().unwrap_err();
     assert!(matches!(err, Error::Internal(_)), "{err}");
@@ -76,7 +78,10 @@ fn failed_health_refuses_clear_and_transient_overwrites() {
     let db = Database::open(":memory:").unwrap();
     let shared = db.shared();
     shared.record_failure(Error::storage("transient"));
-    shared.record_permanent_failure(Error::storage("permanent follow failure"));
+    shared.record_recovery_failure(RecoveryFailure {
+        reload: Error::storage("permanent follow failure"),
+        apply: ApplyFailure::Apply(Error::storage("apply failure")),
+    });
     shared.clear_transient_failure();
     shared.record_failure(Error::storage("late transient"));
     let stored = stored_follow_error_text(&shared);

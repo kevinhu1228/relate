@@ -1,58 +1,62 @@
-//! The statement's token-budget reservation and its charge policies
-//! (ADR-0452, ADR-0503), extracted from `dispatch.rs` to keep that file
-//! under the repository's file-size budget: the retry host vocabulary the
-//! query body threads, the reservation owner and its settle, and the two
-//! constructors — [`Connection::reserve_statement`] and
-//! [`Connection::charge_plan`] — the dispatch epilogue calls before it runs
-//! the statement.
+//! The statement's token-budget reservation, workspace ledger, ambient
+//! accounting helpers, and plan charge policies (ADR-0452, ADR-0503,
+//! ADR-0871).
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
-use super::cache::PlanMemory;
+use super::cache::PendingCache;
+use super::outcome::{Executed, QueryOutcome};
 use super::Connection;
 use crate::token_budget::{HoldAttempt, PlanHold, TokenBudget};
 use crate::{Result, Value};
 
-/// Where REL8-1120's optimistic-hit retry leg runs its uncached
-/// re-admission — the parse-bearing tail: on this thread (the worker
-/// body, the escalation arm, or the asserted fast path's inline arm,
-/// whose stacks carry the parser's nesting-proportional recursion), or
-/// on the query worker (the cache-hit inline route's arm, ADR-0663,
-/// whose thread never asserted that budget).
-#[derive(Clone, Copy)]
-pub(super) enum RetryHost {
-    ThisThread,
-    /// The query-worker host — native only: wasm32 has no worker, so
-    /// the enum itself carries no `Worker` variant there and the retry
-    /// below runs in place on the caller (the platform's only thread).
-    #[cfg(not(target_arch = "wasm32"))]
-    Worker,
+/// Where an admitted plan came from and how its bytes are charged against the
+/// workspace pool.
+pub(super) enum PlanOrigin {
+    /// A cache hit: already charged on the cache ledger; carries its template
+    /// key so execution can grade the entry (ADR-0687 decision 6).
+    Hit { template: Arc<str> },
+    /// An original compile: `bytes` is reserved on the statement under the
+    /// admission ceiling before execution.
+    Statement(u64),
+    /// A parameterized plan: after the statement reservation succeeds, the
+    /// cache ledger takes `pending.bytes` when the ceiling has room.
+    Cacheable(Box<PendingCache>),
+}
+
+/// Result of charging an admitted plan: either served from the plan cache
+/// (carrying the template key to grade, ADR-0687 decision 6) or freshly
+/// charged with an optional statement-scoped hold.
+pub(super) enum ChargedPlan {
+    Served { template: Arc<str> },
+    Charged(Option<PlanHold>),
+}
+
+/// Copyable three-state summary of [`StatementLedger`] used by the post-run
+/// settlement step after the thread-local guard is installed.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum LedgerState {
+    Admitted,
+    Tracking,
+    None,
 }
 
 /// The statement's token-budget reservation as one owner: the reserved
-/// ledger and its observation key as one pair — always `Some` together —
-/// plus the consuming half of its lifecycle, `settle` (observe the peak,
-/// keep the ledger alive on a finished result). The two ambient steps —
-/// charging the retained rows and attaching the receipt — stay the free
-/// functions in `dispatch.rs`: they run on the thread-local ledger the
-/// admission guard installs, and `LedgerGuard`'s exclusive-borrow lifetime
-/// cannot be co-owned with the ledger it guards, so the owner is not
-/// borrowable while the guard is armed. Constructed by
+/// ledger, its observation key, and the budget that key was minted under,
+/// plus the consuming half of its lifecycle, `settle`. Constructed by
 /// [`Connection::reserve_statement`].
 pub(super) struct StatementReservation {
     pub(super) ledger: relate_core::tokens::TokenLedger,
     key: crate::token_budget::PeakKey,
+    budget: Arc<TokenBudget>,
 }
 
 impl StatementReservation {
-    /// Settle the reservation: observe the ledger's peak against its key,
-    /// then hand the ledger to the finished result it charged (its charge
-    /// transfers with the rows); any other outcome drops it here. Runs
-    /// after the admission guard dropped — the ledger moves once the
-    /// window closed.
-    pub(super) fn settle(self, budget: &TokenBudget, outcome: &mut super::outcome::QueryOutcome) {
-        budget.observe(self.key, self.ledger.peak_logical_bytes());
-        if let Ok(super::outcome::Executed::Rows(result)) = outcome.result.as_mut() {
+    pub(super) fn settle(self, outcome: &mut QueryOutcome) {
+        self.budget
+            .observe(self.key, self.ledger.peak_logical_bytes());
+        if let Ok(Executed::Rows(result)) = outcome.result.as_mut() {
             result._retained_ledger = Some(Box::new(self.ledger));
         }
     }
@@ -78,94 +82,114 @@ impl StatementLedger {
         }
     }
 
-    /// Whether the statement holds an admission reservation (and thus attaches
-    /// a receipt and settles into the pool budget).
-    pub(super) fn is_admitted(&self) -> bool {
-        matches!(self, Self::Admitted(_))
-    }
-
-    /// Whether any workspace ledger is installed (admission or PROFILE
-    /// tracking-only), so result-row retention is metered consistently.
-    pub(super) fn is_installed(&self) -> bool {
-        !matches!(self, Self::None)
-    }
-
-    pub(super) fn install(&mut self) -> Option<relate_core::tokens::LedgerGuard<'_>> {
+    pub(super) fn install(
+        &mut self,
+    ) -> (LedgerState, Option<relate_core::tokens::LedgerGuard<'_>>) {
         match self {
-            Self::Admitted(res) => Some(relate_core::tokens::LedgerGuard::install(&mut res.ledger)),
-            Self::ProfileTracking(ledger) => {
-                Some(relate_core::tokens::LedgerGuard::install(ledger))
-            }
-            Self::None => None,
+            Self::Admitted(res) => (
+                LedgerState::Admitted,
+                Some(relate_core::tokens::LedgerGuard::install(&mut res.ledger)),
+            ),
+            Self::ProfileTracking(ledger) => (
+                LedgerState::Tracking,
+                Some(relate_core::tokens::LedgerGuard::install(ledger)),
+            ),
+            Self::None => (LedgerState::None, None),
         }
     }
 
-    pub(super) fn settle(self, budget: &TokenBudget, outcome: &mut super::outcome::QueryOutcome) {
+    pub(super) fn settle(self, outcome: &mut QueryOutcome) {
         if let Self::Admitted(res) = self {
-            res.settle(budget, outcome);
+            res.settle(outcome);
         }
     }
 }
 
+/// Attach the admission receipt to a finished result, refusing the outcome
+/// when the token ledger poll fails, and stamp the plan root's peak-workspace
+/// estimate from the same receipt. Stays a free function (with
+/// [`retain_result_rows`]) because both act on the thread-local ledger while
+/// `LedgerGuard` holds an exclusive borrow on the [`StatementLedger`] owner.
+pub(super) fn attach_receipt(outcome: &mut QueryOutcome) {
+    if let Err(error) = relate_core::tokens::poll() {
+        outcome.result = Err(error);
+        return;
+    }
+    let Some(receipt) = relate_core::tokens::current_receipt(relate_core::TokenOutcome::Success)
+    else {
+        return;
+    };
+    let Ok(Executed::Rows(result)) = outcome.result.as_mut() else {
+        return;
+    };
+    result.receipt = Some(receipt);
+    if let Some(plan) = result.plan.as_mut() {
+        plan.root.token_estimate = Some(crate::TokenEstimate {
+            peak_logical_bytes: receipt.peak_logical_bytes,
+        });
+    }
+}
+
+/// Charge a finished statement's retained rows for the workspace they hold.
+/// Auto-commit writes are exempt because they reserve before the WAL boundary.
+pub(super) fn retain_result_rows(outcome: &QueryOutcome) -> Result<()> {
+    let Ok(Executed::Rows(result)) = &outcome.result else {
+        return Ok(());
+    };
+    crate::token_budget::reserve_result_rows(&result.rows)?.transfer_to_ledger();
+    Ok(())
+}
+
 impl Connection {
-    /// Reserve the statement's token budget ([`StatementReservation`]'s
-    /// constructor): `None` when the budget is off — the off state's one
-    /// representation, and the off path pays no key construction
-    /// (`TokenBudget::reserve_keyed` constructs the key only when on) —
-    /// the reserved ledger and its observation key otherwise. The
-    /// admission guard is armed by the caller — see the owner's doc.
+    /// Reserve the statement's token budget: `None` when the budget is off,
+    /// the reserved ledger and its observation key otherwise.
     pub(super) fn reserve_statement(
         &self,
         cypher: &str,
         params: &BTreeMap<String, Value>,
     ) -> Result<Option<StatementReservation>> {
-        Ok(self
-            .inner
-            .resolved
-            .budget
+        let budget = Arc::clone(&self.inner.resolved.budget);
+        Ok(budget
             .reserve_keyed(|| self.inner.commit_ts(), cypher, params)
             .transpose()?
-            .map(|(ledger, key)| StatementReservation { ledger, key }))
+            .map(|(ledger, key)| StatementReservation {
+                ledger,
+                key,
+                budget,
+            }))
     }
 
-    /// Charge the plan that is about to run. A hit is already on the cache
-    /// ledger, and the statement reservation above is the workspace check
-    /// that sees that charge. An original compile reserves its plan bytes
-    /// and returns the [`PlanHold`] for the caller to keep alive until the
-    /// statement ends. A cacheable miss reserves on the cache ledger only
-    /// when the admission ceiling still has room.
-    pub(super) fn charge_plan(&self, memory: PlanMemory) -> Result<Option<PlanHold>> {
+    /// Charge the plan that is about to run and return either the cache
+    /// template key to grade or an optional statement-scoped hold.
+    pub(super) fn charge_plan(&self, origin: PlanOrigin) -> Result<ChargedPlan> {
         let budget = &self.inner.resolved.budget;
-        match memory {
-            PlanMemory::Cached => Ok(None),
-            PlanMemory::Statement(bytes) => match budget.try_hold_admitted(bytes) {
-                HoldAttempt::Off => Ok(None),
-                HoldAttempt::Held(hold) => Ok(Some(hold)),
-                HoldAttempt::Refused => Err(budget.plan_refusal(bytes)),
-            },
-            PlanMemory::Cacheable(pending) => {
+        match origin {
+            PlanOrigin::Hit { template } => Ok(ChargedPlan::Served { template }),
+            PlanOrigin::Statement(bytes) => {
+                let hold = match budget.try_hold_admitted(bytes) {
+                    HoldAttempt::Off => None,
+                    HoldAttempt::Held(hold) => Some(hold),
+                    HoldAttempt::Refused => return Err(budget.plan_refusal(bytes)),
+                };
+                Ok(ChargedPlan::Charged(hold))
+            }
+            PlanOrigin::Cacheable(pending) => {
                 let pending = *pending;
                 let bytes = pending.bytes;
-                match budget.try_hold_admitted(bytes) {
-                    HoldAttempt::Off => {
-                        self.publish_cache_entry(pending, None);
-                        Ok(None)
-                    }
-                    HoldAttempt::Held(hold) => {
-                        self.publish_cache_entry(pending, Some(hold));
-                        Ok(None)
-                    }
+                let hold = match budget.try_hold_admitted(bytes) {
+                    HoldAttempt::Off => None,
+                    HoldAttempt::Held(hold) => Some(hold),
                     // The cache ceiling refused the entry: the plan is not
                     // published, and the statement carries it with
-                    // running-query growth when the pool allows. `Off`
-                    // cannot follow a `Refused` (same budget); a refused
-                    // grow leaves the plan uncharged by design — the
+                    // running-query growth when the pool allows; a refused
+                    // grow leaves the plan uncharged by design because the
                     // statement already holds its own reservation.
-                    HoldAttempt::Refused => match budget.try_hold_grow(bytes) {
-                        HoldAttempt::Held(hold) => Ok(Some(hold)),
-                        HoldAttempt::Off | HoldAttempt::Refused => Ok(None),
-                    },
-                }
+                    HoldAttempt::Refused => {
+                        return Ok(ChargedPlan::Charged(budget.try_hold_grow(bytes)))
+                    }
+                };
+                self.publish_cache_entry(pending, hold);
+                Ok(ChargedPlan::Charged(None))
             }
         }
     }

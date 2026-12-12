@@ -6,7 +6,6 @@ use relate_storage::WriterLease;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, RwLock, RwLockReadGuard};
 use std::thread::JoinHandle;
-use std::time::Duration;
 
 use relate_core::{ce_messages, Namespace};
 use relate_executor::Graph;
@@ -20,12 +19,20 @@ use crate::engines::{self, LiveQuery, LiveWrite};
 use crate::follow;
 use crate::plan_cache;
 use crate::token_changes;
-use crate::{ontology, token_budget, DurabilityMode, Error, Result, ThreadStop};
+use crate::{ontology, Error, Result};
 
 /// The publication guard `Shared::read_guard` hands out — named so a
 /// caller can take it as a parameter (the ADR-0137 guard-or-live-pin
 /// precondition, made structural at the call sites that need it).
 pub(crate) type ReadGuard<'a> = RwLockReadGuard<'a, ()>;
+
+/// A live snapshot pin paired with the publication read guard and target
+/// graph it was derived under (ADR-0137).
+pub(crate) struct Pinned<'a> {
+    pub(crate) guard: ReadGuard<'a>,
+    pub(crate) target: &'a crate::engines::LiveQuery,
+    pub(crate) pin: relate_executor::SnapshotPin<'a>,
+}
 
 /// The query engine behind a cell so a follower can replace it while
 /// holding the exclusive publication lock (ADR-0137). Reads use
@@ -71,144 +78,6 @@ impl std::ops::Deref for GraphCell {
 // `read_guard` or a live pin.
 unsafe impl Sync for GraphCell {}
 
-/// The follower's health: clean, a transient failure that may be retried and
-/// cleared, or a failed apply whose reload also failed. The terminal variant
-/// owns its error, so "permanently failed" is a variant rather than a second
-/// flag a writer could disagree with.
-pub(crate) enum FollowHealth {
-    /// Clean: polls may retry and readers see no follow error.
-    Healthy,
-    /// The last transient failure; retrying and clearing are allowed.
-    Transient(Error),
-    /// The failed-apply-and-failed-reload state: no retry, no clear.
-    Failed(Error),
-}
-
-impl FollowHealth {
-    fn is_failed(&self) -> bool {
-        matches!(self, Self::Failed(_))
-    }
-
-    fn error(&self) -> Option<&Error> {
-        match self {
-            Self::Healthy => None,
-            Self::Transient(error) | Self::Failed(error) => Some(error),
-        }
-    }
-
-    /// Record a transient failure. A failed follower's error is terminal and
-    /// is never downgraded or overwritten.
-    fn record_transient(&mut self, error: Error) {
-        if !self.is_failed() {
-            *self = Self::Transient(error);
-        }
-    }
-
-    /// Clear a transient failure. A failed follower cannot be cleared.
-    fn clear_transient(&mut self) {
-        if !self.is_failed() {
-            *self = Self::Healthy;
-        }
-    }
-
-    /// Enter the terminal failed-apply-and-reload state.
-    fn fail_permanently(&mut self, error: Error) {
-        *self = Self::Failed(error);
-    }
-}
-
-/// The knobs resolved once at open and never mutated afterwards: the
-/// open mode, the durability mode, the memory limit, the bulk-write
-/// batching thresholds (ADR-0209), and the peak-token admission budget.
-/// One named cluster, so the open path states each knob once and a reader
-/// finds them together instead of loose across `Shared`.
-pub(crate) struct OpenResolved {
-    /// The open mode this handle was *opened* with (ADR-0136, ADR-0137).
-    /// Fixed for life: it names what the handle may ever become, not what
-    /// it is right now. [`Shared::writable`] is the live, mutable fact —
-    /// `read_only` stays `true` for a `Follow` handle across a later
-    /// `promote`/`demote` cycle (ADR-0440), because only a `Follow`-opened
-    /// handle is allowed to promote, and a `ReadOnly` one never is.
-    pub(crate) read_only: bool,
-    /// Whether this handle was opened as a WAL follower (ADR-0137) —
-    /// the one fact [`Database::promote`] checks that `read_only` alone
-    /// cannot distinguish from [`OpenMode::ReadOnly`].
-    pub(crate) opened_as_follow: bool,
-    pub(crate) durability_mode: DurabilityMode,
-    /// 0 = unlimited (ADR-0042).
-    pub(crate) logical_graph_size_limit: u64,
-    /// The largest explicit traversal hop bound a statement may ask for
-    /// (LABS-610, ADR-0466), resolved once at open like every knob here.
-    pub(crate) max_traversal_depth: u32,
-    /// Opt-in safe mode (LABS-680, ADR-0477), fixed for the life of the
-    /// handle. The shape rules read it at admission; tightening the unset
-    /// limit defaults is deferred to the PR-B follow-up.
-    pub(crate) safe_mode: bool,
-    /// ADR-0703's resolved vortex-store opt-in, carried so the follower's
-    /// reload — which builds a fresh graph — re-attaches the store instead
-    /// of silently dropping it while the banner still claims it. The
-    /// feature fork lives in `open::attach_resolved_store`, the one reader.
-    pub(crate) vortex_store: bool,
-    /// Peak-token admission (ADR-0452). On when a positive concurrent
-    /// logical-workspace limit was set. Off, reservations do not refuse.
-    pub(crate) budget: Arc<token_budget::TokenBudget>,
-    /// ADR-0209 bulk-write batching knobs, resolved once at open from
-    /// `RELATE_BULK_BATCH_THRESHOLD` / `RELATE_BULK_BATCH_BUDGET`.
-    pub(crate) bulk_batch_threshold: u64,
-    pub(crate) bulk_batch_budget: u64,
-    /// The per-commit WAL payload cap (ADR-0650), resolved once at open —
-    /// the value the commit pipeline's encode and the explicit
-    /// transaction's tally check read, and the one the opened `Wal` itself
-    /// carries for the storage layer (both set from the same resolution;
-    /// never mutated after).
-    pub(crate) wal_payload_limit: u64,
-    /// The checkpoint timer period this handle was opened with (ADR-0041).
-    /// Resolved once, like every other field here, so `promote` (ADR-0440)
-    /// can start the same timer a bootstrap writable open would have
-    /// started, instead of re-reading the environment.
-    pub(crate) checkpoint_interval: Duration,
-    /// Gap recovery for a follower (ADR-0441). Fixed for the life of the
-    /// handle, like the open mode.
-    pub(crate) follow_gap: crate::FollowGapPolicy,
-    /// The load thread count (ADR-0664), resolved once at open; a follower's
-    /// gap reload loads on the same cap.
-    pub(crate) load_threads: relate_core::LoadThreads,
-}
-
-/// One background worker's stop signal and join handle, together so a
-/// caller can never hold one without the other (ADR-0440): [`Shared::demote`]
-/// and [`Shared::stop_background`] signal-then-join through the same pair,
-/// and [`Database::promote`] / open-time spawn install both atomically.
-pub(crate) type BgWorker = Mutex<Option<(Arc<ThreadStop>, JoinHandle<()>)>>;
-
-/// Signal `worker`'s stop flag if a thread is currently installed. Shared by
-/// [`Shared::signal_background`] (every worker) and [`Shared::stop_and_join`]
-/// (the two joined at `Database::drop`).
-pub(crate) fn signal(worker: &BgWorker) {
-    let guard = worker.lock().unwrap_or_else(|err| err.into_inner());
-    if let Some((stop, _)) = guard.as_ref() {
-        stop.signal();
-    }
-}
-
-/// Signal then join the worker installed in `worker`, clearing the slot.
-/// No-op when nothing is installed. Used for the checkpoint and durability
-/// timers, which `Database::drop` always waits for; the follow thread is
-/// signaled through [`Shared::signal_background`] alone and never joined
-/// here — a paused follow test gate would stall the join (unchanged from
-/// the pre-ADR-0440 behavior, see `follow::spawn`).
-pub(crate) fn stop_and_join(worker: &BgWorker) {
-    signal(worker);
-    let handle = worker
-        .lock()
-        .unwrap_or_else(|err| err.into_inner())
-        .take()
-        .map(|(_, h)| h);
-    if let Some(handle) = handle {
-        let _ = handle.join();
-    }
-}
-
 pub(crate) struct Shared {
     /// The `neo4j` namespace: the live graph the WAL and snapshots persist
     /// (ADR-0116 §10), behind a cell so a follower can replace it (ADR-0137).
@@ -237,9 +106,9 @@ pub(crate) struct Shared {
     /// The resolved open-time knobs.
     pub(crate) resolved: OpenResolved,
     /// The live writable/follower fact (ADR-0440). Starts at
-    /// `!resolved.read_only`; `Database::promote` sets it, `demote` clears
-    /// it. Every write path's `ensure_writable` reads this, not
-    /// `resolved.read_only` — that field is the fixed open-time mode.
+    /// `!resolved.mode.is_read_only()`; `Database::promote` sets it, `demote`
+    /// clears it. Every write path's `ensure_writable` reads this, not
+    /// `resolved.mode` — that field is the fixed open-time mode.
     pub(crate) writable: AtomicBool,
     /// Set for the span of `Database::demote` between closing new-write
     /// admission and the writer lease actually releasing (ADR-0440): a
@@ -308,24 +177,22 @@ pub(crate) struct Shared {
     /// lock — and always either alone or inside the publication read
     /// guard, in that order.
     pub(crate) plan_cache: Mutex<plan_cache::PlanCache>,
-    /// ADR-0503: the store's stats generation. It advances inside
-    /// [`Shared::publish_data_state`], with the safe horizon, at every
-    /// applied commit, the follower's batch apply, and graph replacement.
-    /// The follower publishes that pair after it drops its apply guard
-    /// (a read guard shared with readers), not under the publication
-    /// write lock. A plan read concurrent with the batch sees the same
-    /// mid-batch window the live planner has. Safety is stamp-before-plan
-    /// under the publication read guard, plus this counter's
-    /// invalidate-only monotonicity: it never goes backwards and a reload
-    /// does not reset it (a replaced graph is a different data state
-    /// regardless of its commit timestamps).
+    /// ADR-0503: the store's stats generation. Advanced by two writers:
+    /// [`Shared::publish_data_state`] (with the safe horizon under the
+    /// exclusive publication write lock at every applied commit, follower
+    /// batch apply, and graph replacement) and [`Shared::invalidate_plans`]
+    /// (under the `token_changes` mutex for partial-apply recovery and
+    /// poison recovery, which may run under a read guard). Monotonic and
+    /// never reset on reload.
     pub(crate) stats_generation: plan_cache::StatsGeneration,
     /// ADR-0687: the per-token last-changed table and the full-invalidation
-    /// epoch. [`Shared::publish_data_state`] is its only writer — it drains
-    /// the changed-token set the graph's mutation seams reported, stamps it
-    /// at the generation it just advanced to, and moves the epoch for schema
-    /// DDL — while a graph replacement re-bases it whole. The admission
-    /// check reads it under the publication read guard.
+    /// epoch. Mutated by [`Shared::publish_data_state`] (drains the graph's
+    /// changed-token set, stamps it at the new generation, and bumps the
+    /// epoch for schema DDL), by [`Shared::invalidate_plans`] (bumps both
+    /// generation and epoch for partial-apply recovery and mutex-poison
+    /// recovery), and by [`Shared::install_reloaded`] (re-bases it whole on
+    /// graph replacement). The admission check reads it under the publication
+    /// read guard.
     pub(crate) token_changes: Mutex<token_changes::TokenChanges>,
     /// The store's current ontology document, verbatim (ADR-0120 §1);
     /// `None` when the store holds no ontology. Shared as an `Arc<str>`
@@ -400,22 +267,6 @@ pub(crate) fn ensure_writable(shared: &Shared) -> Result<()> {
     }
 }
 
-/// The resolved open-time values `Shared` cannot derive from the loaded
-/// graph/WAL pair. Resolution (env, VFS capability, timer policy) stays in
-/// the open path; the type owns how those values become its initial state.
-pub(crate) struct SharedOpenState {
-    /// The resolved open-time knob cluster, built once by the open path —
-    /// the knob vocabulary is stated there, not re-spelled here.
-    pub(crate) resolved: OpenResolved,
-    pub(crate) ontology: Option<String>,
-    pub(crate) commit_timing: bool,
-    /// The peak transient bytes the open's load charged.
-    pub(crate) open_peak_transient_bytes: u64,
-    /// The store's commit gate, built over the store the open loaded —
-    /// before an ephemeral open releases it (ADR-0837).
-    pub(crate) commit_gate: crate::commit::CommitGate,
-}
-
 impl Shared {
     /// The type's birth-state policy: build the `system` slot, derive the
     /// safe horizon, and the counters from the loaded pair and the
@@ -433,7 +284,7 @@ impl Shared {
         let mut system = engines::in_memory(Graph::default());
         system.set_namespace(Namespace::System);
         system.share_services_from(&graph);
-        let writable = !open.resolved.read_only;
+        let writable = !open.resolved.mode.is_read_only();
         let safe_lsn = wal.lsn;
         let safe_ts = graph.commit_ts();
         let next_txn_id = AtomicU64::new(graph.commit_ts().saturating_add(1));
@@ -475,15 +326,15 @@ impl Shared {
             timing: Mutex::new(CommitTimingBuf::default()),
             checkpoint_busy: Mutex::new(checkpoint::CheckpointState::default()),
             checkpoint_cv: Condvar::new(),
-            timer: Mutex::new(None),
-            durability_timer: Mutex::new(None),
+            timer: BgWorker::new("relate-checkpoint"),
+            durability_timer: BgWorker::new("relate-durability"),
             durability_error: Mutex::new(None),
             plan_cache: Mutex::new(plan_cache::PlanCache::default()),
             stats_generation: plan_cache::StatsGeneration::default(),
             token_changes: Mutex::new(token_changes::TokenChanges::default()),
             ontology: ontology::OntologySlot::new(open.ontology),
-            follow_health: Mutex::new(FollowHealth::Healthy),
-            follow_ctl: Mutex::new(None),
+            follow_health: Mutex::new(FollowHealth::healthy()),
+            follow_ctl: BgWorker::new("relate-follow"),
             open_peak_transient_bytes: AtomicU64::new(open.open_peak_transient_bytes),
             background: Mutex::new(Vec::new()),
             #[cfg(test)]
@@ -566,11 +417,54 @@ impl Shared {
             Ok(guard) => guard,
             Err(poisoned) => {
                 let mut guard = poisoned.into_inner();
-                guard.advance_epoch();
+                self.invalidate_plans(&mut guard);
                 self.token_changes.clear_poison();
                 guard
             }
         }
+    }
+
+    /// Advance both wholesale plan-invalidation counters together so cached
+    /// plans and in-flight admissions observe one coherent epoch bump.
+    pub(crate) fn invalidate_plans(&self, changes: &mut token_changes::TokenChanges) {
+        self.stats_generation.advance();
+        changes.advance_epoch();
+    }
+
+    /// Acquire the publication read guard, derive the target graph under it,
+    /// and pin a snapshot before releasing the guard.
+    ///
+    /// The `pick` closure runs inside the guard so the `GraphCell` deref does
+    /// too, and the pin is taken while the guard is held so it cannot
+    /// interleave with a follower reload swap between `snapshot_pinned()` and
+    /// `replace` (ADR-0137).
+    pub(crate) fn acquire_guarded_pin<'a>(
+        &'a self,
+        pick: impl FnOnce(&'a Self) -> &'a crate::engines::LiveQuery,
+    ) -> Result<Pinned<'a>> {
+        let guard = self.read_guard()?;
+        let target = pick(self);
+        let pin = target.pin_now()?;
+        Ok(Pinned { guard, target, pin })
+    }
+
+    /// Acquire a guarded snapshot pin and verify `plan`'s coherence under the
+    /// same guard; returns [`crate::plan_coherence::Coherent::StalePlan`] when
+    /// the plan must be re-admitted.
+    ///
+    /// Coherence is always judged against the home `graph` (even when `pick`
+    /// routes execution to `system`), because cached plans are ordered and
+    /// priced against the home graph's tokens and statistics (ADR-0218).
+    pub(crate) fn acquire_coherent_pin<'a>(
+        &'a self,
+        plan: &crate::plan_coherence::AdmittedPlan,
+        pick: impl FnOnce(&'a Self) -> &'a crate::engines::LiveQuery,
+    ) -> Result<crate::plan_coherence::Coherent<Pinned<'a>>> {
+        let pinned = self.acquire_guarded_pin(pick)?;
+        if plan.is_stale_under_guard(self, &pinned.guard) {
+            return Ok(crate::plan_coherence::Coherent::StalePlan);
+        }
+        Ok(crate::plan_coherence::Coherent::Ready(pinned))
     }
 
     /// Install a graph loaded beside readers as one complete operation.
@@ -675,10 +569,10 @@ impl Shared {
             pause.release.wait();
         }
     }
-    /// Read guard for the follow thread's own apply. It skips the stored
-    /// error check: that state holds the previous poll's error, and the
-    /// apply that clears it must not be refused because of it. WAL
-    /// poisoning still refuses the apply.
+    /// Read guard for the follow thread's own reload schema resolution. It
+    /// skips the stored error check: that state holds the previous poll's
+    /// error, and the reload that clears it must not be refused because of
+    /// it. WAL poisoning still refuses the guard.
     pub(crate) fn follow_apply_guard(&self) -> Result<ReadGuard<'_>> {
         let guard = self.publication.read()?;
         self.check_poisoned()?;
@@ -707,29 +601,38 @@ impl Shared {
     /// A [`crate::FollowGapPolicy::Yield`] follower latched `follow-gap`
     /// and will not load another graph itself (ADR-0441).
     pub(crate) fn needs_reopen(&self) -> bool {
-        matches!(
-            self.follow_health_guard().error(),
-            Some(Error::ResourceLimit {
-                name: Error::FOLLOW_GAP,
-                ..
-            })
-        )
+        self.follow_health_guard().is_yielded()
     }
     /// Record a transient follow failure. A permanently failed follower's
-    /// error is never downgraded or overwritten — `record_permanent_failure`
-    /// owns that record — so the same failure never lands twice.
+    /// error is never downgraded or overwritten — `record_yielded` and
+    /// `record_recovery_failure` own terminal states — so the same failure
+    /// never lands twice.
     pub(crate) fn record_failure(&self, error: Error) {
-        self.follow_health_guard().record_transient(error);
+        self.follow_health_guard()
+            .set_live(LiveHealth::Transient(error));
     }
-    /// Record the failed-apply-and-failed-reload state: one locked write
-    /// carries both the error and the no-retry fact.
-    pub(crate) fn record_permanent_failure(&self, error: Error) {
-        self.follow_health_guard().fail_permanently(error);
+    /// Fence readers with the apply failure while a partial-apply recovery
+    /// reloads from disk.
+    pub(crate) fn record_recovering(&self, apply: ApplyFailure) {
+        self.follow_health_guard()
+            .set_live(LiveHealth::Recovering(apply));
     }
-    /// Clear a transient failure after a clean poll. A permanent failure
-    /// cannot be cleared: its own variant decides, never a caller-side flag.
+    /// Record a deliberate yield-for-reopen (`FOLLOW_GAP`, ADR-0441).
+    pub(crate) fn record_yielded(&self, error: Error) {
+        self.follow_health_guard()
+            .set_terminal(TerminalCause::Yielded(error));
+    }
+    /// Record a failed partial-apply recovery carrying both typed causes
+    /// (the reload error and the apply failure that triggered recovery).
+    pub(crate) fn record_recovery_failure(&self, failure: RecoveryFailure) {
+        self.follow_health_guard()
+            .set_terminal(TerminalCause::RecoveryFailed(failure));
+    }
+    /// Clear a transient or recovering failure after a clean poll or reload.
+    /// A permanent failure cannot be cleared: its own variant decides, never
+    /// a caller-side flag.
     pub(crate) fn clear_transient_failure(&self) {
-        self.follow_health_guard().clear_transient();
+        self.follow_health_guard().set_live(LiveHealth::Healthy);
     }
 
     /// Health gate for readers: the stored follow error, then the WAL
@@ -768,7 +671,7 @@ impl Shared {
     pub(crate) fn poison(&self, cause: &Error) -> Error {
         self.poisoned.store(true, Ordering::Release);
         self.persist_on_drop.store(false, Ordering::Release);
-        signal(&self.timer);
+        self.timer.signal();
         Error::storage(format!(
             "uncertain WAL outcome after safe LSN {} / timestamp {} ({cause}); close and reopen",
             self.safe_lsn.load(Ordering::Acquire),
@@ -793,8 +696,11 @@ impl Shared {
     /// caller that does join it, outside of `drop`).
     pub(crate) fn stop_background(&self) {
         self.signal_background();
-        stop_and_join(&self.timer);
-        stop_and_join(&self.durability_timer);
+        for worker in [&self.timer, &self.durability_timer] {
+            if let Err(err) = worker.stop_and_join() {
+                eprintln!("relate: {err}");
+            }
+        }
         let handles = std::mem::take(
             &mut *self
                 .background
@@ -802,7 +708,9 @@ impl Shared {
                 .unwrap_or_else(|err| err.into_inner()),
         );
         for handle in handles {
-            let _ = handle.join();
+            if let Err(err) = join_worker(handle, "relate-background") {
+                eprintln!("relate: {err}");
+            }
         }
     }
 
@@ -813,9 +721,9 @@ impl Shared {
     /// that reaches it through `Database::drop`) share, so the three-way
     /// signal lives once instead of twice.
     pub(crate) fn signal_background(&self) {
-        signal(&self.timer);
-        signal(&self.durability_timer);
-        signal(&self.follow_ctl);
+        self.timer.signal();
+        self.durability_timer.signal();
+        self.follow_ctl.signal();
     }
 
     pub(crate) fn track_background(&self, handle: Option<JoinHandle<()>>) {
@@ -826,10 +734,18 @@ impl Shared {
     }
 }
 
+mod background;
 pub(crate) mod capacity;
+mod follow_health;
 mod load;
+mod open_resolved;
 
+pub(crate) use background::{join_worker, start_follow_thread, start_writer_timers, BgWorker};
+pub(crate) use follow_health::{
+    ApplyFailure, FollowHealth, LiveHealth, RecoveryFailure, TerminalCause,
+};
 pub(crate) use load::{check_loaded_folder, check_loaded_graph};
+pub(crate) use open_resolved::{OpenResolved, SharedOpenState};
 
 #[cfg(test)]
 mod tests;

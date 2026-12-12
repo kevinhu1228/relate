@@ -42,13 +42,20 @@ pub(crate) fn begin_publication(shared: &Shared) -> Result<Publication<'_>> {
     Ok(Publication { _write: write })
 }
 
+/// Exclusive publication lock for a follow batch apply and data-state publish.
+/// Checks WAL poisoning only so a clean apply can clear a prior transient
+/// follow error.
+pub(crate) fn begin_follow_apply(shared: &Shared) -> Result<Publication<'_>> {
+    let write = shared.publication.write()?;
+    shared.check_poisoned()?;
+    Ok(Publication { _write: write })
+}
+
 /// Publication lock for a follow reload. The reload thread may already have
 /// recorded a pin-stall failure in the follow health state; that must not
 /// abort the swap that clears it, so this gate checks WAL poisoning only.
 pub(crate) fn begin_reload_swap(shared: &Shared) -> Result<Publication<'_>> {
-    let write = shared.publication.write()?;
-    shared.check_poisoned()?;
-    Ok(Publication { _write: write })
+    begin_follow_apply(shared)
 }
 
 impl Drop for Shared {

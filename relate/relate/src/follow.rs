@@ -6,7 +6,8 @@ use std::time::Duration;
 
 use relate_storage::{published_checkpoint_lsn, WalCatchUp};
 
-use crate::checkpoint::{self, begin_reload_swap};
+use crate::checkpoint::{self, begin_follow_apply, begin_reload_swap};
+use crate::shared::{ApplyFailure, RecoveryFailure};
 #[cfg(test)]
 use crate::Database;
 use crate::{Result, Shared, ThreadStop};
@@ -17,7 +18,7 @@ pub(crate) struct FollowTest {
     pub paused: bool,
     pub parked: bool,
     pub reloads: u64,
-    /// Fail the 1-based apply in the next batch, then clear.
+    /// Fail the Nth applied record from arming (1-based countdown), then clear.
     pub fail_apply_on: u32,
     /// The next `reload` returns an error, then clears.
     pub fail_reload: bool,
@@ -37,14 +38,20 @@ impl FollowTest {
         std::mem::take(&mut self.fail_reload)
     }
 
-    /// Whether this batch's 1-based `index` is the armed apply failure,
-    /// consuming it (fire once, then clear).
-    pub(crate) fn take_fail_apply(&mut self, index: usize) -> bool {
-        if self.fail_apply_on > 0 && index as u32 + 1 == self.fail_apply_on {
-            self.fail_apply_on = 0;
-            return true;
+    /// Decrement the armed 1-based apply-failure countdown, returning `true`
+    /// on the Nth applied record from arming and clearing to `0`.
+    pub(crate) fn countdown_fail_apply(&mut self) -> bool {
+        match self.fail_apply_on {
+            0 => false,
+            1 => {
+                self.fail_apply_on = 0;
+                true
+            }
+            n => {
+                self.fail_apply_on = n - 1;
+                false
+            }
         }
-        false
     }
 }
 
@@ -90,18 +97,19 @@ fn follow_tick(shared: &Shared) {
     }
 }
 
-/// Apply every surviving WAL frame onto the loaded graph. `Ok` means the
-/// poll is idle: this handle has the tip. A gap or a torn apply follows
-/// [`FollowGapPolicy`](crate::FollowGapPolicy) and may return `Err`.
-///
-/// The caller holds the writer lease, so no new commit appears between
-/// polls.
+#[derive(PartialEq, Eq)]
+enum CatchUp {
+    /// A WAL batch landed; another poll may still find frames.
+    Applied,
+    /// The poll is idle, or a gap/partial-apply recovery replaced the graph.
+    Done,
+}
+
+/// Poll until the handle reaches the WAL tip. The caller holds the writer
+/// lease, so no new commit appears between polls.
 pub(crate) fn catch_up_to_tip(shared: &Shared) -> Result<()> {
-    loop {
-        if catch_up(shared)? {
-            return Ok(());
-        }
-    }
+    while catch_up(shared)? == CatchUp::Applied {}
+    Ok(())
 }
 
 fn park_while_paused(shared: &Shared) {
@@ -128,124 +136,126 @@ fn park_while_paused(shared: &Shared) {
     }
 }
 
-/// `Ok(true)` when the poll is idle (or a `Reload` gap has installed its
-/// snapshot). `Ok(false)` when a batch was applied and another poll may
-/// still find frames.
-fn catch_up(shared: &Shared) -> Result<bool> {
+fn apply_record(
+    shared: &Shared,
+    _publication: &checkpoint::Publication<'_>,
+    record: relate_storage::WalRecord,
+) -> std::result::Result<(), ApplyFailure> {
     #[cfg(test)]
-    {
-        let mut gate = follow_test_gate(shared);
-        if gate.take_fail_poll() {
-            return Err(relate_core::Error::storage("injected follow poll failure"));
-        }
+    if follow_test_gate(shared).countdown_fail_apply() {
+        return Err(ApplyFailure::Apply(relate_core::Error::storage(
+            "injected follow apply failure",
+        )));
+    }
+    // `_publication` proves the exclusive publication write lock is held,
+    // making both the `GraphCell` deref and in-place redo apply sound.
+    let graph: &relate_executor::Graph = &shared.graph;
+    shared
+        .store
+        .record_replayed(&record.ops, record.commit_ts, graph)
+        .map_err(ApplyFailure::Record)?;
+    shared
+        .graph
+        .apply_redo(record.ops, record.commit_ts)
+        .map_err(ApplyFailure::Apply)
+}
+
+/// Poll the WAL once and apply any surviving batch, or run recovery on a gap
+/// or torn apply. Returns `CatchUp::Applied` when a batch landed and another
+/// poll may still find frames, or `CatchUp::Done` when idle or replaced by
+/// recovery.
+fn catch_up(shared: &Shared) -> Result<CatchUp> {
+    #[cfg(test)]
+    if follow_test_gate(shared).take_fail_poll() {
+        return Err(relate_core::Error::storage("injected follow poll failure"));
     }
     let checkpoint_lsn = published_checkpoint_lsn(&shared.store)?;
-    // ADR-0837: a folder store's record follows the writer's published
-    // checkpoint, so the pending writes it covers never accumulate here.
     shared.store.follow_checkpoint(checkpoint_lsn)?;
     let caught = {
         let mut wal = shared.wal.lock()?;
         wal.poll_follow(checkpoint_lsn)?
     };
     match caught {
-        WalCatchUp::Idle => Ok(true),
+        WalCatchUp::Idle => Ok(CatchUp::Done),
         WalCatchUp::Records { records, cursor } => {
-            // A transient error from the previous poll is still stored. This
-            // apply is what clears it, so it must not be refused by it.
-            let read = shared.follow_apply_guard()?;
-            for (index, record) in records.into_iter().enumerate() {
-                let graph: &relate_executor::Graph = &shared.graph;
-                let recorded = shared
-                    .store
-                    .record_replayed(&record.ops, record.commit_ts, graph);
-                // The injected failure, a record the pending set cannot
-                // read and a real apply error share one recovery: the
-                // apply arm never runs past either (the `||`
-                // short-circuits), exactly as before the merge.
-                if injected_apply_failure(shared, index)
-                    || recorded.is_err()
-                    || shared
-                        .graph
-                        .apply_redo(record.ops, record.commit_ts)
-                        .is_err()
-                {
-                    drop(read);
-                    recover_partial_apply(shared)?;
-                    return Ok(true);
+            let publication = begin_follow_apply(shared)?;
+            for record in records {
+                if let Err(failure) = apply_record(shared, &publication, record) {
+                    recover_partial_apply(shared, publication, failure)?;
+                    return Ok(CatchUp::Done);
                 }
             }
-            drop(read);
             let mut wal = shared.wal.lock()?;
             wal.commit_follow_cursor(cursor);
             let lsn = wal.lsn;
             drop(wal);
-            // The publish is the batch's data-state change (ADR-0503: the
-            // generation advances with the horizon). The follower's apply
-            // guard is a *read* guard (an applying follower shares it with
-            // readers), so a plan read concurrent with this batch observes
-            // the same mid-batch window the live planner always has; the
-            // publish still lands after the batch, before the next poll.
             shared.publish_data_state(lsn, shared.graph.commit_ts());
-            Ok(false)
+            drop(publication);
+            Ok(CatchUp::Applied)
         }
         WalCatchUp::Gap => {
             recover_gap(shared)?;
-            Ok(true)
+            Ok(CatchUp::Done)
         }
     }
+}
+
+/// If this follower is configured to yield on gap or torn apply (ADR-0441),
+/// latch `follow-gap` permanently so [`crate::Database::needs_reopen`]
+/// becomes true and return it as `Err`; returns `Ok(())` under
+/// `FollowGapPolicy::Reload`.
+fn yield_if_configured(shared: &Shared, cause: Option<&ApplyFailure>) -> Result<()> {
+    if shared.resolved.follow_gap != crate::FollowGapPolicy::Yield {
+        return Ok(());
+    }
+    if let Some(failure) = cause {
+        eprintln!("relate: follow yielding for reopen after {failure}");
+    }
+    let err = relate_core::Error::resource_limit(relate_core::Error::FOLLOW_GAP, 0, true);
+    shared.record_yielded(err.clone());
+    Err(err)
 }
 
 /// A gap reloads beside the live graph, or latches `follow-gap` when the
 /// host asked to reopen this engine itself (ADR-0441).
 fn recover_gap(shared: &Shared) -> Result<()> {
-    if yields(shared) {
-        yield_for_reopen(shared)
-    } else {
-        reload(shared)
-    }
+    yield_if_configured(shared, None)?;
+    reload(shared)
 }
 
-fn yields(shared: &Shared) -> bool {
-    shared.resolved.follow_gap == crate::FollowGapPolicy::Yield
-}
-
-/// Stop this follower without loading a second graph. New queries see a
-/// retryable `follow-gap` limit, and [`crate::Database::needs_reopen`]
-/// becomes true. The follow loop does not try again.
-fn yield_for_reopen(shared: &Shared) -> Result<()> {
-    let err = relate_core::Error::resource_limit(relate_core::Error::FOLLOW_GAP, 0, true);
-    shared.record_permanent_failure(err.clone());
-    Err(err)
-}
-
-fn injected_apply_failure(shared: &Shared, index: usize) -> bool {
-    #[cfg(test)]
+/// The in-memory graph may already contain partial mutations from this batch.
+/// When configured to yield (ADR-0441), latch `follow-gap` under the
+/// publication lock so the host reopens; otherwise fence readers with the
+/// typed apply `failure` before releasing the publication lock, invalidate
+/// cached plans, and reload from disk (`reload` clears the recovery fence
+/// under its swap lock on success). If the reload fails, stop the follower
+/// permanently with a typed [`RecoveryFailure`] carrying both the reload
+/// error and the apply failure that triggered recovery.
+fn recover_partial_apply(
+    shared: &Shared,
+    publication: checkpoint::Publication<'_>,
+    failure: ApplyFailure,
+) -> Result<()> {
+    yield_if_configured(shared, Some(&failure))?;
+    shared.record_recovering(failure.clone());
     {
-        let mut gate = follow_test_gate(shared);
-        if gate.take_fail_apply(index) {
-            return true;
-        }
+        let mut changes = shared.lock_token_changes();
+        shared.invalidate_plans(&mut changes);
     }
-    #[cfg(not(test))]
-    {
-        let _ = (shared, index);
-    }
-    false
-}
-
-/// The in-memory graph already contains a prefix of this batch. Replace it
-/// from disk, unless this follower yields: then the host drops the engine
-/// instead of loading a second graph. If a reload fails, stop the follower
-/// for the life of the process.
-fn recover_partial_apply(shared: &Shared) -> Result<()> {
-    if yields(shared) {
-        return yield_for_reopen(shared);
-    }
+    drop(publication);
     match reload(shared) {
         Ok(()) => Ok(()),
-        Err(err) => {
-            shared.record_permanent_failure(err.clone());
-            Err(err)
+        Err(reload_err) => {
+            let recovery = RecoveryFailure {
+                reload: reload_err.clone(),
+                apply: failure,
+            };
+            eprintln!(
+                "relate: follow reload failed while recovering from {}: {}",
+                recovery.apply, recovery.reload
+            );
+            shared.record_recovery_failure(recovery);
+            Err(reload_err)
         }
     }
 }
@@ -358,6 +368,9 @@ pub(crate) fn reload(shared: &Shared) -> Result<()> {
         .open_peak_transient_bytes
         .store(peak, std::sync::atomic::Ordering::Relaxed);
     crate::ontology::set_committed_source(shared, committed.is_some());
+    // Clear any transient recovery or pin-stall fence before releasing the
+    // publication write lock so readers immediately observe the clean graph.
+    shared.clear_transient_failure();
     // Count before the write unlock. A query that then observes the new
     // graph happens-after this increment.
     #[cfg(test)]

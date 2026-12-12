@@ -142,7 +142,7 @@ impl Connection {
             self.admit_statement(cypher, &params, CacheUse::Bypass, web_time::Instant::now())?;
         let _read = self.inner.read_guard()?;
         let stats = crate::stats::GraphPatternStats::new(&self.inner.graph, &params);
-        Ok(crate::plan_node::plan_tree(&admission.logical, &stats).root)
+        Ok(crate::plan_node::plan_tree(&admission.facts.plan.logical, &stats).root)
     }
 
     /// The classify body, run on the connection's worker thread (the

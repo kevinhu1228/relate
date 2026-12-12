@@ -7,12 +7,11 @@
 //! (`memory.rs`, the structure-byte families' own accessors) or is marked
 //! estimated. Counts are exact walks. Nothing here mutates the graph.
 
-use std::collections::HashSet;
 use std::mem::size_of;
 
 use relate_core::Value;
 
-use crate::memory::{self, hashset_i64_bytes, ChainCensus, OVERHEAD_MAP_ENTRY};
+use crate::memory::{self, ChainCensus, OVERHEAD_MAP_ENTRY};
 
 use super::adjacency::AdjSide;
 
@@ -221,14 +220,14 @@ impl Graph {
         c.out = AdjacencyCensus::of(self.out_side());
         c.r#in = AdjacencyCensus::of(self.in_side());
 
-        // Label index: DashMap slots plus each bucket's HashSet allocation.
+        // Label index: DashMap slots plus each bucket's tiered LabelSet allocation.
         for bucket in self.indexes.label_index.iter() {
             c.label_index_buckets += 1;
             let set = bucket.value();
             c.label_index_entries += set.len() as u64;
             c.label_index_bytes += OVERHEAD_MAP_ENTRY
-                + size_of::<HashSet<i64>>() as u64
-                + hashset_i64_bytes(set.capacity());
+                + size_of::<super::label_set::LabelSet>() as u64
+                + set.heap_bytes();
         }
 
         // Declared indexes (the upstream LDBC profile has 16 RANGE pairs).

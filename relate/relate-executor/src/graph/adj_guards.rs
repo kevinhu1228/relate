@@ -64,6 +64,16 @@ impl RelReadGuard<'_> {
 pub(crate) struct NodeReadGuard<'a>(IdReadGuard<'a, Chain<LiveNode>>);
 
 impl NodeReadGuard<'_> {
+    /// Whether `id`'s version visible at `ts` exists and carries interned label
+    /// `lid`.
+    #[inline]
+    pub(crate) fn has_label_at(&self, id: NodeId, lid: u32, ts: u64) -> bool {
+        self.0
+            .get(&id)
+            .and_then(|vers| visible_version(vers, ts))
+            .is_some_and(|v| v.live.has_label(lid))
+    }
+
     /// Whether `id`'s version visible at `ts` exists and satisfies `req`.
     #[inline]
     pub(crate) fn admits_labels_at(&self, id: NodeId, ts: u64, req: LabelRequest<'_>) -> bool {

@@ -95,21 +95,43 @@ fn eligible_ask<'a>(
     })
 }
 
+enum ScanPolicy {
+    Engage,
+    Decline,
+}
+
+fn stream_engages(
+    ctx: ExecCtx<'_>,
+    stream: &CandidateStream,
+    label: &str,
+    bound: f64,
+    policy: ScanPolicy,
+) -> bool {
+    match stream {
+        CandidateStream::Ids(ids) => {
+            let population = ctx.graph.base().label_count(label) as f64;
+            (ids.len() as f64) <= bound * population
+        }
+        CandidateStream::AllNodes
+        | CandidateStream::IdRange(_)
+        | CandidateStream::LabelIdRange { .. }
+        | CandidateStream::LabelUnion(_) => matches!(policy, ScanPolicy::Engage),
+    }
+}
+
 /// The engagement bound: a postings-served id list engages while its
 /// length stays under `f* · N` (`N` the O(1) label count); a label-stream
 /// fallback (an index-less range) always engages — its worst case adds one
 /// filter-property read per row while any selectivity below 1 wins, and
 /// the asymmetry forbids declining it.
 fn engages(ctx: ExecCtx<'_>, stream: &CandidateStream, label: &str, dim: usize) -> bool {
-    match stream {
-        CandidateStream::Ids(ids) => {
-            let population = ctx.graph.base().label_count(label) as f64;
-            (ids.len() as f64) <= retained_fraction_bound(dim) * population
-        }
-        CandidateStream::AllNodes
-        | CandidateStream::IdRange(_)
-        | CandidateStream::LabelUnion(_) => true,
-    }
+    stream_engages(
+        ctx,
+        stream,
+        label,
+        retained_fraction_bound(dim),
+        ScanPolicy::Engage,
+    )
 }
 
 /// The one candidate ask the stream and the pre-filter share: the index's
@@ -283,15 +305,13 @@ fn companion_retained_fraction_bound(dim: usize) -> f64 {
 /// asymmetry that forbids declining the label stream there does not
 /// exist here.
 fn companion_engages(ctx: ExecCtx<'_>, stream: &CandidateStream, label: &str, dim: usize) -> bool {
-    match stream {
-        CandidateStream::Ids(ids) => {
-            let population = ctx.graph.base().label_count(label) as f64;
-            (ids.len() as f64) <= companion_retained_fraction_bound(dim) * population
-        }
-        CandidateStream::AllNodes
-        | CandidateStream::IdRange(_)
-        | CandidateStream::LabelUnion(_) => false,
-    }
+    stream_engages(
+        ctx,
+        stream,
+        label,
+        companion_retained_fraction_bound(dim),
+        ScanPolicy::Decline,
+    )
 }
 
 /// The filter-first companion's survivor mask (ADR-0893): the exact

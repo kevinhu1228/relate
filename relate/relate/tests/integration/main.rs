@@ -199,6 +199,7 @@ mod order_by_shadowed_alias;
 mod order_by_top_k_bounds;
 mod order_by_window_scan;
 mod ordered_index_limit;
+mod ordered_label_membership;
 mod parallel_morsels;
 mod parameter_missing;
 mod parquet_wide_format_facade;

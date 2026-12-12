@@ -17,6 +17,11 @@ use super::seek::IdBounds;
 pub(crate) enum CandidateStream {
     AllNodes,
     IdRange(IdBounds),
+    LabelIdRange {
+        lid: Option<u32>,
+        label: String,
+        bounds: IdBounds,
+    },
     LabelUnion(Vec<String>),
     Ids(Vec<NodeId>),
 }
@@ -26,7 +31,7 @@ impl CandidateStream {
         match self {
             Self::Ids(ids) => ids.is_empty(),
             Self::LabelUnion(labels) => labels.is_empty(),
-            Self::IdRange(bounds) => bounds.is_empty(),
+            Self::IdRange(bounds) | Self::LabelIdRange { bounds, .. } => bounds.is_empty(),
             Self::AllNodes => false,
         }
     }
@@ -66,6 +71,20 @@ impl CandidateStream {
                         crate::ctx::count_node_reads(filtered.len() as u64);
                         f(&filtered)
                     }
+                })
+            }
+            Self::LabelIdRange { lid, label, bounds } => {
+                let Some((min, max)) = bounds.bounds_pair() else {
+                    return Ok(());
+                };
+                let range = crate::graph::LabelIdRange {
+                    min,
+                    max,
+                    direction: crate::graph::Extremum::Min,
+                };
+                graph.for_each_label_chunk_in_bounds(*lid, label, range, step, |chunk| {
+                    crate::ctx::count_node_reads(chunk.len() as u64);
+                    f(chunk)
                 })
             }
             Self::LabelUnion(labels) => stream_label_union(graph, labels, step, f),

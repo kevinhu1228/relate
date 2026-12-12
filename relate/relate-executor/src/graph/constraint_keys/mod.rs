@@ -604,7 +604,7 @@ impl Graph {
                 .indexes
                 .label_index
                 .get(&spec.label_id())
-                .map(|set| set.iter().copied().collect())
+                .map(|set| set.to_sorted_vec())
                 .unwrap_or_default();
             for id in ids {
                 let Some(vers) = self.nodes.get(&id) else {

@@ -236,6 +236,10 @@ impl RowFold for CountingFold<'_> {
         self.inner.page_full()
     }
 
+    fn dense_skip_budget(&self) -> usize {
+        self.inner.dense_skip_budget()
+    }
+
     fn claim_dense_skip(&self, available: usize) -> usize {
         self.inner.claim_dense_skip(available)
     }

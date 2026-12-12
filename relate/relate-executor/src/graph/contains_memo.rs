@@ -161,7 +161,7 @@ impl Graph {
         // bucket's whole size is the extrapolation's denominator base.
         let (sample, total): (Vec<NodeId>, u64) = match self.indexes.label_index.get(&lid) {
             Some(bucket) => (
-                bucket.iter().take(CONTAINS_SAMPLE_BOUND).copied().collect(),
+                bucket.copy_capped(CONTAINS_SAMPLE_BOUND).0,
                 bucket.len() as u64,
             ),
             None => return ContainsCount::SampleScan { rows: 0, scan: 0 },

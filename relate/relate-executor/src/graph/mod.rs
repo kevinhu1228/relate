@@ -38,8 +38,10 @@ pub(crate) use access::{NodeScanRange, DEFAULT_SCAN_CHUNK};
 mod accounting;
 #[cfg(any(test, feature = "test-hooks"))]
 pub(crate) mod build_counter;
+mod label_set;
 #[cfg(test)]
 pub(crate) use build_counter::BuildCounter;
+pub(crate) use label_set::LabelIdRange;
 mod engine_api;
 
 mod adj_guards;

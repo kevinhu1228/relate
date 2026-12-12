@@ -554,6 +554,11 @@ impl PageCursor {
         self.limit_left == Some(0)
     }
 
+    /// Remaining `SKIP` slots eligible for an O(1) dense-scan jump.
+    pub(crate) fn skip_left(&self) -> usize {
+        self.skip_left
+    }
+
     /// Consume up to `available` leading `SKIP` slots in O(1) when the producer
     /// jumps over a guaranteed-dense span of rows. Returns the count jumped.
     pub(crate) fn jump_skip(&mut self, available: usize) -> usize {

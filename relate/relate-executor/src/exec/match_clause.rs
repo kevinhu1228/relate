@@ -591,6 +591,10 @@ impl RowFold for TrackedFold<'_> {
         self.inner.offer_container(graph, rows)
     }
 
+    fn dense_skip_budget(&self) -> usize {
+        self.inner.dense_skip_budget()
+    }
+
     fn claim_dense_skip(&self, available: usize) -> usize {
         self.inner.claim_dense_skip(available)
     }

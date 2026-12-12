@@ -105,105 +105,37 @@ fn with_ordered_target<R>(
 /// on its first chunk, large enough to amortize the `IdVec` read lock.
 const ID_WALK_CHUNK: usize = 64;
 
-/// Chunked id-ordered node walk over the committed base `IdVec`, ascending or
-/// descending, optionally narrowed by [`IdBounds`] (REL8-3014).
+/// Chunked id-ordered node walk over either the committed base `IdVec`
+/// (unlabeled) or a tiered ordered `LabelSet` (labeled, ADR-0898), ascending
+/// or descending, optionally narrowed by [`IdBounds`].
 pub(crate) struct NodeIdWalk {
+    mode: IdWalkMode,
+    bounds: Option<IdBounds>,
+    direction: Extremum,
+}
+
+struct AllNodesState {
     start: usize,
     end: usize,
-    bounds: Option<IdBounds>,
-    descending: bool,
     overflow_done: bool,
     overflow: Vec<NodeId>,
     overflow_pos: usize,
 }
 
-impl NodeIdWalk {
-    pub(crate) fn new(span: usize, bounds: Option<IdBounds>, descending: bool) -> Self {
-        let range = match bounds {
-            Some(b) => b.to_scan_range(span),
-            None => NodeScanRange {
-                start: 0,
-                end: span,
-                include_overflow: true,
-            },
-        };
-        Self {
-            start: range.start,
-            end: range.end,
-            bounds,
-            descending,
-            overflow_done: !range.include_overflow,
-            overflow: Vec::new(),
-            overflow_pos: 0,
-        }
-    }
-
-    fn next_chunk(&mut self, graph: &ExecGraph<'_>) -> Result<Option<Vec<NodeId>>> {
-        if self.descending && !self.overflow_done {
-            if let Some(chunk) = self.next_overflow_chunk(graph)? {
-                return Ok(Some(chunk));
-            }
-        }
-        if self.start < self.end {
-            let mut out = Vec::with_capacity(ID_WALK_CHUNK);
-            let range = NodeScanRange {
-                start: self.start,
-                end: self.end,
-                include_overflow: false,
-            };
-            graph.for_each_node_chunk_in_range_ordered(
-                range,
-                ID_WALK_CHUNK,
-                None,
-                self.descending,
-                |chunk| {
-                    out.extend_from_slice(chunk);
-                    Ok(ControlFlow::Break(()))
-                },
-            )?;
-            let last_idx = out
-                .last()
-                .map(|&last| usize::try_from(last).expect("dense node id slot is non-negative"));
-            if self.descending {
-                self.end = last_idx.unwrap_or(self.start);
-            } else {
-                self.start = last_idx.map_or(self.end, |idx| idx.saturating_add(1).min(self.end));
-            }
-            if !out.is_empty() {
-                crate::ctx::count_node_reads(out.len() as u64);
-                return Ok(Some(out));
-            }
-        }
-        if !self.descending && !self.overflow_done {
-            if let Some(chunk) = self.next_overflow_chunk(graph)? {
-                return Ok(Some(chunk));
-            }
-        }
-        Ok(None)
-    }
-
-    /// Advance the dense cursor by `count` slots in O(1) after an exactness-
-    /// window `SKIP` jump consumed `count` leading rows.
-    pub(crate) fn skip_dense(&mut self, count: usize) {
-        let mut range = NodeScanRange {
-            start: self.start,
-            end: self.end,
-            include_overflow: false,
-        };
-        range.skip_leading(count, self.descending);
-        self.start = range.start;
-        self.end = range.end;
-    }
-
-    fn next_overflow_chunk(&mut self, graph: &ExecGraph<'_>) -> Result<Option<Vec<NodeId>>> {
+impl AllNodesState {
+    fn next_overflow_chunk(
+        &mut self,
+        graph: &ExecGraph<'_>,
+        bounds: Option<IdBounds>,
+        descending: bool,
+    ) -> Result<Option<Vec<NodeId>>> {
         if self.overflow_pos == 0 && self.overflow.is_empty() {
             if !graph.base().nodes_have_overflow() {
                 self.overflow_done = true;
                 return Ok(None);
             }
-            let bounds = self.bounds;
             self.overflow = graph
-                .collect_node_overflow_ordered(self.descending)
+                .collect_node_overflow_ordered(descending)
                 .into_iter()
                 .filter(|&id| bounds.is_none_or(|b| b.contains(id)))
                 .collect();
@@ -227,25 +159,217 @@ impl NodeIdWalk {
     }
 }
 
+enum IdWalkMode {
+    AllNodes(AllNodesState),
+    Label {
+        lid: u32,
+        min: Option<i64>,
+        max: Option<i64>,
+        cursor: Option<NodeId>,
+        done: bool,
+    },
+    Empty,
+}
+
+impl NodeIdWalk {
+    pub(crate) fn new(span: usize, bounds: Option<IdBounds>, direction: Extremum) -> Self {
+        let range = bounds.unwrap_or_default().to_scan_range(span);
+        Self {
+            mode: IdWalkMode::AllNodes(AllNodesState {
+                start: range.start,
+                end: range.end,
+                overflow_done: !range.include_overflow,
+                overflow: Vec::new(),
+                overflow_pos: 0,
+            }),
+            bounds,
+            direction,
+        }
+    }
+
+    pub(crate) fn for_label(
+        lid: Option<u32>,
+        bounds: Option<IdBounds>,
+        direction: Extremum,
+    ) -> Self {
+        let range_pair = match bounds {
+            Some(b) => b.bounds_pair(),
+            None => Some((None, None)),
+        };
+        let mode = match (lid, range_pair) {
+            (Some(lid), Some((min, max))) => IdWalkMode::Label {
+                lid,
+                min,
+                max,
+                cursor: None,
+                done: false,
+            },
+            _ => IdWalkMode::Empty,
+        };
+        Self {
+            mode,
+            bounds,
+            direction,
+        }
+    }
+
+    fn next_chunk(&mut self, graph: &ExecGraph<'_>) -> Result<Option<Vec<NodeId>>> {
+        let direction = self.direction;
+        let descending = matches!(direction, Extremum::Max);
+        let bounds = self.bounds;
+        match &mut self.mode {
+            IdWalkMode::Empty => Ok(None),
+            IdWalkMode::Label {
+                lid,
+                min,
+                max,
+                cursor,
+                done,
+            } => {
+                if *done {
+                    return Ok(None);
+                }
+                let mut out = Vec::with_capacity(ID_WALK_CHUNK);
+                graph.next_label_chunk_ordered(
+                    *lid,
+                    cursor,
+                    crate::graph::LabelIdRange {
+                        min: *min,
+                        max: *max,
+                        direction,
+                    },
+                    ID_WALK_CHUNK,
+                    &mut out,
+                )?;
+                if out.is_empty() {
+                    *done = true;
+                    return Ok(None);
+                }
+                crate::ctx::count_node_reads(out.len() as u64);
+                Ok(Some(out))
+            }
+            IdWalkMode::AllNodes(state) => {
+                if descending && !state.overflow_done {
+                    if let Some(chunk) = state.next_overflow_chunk(graph, bounds, descending)? {
+                        return Ok(Some(chunk));
+                    }
+                }
+                if state.start < state.end {
+                    let mut out = Vec::with_capacity(ID_WALK_CHUNK);
+                    let range = NodeScanRange {
+                        start: state.start,
+                        end: state.end,
+                        include_overflow: false,
+                    };
+                    graph.for_each_node_chunk_in_range_ordered(
+                        range,
+                        ID_WALK_CHUNK,
+                        None,
+                        descending,
+                        |chunk| {
+                            out.extend_from_slice(chunk);
+                            Ok(ControlFlow::Break(()))
+                        },
+                    )?;
+                    let last_idx = out.last().map(|&last| {
+                        usize::try_from(last).expect("dense node id slot is non-negative")
+                    });
+                    if descending {
+                        state.end = last_idx.unwrap_or(state.start);
+                    } else {
+                        state.start =
+                            last_idx.map_or(state.end, |idx| idx.saturating_add(1).min(state.end));
+                    }
+                    if !out.is_empty() {
+                        crate::ctx::count_node_reads(out.len() as u64);
+                        return Ok(Some(out));
+                    }
+                }
+                if !descending && !state.overflow_done {
+                    if let Some(chunk) = state.next_overflow_chunk(graph, bounds, descending)? {
+                        return Ok(Some(chunk));
+                    }
+                }
+                Ok(None)
+            }
+        }
+    }
+
+    /// Attempt an exactness-window O(1)/word-popcnt `SKIP` jump before pulling
+    /// any chunks. For labeled walks, reads the target cursor under the bucket
+    /// guard verifying `set.len() == avail`, then re-verifies
+    /// `sees_exact_base_stats()` before claiming the skip budget from `caps` so
+    /// a concurrent commit can never shift a `DESC` or `ASC` window.
+    pub(crate) fn try_skip_dense(
+        &mut self,
+        graph: &ExecGraph<'_>,
+        caps: &super::rider::ScanCaps<'_>,
+        avail: usize,
+    ) {
+        let want = caps.dense_skip_budget().min(avail);
+        if want == 0 {
+            return;
+        }
+        let descending = matches!(self.direction, Extremum::Max);
+        match &mut self.mode {
+            IdWalkMode::Empty => {}
+            IdWalkMode::AllNodes(state) => {
+                let claimed = caps.claim_dense_skip(avail);
+                let mut range = NodeScanRange {
+                    start: state.start,
+                    end: state.end,
+                    include_overflow: false,
+                };
+                range.skip_leading(claimed, descending);
+                state.start = range.start;
+                state.end = range.end;
+            }
+            IdWalkMode::Label {
+                lid, cursor, done, ..
+            } => {
+                let Some(last_skipped) =
+                    graph
+                        .base()
+                        .label_bucket_nth_id_if_len(*lid, avail, want - 1, self.direction)
+                else {
+                    return;
+                };
+                if !graph.sees_exact_base_stats() {
+                    return;
+                }
+                let claimed = caps.claim_dense_skip(want);
+                debug_assert_eq!(claimed, want);
+                if want >= avail {
+                    *done = true;
+                } else {
+                    *cursor = Some(last_skipped);
+                }
+            }
+        }
+    }
+}
+
 /// Whether `np` is eligible for a dedicated chunked [`NodeIdWalk`] over the
-/// committed base `IdVec`: unlabeled, no property map, unbound `var`, and
-/// exact base snapshot visibility. Shared by [`ordered_node_id_arm`] and
-/// [`is_ordered_node_scan`].
+/// committed base `IdVec` (unlabeled) or ordered `LabelSet` (static labels,
+/// ADR-0898): no property map, static-or-empty labels, unbound `var`, and
+/// exact base snapshot visibility.
 fn id_walk_eligible(
     graph: &ExecGraph<'_>,
     np: &NodePattern,
     row: &Row,
     var: &relate_names::SmallName,
 ) -> bool {
-    !np.declares_shape()
+    np.properties.is_none()
+        && np.labels_serve_by_name()
         && np.variable.as_ref() == Some(var)
         && row.get_name(var).is_none()
         && graph.sees_exact_base_stats()
 }
 
-/// Ordered node-id walk for an unlabeled bare node scan under
+/// Ordered node-id walk for an unlabeled or static-label bare node scan under
 /// `OrderBasis::Id` (ascending or descending) when the exactness window holds
-/// ([`ExecGraph::sees_exact_base_stats`]).
+/// ([`ExecGraph::sees_exact_base_stats`]), paired with the exact leading-row
+/// count available for an O(1)/word-popcnt `SKIP` jump when unfiltered.
 pub(crate) fn ordered_node_id_arm(
     graph: &ExecGraph<'_>,
     np: &NodePattern,
@@ -253,7 +377,7 @@ pub(crate) fn ordered_node_id_arm(
     conjuncts: &[Expr],
     params: &BTreeMap<String, Value>,
     basis: &OrderBasis,
-) -> Option<NodeIdWalk> {
+) -> Option<(NodeIdWalk, Option<usize>)> {
     let OrderBasis::Id {
         var,
         direction,
@@ -266,12 +390,23 @@ pub(crate) fn ordered_node_id_arm(
         return None;
     }
     let bounds = extract_id_bounds(var, conjuncts, np.where_clause.as_ref(), graph, row, params);
-    let descending = matches!(direction, Extremum::Max);
-    Some(NodeIdWalk::new(
-        graph.base().node_scan_span(),
-        bounds,
-        descending,
-    ))
+    let unfiltered = conjuncts.is_empty() && np.where_clause.is_none();
+    if np.labels.is_empty() {
+        let exact_avail = unfiltered.then(|| graph.exact_dense_node_span()).flatten();
+        Some((
+            NodeIdWalk::new(graph.base().node_scan_span(), bounds, *direction),
+            exact_avail,
+        ))
+    } else {
+        // Multi-label `(n:A:B)` drives the smallest label's ordered `LabelSet`
+        // and lets `expand.rs`'s `admit` filter the remaining label(s); any
+        // uninterned label immediately yields an empty walk.
+        let lid = graph.base().smallest_interned_pattern_bucket(&np.labels);
+        let exact_avail = (unfiltered && np.labels.len() == 1)
+            .then(|| lid.and_then(|id| graph.exact_clean_label_count(id)))
+            .flatten();
+        Some((NodeIdWalk::for_label(lid, bounds, *direction), exact_avail))
+    }
 }
 
 /// Where the start-node loop's candidates come from (ADR-0853): an id list

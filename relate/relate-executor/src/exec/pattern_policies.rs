@@ -530,6 +530,10 @@ pub(crate) trait RowFold {
     /// Consume up to `available` leading `SKIP` slots in O(1) when an
     /// unfiltered, guaranteed-dense id-ordered producer jumps ahead of the
     /// stream. Returns the number of rows jumped (default 0).
+    fn dense_skip_budget(&self) -> usize {
+        0
+    }
+
     fn claim_dense_skip(&self, _available: usize) -> usize {
         0
     }

@@ -43,6 +43,15 @@ impl IdBounds {
         matches!(self, Self::Empty)
     }
 
+    /// Inclusive `(min, max)` bounds, or `None` when [`Self::Empty`].
+    #[inline]
+    pub(crate) fn bounds_pair(self) -> Option<(Option<i64>, Option<i64>)> {
+        match self {
+            Self::Empty => None,
+            Self::Bounded { min, max } => Some((min, max)),
+        }
+    }
+
     /// Whether `id` lies within the bounds.
     #[inline]
     pub(crate) fn contains(self, id: i64) -> bool {

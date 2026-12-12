@@ -253,9 +253,63 @@ impl Graph {
     /// whole.
     pub(super) fn label_index_copy(&self, lid: u32, cap: usize) -> (Vec<NodeId>, bool) {
         match self.indexes.label_index.get(&lid) {
-            Some(set) => (set.iter().take(cap).copied().collect(), set.len() <= cap),
+            Some(set) => set.copy_capped(cap),
             None => (Vec::new(), true),
         }
+    }
+
+    /// Fill `out` with up to `chunk_size` visible node ids carrying `lid`
+    /// within `[min, max]` in strictly ascending or descending `NodeId` order,
+    /// advancing `*cursor` past the scanned slice. Acquires one short
+    /// `label_index` guard per raw chunk, drops it, and filters under one short
+    /// `nodes` guard so lock order (`nodes -> label_index`) is never reversed.
+    pub(crate) fn next_label_chunk_in_bounds_at(
+        &self,
+        lid: u32,
+        cursor: &mut Option<NodeId>,
+        range: super::LabelIdRange,
+        ts: u64,
+        chunk_size: usize,
+        out: &mut Vec<NodeId>,
+    ) {
+        out.clear();
+        let step = chunk_size.max(1);
+        let mut raw = Vec::with_capacity(step);
+        while out.len() < step {
+            raw.clear();
+            {
+                let Some(set) = self.indexes.label_index.get(&lid) else {
+                    return;
+                };
+                set.fill_chunk_in_bounds(cursor, range, step, &mut raw);
+            }
+            if raw.is_empty() {
+                return;
+            }
+            let guard = self.nodes_read_guard();
+            for &id in &raw {
+                if guard.has_label_at(id, lid, ts) {
+                    out.push(id);
+                }
+            }
+        }
+    }
+
+    /// The `offset`-th id in `lid`'s `LabelSet` (ascending or descending), or
+    /// `None` if the bucket's length no longer equals `expected_len` (e.g. a
+    /// concurrent commit modified the bucket) or `offset >= expected_len`.
+    pub(crate) fn label_bucket_nth_id_if_len(
+        &self,
+        lid: u32,
+        expected_len: usize,
+        offset: usize,
+        direction: super::Extremum,
+    ) -> Option<NodeId> {
+        let set = self.indexes.label_index.get(&lid)?;
+        if set.len() != expected_len {
+            return None;
+        }
+        set.nth_id(offset, direction)
     }
 
     /// Run `f` on the live record of `id`'s newest version visible at
@@ -362,24 +416,15 @@ impl Graph {
         let Some(lid) = self.label_id(label) else {
             return Vec::new();
         };
-        let candidates: Vec<NodeId> = match self.indexes.label_index.get(&lid) {
-            Some(set) => set.iter().copied().collect(),
-            None => return Vec::new(),
-        };
-        let mut ids: Vec<_> = {
-            let guard = self.nodes.read_guard();
-            candidates
-                .into_iter()
-                .filter(|&id| {
-                    guard
-                        .get(&id)
-                        .and_then(|vers| visible_version(vers, ts))
-                        .is_some_and(|v| v.live.has_label(lid))
-                })
-                .collect()
-        };
-        ids.sort_unstable();
-        ids
+        let (candidates, _) = self.label_index_copy(lid, usize::MAX);
+        if candidates.is_empty() {
+            return candidates;
+        }
+        let guard = self.nodes_read_guard();
+        candidates
+            .into_iter()
+            .filter(|&id| guard.has_label_at(id, lid, ts))
+            .collect()
     }
 
     /// Ids of the relationships of type `rel_type` visible at `ts`,

@@ -111,6 +111,10 @@ impl RowFold for BoundedSink<'_> {
         self.container.borrow().is_full()
     }
 
+    fn dense_skip_budget(&self) -> usize {
+        self.container.borrow().skip_budget()
+    }
+
     fn claim_dense_skip(&self, available: usize) -> usize {
         self.container.borrow_mut().jump_skip(available)
     }

@@ -495,36 +495,37 @@ fn resolve_start_source(
     let walk = window
         .as_ref()
         .and_then(|basis| ordered_arm(graph, np, row, residual.conjuncts, basis));
-    let id_window = window
-        .as_ref()
-        .filter(|_| walk.is_none() && forced.is_none());
-    let id_walk = id_window.and_then(|basis| {
-        let mut walk = ordered_node_id_arm(graph, np, row, residual.conjuncts, params, basis)?;
-        if residual.conjuncts.is_empty() && np.is_unconstrained() {
-            if let Some(span) = graph.exact_dense_node_span() {
-                walk.skip_dense(caps.claim_dense_skip(span));
+    let id_walk = if walk.is_none() {
+        window.as_ref().and_then(|basis| {
+            let (mut walk, exact_avail) =
+                ordered_node_id_arm(graph, np, row, residual.conjuncts, params, basis)?;
+            if let Some(avail) = exact_avail {
+                walk.try_skip_dense(graph, &caps, avail);
             }
-        }
-        Some(walk)
-    });
-    let source = match (walk, id_walk, forced) {
-        (Some(walk), _, _) => StartSource::Walk(walk),
-        (None, Some(id_walk), _) => StartSource::NodeIdWalk(id_walk),
-        (None, None, Some(id)) => match forced_candidate(np, probe, id) {
+            Some(walk)
+        })
+    } else {
+        None
+    };
+    let source = if let Some(walk) = walk {
+        StartSource::Walk(walk)
+    } else if let Some(id_walk) = id_walk {
+        StartSource::NodeIdWalk(id_walk)
+    } else if let Some(id) = forced {
+        match forced_candidate(np, probe, id) {
             Some(ids) => StartSource::Ids(ids),
             None => return Ok(None),
-        },
-        (None, None, None) => {
-            let plain_want = start_scan.then_some(caps.plain_want).flatten();
-            StartSource::Ids(node_candidates_for_want(
-                graph,
-                np,
-                row,
-                params,
-                residual.conjuncts,
-                plain_want,
-            )?)
         }
+    } else {
+        let plain_want = start_scan.then_some(caps.plain_want).flatten();
+        StartSource::Ids(node_candidates_for_want(
+            graph,
+            np,
+            row,
+            params,
+            residual.conjuncts,
+            plain_want,
+        )?)
     };
     Ok(Some((source, window)))
 }

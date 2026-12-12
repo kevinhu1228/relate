@@ -51,7 +51,7 @@ pub struct SolRows {
 /// under one short guard — the same set the engine's label scan copies.
 fn label_candidates(graph: &Graph, lid: u32) -> Vec<NodeId> {
     match graph.indexes.label_index.get(&lid) {
-        Some(set) => set.iter().copied().collect(),
+        Some(set) => set.to_sorted_vec(),
         None => Vec::new(),
     }
 }

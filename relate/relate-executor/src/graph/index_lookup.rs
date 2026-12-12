@@ -253,7 +253,7 @@ impl Graph {
             let ids = self
                 .interner
                 .get_id(label)
-                .and_then(|lid| self.indexes.label_index.get(&lid).map(|r| r.clone()))
+                .and_then(|lid| self.indexes.label_index.get(&lid).map(|r| r.to_hash_set()))
                 .unwrap_or_default();
             intersect_acc(&mut acc, ids);
         }
@@ -472,10 +472,27 @@ impl Graph {
     /// fail-closed rule: no node carries it, so the whole label
     /// conjunction matches nothing) or `labels` is empty — the answer
     /// both shapes give then.
-    pub(in crate::graph) fn smallest_interned_bucket(&self, labels: &[String]) -> Option<u32> {
-        self.intern_labels(labels)?
-            .into_iter()
+    fn smallest_bucket_from_lids(&self, lids: impl IntoIterator<Item = u32>) -> Option<u32> {
+        lids.into_iter()
             .min_by_key(|lid| self.label_count_by_id(*lid))
+    }
+
+    pub(crate) fn smallest_interned_bucket(&self, labels: &[String]) -> Option<u32> {
+        self.smallest_bucket_from_lids(self.intern_labels(labels)?)
+    }
+
+    /// Fail-closed smallest interned bucket over a `NodePattern`'s `(SmallName,
+    /// _)` label list: `None` if `labels` is empty or any label is not
+    /// interned.
+    pub(crate) fn smallest_interned_pattern_bucket<T>(
+        &self,
+        labels: &[(relate_names::SmallName, T)],
+    ) -> Option<u32> {
+        let lids: Option<Vec<u32>> = labels
+            .iter()
+            .map(|(label, _)| label.with_str(|s| self.interner.get_id(s)))
+            .collect();
+        self.smallest_bucket_from_lids(lids?)
     }
 
     /// Every pattern label's interned id, fail-closed: `None` when any

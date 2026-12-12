@@ -697,14 +697,22 @@ fn binding_arm_stream(
             .narrowed(graph, &p.labels, props)
             .map(CandidateStream::Ids);
     }
-    // No seek served the variable: an unlabeled pattern with an `id(v)` range
-    // predicate (`id(v) > $a`, etc.) narrows the dense id-vec span instead of
-    // scanning from 0.
-    if !np.has_label_requirement() {
+    // No seek served the variable: an unlabeled or static-label pattern with
+    // an `id(v)` range predicate (`id(v) > $a`, etc.) narrows the dense id-vec
+    // or ordered `LabelSet` scan instead of copying the full population
+    // (ADR-0898). Label expressions (`(n:A|B)`) decline cleanly.
+    if np.labels_serve_by_name() {
         if let Some(bounds) =
             extract_id_bounds(v, conjuncts, np.where_clause.as_ref(), graph, row, params)
         {
-            return Ok(CandidateStream::IdRange(bounds));
+            if np.labels.is_empty() {
+                return Ok(CandidateStream::IdRange(bounds));
+            }
+            let lid = graph.base().smallest_interned_pattern_bucket(&np.labels);
+            let label = lid
+                .map(|id| graph.base().label_name(id).to_string())
+                .unwrap_or_else(|| np.labels[0].0.to_string());
+            return Ok(CandidateStream::LabelIdRange { lid, label, bounds });
         }
     }
     // No seek served the variable: the scan policy answers it.

@@ -369,6 +369,14 @@ impl PageState<'_, '_> {
         self.rows.retained_bytes()
     }
 
+    fn skip_budget(&self) -> usize {
+        if self.rows.is_untouched_plain() {
+            self.page.skip_left()
+        } else {
+            0
+        }
+    }
+
     fn jump_skip(&mut self, available: usize) -> usize {
         if self.rows.is_untouched_plain() {
             self.page.jump_skip(available)
@@ -404,6 +412,14 @@ impl<'k, 'a> WindowState<'k, 'a> {
             limit,
             window: TopKWindow::new(keys, keep),
             skip_left: skip,
+        }
+    }
+
+    fn skip_budget(&self) -> usize {
+        if self.window.is_empty() {
+            self.skip_left
+        } else {
+            0
         }
     }
 
@@ -534,6 +550,15 @@ impl<'k, 'a> OutputContainer<'k, 'a> {
             OutputContainer::Collected { rows } => LandedTail::Collected {
                 distinct_ran: rows.distinct.is_some(),
             },
+        }
+    }
+
+    /// Remaining `SKIP` slots eligible for a dense jump without mutating state.
+    pub(crate) fn skip_budget(&self) -> usize {
+        match self {
+            OutputContainer::Window { window } => window.skip_budget(),
+            OutputContainer::Page { page } => page.skip_budget(),
+            OutputContainer::Collected { .. } => 0,
         }
     }
 

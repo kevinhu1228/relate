@@ -67,7 +67,7 @@ impl IndexCaches {
 /// lifecycle lives beside the index code.
 #[derive(Debug)]
 pub(super) struct Indexes {
-    pub(super) label_index: CoreMap<u32, HashSet<NodeId>>,
+    pub(super) label_index: CoreMap<u32, super::label_set::LabelSet>,
     /// `(label_id, key_id)` → lazily materialized equality postings
     /// (ADR-0063 contract applied to equality seeks). A pair exists only
     /// after an equality seek built it; writes after the build dirty-mark.

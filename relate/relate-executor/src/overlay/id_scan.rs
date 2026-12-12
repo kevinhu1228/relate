@@ -51,6 +51,109 @@ impl ExecGraph<'_> {
         )
     }
 
+    /// Exact live member count of interned label `lid` when every entry in
+    /// `label_index[lid]` is guaranteed live at this snapshot (no unreclaimed
+    /// tombstones or relabels, no active write scratch, and exact base stats
+    /// per ADR-0589 / ADR-0611 / ADR-0898). Returns `None` whenever any stale
+    /// posting or scratch write prevents an O(1)/word-popcnt `SKIP` jump.
+    pub(crate) fn exact_clean_label_count(&self, lid: u32) -> Option<usize> {
+        if !self.sees_exact_base_stats() {
+            return None;
+        }
+        let label_name = self.base.label_name(lid).to_string();
+        let exact = self.base.windowed_stats_count(
+            || self.sees_exact_base_stats(),
+            CountProbe::Label(label_name),
+        )?;
+        let bucket_len = self.base.label_count_by_id(lid);
+        if bucket_len != exact {
+            return None;
+        }
+        usize::try_from(exact).ok()
+    }
+
+    /// Fill `out` with the next bounded chunk of visible node ids carrying
+    /// interned label `lid` within `range` in `range.direction` `NodeId` order
+    /// (for committed-snapshot [`NodeIdWalk`] under `sees_exact_base_stats`,
+    /// ADR-0898).
+    pub(crate) fn next_label_chunk_ordered(
+        &self,
+        lid: u32,
+        cursor: &mut Option<NodeId>,
+        range: crate::graph::LabelIdRange,
+        chunk_size: usize,
+        out: &mut Vec<NodeId>,
+    ) -> Result<()> {
+        self.cancel_tick()?;
+        self.base.next_label_chunk_in_bounds_at(
+            lid,
+            cursor,
+            range,
+            self.pinned_ts,
+            chunk_size,
+            out,
+        );
+        Ok(())
+    }
+
+    /// Stream live node ids carrying `label` (with pre-resolved committed id
+    /// `lid`) within `range` in `range.direction` order in bounded chunks of at
+    /// most `chunk_size`, merging uncommitted scratch writes through the shared
+    /// [`Self::stream_id_chunks_with_overlay`] driver.
+    pub(crate) fn for_each_label_chunk_in_bounds(
+        &self,
+        lid: Option<u32>,
+        label: &str,
+        range: crate::graph::LabelIdRange,
+        chunk_size: usize,
+        f: impl FnMut(&[NodeId]) -> Result<ControlFlow<()>>,
+    ) -> Result<()> {
+        let descending = matches!(range.direction, crate::graph::Extremum::Max);
+        self.stream_id_chunks_with_overlay(
+            chunk_size,
+            descending,
+            |s, skip, created| {
+                skip.extend(s.batch.deleted_nodes.iter().copied());
+                skip.extend(s.batch.nodes.keys().copied());
+                for (&id, node) in &s.batch.nodes {
+                    if !s.batch.deleted_nodes.contains(&id)
+                        && range.contains(id)
+                        && node.labels.iter().any(|l| l == label)
+                    {
+                        created.push(id);
+                    }
+                }
+            },
+            |ts, step, on_chunk| {
+                let Some(lid) = lid else {
+                    return Ok(ControlFlow::Continue(()));
+                };
+                let mut cursor = None;
+                let mut buf = Vec::with_capacity(step);
+                loop {
+                    self.cancel_tick()?;
+                    self.base.next_label_chunk_in_bounds_at(
+                        lid,
+                        &mut cursor,
+                        range,
+                        ts,
+                        step,
+                        &mut buf,
+                    );
+                    if buf.is_empty() {
+                        break;
+                    }
+                    if let ControlFlow::Break(res) = on_chunk(&buf) {
+                        res?;
+                        return Ok(ControlFlow::Break(()));
+                    }
+                }
+                Ok(ControlFlow::Continue(()))
+            },
+            f,
+        )
+    }
+
     /// Stream live node ids in `range` in ascending id order in bounded chunks
     /// of at most `chunk_size`, optionally filtered to `label_id`. Neither the
     /// `IdVec` read lock nor the write-scratch `RefCell` borrow is held across

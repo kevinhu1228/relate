@@ -1,9 +1,11 @@
 //! Dense presence bits over a slot array: one bit per logical slot, packed
 //! into `u64` words (bit `i` lives in word `i / 64`, position `i % 64`).
 //!
-//! Pure mechanism — the bit layout and the five slot operations. No policy
-//! (budgets, warm-up, charging) lives here; callers decide what a present
-//! bit means and when to shift.
+//! Pure mechanism — the bit layout, slot operations (`set`, `set_grow`,
+//! `clear`, `test`, `insert_shift`, `remove_shift`), and ordered present-slot
+//! scans (`nth_present`, `push_present_in_range`). No policy (budgets,
+//! warm-up, charging) lives here; callers decide what a present bit means and
+//! when to shift.
 
 /// One bit per logical slot, packed little-endian into `u64` words.
 ///
@@ -44,6 +46,128 @@ impl PresenceBits {
     pub fn set(&mut self, i: usize) {
         assert!(i < self.len_bits, "slot {i} outside 0..{}", self.len_bits);
         self.words[i / 64] |= 1u64 << (i % 64);
+    }
+
+    /// Marks slot `i` present, growing the bitmap to cover `i + 1` if needed.
+    /// Returns `true` if slot `i` was previously absent.
+    pub fn set_grow(&mut self, i: usize) -> bool {
+        if i >= self.len_bits {
+            self.len_bits = i + 1;
+            let need = words_needed(self.len_bits);
+            if self.words.len() < need {
+                self.words.resize(need, 0);
+            }
+        }
+        let mask = 1u64 << (i % 64);
+        let word = &mut self.words[i / 64];
+        let was_absent = (*word & mask) == 0;
+        *word |= mask;
+        was_absent
+    }
+
+    /// Clears slot `i` if present, returning `true` if it was previously set.
+    /// Out-of-range slots are absent and return `false`.
+    pub fn clear(&mut self, i: usize) -> bool {
+        if i >= self.len_bits {
+            return false;
+        }
+        let mask = 1u64 << (i % 64);
+        let word = &mut self.words[i / 64];
+        let was_present = (*word & mask) != 0;
+        *word &= !mask;
+        was_present
+    }
+
+    /// Heap capacity in bytes of the backing word buffer.
+    pub fn heap_bytes(&self) -> usize {
+        self.words.capacity() * std::mem::size_of::<u64>()
+    }
+
+    /// The `offset`-th present slot in ascending (`!descending`) or descending
+    /// (`descending`) order, using hardware `count_ones` per word. Returns
+    /// `None` when `offset` exceeds the number of present slots.
+    pub fn nth_present(&self, offset: usize, descending: bool) -> Option<usize> {
+        let mut rem = if descending {
+            self.count().checked_sub(1)?.checked_sub(offset)?
+        } else {
+            offset
+        };
+        for (wi, &word) in self.words.iter().enumerate() {
+            let c = word.count_ones() as usize;
+            if rem < c {
+                let mut w = word;
+                for _ in 0..rem {
+                    w &= w - 1;
+                }
+                return Some(wi * 64 + w.trailing_zeros() as usize);
+            }
+            rem -= c;
+        }
+        None
+    }
+
+    /// Append up to `limit` present slot indices in `lo..=hi` (clamped to
+    /// `0..self.len()`) in ascending (`!descending`) or descending
+    /// (`descending`) order into `out`.
+    pub fn push_present_in_range(
+        &self,
+        lo: usize,
+        hi: usize,
+        descending: bool,
+        limit: usize,
+        out: &mut Vec<usize>,
+    ) {
+        if self.len_bits == 0 || lo > hi || lo >= self.len_bits || limit == 0 {
+            return;
+        }
+        let target = out.len().saturating_add(limit);
+        let hi = hi.min(self.len_bits - 1);
+        let first_word = lo / 64;
+        let last_word = hi / 64;
+        let lo_mask = !0u64 << (lo % 64);
+        let hi_mask = !0u64 >> (63 - hi % 64);
+
+        if descending {
+            for (offset, &raw_word) in self.words[first_word..=last_word].iter().enumerate().rev() {
+                let wi = first_word + offset;
+                let mut w = raw_word;
+                if wi == first_word {
+                    w &= lo_mask;
+                }
+                if wi == last_word {
+                    w &= hi_mask;
+                }
+                let base = wi * 64;
+                while w != 0 && out.len() < target {
+                    let bit = 63 - w.leading_zeros() as usize;
+                    w &= !(1u64 << bit);
+                    out.push(base + bit);
+                }
+                if out.len() >= target {
+                    break;
+                }
+            }
+        } else {
+            for (offset, &raw_word) in self.words[first_word..=last_word].iter().enumerate() {
+                let wi = first_word + offset;
+                let mut w = raw_word;
+                if wi == first_word {
+                    w &= lo_mask;
+                }
+                if wi == last_word {
+                    w &= hi_mask;
+                }
+                let base = wi * 64;
+                while w != 0 && out.len() < target {
+                    let bit = w.trailing_zeros() as usize;
+                    w &= w - 1;
+                    out.push(base + bit);
+                }
+                if out.len() >= target {
+                    break;
+                }
+            }
+        }
     }
 
     /// Whether slot `i` is present. Panics when `i` is outside the slot

@@ -45,6 +45,10 @@ impl ScanCaps<'_> {
         self.fold.is_some_and(RowFold::order_saturated)
     }
 
+    pub(crate) fn dense_skip_budget(&self) -> usize {
+        self.fold.map_or(0, |fold| fold.dense_skip_budget())
+    }
+
     pub(crate) fn claim_dense_skip(&self, available: usize) -> usize {
         self.fold.map_or(0, |fold| fold.claim_dense_skip(available))
     }

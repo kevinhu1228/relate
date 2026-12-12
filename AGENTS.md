@@ -415,6 +415,17 @@ Process, not code shape:
   or a watcher on `gh pr checks`) before ending the turn, so the work
   resumes without a human prompt. Check conflicts early with
   `scripts/premerge-check.sh --pr <PR>`, not after the matrix finishes
+- **A CI lane that compiles Rust joins the shared build caches.** Any
+  workflow job that builds the engine, directly or through a script
+  (`cargo build`, `maturin`, a benchmark harness's `run.sh env`), runs
+  `./.github/actions/setup-rust-ci` first (pinned toolchain, mold, sccache;
+  [`docs/testing/build-caches.md`](docs/testing/build-caches.md)). A
+  cold from-source build in a lane that runs per PR is a finding, not a
+  cost of doing business: the SQLite gate spent 12-19 minutes building
+  for a 30 s measurement. Before adding a per-PR lane, state in the PR
+  what it measures, why per-PR, and its wall-clock budget — and time the
+  first run against that budget
+
 - **Every long-running command runs in a timebox.** A gate, test suite,
   bench run, or watcher loop gets an explicit abort budget sized before
   launch — `timeout <N>` around the command, or a deadline check inside

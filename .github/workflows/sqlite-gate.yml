@@ -1,9 +1,12 @@
 name: sqlite-gate
 
-# The side-by-side Relate-vs-SQLite performance lane (LABS-1354): every
-# in-review PR builds the engine wheel from its own head and runs the
-# Tracetoon-report shapes against SQLite in-process, then reports the
-# per-case ratio as a traffic light in the job summary and a PR comment.
+# The side-by-side Relate-vs-SQLite performance lane (LABS-1354): builds
+# the engine wheel from the checked-out head and runs the Tracetoon-report
+# shapes against SQLite in-process, then reports the per-case ratio as a
+# traffic light in the job summary. It runs on every push to main, on a
+# manual dispatch, and on a PR only when the PR carries the `sqlite-gate`
+# label: the engine build takes about 12 minutes even with warm caches for
+# an 18-second measurement, so it is not a per-PR cost.
 #
 # Reporting, not gating — the spec-harness precedent (ADR-0482 §4). A
 # ratio above 1x never fails the build; only a run the report script
@@ -18,7 +21,7 @@ name: sqlite-gate
 on:
   pull_request:
     branches: [main]
-    types: [opened, synchronize, reopened, ready_for_review]
+    types: [labeled, synchronize]
     paths-ignore:
       - "docs/**"
       - "**.md"
@@ -39,10 +42,10 @@ concurrency:
 jobs:
   gate:
     name: SQLite gate (k-hop / co-change ratios)
-    # Drafts run the light fast gate only (AGENTS.md); this lane waits for
-    # ready-for-review. A dispatch or push run has no pull_request context
+    # A PR runs the lane only while it carries the `sqlite-gate` label (and
+    # is not a draft). A dispatch or push run has no pull_request context
     # and passes the guard.
-    if: ${{ !github.event.pull_request.draft }}
+    if: ${{ github.event_name != 'pull_request' || (!github.event.pull_request.draft && contains(github.event.pull_request.labels.*.name, 'sqlite-gate')) }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -81,6 +84,18 @@ jobs:
           ref: main
           token: ${{ secrets.BENCHMARKS_READ_TOKEN || github.token }}
           persist-credentials: false
+
+      # The same Rust preamble every ci.yml lane uses: the pinned toolchain,
+      # mold, and sccache (content-addressed, GHA backend). The gate builds the
+      # engine from a `git archive` export into its own target directory under
+      # gate/.../.cache, which rust-cache (workspace `target/`) cannot see, so
+      # sccache is what lets this lane share compiled crates with the other
+      # lanes and across PRs. Before this the 12-19 minute build ran cold on
+      # every run, for a 30 s measurement.
+      - uses: ./.github/actions/setup-rust-ci
+        if: steps.token.outputs.have == 'yes'
+        with:
+          cache: "false"
 
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
         if: steps.token.outputs.have == 'yes'

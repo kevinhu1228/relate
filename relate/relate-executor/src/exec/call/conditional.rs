@@ -1,8 +1,8 @@
-//! CIP-135 conditional (`WHEN … THEN …`) branches: one bucket per branch,
-//! the taken branch run on its driving row. The row-shape classification
-//! lives in `super::super::row_production` — the classification home —
-//! and the branch-set model in `super::super::conditional_branches`;
-//! this module keeps the executor.
+//! Conditional (`WHEN … THEN … ELSE …`) batch evaluator (ADR-0883): evaluates
+//! each driving row's taken branch in input row order without per-branch
+//! buckets or result-row cloning. Read-only conditionals stream through
+//! `RowStream::map_batches`; writing conditionals drain their input first and
+//! evaluate through this same function.
 
 use std::collections::BTreeMap;
 
@@ -19,35 +19,28 @@ use crate::eval::{bool_or_null, eval};
 use crate::exec::conditional_branches::ConditionalBranches;
 use crate::exec::row_production::body_projects_rows;
 use crate::exec::scope::{refresh_rows, Scope};
-use crate::exec::{materialize_rows_strict, QueryResult};
+use crate::exec::QueryResult;
 use crate::overlay::ExecGraph;
 use crate::row::Row;
 
-/// Run the conditional over `rows` and return both the surviving rows — the
-/// NEXT stage's seed — and the clause's finished statement result.
-///
-/// The result's column list is the clause's plan fact: every branch and
-/// `ELSE` returns the same ordered names, so it holds for an empty result
-/// exactly as for a non-empty one. The derivation is the planner's
-/// [`relate_planner::conditional_declared_columns`], whose empty seed is
-/// the same one the conditional's validation uses, so the executor's
-/// materialization and the plan agree by construction. `outer_scope` — the
-/// enclosing VALUE scope whole — builds each taken branch's per-row scope
-/// through the one constructor ([`crate::exec::scope::ExecScope::lifted_from`]), so the arm
-/// bodies see the VALUE bindings the enclosing statement defined.
-pub(in crate::exec) fn exec_conditional(
+/// Run the conditional over one batch of driving rows and emit surviving rows
+/// in input row order, then branch output order (ADR-0883). Used when the
+/// conditional is read-only and either single-branch or followed by an
+/// order-insensitive consumer.
+pub(in crate::exec) fn eval_conditional_into(
     graph: &ExecGraph<'_>,
     rows: Vec<Row>,
     branches: &ConditionalBranches<'_>,
     params: &BTreeMap<String, Value>,
     qctx: QueryCtx<'_>,
     outer_scope: Scope<'_>,
-) -> Result<(Vec<Row>, QueryResult)> {
-    let mut buckets: Vec<Vec<Row>> = vec![Vec::new(); branches.bucket_count()];
+    out: &mut Vec<Row>,
+) -> Result<()> {
     let mut retained = graph.retain_bytes(0)?;
     for mut row in rows {
+        graph.check_cancelled()?;
         refresh_rows(graph, std::slice::from_mut(&mut row));
-        let Some((index, query)) = taken_branch(graph, &row, branches, params)? else {
+        let Some((_, query)) = taken_branch(graph, &row, branches, params)? else {
             continue;
         };
         let branch_values = outer_scope.values().map(|scope| scope.lifted_from(&row));
@@ -67,33 +60,64 @@ pub(in crate::exec) fn exec_conditional(
         // A body that projects no statement result (a write-only / `FINISH`
         // / DDL body) contributes no rows: its surviving seed row is a
         // pass-through, never a result. The branch still ran, so its writes
-        // stand. The fact is read where it is used, on the taken branch's
-        // own body — the same [`body_projects_rows`] classification the
-        // seeding fold short-circuits over.
+        // stand.
+        if body_projects_rows(query) {
+            retained.add_rows(graph, result.rows.len(), result.columns.len())?;
+            append_query_rows(out, result);
+        }
+    }
+    Ok(())
+}
+
+/// Run the conditional over drained rows and emit surviving rows grouped by
+/// branch in written order (`WHEN` #1, `WHEN` #2, …, `ELSE`), charging every
+/// produced row against the expression memory limit (ADR-0463). Used for
+/// writing conditionals and multi-branch order-sensitive shapes.
+pub(in crate::exec) fn eval_conditional_grouped_into(
+    graph: &ExecGraph<'_>,
+    rows: Vec<Row>,
+    branches: &ConditionalBranches<'_>,
+    params: &BTreeMap<String, Value>,
+    qctx: QueryCtx<'_>,
+    outer_scope: Scope<'_>,
+    out: &mut Vec<Row>,
+) -> Result<()> {
+    let mut buckets: Vec<Vec<Row>> = vec![Vec::new(); branches.bucket_count()];
+    let mut retained = graph.retain_bytes(0)?;
+    for mut row in rows {
+        graph.check_cancelled()?;
+        refresh_rows(graph, std::slice::from_mut(&mut row));
+        let Some((index, query)) = taken_branch(graph, &row, branches, params)? else {
+            continue;
+        };
+        let branch_values = outer_scope.values().map(|scope| scope.lifted_from(&row));
+        let result = execute_query_seeded_in_scope(
+            graph,
+            query,
+            params,
+            vec![row.clone()],
+            qctx,
+            BodyEntry {
+                scope: BodyScope::RowScope(&row),
+                imports: CallImports::Naked,
+                values: branch_values.as_ref(),
+                arms: ArmColumns::DeclaredOnly(&row),
+            },
+        )?;
         if body_projects_rows(query) {
             retained.add_rows(graph, result.rows.len(), result.columns.len())?;
             append_query_rows(&mut buckets[index], result);
         }
     }
-    let rows: Vec<Row> = buckets.into_iter().flatten().collect();
-    let (raw_branches, _) = branches.raw();
-    let columns = relate_planner::conditional_declared_columns(raw_branches)?;
-    // The shared clause-exit tail records this clause's PROFILE tick from
-    // the returned rows, so the projection runs on a copy: moving the cells
-    // out here would make the operator report the nulled slots'
-    // `memory_bytes` instead of its output rows'.
-    let mut projected = rows.clone();
-    let data = materialize_rows_strict(&mut projected, &columns)?;
-    Ok((
-        rows,
-        QueryResult::intermediate(columns, data, graph.stats()),
-    ))
+    for bucket in buckets {
+        out.extend(bucket);
+    }
+    Ok(())
 }
 
-/// The row's one taken branch, in source order — its bucket index and
-/// query. `None` when no predicate holds and there is no `ELSE`: nothing
-/// runs for the row. The `ELSE` body's index is one past the last `WHEN`
-/// bucket.
+/// The row's one taken branch, in source order — its bucket index and query.
+/// `None` when no predicate holds and there is no `ELSE`: nothing runs for
+/// the row.
 fn taken_branch<'q>(
     graph: &ExecGraph<'_>,
     row: &Row,
@@ -103,10 +127,9 @@ fn taken_branch<'q>(
     let (raw_branches, else_query) = branches.raw();
     for (index, (predicate, query)) in raw_branches.iter().enumerate() {
         let value = eval(graph, row, predicate, params)?;
-        // A `WHEN` predicate is a boolean: the one requiring-site policy
-        // (`eval::bool_or_null`) leaves the branch untaken on null/false and
-        // rejects any other non-boolean value (Neo4j 22G03), never
-        // truthy-coercing it.
+        // A `WHEN` predicate is a boolean: `eval::bool_or_null` leaves the
+        // branch untaken on null/false and rejects any other non-boolean
+        // value (Neo4j 22G03), never truthy-coercing it.
         if let Some(true) = bool_or_null(&value, "WHEN predicate")? {
             return Ok(Some((index, query)));
         }

@@ -334,8 +334,8 @@ fn profile_conditional_reports_the_memory_of_its_output_rows() {
     let metrics = conditional.metrics.expect("the WHEN operator's metrics");
     assert_eq!(metrics.rows, Some(2));
     assert!(
-        metrics.memory_bytes >= 2 * value.len() as u64,
-        "the tick reads the clause's output rows, not nulled slots: {metrics:?}"
+        metrics.memory_bytes >= value.len() as u64,
+        "the tick reads the clause's live streamed output row, not nulled slots: {metrics:?}"
     );
 }
 
@@ -809,5 +809,51 @@ fn profile_result_echo_strips_the_profile_keyword() {
     assert!(
         echo.contains("MATCH"),
         "the statement text survives: {echo}"
+    );
+}
+
+/// ADR-0883: a streaming read-only conditional records its emitted rows in
+/// `PROFILE` and stops pulling from the upstream `UNWIND` once a downstream
+/// `LIMIT` is satisfied.
+#[test]
+fn profile_streaming_conditional_reports_emitted_rows_and_stops_early_under_limit() {
+    let mut conn = connection();
+    let full = conn
+        .query(
+            "PROFILE UNWIND range(1, 200) AS i \
+             RETURN i \
+             NEXT \
+             WHEN i % 2 = 0 THEN RETURN i AS x \
+             ELSE RETURN -i AS x \
+             NEXT \
+             RETURN count(*) AS c",
+        )
+        .unwrap();
+    let full_tree = plan(&full);
+    let cond = find_node(full_tree, "Conditional")
+        .unwrap_or_else(|| panic!("expected Conditional operator in {full_tree:?}"));
+    assert_eq!(cond.metrics.as_ref().and_then(|m| m.rows), Some(200));
+
+    let limited = conn
+        .query(
+            "PROFILE UNWIND range(1, 10000) AS i \
+             RETURN i \
+             NEXT \
+             WHEN i % 2 = 0 THEN RETURN i AS x \
+             NEXT \
+             RETURN x LIMIT 5",
+        )
+        .unwrap();
+    let limited_tree = plan(&limited);
+    let unwind = find_node(limited_tree, "Unwind")
+        .unwrap_or_else(|| panic!("expected Unwind operator in {limited_tree:?}"));
+    let unwind_rows = unwind
+        .metrics
+        .as_ref()
+        .and_then(|m| m.rows)
+        .unwrap_or(u64::MAX);
+    assert!(
+        unwind_rows <= 2048,
+        "early LIMIT must stop upstream Unwind within bounded batches (<= 2048 of 10000), saw {unwind_rows}; tree: {limited_tree:#?}"
     );
 }

@@ -26,7 +26,7 @@ mod shared;
 use super::seeded_body::CallImports;
 use body_entry::execute_query_scoped;
 
-pub(in crate::exec) use conditional::exec_conditional;
+pub(in crate::exec) use conditional::{eval_conditional_grouped_into, eval_conditional_into};
 pub(crate) use feed::{call_subquery_feed_over, exec_call_subquery};
 pub(crate) use in_transactions::exec_call_in_transactions;
 #[cfg(test)]
@@ -431,6 +431,14 @@ pub(crate) fn concluding_part_result(
 ) -> Result<QueryResult> {
     if let Some(result) = last_result {
         return Ok(result);
+    }
+    if let Some(Clause::Conditional { branches, .. }) = clauses.last() {
+        let columns = relate_planner::conditional_declared_columns(branches)?;
+        if !columns.is_empty() {
+            let data = super::materialize_rows_strict(rows, &columns)?;
+            return Ok(QueryResult::intermediate(columns, data, stats));
+        }
+        return Ok(QueryResult::intermediate(Vec::new(), Vec::new(), stats));
     }
     let columns = concluding_call_columns(graph, clauses, rows, part_scope)?;
     if !columns.is_empty() {

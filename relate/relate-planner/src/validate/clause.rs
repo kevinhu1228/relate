@@ -692,10 +692,15 @@ pub(super) fn check_conditional_clause(
             ));
         }
     }
-    let next: Env = expected
+    let mut next: Env = expected
         .iter()
         .map(|name| (name.clone(), Binding::Value))
         .collect();
+    for import in &scope.imports {
+        if let Some(binding) = scope.env.get(import) {
+            next.entry(import.clone()).or_insert(*binding);
+        }
+    }
     scope.advance_projection(next, &expected);
 
     Ok(())

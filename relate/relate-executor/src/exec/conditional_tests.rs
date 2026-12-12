@@ -177,8 +177,8 @@ fn when_in_a_next_chain_sees_a_property_its_predecessor_removed() {
     assert_eq!(integers(&sized, "c"), vec![0]);
 }
 
-/// The conditional's output is grouped by branch in written order, not in
-/// driving-row order (Neo4j's observed order).
+/// A multi-branch conditional with an order-sensitive consumer preserves
+/// branch-grouped output order (ADR-0883 §2 fallback).
 #[test]
 fn when_in_a_next_chain_groups_its_output_by_branch() {
     let graph = seeded("CREATE (:L1 {x: 1}), (:L1 {x: 2}), (:L2 {x: 3})");
@@ -191,8 +191,6 @@ fn when_in_a_next_chain_groups_its_output_by_branch() {
          ELSE RETURN \"tiny number\" AS msg",
     )
     .unwrap();
-    // Branch-major in written order, not the ascending driving-row order
-    // (Neo4j's observed conditional output order).
     assert_eq!(
         strings(&result, "msg"),
         vec!["large number", "small number", "tiny number"]
@@ -445,4 +443,107 @@ fn a_charged_conditional_output_still_builds_under_a_cap_it_fits() {
     assert_eq!(result.rows[0][0], Value::Int(1001));
     assert_eq!(result.rows[199][0], Value::Int(1200));
     assert_eq!(result.rows[200][0], Value::Int(2001));
+}
+
+/// ADR-0883: a read-only conditional feeding a folding `NEXT` stage streams in
+/// bounded batches, so peak workspace memory stays independent of `N` under a
+/// tight `expression_memory_limit` (where draining `N` rows would refuse).
+#[test]
+fn streaming_conditional_memory_is_independent_of_input_count() {
+    let mut graph = Graph::default();
+    // 2 MiB cap: holding 40_000 rows (~32 MiB) would refuse immediately.
+    graph.configure_expression_memory_limit(Some(2 << 20));
+    for n in [10_000i64, 40_000i64] {
+        let query = format!(
+            "UNWIND range(1, {n}) AS i \
+             RETURN i \
+             NEXT \
+             WHEN i % 2 = 0 THEN RETURN i AS x \
+             ELSE RETURN -i AS x \
+             NEXT \
+             RETURN count(*) AS c, sum(x) AS s"
+        );
+        let result = exec_cypher(&graph, &query);
+        assert_eq!(integers(&result, "c"), vec![n]);
+        // Even - odd pairs: (-1 + 2) + (-3 + 4) + ... = n / 2.
+        assert_eq!(integers(&result, "s"), vec![n / 2]);
+    }
+}
+
+/// ADR-0883: a downstream `LIMIT` stops pulling from a single-branch streaming
+/// conditional early without exhausting the upstream generator.
+#[test]
+fn streaming_conditional_stops_early_under_limit() {
+    let mut graph = Graph::default();
+    graph.configure_expression_memory_limit(Some(2 << 20));
+    let result = exec_cypher(
+        &graph,
+        "UNWIND range(1, 50_000) AS i \
+         RETURN i \
+         NEXT \
+         WHEN i % 2 = 0 THEN RETURN i AS x \
+         NEXT \
+         RETURN x LIMIT 5",
+    );
+    assert_eq!(integers(&result, "x"), vec![2, 4, 6, 8, 10]);
+}
+
+/// Fused `WHEN ... NEXT ...` inside a `CALL (x)` importing subquery preserves
+/// the imported variable `x` across the fused conditional clause.
+#[test]
+fn fused_conditional_in_importing_call_preserves_imports() {
+    let graph = Graph::default();
+    let result = exec_cypher(
+        &graph,
+        "UNWIND [1, 2, 3] AS x \
+         CALL (x) { \
+           WHEN x > 1 THEN RETURN x * 10 AS y \
+           ELSE RETURN 0 AS y \
+           NEXT \
+           RETURN x + y AS z \
+         } \
+         RETURN z ORDER BY z",
+    );
+    assert_eq!(integers(&result, "z"), vec![1, 22, 33]);
+}
+
+/// ADR-0883: null predicates and missing `ELSE` skip untaken rows cleanly in
+/// input-row order.
+#[test]
+fn streaming_conditional_skips_null_and_unmatched_without_else() {
+    let graph = Graph::default();
+    let result = exec_cypher(
+        &graph,
+        "UNWIND [1, null, 2, 3, null, 4] AS i \
+         RETURN i \
+         NEXT \
+         WHEN i % 2 = 0 THEN RETURN i * 10 AS x \
+         NEXT \
+         RETURN x",
+    );
+    assert_eq!(integers(&result, "x"), vec![20, 40]);
+}
+
+/// Multi-branch `WHEN`/`ELSE` followed by `ORDER BY` + `collect(...)` must not
+/// stream in input order because `collect` observes the branch-grouped order.
+#[test]
+fn multi_branch_conditional_with_order_by_and_collect_keeps_branch_order() {
+    let graph = Graph::default();
+    let result = exec_cypher(
+        &graph,
+        "UNWIND [1, 2, 3, 4] AS i \
+         RETURN i \
+         NEXT \
+         WHEN i % 2 = 0 THEN RETURN 'g' AS k, i AS x \
+         ELSE RETURN 'g' AS k, -i AS x \
+         NEXT \
+         RETURN k, collect(x) AS xs ORDER BY k",
+    );
+    assert_eq!(
+        result.rows,
+        vec![vec![
+            Value::String("g".into()),
+            Value::List(vec![Value::Int(2), Value::Int(4), Value::Int(-1), Value::Int(-3),].into(),),
+        ]]
+    );
 }

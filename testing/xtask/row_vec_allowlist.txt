@@ -2,7 +2,6 @@
 # Remove a line when its fn is gone or streams; never add one without a reason.
 exec/aggregate/group.rs::finish # emits one row per group, bounded by the group map the aggregation already holds and charges
 exec/aggregate/group.rs::aggregate_ex # the aggregate landing's group rows, bounded by the group map the aggregation already holds and charges
-exec/call/conditional.rs::exec_conditional # projection/filter stage materializes its rows; to be replaced by streaming
 exec/call/mod.rs::call_subquery_row # projection/filter stage materializes its rows; to be replaced by streaming
 exec/call/mod.rs::row_product # one outer row's product: the allowlisted call_subquery_row plus the OPTIONAL empty-body pad — per-row bounded, the one tail both per-row consumers share (ADR-0669)
 exec/call/feed.rs::exec_call_subquery # the CALL product's materializing form for a consumer it cannot be parked for: the feed spine's `materialize` charges the staged rows, mirroring `exec_load_csv`

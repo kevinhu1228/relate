@@ -49,25 +49,20 @@ impl<'q> ConditionalBranches<'q> {
             .chain(std::iter::once(else_query))
     }
 
-    /// The bucket/index space over the branch set: one slot per `WHEN`
-    /// branch plus the `ELSE` slot, whether or not an `ELSE` is present.
-    /// The one home of that arithmetic, so no consumer copies it from the
-    /// raw halves.
-    pub(in crate::exec) fn bucket_count(&self) -> usize {
-        self.else_index() + 1
-    }
-
-    /// The `ELSE` body's bucket index: one past the last `WHEN` slot —
-    /// the single spelling of the index space every bucket consumer
-    /// (sizing, the taken-branch walk) reads.
-    pub(in crate::exec) fn else_index(&self) -> usize {
-        self.branches.len()
-    }
-
     /// The raw halves, for the planner's own derivations
     /// ([`relate_planner::conditional_declared_columns`]) and the
     /// predicate walk, which still take them as a pair.
     pub(in crate::exec) fn raw(&self) -> (&'q [(Expr, Query)], Option<&'q Query>) {
         (self.branches, self.else_query)
+    }
+
+    /// Bucket index of the `ELSE` branch (`branches.len()`), when present.
+    pub(in crate::exec) fn else_index(&self) -> usize {
+        self.branches.len()
+    }
+
+    /// Total number of per-branch buckets (`branches.len() + else`).
+    pub(in crate::exec) fn bucket_count(&self) -> usize {
+        self.branches.len() + usize::from(self.else_query.is_some())
     }
 }

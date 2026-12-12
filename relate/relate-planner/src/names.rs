@@ -89,31 +89,32 @@ pub fn query_with_persistent_imports(query: &Query, imported: &[String]) -> Quer
 /// recurses into each branch body's own stage (REL8-2028: `EXISTS { WHEN …
 /// THEN … NEXT RETURN <import> … }`).
 fn push_imports_through_stage(part: &mut SingleQuery, imported: &[String], exports: bool) {
-    for clause in &mut part.clauses {
-        if let Clause::With { items, .. } = clause {
-            push_missing_imports(items, imported);
+    let last_idx = part.clauses.len().saturating_sub(1);
+    for (idx, clause) in part.clauses.iter_mut().enumerate() {
+        match clause {
+            Clause::With { items, .. } => push_missing_imports(items, imported),
+            Clause::Conditional {
+                branches,
+                else_query,
+            } if idx < last_idx || exports => {
+                let bodies = branches
+                    .iter_mut()
+                    .map(|(_, body)| body)
+                    .chain(else_query.iter_mut().map(|body| &mut **body));
+                for body in bodies {
+                    for part in &mut body.parts {
+                        push_imports_through_stage(part, imported, true);
+                    }
+                }
+            }
+            _ => {}
         }
     }
     if !exports {
         return;
     }
-    match part.clauses.last_mut() {
-        Some(Clause::Return { items, .. }) => push_missing_imports(items, imported),
-        Some(Clause::Conditional {
-            branches,
-            else_query,
-        }) => {
-            let bodies = branches
-                .iter_mut()
-                .map(|(_, body)| body)
-                .chain(else_query.iter_mut().map(|body| &mut **body));
-            for body in bodies {
-                for part in &mut body.parts {
-                    push_imports_through_stage(part, imported, true);
-                }
-            }
-        }
-        _ => {}
+    if let Some(Clause::Return { items, .. }) = part.clauses.last_mut() {
+        push_missing_imports(items, imported);
     }
 }
 
@@ -224,7 +225,7 @@ pub(crate) fn part_output_names(
                 return Ok(out);
             }
             Clause::Conditional { branches, .. } => {
-                return conditional_output_names(branches, names, excluded_imports)
+                names = conditional_output_names(branches, names, excluded_imports)?;
             }
             Clause::Finish => return Ok(Vec::new()),
             other => {
@@ -247,7 +248,7 @@ pub(crate) fn part_output_names(
         Some(Clause::CallSubquery { query, .. }) if query.projects_columns() => {
             Ok(trailing_call_added)
         }
-        Some(Clause::Catalog(_)) => Ok(names),
+        Some(Clause::Catalog(_)) | Some(Clause::Conditional { .. }) => Ok(names),
         _ => Ok(Vec::new()),
     }
 }

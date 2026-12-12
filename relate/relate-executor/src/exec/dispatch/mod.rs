@@ -28,8 +28,8 @@ use zero_row::ZeroRowSkipPlan;
 use super::aggregate::Aggregation;
 use super::batch_tail::generator_seeded_tail;
 use super::call::{
-    call_subquery_feed_over, exec_call_in_transactions, exec_call_subquery, exec_conditional,
-    SubquerySpec,
+    call_subquery_feed_over, eval_conditional_grouped_into, eval_conditional_into,
+    exec_call_in_transactions, exec_call_subquery, SubquerySpec,
 };
 use super::catalog::{catalog_result, execute_catalog};
 use super::catalog_show::show_indexes_result;
@@ -522,16 +522,52 @@ impl<'a> ClauseLoop<'a, '_, '_> {
                 branches,
                 else_query,
             } => {
-                let (new_rows, result) = exec_conditional(
-                    graph,
-                    stream.drain()?,
-                    &ConditionalBranches::new(branches, else_query.as_deref()),
-                    params,
-                    qctx,
-                    current_scope(&self.working, self.base_scope),
-                )?;
-                self.last_result = Some(result);
-                RowStream::held(new_rows)
+                let cond_branches = ConditionalBranches::new(branches, else_query.as_deref());
+                let part_scope = current_scope(&self.working, self.base_scope);
+                let carry_scope = i + 1 < clauses.len();
+                let single_branch = branches.len() == 1 && else_query.is_none();
+                let streams = !crate::exec::evidence::clause_evidence(clause).writes
+                    && (single_branch
+                        || conditional_follower_order_insensitive(clauses.get(i + 1)));
+                if !streams {
+                    let input = stream.drain()?;
+                    let mut out = Vec::new();
+                    eval_conditional_grouped_into(
+                        graph,
+                        input,
+                        &cond_branches,
+                        params,
+                        qctx,
+                        part_scope,
+                        &mut out,
+                    )?;
+                    if carry_scope {
+                        part_scope.carry_into(&mut out);
+                    }
+                    RowStream::held(out)
+                } else {
+                    let outer_scope = part_scope.to_owned_scope();
+                    let mapped = stream.map_batches(
+                        move |batch| {
+                            let mut out = Vec::new();
+                            eval_conditional_into(
+                                graph,
+                                batch,
+                                &cond_branches,
+                                params,
+                                qctx,
+                                Scope::from(outer_scope.as_ref()),
+                                &mut out,
+                            )?;
+                            if carry_scope {
+                                Scope::from(outer_scope.as_ref()).carry_into(&mut out);
+                            }
+                            Ok(out)
+                        },
+                        record,
+                    );
+                    defer_produced(mapped, metrics_tick)
+                }
             }
             Clause::Foreach {
                 variable,
@@ -811,4 +847,44 @@ fn project_clause<'a>(
     let rows = project_rows(ctx, input, spec, inflate, scope)?;
     finish_parked_feed(facts, tick.as_mut());
     Ok(rows)
+}
+
+/// Whether the clause immediately following a multi-branch read-only
+/// `Clause::Conditional` is insensitive to incoming row order, so streaming in
+/// input-row order produces the same answer as branch-grouped order (ADR-0883):
+/// a projection without `WHERE` or order-sensitive aggregates (`collect`) that
+/// either sorts its output (`ORDER BY`) or performs an ungrouped aggregation
+/// (emitting at most one row, so group landing order is not observable).
+fn conditional_follower_order_insensitive(next: Option<&Clause>) -> bool {
+    let Some(fields) = next.and_then(ProjectionFields::from_clause) else {
+        return false;
+    };
+    if fields.where_clause.is_some() {
+        return false;
+    }
+    if fields
+        .items
+        .iter()
+        .any(|item| expr_has_order_sensitive_aggregate(&item.expr))
+    {
+        return false;
+    }
+    let ungrouped_aggregate = fields.group_by.is_none_or(<[relate_ir::Expr]>::is_empty)
+        && !fields.items.is_empty()
+        && fields
+            .items
+            .iter()
+            .all(|item| crate::eval::is_agg_expr(&item.expr));
+    !fields.order.is_empty() || ungrouped_aggregate
+}
+
+fn expr_has_order_sensitive_aggregate(expr: &relate_ir::Expr) -> bool {
+    expr.any(&mut |node| {
+        matches!(
+            node,
+            relate_ir::Expr::Function { name, .. }
+                if name.with_str(relate_ir::classify_aggregate)
+                    == Some(relate_ir::AggregateKind::Collect)
+        )
+    })
 }

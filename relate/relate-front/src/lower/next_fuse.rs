@@ -6,9 +6,8 @@
 //! stage that holds its rows and clones them into the next stage's seeds.
 //! Stages that cannot fuse keep their own stage: a UNION on either side
 //! (the parts share one seed bag), a stage that ends without a `RETURN`
-//! (the ADR-0287 unit-output seeding), and a next stage opening on a
-//! conditional (per-row branch state) or a `USE` (which must open a
-//! statement).
+//! or row-producing `WHEN`/`ELSE` (the ADR-0287 unit-output seeding), or a
+//! next stage opening on `USE` (which must open a statement).
 
 use relate_ir as mdb;
 
@@ -24,13 +23,12 @@ pub(super) fn fuse_next_returns(mut query: mdb::Query) -> mdb::Query {
 }
 
 /// Whether `query`'s boundary to its next stage fuses: one part each side,
-/// the stage ends in a `RETURN` whose every column is named by the `WITH`
-/// rules (an alias, or a canonical name — a bare variable or map
-/// projection), and the next stage does not open on a clause that must
-/// stay first in its statement or evaluates per row. An unaliased
-/// expression stays a stage boundary, so the planner's NEXT-tail
-/// refusal ("expression in RETURN followed by NEXT must use AS") still
-/// fires on it.
+/// the stage ends in a `RETURN` (or a row-producing `WHEN`/`ELSE`) whose
+/// every column is named by the `WITH` rules (an alias, or a canonical name —
+/// a bare variable or map projection), and the next stage does not open on
+/// `USE`. An unaliased expression stays a stage boundary, so the planner's
+/// NEXT-tail refusal ("expression in RETURN followed by NEXT must use AS")
+/// still fires on it.
 fn boundary_is_fusable(query: &mdb::Query) -> bool {
     let (Some(next), [part]) = (query.next.as_deref(), query.parts.as_slice()) else {
         return false;
@@ -50,18 +48,71 @@ fn boundary_is_fusable(query: &mdb::Query) -> bool {
     {
         return false;
     }
-    let Some(mdb::Clause::Return { items, .. }) = part.clauses.last() else {
+    let next_opens_clean = !matches!(next_part.clauses.first(), Some(mdb::Clause::Use { .. }));
+    if !next_opens_clean {
         return false;
-    };
-    let named = items.iter().all(|item| {
+    }
+    match part.clauses.last() {
+        Some(mdb::Clause::Return { items, .. }) => items_all_named(items),
+        Some(mdb::Clause::Conditional {
+            branches,
+            else_query,
+        }) => {
+            // Statement-level VALUE definitions check NEXT-tail rebinding
+            // across stage boundaries (GQL VALUE rule 2), so keep the boundary
+            // when `query.value_defs` is non-empty.
+            if !query.value_defs.is_empty() {
+                return false;
+            }
+            // Only row-producing conditionals with named terminal returns fuse
+            // into the following stage; unit-output conditionals keep their
+            // ADR-0287 stage boundary so they seed one row.
+            let mut has_any = false;
+            for (_, body) in branches {
+                has_any = true;
+                if !conditional_branch_fusable_to_next(body) {
+                    return false;
+                }
+            }
+            if let Some(body) = else_query.as_deref() {
+                if !conditional_branch_fusable_to_next(body) {
+                    return false;
+                }
+            }
+            has_any
+        }
+        _ => false,
+    }
+}
+
+fn items_all_named(items: &[mdb::Projection]) -> bool {
+    items.iter().all(|item| {
         !matches!(item.expr, mdb::Expr::Star)
             && (item.alias.is_some() || mdb::canonical_name(&item.expr).is_some())
-    });
-    named
-        && !matches!(
-            next_part.clauses.first(),
-            Some(mdb::Clause::Conditional { .. } | mdb::Clause::Use { .. })
-        )
+    })
+}
+
+fn conditional_branch_fusable_to_next(body: &mdb::Query) -> bool {
+    let final_stage = body.final_stage();
+    if final_stage.parts.is_empty() {
+        return false;
+    }
+    final_stage.parts.iter().all(|p| match p.clauses.last() {
+        Some(mdb::Clause::Return { items, .. }) => items_all_named(items),
+        Some(mdb::Clause::Conditional {
+            branches,
+            else_query,
+        }) => {
+            !branches.is_empty()
+                && branches
+                    .iter()
+                    .all(|(_, b)| conditional_branch_fusable_to_next(b))
+                && else_query
+                    .as_deref()
+                    .is_none_or(conditional_branch_fusable_to_next)
+        }
+        _ => false,
+    })
 }
 
 /// Fuse `query`'s next stage into its one part when the boundary is
@@ -71,7 +122,7 @@ fn fuse_one(query: &mut mdb::Query) -> bool {
         return false;
     }
     let part = &mut query.parts[0];
-    let Some(mdb::Clause::Return {
+    if let Some(mdb::Clause::Return {
         distinct,
         group_by,
         items,
@@ -81,23 +132,22 @@ fn fuse_one(query: &mut mdb::Query) -> bool {
     }) = part
         .clauses
         .pop_if(|c| matches!(c, mdb::Clause::Return { .. }))
-    else {
-        return false;
-    };
+    {
+        part.clauses.push(mdb::Clause::With {
+            distinct,
+            group_by,
+            items,
+            order,
+            skip,
+            where_clause: None,
+            limit,
+            origin: mdb::WithOrigin::Explicit,
+        });
+    }
     let mut next = *query
         .next
         .take()
         .expect("a fusable boundary has a next stage");
-    part.clauses.push(mdb::Clause::With {
-        distinct,
-        group_by,
-        items,
-        order,
-        skip,
-        where_clause: None,
-        limit,
-        origin: mdb::WithOrigin::Explicit,
-    });
     part.clauses.extend(next.parts.remove(0).clauses);
     query.next = next.next.take();
     true
@@ -172,14 +222,29 @@ mod tests {
             "CREATE (n:N) NEXT MATCH (m) RETURN m",
             // A `USE` must be the first clause of its statement.
             "RETURN 1 AS a NEXT USE neo4j RETURN a AS b",
-            // A conditional next stage evaluates per row.
-            "RETURN 1 AS a NEXT WHEN a > 0 THEN { RETURN 1 AS x } ELSE { RETURN 2 AS x }",
+            // A unit-output conditional keeps its ADR-0287 stage boundary so
+            // it seeds one row into the following NEXT stage.
+            "WHEN true THEN CREATE (:B) NEXT RETURN 1 AS x",
             // Braced VALUE definitions isolate their stage from fusion.
             "{ VALUE x = 1 RETURN 2 AS a } NEXT RETURN a",
             "RETURN 2 AS a NEXT { VALUE y = 3 RETURN a + y AS b }",
         ] {
             assert!(lowered(cypher).next.is_some(), "{cypher}");
         }
+    }
+
+    #[test]
+    fn row_producing_conditional_fuses_both_next_boundaries() {
+        let q = lowered(
+            "UNWIND range(1, 5) AS i RETURN i NEXT \
+             WHEN i % 2 = 0 THEN RETURN i AS x ELSE RETURN -i AS x \
+             NEXT RETURN count(*) AS c",
+        );
+        assert!(q.next.is_none());
+        assert_eq!(
+            clause_kinds(&q.parts[0]),
+            ["other", "with", "other", "return"]
+        );
     }
 
     #[test]

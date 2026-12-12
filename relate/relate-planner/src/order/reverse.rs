@@ -14,29 +14,39 @@ fn reversible_var_length_rel(qpp: &QuantifiedPathPattern) -> Option<&RelPattern>
         .filter(|r| r.variable.is_none() && r.properties.is_none() && r.where_clause.is_none())
 }
 
-/// Decompose a reversible single-quantifier `elements`-backed chain
-/// `[Node, Quantified(qpp), Node]` (with no path-level GPM features) into its
-/// `(first, rel, last)` parts. Multi-step mixed chains stay on
-/// `order/junction.rs` so junction splitting and mid-node predicate pruning
-/// keep their written orientation.
-fn reversible_element_parts(
-    path: &PathPattern,
-) -> Option<(&NodePattern, &RelPattern, &NodePattern)> {
-    if path.has_path_level_gpm() {
-        return None;
+/// Whether `path` is a reversible `elements`-backed chain of alternating
+/// `[Node, Rel | Quantified, Node, ...]` (at least one hop, no path-level GPM
+/// features, no named variable-length relationships, and every quantified group
+/// reducible to an unnamed implicit variable-length relationship).
+///
+/// Covers both lone quantified segments (`(a)-[:R*0..3]->(b)`) and multi-step
+/// mixed fixed + variable-length chains
+/// (`(p:Product)-[:HAS_INGREDIENT]->(:Ingredient)-[:IS_A*0..3]->(i)`).
+pub(super) fn has_reversible_quantified_elements(path: &PathPattern) -> bool {
+    if path.has_path_level_gpm() || path.elements.len() < 3 || path.elements.len().is_multiple_of(2)
+    {
+        return false;
     }
-    let [PatternElement::Node(first), PatternElement::Quantified(qpp), PatternElement::Node(last)] =
-        path.elements.as_slice()
-    else {
-        return None;
-    };
-    let rel = reversible_var_length_rel(qpp)?;
-    Some((first, rel, last))
-}
-
-/// Whether `path` is a reversible single-quantifier `elements`-backed chain.
-fn has_reversible_quantified_elements(path: &PathPattern) -> bool {
-    reversible_element_parts(path).is_some()
+    if !path.nodes.is_empty()
+        && (path.elements.len() != path.nodes.len() + path.rels.len()
+            || path
+                .rels
+                .iter()
+                .any(|rel| rel.var_length && rel.variable.is_some()))
+    {
+        return false;
+    }
+    path.elements.iter().enumerate().all(|(i, el)| {
+        if i % 2 == 0 {
+            matches!(el, PatternElement::Node(_))
+        } else {
+            match el {
+                PatternElement::Relationship(rel) => !(rel.var_length && rel.variable.is_some()),
+                PatternElement::Quantified(qpp) => reversible_var_length_rel(qpp).is_some(),
+                PatternElement::Node(_) => false,
+            }
+        }
+    })
 }
 
 /// The first and last node patterns of `path`, reading the compact `nodes`
@@ -192,14 +202,60 @@ pub fn reverse_path(path: &mut PathPattern) {
     }
 }
 
-/// Extract the hop for a reversible single-quantifier `elements`-backed pattern
-/// (`[Node, Quantified(qpp), Node]`) so `direction_cost` can price both
-/// orientations with the same `walk_cost` and `walk_uncertainty` model used
-/// for compact patterns.
-pub(super) fn element_hops(path: &PathPattern, reversed: bool) -> Option<Hop<'_>> {
-    let (first, rel, last) = reversible_element_parts(path)?;
-    let seed = if reversed { last } else { first };
-    Some(Hop::new(seed, rel, seed_on_rel_start(rel, reversed)))
+/// Oriented hop iterator for a reversible `elements`-backed `PathPattern`
+/// (written or reversed) carrying its exact hop count via [`ExactSizeIterator`].
+pub(super) struct ElementHops<'a> {
+    elements: &'a [PatternElement],
+    next_hop: usize,
+    hop_count: usize,
+    reversed: bool,
+}
+
+impl<'a> Iterator for ElementHops<'a> {
+    type Item = Hop<'a>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.next_hop >= self.hop_count {
+            return None;
+        }
+        let k = self.next_hop;
+        self.next_hop += 1;
+        let (node_idx, rel_idx) = if self.reversed {
+            let rel_idx = self.elements.len() - 2 - 2 * k;
+            (rel_idx + 1, rel_idx)
+        } else {
+            (2 * k, 2 * k + 1)
+        };
+        let PatternElement::Node(node) = &self.elements[node_idx] else {
+            return None;
+        };
+        let rel = match &self.elements[rel_idx] {
+            PatternElement::Relationship(rel) => rel,
+            PatternElement::Quantified(qpp) => reversible_var_length_rel(qpp)?,
+            PatternElement::Node(_) => return None,
+        };
+        Some(Hop::new(node, rel, seed_on_rel_start(rel, self.reversed)))
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        let rem = self.hop_count.saturating_sub(self.next_hop);
+        (rem, Some(rem))
+    }
+}
+
+impl ExactSizeIterator for ElementHops<'_> {}
+
+/// Oriented hop iterator for a reversible `elements`-backed `PathPattern`
+/// (written or reversed), so `direction_cost` can price both orientations with
+/// the same `walk_cost` and `score_multi_hop_work` model used for compact
+/// patterns.
+pub(super) fn element_hops(path: &PathPattern, reversed: bool) -> ElementHops<'_> {
+    ElementHops {
+        elements: &path.elements,
+        next_hop: 0,
+        hop_count: path.elements.len() / 2,
+        reversed,
+    }
 }
 
 /// Oriented hop iterator for a compact `PathPattern` (written or reversed)

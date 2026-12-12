@@ -185,6 +185,7 @@ mod match_strategy_explain;
 mod membership_index_large_list;
 mod merge_on_action_clauses;
 mod misc_tail_forms;
+mod mixed_chain_reverse_plan_shape;
 mod morsel_agg_driving_plan_shape;
 mod namespace;
 mod nested_aggregate_validation;

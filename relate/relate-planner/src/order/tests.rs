@@ -857,3 +857,80 @@ fn right_bound_quantified_and_var_length_patterns_reverse_to_bound_endpoint() {
         );
     }
 }
+
+#[test]
+fn right_bound_mixed_fixed_and_var_length_chains_reverse_to_bound_endpoint() {
+    let stats = Stub {
+        labels: &[("Product", 50_000), ("Ingredient", 1_300), ("Recall", 10)],
+        equals: &[("Ingredient", "id", "i0", 1)],
+        rels: &[("HAS_INGREDIENT", 200_000), ("IS_A", 1_260)],
+        ..Stub::EMPTY
+    };
+
+    // Cross-clause right-bound mixed chains (fixed hop followed by var-length /
+    // postfixed quantifier, and var-length followed by fixed hop) must reverse
+    // to seed at the bound endpoint `i`.
+    for query in [
+        "MATCH (i:Ingredient {id: 'i0'}) WITH DISTINCT i MATCH (p:Product)-[:HAS_INGREDIENT]->(:Ingredient)-[:IS_A*0..3]->(i) RETURN count(DISTINCT p)",
+        "MATCH (i:Ingredient {id: 'i0'}) WITH DISTINCT i MATCH (p:Product)-[:HAS_INGREDIENT]->(:Ingredient)-[:IS_A]->{0,3}(i) RETURN count(DISTINCT p)",
+        "MATCH (i:Ingredient {id: 'i0'}) WITH DISTINCT i MATCH (p:Product)-[:IS_A*1..2]->(:Ingredient)-[:HAS_INGREDIENT]->(i) RETURN count(DISTINCT p)",
+    ] {
+        let stmt = relate_front::parse_and_lower(query).expect("parse");
+        let plan = plan_with_stats(stmt, &mut |_| false, &stats).expect("plan");
+        let second_match = match &plan.parts[0].clauses[2] {
+            relate_ir::Clause::Match { patterns, .. } => &patterns[0],
+            other => panic!("expected second MATCH for {query}, got {other:?}"),
+        };
+        let (first, last) = second_match.boundary_nodes().expect("boundary nodes");
+        assert_eq!(
+            first.variable.as_ref().map(ToString::to_string),
+            Some("i".to_string()),
+            "expected cross-clause {query} to reverse to bound i"
+        );
+        assert_eq!(
+            last.variable.as_ref().map(ToString::to_string),
+            Some("p".to_string()),
+            "expected cross-clause {query} to end at p"
+        );
+    }
+
+    // Inline right-bound mixed chain also reverses to the selective endpoint `i`.
+    for query in [
+        "MATCH (p:Product)-[:HAS_INGREDIENT]->(:Ingredient)-[:IS_A*0..3]->(i:Ingredient {id: 'i0'}) RETURN count(DISTINCT p)",
+        "MATCH (p:Product)-[:HAS_INGREDIENT]->(:Ingredient)-[:IS_A]->{0,3}(i:Ingredient {id: 'i0'}) RETURN count(DISTINCT p)",
+    ] {
+        let patterns = patterns_of(query, &stats);
+        let (first, last) = patterns[0].boundary_nodes().expect("boundary nodes");
+        assert_eq!(
+            first.variable.as_ref().map(ToString::to_string),
+            Some("i".to_string()),
+            "expected inline {query} to reverse to selective i"
+        );
+        assert_eq!(
+            last.variable.as_ref().map(ToString::to_string),
+            Some("p".to_string()),
+            "expected inline {query} to end at p"
+        );
+    }
+
+    // Named paths, named var-length rels, and cross-variable inline WHERE
+    // predicates on mixed chains remain locked in written order.
+    for locked in [
+        "MATCH (i:Ingredient {id: 'i0'}) WITH DISTINCT i MATCH path = (p:Product)-[:HAS_INGREDIENT]->(:Ingredient)-[:IS_A*0..3]->(i) RETURN count(path)",
+        "MATCH (i:Ingredient {id: 'i0'}) WITH DISTINCT i MATCH (p:Product)-[:HAS_INGREDIENT]->(:Ingredient)-[r:IS_A*0..3]->(i) RETURN count(r)",
+        "MATCH (i:Ingredient {id: 'i0'}) WITH DISTINCT i MATCH (p:Product)-[:HAS_INGREDIENT]->(m:Ingredient WHERE m.id = p.id)-[:IS_A*0..3]->(i) RETURN count(p)",
+    ] {
+        let stmt = relate_front::parse_and_lower(locked).expect("parse");
+        let plan = plan_with_stats(stmt, &mut |_| false, &stats).expect("plan");
+        let second_match = match &plan.parts[0].clauses[2] {
+            relate_ir::Clause::Match { patterns, .. } => &patterns[0],
+            other => panic!("expected second MATCH for {locked}, got {other:?}"),
+        };
+        let (first, _) = second_match.boundary_nodes().expect("boundary nodes");
+        assert_eq!(
+            first.variable.as_ref().map(ToString::to_string),
+            Some("p".to_string()),
+            "expected locked mixed chain {locked} to stay in written order"
+        );
+    }
+}

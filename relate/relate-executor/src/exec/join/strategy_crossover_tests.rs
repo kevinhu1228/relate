@@ -195,9 +195,12 @@ fn junction_split_shape_a_engages_with_parity_and_fewer_db_hits() {
 
     let joined_hits: u64 = joined_records.iter().map(|r| r.reads.total()).sum();
     let baseline_hits: u64 = baseline_records.iter().map(|r| r.reads.total()).sum();
+    // Both junction-split and the reversed FrontierNfa baseline (REL8-3445)
+    // seed from the selective `i:Interest` endpoint instead of scanning all
+    // 500 `:Person` nodes (~15,000+ db_hits unreversed).
     assert!(
-        joined_hits * 5 < baseline_hits,
-        "junction-split db_hits ({joined_hits}) must be dramatically lower than baseline ({baseline_hits})"
+        joined_hits < 5_000 && baseline_hits < 5_000,
+        "both junction-split ({joined_hits}) and reversed baseline ({baseline_hits}) must avoid the full Person scan"
     );
 }
 

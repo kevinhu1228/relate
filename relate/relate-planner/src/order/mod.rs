@@ -38,7 +38,9 @@ pub use junction::{
     reverse_varlen_leg, split_junction_legs, JunctionSplitPoint,
 };
 pub use reverse::{can_reverse_path, reverse_path};
-use reverse::{compact_hops, element_hops, path_endpoints, reversal_safe};
+use reverse::{
+    compact_hops, element_hops, has_reversible_quantified_elements, path_endpoints, reversal_safe,
+};
 pub use selectivity::SelectivityBucket;
 pub use strategy::{
     evaluate_cross_clause_cost, CrossClauseCost, CrossClauseSearchEnd, MatchStrategy,
@@ -305,7 +307,10 @@ fn direction_cost(
     stats: &dyn PatternStats,
 ) -> DirectionCost {
     if path.nodes.is_empty() {
-        let Some(hop) = element_hops(path, reversed) else {
+        let Some((first, last)) = has_reversible_quantified_elements(path)
+            .then(|| path_endpoints(path))
+            .flatten()
+        else {
             return DirectionCost {
                 work: RANK_BARE,
                 walked: RANK_BARE,
@@ -314,8 +319,22 @@ fn direction_cost(
                 uncertainty: OrderedF64(1.0),
             };
         };
-        let estimate = endpoint_estimate(hop.node, bound, where_conjuncts.iter().copied(), stats);
-        let cost = score_output_walk(estimate, || std::iter::once(hop), stats);
+        let (seed, dest) = if reversed {
+            (last, first)
+        } else {
+            (first, last)
+        };
+        let estimate = endpoint_estimate(seed, bound, where_conjuncts.iter().copied(), stats);
+        let cost = if path.elements.len() / 2 >= 2 {
+            score_multi_hop_work(
+                estimate,
+                || element_hops(path, reversed),
+                endpoint_bound(dest, bound),
+                stats,
+            )
+        } else {
+            score_output_walk(estimate, || element_hops(path, reversed), stats)
+        };
         return direction_cost_from_walk(estimate, cost);
     }
     let (first, last) = path_endpoints(path).expect("nodes is non-empty");

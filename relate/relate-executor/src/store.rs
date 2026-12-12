@@ -138,7 +138,7 @@ impl LiveNode {
         let label_ids = labels.iter().map(|l| names.id(interner, l)).collect();
         Self::with(
             label_ids,
-            CompactProps::from_map_ref(interner, names, properties),
+            CompactProps::from_map_ref_exact(interner, names, properties),
         )
     }
 

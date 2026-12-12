@@ -193,6 +193,11 @@ fn print_census(c: &HeapCensus) {
         ),
     );
     line(
+        "  of which prop vecs (capacity)",
+        c.node_prop_heap_bytes,
+        format!("{} props", c.node_props),
+    );
+    line(
         "rel slot array",
         c.rel_slot_bytes,
         format!(

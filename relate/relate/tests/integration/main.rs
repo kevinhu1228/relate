@@ -255,6 +255,7 @@ mod rel8_2700_relink_delete;
 mod rel8_2704_negated_label_index_seek;
 mod rel8_2951_exists_unbounded_profile;
 mod rel8_3167_empty_group_by_next;
+mod restore_exact_props;
 mod return_item_column_names;
 mod return_sharing;
 mod round_precision;

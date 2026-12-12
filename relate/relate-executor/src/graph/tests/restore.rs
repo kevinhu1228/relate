@@ -694,3 +694,77 @@ fn install_graph_type_refuses_an_empty_or_unparseable_spec() {
     assert_eq!(graph.graph_type_spec().unwrap(), None);
     assert!(graph.named_constraints().is_empty());
 }
+
+/// The physical census reads real capacity: a restored node holds exactly
+/// its properties, a live-created one the reserved ladder, while the
+/// logical record account (a length-only model) is the same for both.
+#[cfg(feature = "research")]
+#[test]
+fn restored_node_prop_vectors_are_exact_fit_in_the_physical_census() {
+    use crate::test_support::{ladder_probe_props as props, LADDER_PROBE_COUNTS as COUNTS};
+    let restored = Graph::default();
+    let live = Graph::default();
+    let rows = COUNTS
+        .iter()
+        .enumerate()
+        .map(|(id, &n)| Node {
+            id: id as NodeId,
+            labels: Arc::new(vec!["N".into()]),
+            properties: relate_core::PropertyMap::share(props(n)),
+        })
+        .collect::<Vec<_>>();
+    restored.load_checkpoint_nodes(&rows).unwrap();
+    live.begin_write().unwrap();
+    for &n in &COUNTS {
+        live.create_node(vec!["N".into()], props(n)).unwrap();
+    }
+    live.commit_write();
+
+    let slot = (4 + std::mem::size_of::<Value>()) as u64;
+    let exact: u64 = COUNTS.iter().map(|&n| n as u64 * slot).sum();
+    let reserved: u64 = COUNTS
+        .iter()
+        .map(|&n| crate::memory::reserved_len(n) as u64 * slot)
+        .sum();
+    let (r, l) = (restored.heap_census(), live.heap_census());
+    assert_eq!(r.node_prop_heap_bytes, exact);
+    assert_eq!(l.node_prop_heap_bytes, reserved);
+    assert!(reserved > exact, "the COUNTS include non-powers of two");
+    assert_eq!(
+        l.node_prop_heap_bytes - r.node_prop_heap_bytes,
+        COUNTS
+            .iter()
+            .map(|&n| (crate::memory::reserved_len(n) - n) as u64 * slot)
+            .sum::<u64>()
+    );
+    // The account model is unchanged: restored records are charged reserved.
+    assert_eq!(r.node_record_bytes, l.node_record_bytes);
+    assert_eq!(r.node_props, l.node_props);
+}
+
+/// A first write to a restored exact-fit node keeps every property.
+#[test]
+fn writing_a_restored_exact_fit_node_keeps_its_properties() {
+    let g = Graph::default();
+    let props = (0..9)
+        .map(|i| (format!("k{i}"), Value::Int(i)))
+        .collect::<BTreeMap<_, _>>();
+    g.load_checkpoint_node(Node {
+        id: 0,
+        labels: Arc::new(vec!["N".into()]),
+        properties: relate_core::PropertyMap::share(props.clone()),
+    })
+    .unwrap();
+    g.set_commit_ts(1);
+    g.finish_restore();
+    g.begin_write().unwrap();
+    g.set_property_node(0, "extra", Value::Int(99));
+    g.commit_write();
+    let mut want = props;
+    want.insert("extra".into(), Value::Int(99));
+    let got = g.node(0).unwrap();
+    assert_eq!(got.properties.iter().count(), want.len());
+    for (k, v) in &want {
+        assert_eq!(got.properties.get(k), Some(v));
+    }
+}

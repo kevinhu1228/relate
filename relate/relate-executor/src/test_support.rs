@@ -11,6 +11,18 @@ use proptest::test_runner::Config as ProptestConfig;
 use relate_core::tokens::TokenLedger;
 use relate_core::Value;
 
+/// The property counts the restore tests probe: zero, and each side of the
+/// power-of-two reservation ladder up to its fifth rung.
+pub(crate) const LADDER_PROBE_COUNTS: [usize; 9] = [0, 1, 2, 3, 5, 8, 9, 16, 17];
+
+/// `n` integer properties `k00..`, the one row shape the restore tests
+/// build for each of [`LADDER_PROBE_COUNTS`].
+pub(crate) fn ladder_probe_props(n: usize) -> BTreeMap<String, Value> {
+    (0..n)
+        .map(|i| (format!("k{i:02}"), Value::Int(i as i64)))
+        .collect()
+}
+
 /// A string-keyed map from `&str` pairs — the config/row builder the test
 /// modules share (procedure rows, vector index configs), so no test tree
 /// re-spells it.

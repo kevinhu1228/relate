@@ -32,6 +32,12 @@ pub struct HeapCensus {
     pub node_slot_bytes: u64,
     pub node_chain_bytes: u64,
     pub node_record_bytes: u64,
+    /// Physical heap of the node property vectors, from their real
+    /// capacities — a reading beside `node_record_bytes` (already in
+    /// `physical_total`), not an addend. `node_record_bytes` charges the
+    /// length-only reserved model, so a restored (exact-fit) node reads
+    /// lower here.
+    pub node_prop_heap_bytes: u64,
     // ---- relationships ----
     pub rel_ids: usize,
     pub rel_dense_span: usize,
@@ -178,6 +184,7 @@ impl Graph {
             for v in vers.iter() {
                 c.node_record_bytes +=
                     memory::live_node_account_live(v.live, &self.interner, &charge);
+                c.node_prop_heap_bytes += v.live.props.heap_bytes();
                 c.node_label_refs += v.live.labels.len() as u64;
                 for (_kid, value) in v.live.props.iter() {
                     c.node_props += 1;

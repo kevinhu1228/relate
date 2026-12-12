@@ -1051,6 +1051,11 @@ RETURN [x IN range(1, 10) WHERE x % 2 = 0 | x * x] AS squares;
 -- Returns [4, 16, 36, 64, 100]
 ```
 
+There is no expression-local binding form (`LET` is a clause). A singleton
+comprehension such as `head([x IN [e] | f(x)])` works as one, but costs about
+2x the direct form in a hot loop (it builds a list and a scope per evaluation),
+so repeat the sub-expression where it is cheap.
+
 ### Map comprehensions and map addition
 
 Map comprehensions (CIP-272) project a list or map into a map --

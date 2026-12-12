@@ -20,6 +20,17 @@ pub(super) struct ValidationSlice {
     /// Number of ops in the slice; zero means nothing to validate.
     pub(super) ops: usize,
     pub(super) nodes: BTreeSet<NodeId>,
+    /// Nodes created or whose labels changed: every constraint of their
+    /// label re-checks them. A node touched only by property edits is not
+    /// here — see [`Self::node_needs_constraint_check`].
+    structural: Vec<NodeId>,
+    /// The property edits (`SET`/`REMOVE`) of the slice's nodes, ascending
+    /// by node id once classified: which keys each node's edits touched.
+    /// `structural` and `prop_edits` are sorted by [`Self::classify`] —
+    /// [`Self::node_needs_constraint_check`] binary-searches both — and are
+    /// plain vectors, not a per-node map, because every created node of a
+    /// bulk write passes through them.
+    prop_edits: Vec<(NodeId, String)>,
     pub(super) rels: BTreeSet<RelId>,
     /// Nodes that lost a label: the start/end of relationships whose
     /// endpoint-label constraint they may now break.
@@ -38,14 +49,17 @@ impl ValidationSlice {
         };
         for op in ops {
             match op {
-                RedoOp::CreateNode { id, .. }
-                | RedoOp::AddLabels { id, .. }
-                | RedoOp::SetNodeProp { id, .. }
-                | RedoOp::RemoveNodeProp { id, .. } => {
+                RedoOp::CreateNode { id, .. } | RedoOp::AddLabels { id, .. } => {
                     slice.nodes.insert(*id);
+                    slice.structural.push(*id);
+                }
+                RedoOp::SetNodeProp { id, key, .. } | RedoOp::RemoveNodeProp { id, key } => {
+                    slice.nodes.insert(*id);
+                    slice.prop_edits.push((*id, key.clone()));
                 }
                 RedoOp::RemoveLabels { id, .. } => {
                     slice.nodes.insert(*id);
+                    slice.structural.push(*id);
                     slice.label_loss.insert(*id);
                 }
                 RedoOp::CreateRel { id, .. }
@@ -76,7 +90,26 @@ impl ValidationSlice {
                 | RedoOp::OntologyDrop { .. } => {}
             }
         }
+        slice.structural.sort_unstable();
+        slice.prop_edits.sort_unstable();
         slice
+    }
+
+    /// Whether a node constraint over `properties` re-checks `id`: a node
+    /// created or relabelled in the slice always is; a node touched only by
+    /// property edits is only when an edited key is one of the constraint's
+    /// properties — every node-constraint kind reads the node's labels and
+    /// its own constrained properties, so an edit to any other key cannot
+    /// change its verdict.
+    pub(super) fn node_needs_constraint_check(&self, id: NodeId, properties: &[String]) -> bool {
+        if self.structural.binary_search(&id).is_ok() {
+            return true;
+        }
+        let first = self.prop_edits.partition_point(|(node, _)| *node < id);
+        self.prop_edits[first..]
+            .iter()
+            .take_while(|(node, _)| *node == id)
+            .any(|(_, key)| properties.contains(key))
     }
 
     /// Whether any entity the slice touched stays for a validator to

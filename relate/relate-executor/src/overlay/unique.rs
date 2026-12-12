@@ -53,12 +53,36 @@ pub(super) struct UniqueSpecs {
 }
 
 /// One entity's grouped property change (ADR-0765): its writes are judged
-/// together when the group closes, and `pending` records whether any of
-/// them called for the check.
-#[derive(Clone, Copy)]
+/// together when the group closes, and the group records what any of them
+/// reached — the property keys written, or the whole entity when a write
+/// was not a property set — so a group that wrote no constrained key checks
+/// nothing.
+#[derive(Clone)]
 pub(super) struct GroupedWrites {
     entity: EntityId,
-    pub(super) pending: bool,
+    keys: Vec<String>,
+    whole: bool,
+}
+
+impl GroupedWrites {
+    /// Record one write the group absorbed.
+    pub(super) fn absorb(&mut self, write: &UniqueWrite<'_>) {
+        match write {
+            UniqueWrite::Property(_, key) => {
+                if !self.keys.iter().any(|written| written == key) {
+                    self.keys.push((*key).to_owned());
+                }
+            }
+            UniqueWrite::Whole(_) | UniqueWrite::Labels(..) | UniqueWrite::Properties(..) => {
+                self.whole = true;
+            }
+        }
+    }
+
+    /// Whether any absorbed write called for a check.
+    fn pending(&self) -> bool {
+        self.whole || !self.keys.is_empty()
+    }
 }
 
 /// A write that can give an entity a constrained tuple.
@@ -68,6 +92,8 @@ pub(super) enum UniqueWrite<'o> {
     Whole(EntityId),
     /// A property set to a non-null value: the constraints naming the key.
     Property(EntityId, &'o str),
+    /// A grouped change's written keys: the constraints naming any of them.
+    Properties(EntityId, &'o [String]),
     /// Labels a node gained: the node constraints on those labels.
     Labels(NodeId, &'o [String]),
 }
@@ -107,7 +133,9 @@ impl<'o> UniqueWrite<'o> {
     /// The written entity.
     pub(super) fn entity(&self) -> EntityId {
         match self {
-            UniqueWrite::Whole(entity) | UniqueWrite::Property(entity, _) => *entity,
+            UniqueWrite::Whole(entity)
+            | UniqueWrite::Property(entity, _)
+            | UniqueWrite::Properties(entity, _) => *entity,
             UniqueWrite::Labels(id, _) => EntityId::Node(*id),
         }
     }
@@ -118,6 +146,9 @@ impl<'o> UniqueWrite<'o> {
             && match self {
                 UniqueWrite::Whole(_) => true,
                 UniqueWrite::Property(_, property) => key.properties.iter().any(|p| p == property),
+                UniqueWrite::Properties(_, written) => {
+                    key.properties.iter().any(|p| written.contains(p))
+                }
                 UniqueWrite::Labels(_, added) => added.iter().any(|label| label == key.label),
             }
     }
@@ -185,13 +216,16 @@ impl ExecGraph<'_> {
             .grouped_writes
             .replace(GroupedWrites {
                 entity,
-                pending: false,
+                keys: Vec::new(),
+                whole: false,
             });
         writes();
         let group = std::mem::replace(&mut self.scratch_mut().statement.grouped_writes, outer)
             .expect("the group this call opened is still open");
-        if group.pending {
+        if group.whole {
             self.check_unique_at_write(UniqueWrite::Whole(entity));
+        } else if group.pending() {
+            self.check_unique_at_write(UniqueWrite::Properties(entity, &group.keys));
         }
     }
 
@@ -262,28 +296,47 @@ impl ExecGraph<'_> {
     /// `None` when it does not carry the label or type, is not live, or
     /// lacks a constrained property.
     fn unique_values(&self, key: UniqueKey<'_>, id: i64) -> Option<Vec<Value>> {
-        type Prop<'g> = fn(&ExecGraph<'g>, i64, &str) -> Option<Value>;
-        let (carries, prop): (bool, Prop<'_>) = match key.entity {
-            EntityKind::Node => (
-                self.node_has_label(id, key.label) == Some(true),
-                Self::node_prop,
-            ),
-            EntityKind::Relationship => (
-                self.rel_type(id).is_some_and(|t| t == key.label),
-                Self::rel_prop,
-            ),
-        };
-        if !carries {
+        if !self.carries_unique_label(key, id) {
             return None;
         }
-        key.properties.iter().map(|p| prop(self, id, p)).collect()
+        key.properties
+            .iter()
+            .map(|p| self.unique_prop(key, id, p))
+            .collect()
+    }
+
+    /// Whether entity `id` carries `key`'s label or type: the one dispatch
+    /// both the complete tuple read ([`Self::unique_values`]) and the lazy
+    /// tuple comparison ([`Self::holds_unique_tuple`]) start from.
+    fn carries_unique_label(&self, key: UniqueKey<'_>, id: i64) -> bool {
+        match key.entity {
+            EntityKind::Node => self.node_has_label(id, key.label) == Some(true),
+            EntityKind::Relationship => self.rel_type(id).is_some_and(|t| t == key.label),
+        }
+    }
+
+    /// Property `name` of entity `id`, read through `key`'s entity kind.
+    fn unique_prop(&self, key: UniqueKey<'_>, id: i64, name: &str) -> Option<Value> {
+        match key.entity {
+            EntityKind::Node => self.node_prop(id, name),
+            EntityKind::Relationship => self.rel_prop(id, name),
+        }
     }
 
     /// Whether entity `y` holds `values` under `key`: it carries the label
     /// or type and its complete tuple equals `values` ([`tuples_equal`]).
+    ///
+    /// Components are read one at a time and the first that is missing or
+    /// differs ends the check: the verdict of reading the complete tuple
+    /// ([`Self::unique_values`]) and comparing it, without reading the
+    /// components past the first difference.
     pub(crate) fn holds_unique_tuple(&self, key: UniqueKey<'_>, y: i64, values: &[Value]) -> bool {
-        self.unique_values(key, y)
-            .is_some_and(|candidate| tuples_equal(values, &candidate))
+        self.carries_unique_label(key, y)
+            && key.properties.len() == values.len()
+            && key.properties.iter().zip(values).all(|(p, wanted)| {
+                self.unique_prop(key, y, p)
+                    .is_some_and(|got| wanted.eq_non_null(&got))
+            })
     }
 
     /// The candidate partners of `x`'s tuple `values` under `key`, `x`
@@ -343,4 +396,47 @@ pub(crate) fn select_probe_property(
 /// conflict and a NaN never does.
 pub(crate) fn tuples_equal(left: &[Value], right: &[Value]) -> bool {
     left.len() == right.len() && left.iter().zip(right).all(|(l, r)| l.eq_non_null(r))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn key_of<'d>(label: &'d str, properties: &'d [String]) -> UniqueKey<'d> {
+        UniqueKey {
+            entity: EntityKind::Node,
+            label,
+            properties,
+        }
+    }
+
+    /// A grouped change judges only the keys it wrote: a group that set an
+    /// unconstrained key reaches no uniqueness constraint (the unrelated
+    /// `SET` of a composite-keyed node checks nothing), and one that set a
+    /// component of the composite reaches it.
+    #[test]
+    fn a_grouped_change_reaches_only_the_constraints_naming_its_keys() {
+        let composite = ["x".to_string(), "y".to_string()];
+        let key = key_of("Cell", &composite);
+        let entity = EntityId::Node(7);
+
+        let mut group = GroupedWrites {
+            entity,
+            keys: Vec::new(),
+            whole: false,
+        };
+        assert!(!group.pending(), "an empty group asks for no check");
+        group.absorb(&UniqueWrite::Property(entity, "opacity"));
+        group.absorb(&UniqueWrite::Property(entity, "opacity"));
+        assert_eq!(group.keys, ["opacity"], "a repeated key is recorded once");
+        assert!(group.pending());
+        assert!(!UniqueWrite::Properties(entity, &group.keys).reaches(key));
+
+        group.absorb(&UniqueWrite::Property(entity, "y"));
+        assert!(UniqueWrite::Properties(entity, &group.keys).reaches(key));
+        assert!(!group.whole);
+
+        group.absorb(&UniqueWrite::Whole(entity));
+        assert!(group.whole, "a non-property write checks the whole entity");
+    }
 }

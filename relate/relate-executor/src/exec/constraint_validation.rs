@@ -492,6 +492,15 @@ impl<'c> ConstraintCheck<'c> {
     /// lost a label. The label/type filter happens in [`Self::visit`].
     fn revalidated_ids(&self, graph: &ExecGraph<'_>, slice: &ValidationSlice) -> Vec<i64> {
         match &self.target {
+            // Only a composite constraint skips a node whose edit names none
+            // of its keys; a single-key constraint still reports a
+            // pre-existing violation to any write touching the node (ADR-0172).
+            Target::Node { .. } if self.def.properties.len() > 1 => slice
+                .nodes
+                .iter()
+                .copied()
+                .filter(|&id| slice.node_needs_constraint_check(id, &self.def.properties))
+                .collect(),
             Target::Node { .. } => slice.nodes.iter().copied().collect(),
             Target::Rel { endpoint } => {
                 let mut ids = slice.rels.clone();
@@ -595,18 +604,26 @@ impl<'c> ConstraintCheck<'c> {
         graph: &'s ExecGraph<'_>,
         tuples: &'s [(i64, Vec<Value>)],
     ) -> impl Iterator<Item = Result<(i64, Option<i64>)>> + 's {
-        tuples
-            .iter()
-            .map(|(x, values)| self.smallest_partner(graph, *x, values).map(|p| (*x, p)))
+        tuples.iter().map(|(x, values)| {
+            self.smallest_partner(graph, tuples, *x, values)
+                .map(|p| (*x, p))
+        })
     }
 
     /// The smallest live entity other than `x` of the constraint's label or
     /// type whose constrained tuple equals `values` (ADR-0172 §3,
     /// ADR-0185): the overlay's one uniqueness probe (ADR-0765), each
     /// candidate counted and verified here.
+    ///
+    /// `tuples` is the slice's own collected tuples, ascending by id: a
+    /// candidate among them is verified against its collected tuple rather
+    /// than by re-reading its properties — the same verdict, since it was
+    /// read at this boundary — so a composite whose probe bucket is mostly
+    /// the slice itself costs one comparison per candidate.
     fn smallest_partner(
         &self,
         graph: &ExecGraph<'_>,
+        tuples: &[(i64, Vec<Value>)],
         x: i64,
         values: &[Value],
     ) -> Result<Option<i64>> {
@@ -615,7 +632,11 @@ impl<'c> ConstraintCheck<'c> {
         for y in graph.unique_candidates(key, x, values) {
             graph.cancel_tick()?;
             note_inspect();
-            if graph.holds_unique_tuple(key, y, values) {
+            let holds = match tuples.binary_search_by_key(&y, |(id, _)| *id) {
+                Ok(at) => tuples_equal(values, &tuples[at].1),
+                Err(_) => graph.holds_unique_tuple(key, y, values),
+            };
+            if holds {
                 smallest = Some(smallest.map_or(y, |s| s.min(y)));
             }
         }

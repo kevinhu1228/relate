@@ -398,7 +398,7 @@ impl ExecGraph<'_> {
         let write = match write {
             Some(write) => match s.open_group_of(write.entity()) {
                 Some(group) => {
-                    group.pending = true;
+                    group.absorb(&write);
                     None
                 }
                 None => Some(write),

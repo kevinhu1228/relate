@@ -8,7 +8,7 @@ use relate_core::Value;
 use super::super::{
     parse_constraint_type, take_constraint_inspects, validate_constraints, ConstraintCheck,
 };
-use super::harness::{inspections, seed_node, U};
+use super::harness::{inspections, seed_node, U, UC};
 use crate::exec::redo_slice::ValidationSlice;
 use crate::exec::test_support::{
     exec_autocommit, exec_write, exec_write_unvalidated, write_scratch,
@@ -327,4 +327,63 @@ fn an_entity_flag_disagreeing_with_the_enforced_label_site_is_rejected() {
             "{kind}: {error}"
         );
     }
+}
+
+/// An edit of a property no constraint names leaves the composite check
+/// untouched: the node is not re-validated, so nothing is inspected.
+#[test]
+fn an_unrelated_property_edit_does_not_reach_a_composite_constraint() {
+    let seed = |g: &Graph| {
+        for i in 0..100 {
+            seed_node(
+                g,
+                &["P"],
+                &[
+                    ("a", Value::Int(i % 10)),
+                    ("b", Value::Int(i / 10)),
+                    ("x", Value::Int(0)),
+                ],
+            );
+        }
+    };
+    assert_eq!(
+        inspections(seed, &[UC], &["MATCH (n:P) SET n.x = 1"]),
+        0,
+        "no constrained key changed"
+    );
+    assert!(
+        inspections(seed, &[UC], &["MATCH (n:P) SET n.b = n.b"]) > 0,
+        "a constrained key is still re-validated"
+    );
+    assert!(
+        inspections(seed, &[UC], &["MATCH (n:P) SET n.x = 1, n.a = n.a"]) > 0,
+        "an edit set containing a constrained key is still re-validated"
+    );
+}
+
+/// A real composite violation is still refused: a duplicate create, and a
+/// partial update that makes one component collide.
+#[test]
+fn composite_violations_are_still_refused() {
+    let g = Graph::default();
+    exec_autocommit(&g, UC).unwrap();
+    exec_autocommit(
+        &g,
+        "CREATE (:P {a: 1, b: 1}), (:P {a: 1, b: 2}), (:P {a: 2, b: 1})",
+    )
+    .unwrap();
+
+    for statement in [
+        "CREATE (:P {a: 1, b: 1})",
+        "MATCH (n:P {a: 1, b: 2}) SET n.b = 1",
+        "MATCH (n:P {a: 2, b: 1}) SET n.a = 1",
+    ] {
+        let error = exec_autocommit(&g, statement)
+            .err()
+            .unwrap_or_else(|| panic!("{statement} must be refused"));
+        assert!(error.to_string().contains("p_ab"), "{statement}: {error}");
+    }
+    // The same statements with no collision pass.
+    exec_autocommit(&g, "MATCH (n:P {a: 1, b: 2}) SET n.b = 3").unwrap();
+    exec_autocommit(&g, "MATCH (n:P) SET n.x = 1").unwrap();
 }

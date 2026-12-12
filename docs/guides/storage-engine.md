@@ -307,6 +307,15 @@ In `snapshot` mode, use `--checkpoint-interval-secs N` to set the normal
 time-based loss window. `0` disables only timed checkpoints; size/count,
 explicit, and clean-close checkpoints still run.
 
+**Memory after many committed updates.** A checkpoint is also when the engine
+collects the superseded versions that earlier updates left behind, so memory
+after a long run of committed writes tracks the live graph plus the history
+since the last checkpoint, not the graph alone. On a 50k-node graph updated in
+repeated `CALL { ... } IN TRANSACTIONS` rounds, footprint grew until the
+automatic checkpoint fired and then held at that level; calling
+`CALL db.checkpoint()` between rounds kept it near the live-graph size. In a
+workload of long update phases, checkpoint between phases.
+
 ## Autocommit vs explicit transactions
 
 **Default is auto-commit:** one Cypher statement is one WAL commit. Isolation

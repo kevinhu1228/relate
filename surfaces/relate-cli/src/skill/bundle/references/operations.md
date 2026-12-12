@@ -20,6 +20,9 @@ imported by copying it to `<dir>/graph.json` before opening.
   `graph.json`). Force one on demand with the `.checkpoint` dot command, or,
   over a served surface (HTTP, Bolt, MCP), the standalone statement
   `CALL db.checkpoint()` (yields `success, message`; ADR-0839).
+  A checkpoint also collects superseded versions of updated data, so in a
+  long update workload run one between phases to keep memory near the live
+  graph size.
 - Directory backup: `relate clone ./db ./db-clone`. The source stays
   read-only, including beside a writer, and the clone is a new directory at
   the LSN visible on open. It does not follow later commits. Refused for

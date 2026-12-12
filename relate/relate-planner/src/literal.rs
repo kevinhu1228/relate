@@ -13,7 +13,9 @@
 //! below both the expression checker and the binding classifier that read it, so
 //! neither imports back up into the other.
 
-use relate_core::integer_args::{self, range_text, IntegerArgSite};
+use relate_core::integer_args::{
+    self, range_text, IntegerArgSite, TX_BATCH_SIZE, TX_CONCURRENCY, TX_RETRY_DURATION,
+};
 use relate_core::{
     invalid_argument_text, is_statement_volatile, number_out_of_range_text, Error, Result, Value,
 };
@@ -317,17 +319,37 @@ fn is_minus_spelled(expr: &Expr) -> bool {
     }
 }
 
+/// One modifier site's row: the integer-argument site (its range and
+/// type sentences) paired with the gate policy that judges it — one value,
+/// so a call can never name a site under another site's policy.
+#[derive(Clone, Copy)]
+pub(crate) struct ModifierSite {
+    site: &'static IntegerArgSite,
+    gate: ModifierGate,
+}
+
+impl ModifierSite {
+    const fn new(site: &'static IntegerArgSite, gate: ModifierGate) -> Self {
+        Self { site, gate }
+    }
+
+    /// `CALL { … } IN TRANSACTIONS OF n ROWS`.
+    pub(crate) const BATCH_SIZE: Self = Self::new(&TX_BATCH_SIZE, ModifierGate::POSITIVE);
+    /// `IN n CONCURRENT TRANSACTIONS`.
+    pub(crate) const CONCURRENCY: Self = Self::new(&TX_CONCURRENCY, ModifierGate::POSITIVE);
+    /// `ON ERROR RETRY FOR duration`.
+    pub(crate) const RETRY_DURATION: Self =
+        Self::new(&TX_RETRY_DURATION, ModifierGate::NON_NEGATIVE);
+}
+
 /// The `CALL { … } IN TRANSACTIONS` modifier sites' one numeric-literal
 /// gate (batch size, concurrency hint, retry duration): an out-of-range
 /// literal rejects with the site's range sentence under the gate's token,
 /// a wrong-kind literal with its type sentence, both in the `Syntax` class
 /// — the plan-time half of the runtime coercion whose texts the site's row
 /// owns. Anything not statically known passes (the runtime owns it).
-pub(crate) fn check_modifier_literal(
-    expr: &Expr,
-    site: &IntegerArgSite,
-    gate: ModifierGate,
-) -> Result<()> {
+pub(crate) fn check_modifier_literal(expr: &Expr, row: &ModifierSite) -> Result<()> {
+    let ModifierSite { site, gate } = row;
     if gate.out_of_range(expr) {
         return Err(Error::syntax((gate.range_text)(range_text(site))));
     }
@@ -340,7 +362,6 @@ pub(crate) fn check_modifier_literal(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use relate_core::integer_args::{TX_BATCH_SIZE, TX_RETRY_DURATION};
 
     fn neg(expr: Expr) -> Expr {
         Expr::Unary {
@@ -361,22 +382,16 @@ mod tests {
             neg(Expr::Int(1)),
             neg(Expr::Float(1.5)),
         ] {
-            let text = rejection(check_modifier_literal(
-                &expr,
-                &TX_BATCH_SIZE,
-                ModifierGate::POSITIVE,
-            ));
+            let text = rejection(check_modifier_literal(&expr, &ModifierSite::BATCH_SIZE));
             assert!(
                 text.contains("InvalidArgument: batch size must be a positive integer"),
                 "{text}"
             );
         }
-        check_modifier_literal(&Expr::Int(3), &TX_BATCH_SIZE, ModifierGate::POSITIVE)
-            .expect("positive passes");
+        check_modifier_literal(&Expr::Int(3), &ModifierSite::BATCH_SIZE).expect("positive passes");
         let text = rejection(check_modifier_literal(
             &Expr::Float(1.5),
-            &TX_BATCH_SIZE,
-            ModifierGate::POSITIVE,
+            &ModifierSite::BATCH_SIZE,
         ));
         assert!(text.contains("batch size must be an integer"), "{text}");
     }
@@ -390,11 +405,7 @@ mod tests {
             Expr::Int(-2),
             Expr::Float(-0.0),
         ] {
-            let text = rejection(check_modifier_literal(
-                &expr,
-                &TX_RETRY_DURATION,
-                ModifierGate::NON_NEGATIVE,
-            ));
+            let text = rejection(check_modifier_literal(&expr, &ModifierSite::RETRY_DURATION));
             assert!(
                 text.contains("NumberOutOfRange: retry duration must be non-negative"),
                 "{text}"
@@ -407,15 +418,11 @@ mod tests {
             Expr::List(vec![]),
             Expr::Map(vec![]),
         ] {
-            let text = rejection(check_modifier_literal(
-                &expr,
-                &TX_RETRY_DURATION,
-                ModifierGate::NON_NEGATIVE,
-            ));
+            let text = rejection(check_modifier_literal(&expr, &ModifierSite::RETRY_DURATION));
             assert!(text.contains("retry duration must be numeric"), "{text}");
         }
         for expr in [Expr::Int(0), Expr::Float(2.5)] {
-            check_modifier_literal(&expr, &TX_RETRY_DURATION, ModifierGate::NON_NEGATIVE)
+            check_modifier_literal(&expr, &ModifierSite::RETRY_DURATION)
                 .expect("non-negative passes");
         }
     }
@@ -434,8 +441,7 @@ mod tests {
 
         let text = rejection(check_modifier_literal(
             &placeholder("__AUTO_0__"),
-            &TX_RETRY_DURATION,
-            ModifierGate::NON_NEGATIVE,
+            &ModifierSite::RETRY_DURATION,
         ));
         assert!(
             text.contains("NumberOutOfRange: retry duration must be non-negative"),
@@ -443,19 +449,21 @@ mod tests {
         );
         let text = rejection(check_modifier_literal(
             &placeholder("__AUTO_0__"),
-            &TX_BATCH_SIZE,
-            ModifierGate::POSITIVE,
+            &ModifierSite::BATCH_SIZE,
         ));
         assert!(
             text.contains("InvalidArgument: batch size must be a positive integer"),
             "{text}"
         );
         for gate in [ModifierGate::POSITIVE, ModifierGate::NON_NEGATIVE] {
-            check_modifier_literal(&placeholder("__AUTO_1__"), &TX_BATCH_SIZE, gate)
-                .expect("a valid placeholder passes");
+            check_modifier_literal(
+                &placeholder("__AUTO_1__"),
+                &ModifierSite::new(&TX_BATCH_SIZE, gate),
+            )
+            .expect("a valid placeholder passes");
         }
         // A caller's own parameter is runtime-typed: never rejected here.
-        check_modifier_literal(&placeholder("n"), &TX_BATCH_SIZE, ModifierGate::POSITIVE)
+        check_modifier_literal(&placeholder("n"), &ModifierSite::BATCH_SIZE)
             .expect("a caller parameter passes");
     }
 

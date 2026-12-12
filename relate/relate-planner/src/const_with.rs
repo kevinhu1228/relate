@@ -226,19 +226,22 @@ fn sum_const_sizes<'a>(items: impl Iterator<Item = &'a Expr>) -> Option<usize> {
     Some(total)
 }
 
-struct ConstRewriter<'a> {
+/// One substitution pass's context: the active constants, the form they
+/// substitute in, and the recorded state — the trio every `subst` step
+/// carries, as one value (a lambda body overrides it by struct update).
+struct Subst<'a> {
     active: &'a HashMap<SmallName, ConstBinding>,
     form: Form,
     state: &'a mut SubstState,
 }
 
-impl ClauseRewriter for ConstRewriter<'_> {
+impl ClauseRewriter for Subst<'_> {
     fn name_conflicts(&self, name: &SmallName) -> bool {
         self.active.contains_key(name)
     }
 
     fn rewrite_expr(&mut self, expr: &mut Expr) -> bool {
-        subst_expr_in_place(expr, self.active, self.form, self.state)
+        self.expr_in_place(expr)
     }
 }
 
@@ -274,7 +277,7 @@ fn rewrite_clause(
                 || where_clause
                     .as_ref()
                     .is_some_and(|expr| expr_mentions_active(expr, active))
-                || !subst_projection(items, group_by, active, Form::Shared, state)
+                || !Subst::shared(active, state).projection(items, group_by)
             {
                 return false;
             }
@@ -296,9 +299,10 @@ fn rewrite_clause(
                 .enumerate()
                 .map(|(index, item)| item.output_name(index))
                 .collect();
-            if !subst_projection(items, group_by, active, Form::Shared, state)
-                || !subst_opt_expr(skip, active, Form::Shared, state)
-                || !subst_opt_expr(limit, active, Form::Shared, state)
+            let mut shared = Subst::shared(active, state);
+            if !shared.projection(items, group_by)
+                || !shared.opt_expr(skip)
+                || !shared.opt_expr(limit)
             {
                 return false;
             }
@@ -310,9 +314,11 @@ fn rewrite_clause(
                     .filter(|(name, _)| !name.with_str(|text| return_names.contains(text)))
                     .map(|(name, binding)| (name.clone(), binding.clone()))
                     .collect();
-                if !order.iter_mut().all(|item| {
-                    subst_expr_in_place(&mut item.expr, &order_active, Form::Shared, state)
-                }) {
+                let mut ordered = Subst::shared(&order_active, state);
+                if !order
+                    .iter_mut()
+                    .all(|item| ordered.expr_in_place(&mut item.expr))
+                {
                     return false;
                 }
             }
@@ -328,7 +334,7 @@ fn rewrite_clause(
             } else {
                 Form::Shared
             };
-            let mut rewriter = ConstRewriter {
+            let mut rewriter = Subst {
                 active,
                 form,
                 state,
@@ -338,162 +344,132 @@ fn rewrite_clause(
     }
 }
 
-/// Guard and substitute the projection list and optional `GROUP BY` keys of a
-/// `WITH` or `RETURN` clause. Declines on projection wildcards (`*`) or any
-/// unaliased item referencing an active variable (preserving output column
-/// names).
-fn subst_projection(
-    items: &mut [Projection],
-    group_by: &mut Option<Vec<Expr>>,
-    active: &HashMap<SmallName, ConstBinding>,
-    form: Form,
-    state: &mut SubstState,
-) -> bool {
-    if items.iter().any(|item| matches!(item.expr, Expr::Star))
-        || items
-            .iter()
-            .any(|item| item.alias.is_none() && expr_mentions_active(&item.expr, active))
-    {
-        return false;
+impl<'a> Subst<'a> {
+    /// The shared-value form over `active` — every non-`MATCH` position.
+    fn shared(active: &'a HashMap<SmallName, ConstBinding>, state: &'a mut SubstState) -> Self {
+        Self {
+            active,
+            form: Form::Shared,
+            state,
+        }
     }
-    items
-        .iter_mut()
-        .all(|item| subst_expr_in_place(&mut item.expr, active, form, state))
-        && group_by
-            .as_deref_mut()
-            .is_none_or(|keys| subst_expr_slice(keys, active, form, state))
-}
 
-fn subst_expr_in_place(
-    expr: &mut Expr,
-    active: &HashMap<SmallName, ConstBinding>,
-    form: Form,
-    state: &mut SubstState,
-) -> bool {
-    let Some(next) = subst_expr(expr, active, form, state) else {
-        return false;
-    };
-    *expr = next;
-    true
-}
-
-fn subst_opt_expr(
-    expr: &mut Option<Expr>,
-    active: &HashMap<SmallName, ConstBinding>,
-    form: Form,
-    state: &mut SubstState,
-) -> bool {
-    rewrite_exprs::rewrite_opt_expr(expr, &mut |e| subst_expr_in_place(e, active, form, state))
-}
-
-fn subst_expr_slice(
-    exprs: &mut [Expr],
-    active: &HashMap<SmallName, ConstBinding>,
-    form: Form,
-    state: &mut SubstState,
-) -> bool {
-    rewrite_exprs::rewrite_expr_slice(exprs, &mut |e| subst_expr_in_place(e, active, form, state))
-}
-
-/// Whether `pattern` declares any node, relationship, path, or subpath
-/// variable matching a name in `active` (checking both compact and GPM views).
-fn pattern_binds_any(pattern: &PathPattern, active: &HashMap<SmallName, ConstBinding>) -> bool {
-    relate_ir::pattern_anchor_variables(pattern)
-        .iter()
-        .any(|name| active.contains_key(name))
-}
-
-fn subst_path_clone(
-    path: &PathPattern,
-    active: &HashMap<SmallName, ConstBinding>,
-    form: Form,
-    state: &mut SubstState,
-) -> Option<PathPattern> {
-    if pattern_binds_any(path, active) {
-        return None;
+    /// Guard and substitute the projection list and optional `GROUP BY` keys of a
+    /// `WITH` or `RETURN` clause. Declines on projection wildcards (`*`) or any
+    /// unaliased item referencing an active variable (preserving output column
+    /// names).
+    fn projection(&mut self, items: &mut [Projection], group_by: &mut Option<Vec<Expr>>) -> bool {
+        if items.iter().any(|item| matches!(item.expr, Expr::Star))
+            || items
+                .iter()
+                .any(|item| item.alias.is_none() && expr_mentions_active(&item.expr, self.active))
+        {
+            return false;
+        }
+        items
+            .iter_mut()
+            .all(|item| self.expr_in_place(&mut item.expr))
+            && group_by
+                .as_deref_mut()
+                .is_none_or(|keys| self.expr_slice(keys))
     }
-    let mut cloned = path.clone();
-    rewrite_exprs::rewrite_pattern_exprs(&mut cloned, &mut |e| {
-        subst_expr_in_place(e, active, form, state)
-    })
-    .then_some(cloned)
-}
 
-/// Scope-respecting expression substitution. Delegates identifier-binding and
-/// ordinary expression variants to [`relate_ir::try_map_scope_children`] so
-/// bound-identifier classification lives in one place in `relate-ir`.
-fn subst_expr(
-    expr: &Expr,
-    active: &HashMap<SmallName, ConstBinding>,
-    form: Form,
-    state: &mut SubstState,
-) -> Option<Expr> {
-    if active.is_empty() {
-        return Some(expr.clone());
+    fn expr_in_place(&mut self, expr: &mut Expr) -> bool {
+        let Some(next) = self.expr(expr) else {
+            return false;
+        };
+        *expr = next;
+        true
     }
-    match expr {
-        Expr::Variable(name) => match active.get(name) {
-            Some(binding) => state.record(name, binding, form),
-            None => Some(expr.clone()),
-        },
-        Expr::MapProjection { expr, items } => {
-            let expr = Box::new(subst_expr(expr, active, form, state)?);
-            let mut out = Vec::with_capacity(items.len());
-            for item in items {
-                match item {
-                    MapProjectionItem::KeyValue { key, value } => {
-                        out.push(MapProjectionItem::KeyValue {
-                            key: key.clone(),
-                            value: subst_expr(value, active, form, state)?,
-                        });
-                    }
-                    MapProjectionItem::Variable { name } => match active.get(name) {
-                        Some(binding) => out.push(MapProjectionItem::KeyValue {
-                            key: name.clone(),
-                            value: state.record(name, binding, form)?,
-                        }),
-                        None => out.push(MapProjectionItem::Variable { name: name.clone() }),
-                    },
-                    MapProjectionItem::Property { .. } | MapProjectionItem::AllProperties => {
-                        out.push(item.clone());
+
+    fn opt_expr(&mut self, expr: &mut Option<Expr>) -> bool {
+        rewrite_exprs::rewrite_opt_expr(expr, &mut |e| self.expr_in_place(e))
+    }
+
+    fn expr_slice(&mut self, exprs: &mut [Expr]) -> bool {
+        rewrite_exprs::rewrite_expr_slice(exprs, &mut |e| self.expr_in_place(e))
+    }
+
+    fn path_clone(&mut self, path: &PathPattern) -> Option<PathPattern> {
+        if self.pattern_binds_conflict(path) {
+            return None;
+        }
+        let mut cloned = path.clone();
+        rewrite_exprs::rewrite_pattern_exprs(&mut cloned, &mut |e| self.expr_in_place(e))
+            .then_some(cloned)
+    }
+
+    /// Scope-respecting expression substitution. Delegates identifier-binding and
+    /// ordinary expression variants to [`relate_ir::try_map_scope_children`] so
+    /// bound-identifier classification lives in one place in `relate-ir`.
+    fn expr(&mut self, expr: &Expr) -> Option<Expr> {
+        if self.active.is_empty() {
+            return Some(expr.clone());
+        }
+        match expr {
+            Expr::Variable(name) => match self.active.get(name) {
+                Some(binding) => self.state.record(name, binding, self.form),
+                None => Some(expr.clone()),
+            },
+            Expr::MapProjection { expr, items } => {
+                let expr = Box::new(self.expr(expr)?);
+                let mut out = Vec::with_capacity(items.len());
+                for item in items {
+                    match item {
+                        MapProjectionItem::KeyValue { key, value } => {
+                            out.push(MapProjectionItem::KeyValue {
+                                key: key.clone(),
+                                value: self.expr(value)?,
+                            });
+                        }
+                        MapProjectionItem::Variable { name } => match self.active.get(name) {
+                            Some(binding) => out.push(MapProjectionItem::KeyValue {
+                                key: name.clone(),
+                                value: self.state.record(name, binding, self.form)?,
+                            }),
+                            None => out.push(MapProjectionItem::Variable { name: name.clone() }),
+                        },
+                        MapProjectionItem::Property { .. } | MapProjectionItem::AllProperties => {
+                            out.push(item.clone());
+                        }
                     }
                 }
+                Some(Expr::MapProjection { expr, items: out })
             }
-            Some(Expr::MapProjection { expr, items: out })
-        }
-        Expr::PatternPred { path } => Some(Expr::PatternPred {
-            path: subst_path_clone(path, active, form, state)?,
-        }),
-        Expr::ShortestPath { all, path } => Some(Expr::ShortestPath {
-            all: *all,
-            path: subst_path_clone(path, active, form, state)?,
-        }),
-        Expr::ExistsSubquery { query, .. }
-        | Expr::CountSubquery { query, .. }
-        | Expr::CollectSubquery { query, .. } => {
-            if subquery_mentions_active_or_star(query, active) {
-                return None;
-            }
-            Some(expr.clone())
-        }
-        other => {
-            debug_assert!(
-                !other.is_scope_bearing(),
-                "unhandled scope-bearing variant in const_with::subst_expr: {other:?}"
-            );
-            relate_ir::try_map_scope_children(other, &mut |child, scope| {
-                match scope {
-                    ChildScope::Enclosing => subst_expr(child, active, form, state),
-                    ChildScope::Element(bound) => {
-                        // A lambda body runs once per element: structured
-                        // constants enter it as their shared value.
-                        let inner = without_bindings(active, &bound);
-                        subst_expr(child, &inner, Form::Shared, state)
-                    }
+            Expr::PatternPred { path } => Some(Expr::PatternPred {
+                path: self.path_clone(path)?,
+            }),
+            Expr::ShortestPath { all, path } => Some(Expr::ShortestPath {
+                all: *all,
+                path: self.path_clone(path)?,
+            }),
+            Expr::ExistsSubquery { query, .. }
+            | Expr::CountSubquery { query, .. }
+            | Expr::CollectSubquery { query, .. } => {
+                if subquery_mentions_active_or_star(query, self.active) {
+                    return None;
                 }
-                .ok_or(())
-            })
-            .ok()
+                Some(expr.clone())
+            }
+            other => {
+                debug_assert!(
+                    !other.is_scope_bearing(),
+                    "unhandled scope-bearing variant in const_with::Subst::expr: {other:?}"
+                );
+                relate_ir::try_map_scope_children(other, &mut |child, scope| {
+                    match scope {
+                        ChildScope::Enclosing => self.expr(child),
+                        ChildScope::Element(bound) => {
+                            // A lambda body runs once per element: structured
+                            // constants enter it as their shared value.
+                            let inner = without_bindings(self.active, &bound);
+                            Subst::shared(&inner, &mut *self.state).expr(child)
+                        }
+                    }
+                    .ok_or(())
+                })
+                .ok()
+            }
         }
     }
 }

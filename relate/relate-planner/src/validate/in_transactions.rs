@@ -5,12 +5,11 @@
 //! the nested-call rule, over one traversal with the depth explicit).
 //! Split from `subquery.rs` so each file owns one concern.
 
-use relate_core::integer_args;
 use relate_core::{Error, Result};
 use relate_ir::{Clause, InTransactions, Query, SingleQuery};
 
 use crate::expr_check::{check_expr, expr_non_static};
-use crate::literal::{check_modifier_literal, ModifierGate};
+use crate::literal::{check_modifier_literal, ModifierSite};
 
 use super::write::ClausePosition;
 use super::Scope;
@@ -119,10 +118,10 @@ pub(super) fn check_in_transactions_modifiers(
         check_expr(scope.expr_ctx(), is_write_procedure, expr)?;
     }
     if let Some(n) = &tx.batch_size {
-        check_modifier_literal(n, &integer_args::TX_BATCH_SIZE, ModifierGate::POSITIVE)?;
+        check_modifier_literal(n, &ModifierSite::BATCH_SIZE)?;
     }
     if let relate_ir::Concurrency::Value(n) = &tx.concurrency {
-        check_modifier_literal(n, &integer_args::TX_CONCURRENCY, ModifierGate::POSITIVE)?;
+        check_modifier_literal(n, &ModifierSite::CONCURRENCY)?;
         if expr_non_static(n) {
             return Err(Error::syntax(
                 "NonStaticConcurrency: concurrency cannot reference row variables",
@@ -139,11 +138,7 @@ pub(super) fn check_in_transactions_modifiers(
                 "InvalidArgumentExpression: retry duration must be static",
             ));
         }
-        check_modifier_literal(
-            duration,
-            &integer_args::TX_RETRY_DURATION,
-            ModifierGate::NON_NEGATIVE,
-        )?;
+        check_modifier_literal(duration, &ModifierSite::RETRY_DURATION)?;
     }
     if tx.report_status.is_some() {
         // A failing batch aborts before any status row can be produced:

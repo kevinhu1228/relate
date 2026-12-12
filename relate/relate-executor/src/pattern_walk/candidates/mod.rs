@@ -170,7 +170,7 @@ fn index_leaf(var: &SmallName, expr: &Expr, ctx: &OrCtx<'_>) -> IndexArm {
         return IndexArm::Decline;
     }
     // ENDS WITH has no reverse-key index. `string_seek_expr` maps it to
-    // `StringSeek::Contains`: every string that ends with the suffix contains
+    // `StringSeek::EndsWith`, served as a contains: every string that ends with the suffix contains
     // it, and the residual applies the real ENDS WITH. No text index, or an
     // empty suffix, is Unserved so an AND sibling can still seed the arm.
     let Some(seek) = leaf_seek(var, expr, ctx.graph, ctx.row, ctx.params) else {

@@ -209,30 +209,40 @@ pub(super) fn query_grams(needle: &str) -> Option<Vec<u64>> {
 /// A missing gram matches nothing. Published pairs are always sealed
 /// ([`DrainState::seal`] runs before publish), so the lists are sorted.
 pub(super) fn intersect_grams(st: &GramIndex, grams: &[u64]) -> HashSet<NodeId> {
-    let mut lists: Vec<&[NodeId]> = Vec::with_capacity(grams.len());
-    for gram in grams {
-        match st.grams.get(gram) {
-            Some(list) => lists.push(&list.ids),
-            None => return HashSet::new(),
-        }
-    }
-    let Some(shortest) = lists
+    gram_candidates(st, grams).collect()
+}
+
+/// The size of [`intersect_grams`]'s answer, counted without building the
+/// set — the plan's pricing read, whose memory must not scale with the
+/// candidate count.
+pub(super) fn count_grams(st: &GramIndex, grams: &[u64]) -> usize {
+    gram_candidates(st, grams).count()
+}
+
+/// The ids every gram's posting list holds, streamed from the shortest list.
+fn gram_candidates<'a>(st: &'a GramIndex, grams: &[u64]) -> impl Iterator<Item = NodeId> + 'a {
+    // A gram with no posting list matches nothing.
+    let mut lists: Vec<&'a [NodeId]> = grams
+        .iter()
+        .map(|gram| st.grams.get(gram).map(|list| list.ids.as_slice()))
+        .collect::<Option<Vec<_>>>()
+        .unwrap_or_default();
+    if let Some(shortest) = lists
         .iter()
         .enumerate()
         .min_by_key(|(_, list)| list.len())
         .map(|(index, _)| index)
-    else {
-        return HashSet::new();
-    };
-    lists.swap(0, shortest);
-    let Some((first, rest)) = lists.split_first() else {
-        return HashSet::new();
+    {
+        lists.swap(0, shortest);
+    }
+    let (first, rest): (&'a [NodeId], Vec<&'a [NodeId]>) = match lists.split_first() {
+        Some((first, rest)) => (first, rest.to_vec()),
+        None => (&[], Vec::new()),
     };
     first
         .iter()
         .copied()
-        .filter(|id| rest.iter().all(|list| list.binary_search(id).is_ok()))
-        .collect()
+        .filter(move |id| rest.iter().all(|list| list.binary_search(id).is_ok()))
 }
 
 #[cfg(test)]

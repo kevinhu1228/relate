@@ -734,7 +734,7 @@ de-chunk the frames first, and inflate when gzip was negotiated.
   names and details every plan surface renders. A POINT-indexed
   `point.distance`/`point.withinBBox` window is a `NodeIndexSeekByRange` too,
   its `Details` reading `POINT INDEX <var>:<Label>(<prop>) WHERE <predicate>`
-  (ADR-0838).
+  (ADR-0838). A `STARTS WITH` on a range- or TEXT-indexed property narrates `NodeIndexSeekByRange` too (details `RANGE INDEX` or `TEXT INDEX <var>:<Label>(<prop>) WHERE <predicate>`; a TEXT-only pair serves the prefix from its trigrams); a `CONTAINS` or `ENDS WITH` on a TEXT-indexed property narrates `NodeIndexContainsScan` or `NodeIndexEndsWithScan` (details `TEXT INDEX <var>:<Label>(<prop>) WHERE <predicate>`), each with the index's candidate count as the estimate and the scan's strategy and batch facts kept (ADR-0902).
   A seek-started `MATCH` with at least one relationship also nests display-only
   children — the seek step and one `Expand` per hop: a fused virtual child (ADR-0622) is an ordinary child node whose `arguments` carry `FusedInto` (the parent operator's `Id`; the key's presence is what marks the node fused) and, only on the seek step of a PROFILE tree, the pair `SeekTimeNs` + `NodeReads`. It never carries `Rows`/`TimeNs`/`DbHits`/`MemoryBytes`/`ExpressionBuiltBytes`: those stay the parent clause's totals. A hop `Expand` child carries no metrics (no per-hop counter exists).
   `arguments` carries the engine's own args map as-is — the richer internal

@@ -297,6 +297,25 @@ impl RevKeys<OrderKey> {
     }
 }
 
+#[derive(Clone)]
+pub(crate) enum StringSeek {
+    Contains(String),
+    /// `ENDS WITH`: served by the same TEXT-index trigram intersection as
+    /// [`Contains`](Self::Contains) (every suffix is contained), kept apart
+    /// so the one recognizer's answer names the predicate.
+    EndsWith(String),
+    Prefix(String),
+}
+
+/// The index kind that serves a priced string start.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StringIndex {
+    /// The RANGE index's ordered postings.
+    Range,
+    /// The TEXT index's trigram postings.
+    Text,
+}
+
 /// Distance or bbox probe against one point property.
 #[derive(Clone, Debug)]
 pub(crate) enum SpatialSeek {
@@ -717,16 +736,36 @@ pub(super) fn range_count(
     count
 }
 
-pub(super) fn prefix_ids(order: &BTreeMap<OrderKey, Postings>, prefix: &str) -> HashSet<NodeId> {
-    let mut out = HashSet::new();
+/// The key window `prefix` spans in the ordered postings: from the prefix
+/// itself to its successor, or to the end of the String variant when no
+/// successor exists.
+fn prefix_window(prefix: &str) -> (Bound<OrderKey>, Bound<OrderKey>) {
     let start = OrderKey::String(Arc::from(prefix));
     let end = match prefix_successor(prefix) {
         Some(s) => Bound::Excluded(OrderKey::String(Arc::from(s))),
         // No successor prefix: scan to the end of the String variant.
         None => variant_upper(&start),
     };
-    collect_range(order, Bound::Included(start), end, &mut out);
+    (Bound::Included(start), end)
+}
+
+pub(super) fn prefix_ids(order: &BTreeMap<OrderKey, Postings>, prefix: &str) -> HashSet<NodeId> {
+    let mut out = HashSet::new();
+    let (start, end) = prefix_window(prefix);
+    collect_range(order, start, end, &mut out);
     out
+}
+
+/// The size of [`prefix_ids`]'s answer, summed from posting lengths — no
+/// id set is built (a node posted under more than one visited key counts
+/// once per key, the [`range_count`] upper bound).
+pub(super) fn prefix_count(order: &BTreeMap<OrderKey, Postings>, prefix: &str) -> usize {
+    let (start, end) = prefix_window(prefix);
+    let mut count = 0usize;
+    scan::visit_range(order, start, end, |ids| {
+        count = count.saturating_add(ids.len());
+    });
+    count
 }
 
 #[cfg(test)]

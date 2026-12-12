@@ -12,7 +12,7 @@ use relate_ir::{BinaryOp, Expr};
 use relate_names::SmallName;
 
 use crate::eval::{eval_bound, named_call, orient};
-use crate::graph::{NodeScanRange, RangeSeek, SpatialSeek};
+use crate::graph::{NodeScanRange, RangeSeek, SpatialSeek, StringSeek};
 use crate::overlay::ExecGraph;
 use crate::row::Row;
 
@@ -194,12 +194,6 @@ fn orient_id_cmp<'a>(
     }
 }
 
-#[derive(Clone)]
-pub(crate) enum StringSeek {
-    Contains(String),
-    Prefix(String),
-}
-
 /// One index-answerable predicate a conjunct places on the node being
 /// matched. Collected from every conjunct, ranked, and the first one an
 /// index serves wins; the residual re-checks the predicate either way.
@@ -209,7 +203,8 @@ pub(crate) enum Seek {
     /// answer directly from storage or the list, so this needs no index
     /// and no static label conjunction.
     Ids(Vec<NodeId>),
-    /// `CONTAINS` / `ENDS WITH` (TEXT index) and `STARTS WITH` (RANGE index).
+    /// `CONTAINS` / `ENDS WITH` (TEXT index) and `STARTS WITH` (RANGE index,
+    /// else the TEXT index's trigrams).
     Text(String, StringSeek),
     /// `=`, `IN`, and comparisons (RANGE index).
     Range(String, RangeSeek),
@@ -302,10 +297,16 @@ impl Seek {
                 .copied()
                 .filter(|&id| graph.node_exists(id))
                 .collect(),
-            Seek::Text(key, StringSeek::Contains(n)) => {
+            Seek::Text(key, StringSeek::Contains(n) | StringSeek::EndsWith(n)) => {
                 graph.lookup_string_contains(labels, key, n)?
             }
-            Seek::Text(key, StringSeek::Prefix(n)) => graph.lookup_string_prefix(labels, key, n)?,
+            // A prefix reads the RANGE index's ordered postings; a pair with
+            // only a TEXT index serves it from the trigram intersection (a
+            // superset of the prefix matches the residual narrows, the way
+            // ENDS WITH is served) — no structure of its own to build.
+            Seek::Text(key, StringSeek::Prefix(n)) => graph
+                .lookup_string_prefix(labels, key, n)
+                .or_else(|| graph.lookup_string_contains(labels, key, n))?,
             Seek::Range(key, seek) => match (seek, cap) {
                 (RangeSeek::Equals(values), Some(cap)) => {
                     graph.lookup_point_upto(labels, key, values, cap)?
@@ -526,7 +527,8 @@ fn string_seek_expr(
     // Classify once, binding the constructor before any paid work: the
     // `_` arm is the decline gate for every other op.
     let variant: fn(String) -> StringSeek = match op {
-        BinaryOp::Contains | BinaryOp::EndsWith => StringSeek::Contains,
+        BinaryOp::Contains => StringSeek::Contains,
+        BinaryOp::EndsWith => StringSeek::EndsWith,
         BinaryOp::StartsWith => StringSeek::Prefix,
         _ => return None,
     };

@@ -21,6 +21,7 @@
 
 use std::collections::BTreeMap;
 
+use relate_executor::{StringIndex, StringStart};
 use relate_ir::{BinaryOp, DisjunctionArms, Expr, LabelScanShape, NodePattern, PathPattern};
 use relate_model::identifier::parameter_reference;
 use relate_names::SmallName;
@@ -36,6 +37,14 @@ const NODE_INDEX_SEEK: &str = "NodeIndexSeek";
 /// The v1 comparison window's operator name (ADR-0486): the Neo4j
 /// vocabulary for a seek over an indexed range.
 const NODE_INDEX_SEEK_BY_RANGE: &str = "NodeIndexSeekByRange";
+
+/// The `CONTAINS` TEXT-index start's operator name (ADR-0902): the Neo4j
+/// vocabulary for a scan of the trigram candidates of a substring.
+const NODE_INDEX_CONTAINS_SCAN: &str = "NodeIndexContainsScan";
+
+/// The `ENDS WITH` TEXT-index start's operator name (ADR-0902): the Neo4j
+/// vocabulary for a scan of the candidates of a suffix.
+const NODE_INDEX_ENDS_WITH_SCAN: &str = "NodeIndexEndsWithScan";
 
 /// The per-row keyed lookup's operator name (LABS-1083): the funnel keys
 /// the start element's equality predicate into the label's RANGE index
@@ -107,6 +116,7 @@ pub(super) fn index_seek(
     // keyed path's bound filter below, the one enumeration helper.
     let pattern_vars = super::subject::clause_node_variables(patterns);
     counted_seek(node, where_clause, stats)
+        .or_else(|| string_seek(node, where_clause, stats))
         .or_else(|| spatial_seek(node, where_clause, stats))
         .or_else(|| keyed_label_seek(node, &pattern_vars, where_clause, stats))
 }
@@ -173,6 +183,54 @@ fn spatial_seek(
                 relate_planner::expr_text(conjunct)
             ),
             rows: Some(hit.rows),
+        })
+}
+
+/// The string-index start (ADR-0902): a single static label and named
+/// start variable whose `WHERE` conjunct is a `STARTS WITH`, `CONTAINS`
+/// or `ENDS WITH` the funnel serves from the label's index — `STARTS
+/// WITH` from the RANGE index's ordered postings (the existing range
+/// operator), the other two from the TEXT index's trigrams (two operators
+/// of their own). Recognition, the index-kind gate and the count are the
+/// executor's, read through [`PlanStats::string_rows`]; the smallest
+/// candidate set across conjuncts names the start (the range pick's min
+/// policy). It follows the RANGE pick: when both apply the funnel starts
+/// at the RANGE seek the pick names.
+fn string_seek(
+    node: &NodePattern,
+    where_clause: Option<&Expr>,
+    stats: &dyn PlanStats,
+) -> Option<IndexSeek> {
+    let label = single_scan_label(node)?;
+    let var = node.variable.as_ref()?;
+    let label_text = label.to_string();
+    let var_text = var.to_string();
+    where_conjuncts_of(where_clause)
+        .into_iter()
+        .filter_map(|conjunct| {
+            let hit = stats.string_rows(&label_text, var, conjunct)?;
+            Some((conjunct, hit))
+        })
+        .min_by_key(|(_, hit)| hit.rows)
+        .map(|(conjunct, hit)| {
+            let operator = match hit.start {
+                StringStart::Prefix => NODE_INDEX_SEEK_BY_RANGE,
+                StringStart::Contains => NODE_INDEX_CONTAINS_SCAN,
+                StringStart::EndsWith => NODE_INDEX_ENDS_WITH_SCAN,
+            };
+            let kind = match hit.index {
+                StringIndex::Range => "RANGE",
+                StringIndex::Text => "TEXT",
+            };
+            IndexSeek {
+                operator,
+                line: format!(
+                    "{kind} INDEX {var_text}:{label_text}({}) WHERE {}",
+                    hit.property,
+                    relate_planner::expr_text(conjunct)
+                ),
+                rows: Some(hit.rows),
+            }
         })
 }
 

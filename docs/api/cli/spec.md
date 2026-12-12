@@ -2022,7 +2022,7 @@ comparison window, the details reading
 `RANGE INDEX <var>:<Label>(<prop>) WHERE <prop> <op> <bound>` (a POINT-indexed
 `point.distance`/`point.withinBBox` window narrates `NodeIndexSeekByRange` the
 same way, the details reading `POINT INDEX <var>:<Label>(<prop>) WHERE
-<predicate>` and the estimate the window's candidate count, ADR-0838; the bound
+<predicate>` and the estimate the window's candidate count, ADR-0838; A `STARTS WITH` on a range- or TEXT-indexed property narrates `NodeIndexSeekByRange` too (details `RANGE INDEX` or `TEXT INDEX <var>:<Label>(<prop>) WHERE <predicate>`; a TEXT-only pair serves the prefix from its trigrams); a `CONTAINS` or `ENDS WITH` on a TEXT-indexed property narrates `NodeIndexContainsScan` or `NodeIndexEndsWithScan` (details `TEXT INDEX <var>:<Label>(<prop>) WHERE <predicate>`), each with the index's candidate count as the estimate and the scan's strategy and batch facts kept ADR-0902. The bound
 as spelled — `$param` or the literal's text), a multi-element pattern's
 text after the seek line (the hops the fused operator still walks); the
 `Estimated Rows` column carries the seek's own count (the hit count for

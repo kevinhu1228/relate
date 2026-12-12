@@ -21,8 +21,9 @@ mod seek;
 mod text;
 
 pub(super) use order::RangeIndex;
+pub use order::StringIndex;
 pub(in crate::graph) use order::{order_key, OrderKey};
-pub(crate) use order::{Extremum, SpatialSeek};
+pub(crate) use order::{Extremum, SpatialSeek, StringSeek};
 pub(crate) use ordered_walk::{OrderedPostedWalk, WalkStep};
 pub(crate) use point::spatial_holds;
 pub(super) use point::PointIndex;

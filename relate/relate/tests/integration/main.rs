@@ -217,6 +217,7 @@ mod pipelined_write_batch;
 mod plan_body_children;
 mod plan_budgeted_sampling;
 mod plan_cache_subscript_literals;
+mod plan_string_index_starts;
 mod plus_operand_types;
 mod point_distance_parity;
 mod point_index;

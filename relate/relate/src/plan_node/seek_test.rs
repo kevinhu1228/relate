@@ -561,3 +561,112 @@ fn a_point_window_narrates_a_point_index_seek() {
     let bare = seeking(&[("City", 100)], &[], &[], BTreeMap::new());
     assert!(index_seek(&patterns, Some(&near), &bare).is_none());
 }
+
+/// ADR-0902: a string start narrates the index its predicate is served
+/// from — `STARTS WITH` the RANGE operator, `CONTAINS` and `ENDS WITH`
+/// their own TEXT operators — priced at the index's count; a predicate
+/// the pair's index kind does not serve, or a RANGE pick on the same
+/// start, keeps the other narration.
+#[test]
+fn a_string_start_narrates_the_index_that_serves_it() {
+    use relate_executor::{StringIndex, StringStart};
+    let patterns = [compact(vec![node(Some("n"), &["P"])], Vec::new())];
+    let string = |op: BinaryOp, needle: &str| Expr::Binary {
+        op,
+        left: Box::new(Expr::Property {
+            expr: Box::new(Expr::Variable(SmallName::from_name("n"))),
+            key: SmallName::from_name("name"),
+            key_id: Default::default(),
+        }),
+        right: Box::new(Expr::String(needle.into())),
+    };
+    let stats = seeking(&[("P", 100)], &[], &[], BTreeMap::new()).with_strings(&[
+        ("P", "name", StringStart::Prefix, StringIndex::Range, 7),
+        ("P", "name", StringStart::Contains, StringIndex::Text, 5),
+        ("P", "name", StringStart::EndsWith, StringIndex::Text, 3),
+    ]);
+    for (op, operator, line, rows) in [
+        (
+            BinaryOp::StartsWith,
+            "NodeIndexSeekByRange",
+            "RANGE INDEX n:P(name) WHERE n.name STARTS WITH 'x'",
+            7,
+        ),
+        (
+            BinaryOp::Contains,
+            "NodeIndexContainsScan",
+            "TEXT INDEX n:P(name) WHERE n.name CONTAINS 'x'",
+            5,
+        ),
+        (
+            BinaryOp::EndsWith,
+            "NodeIndexEndsWithScan",
+            "TEXT INDEX n:P(name) WHERE n.name ENDS WITH 'x'",
+            3,
+        ),
+    ] {
+        let seek = index_seek(&patterns, Some(&string(op, "x")), &stats)
+            .unwrap_or_else(|| panic!("{operator} narrates"));
+        assert_eq!(seek.operator, operator);
+        assert_eq!(seek.line, line);
+        assert_eq!(seek.rows, Some(rows));
+    }
+    // An index kind that does not serve the predicate keeps the scan.
+    let only_text = seeking(&[("P", 100)], &[], &[], BTreeMap::new()).with_strings(&[(
+        "P",
+        "name",
+        StringStart::Contains,
+        StringIndex::Text,
+        5,
+    )]);
+    assert!(index_seek(
+        &patterns,
+        Some(&string(BinaryOp::EndsWith, "x")),
+        &only_text
+    )
+    .is_none());
+    assert!(index_seek(
+        &patterns,
+        Some(&string(BinaryOp::StartsWith, "x")),
+        &only_text
+    )
+    .is_none());
+    // A prefix on a TEXT-only pair is served from the trigrams: the range
+    // operator, the TEXT index named.
+    let text_prefix = seeking(&[("P", 100)], &[], &[], BTreeMap::new()).with_strings(&[(
+        "P",
+        "name",
+        StringStart::Prefix,
+        StringIndex::Text,
+        6,
+    )]);
+    let seek = index_seek(
+        &patterns,
+        Some(&string(BinaryOp::StartsWith, "x")),
+        &text_prefix,
+    )
+    .expect("the TEXT index serves the prefix");
+    assert_eq!(seek.operator, "NodeIndexSeekByRange");
+    assert_eq!(
+        seek.line,
+        "TEXT INDEX n:P(name) WHERE n.name STARTS WITH 'x'"
+    );
+    // The smallest candidate set across conjuncts names the start.
+    let both = Expr::Binary {
+        op: BinaryOp::And,
+        left: Box::new(string(BinaryOp::Contains, "x")),
+        right: Box::new(string(BinaryOp::EndsWith, "y")),
+    };
+    let seek = index_seek(&patterns, Some(&both), &stats).expect("both serve");
+    assert_eq!(seek.operator, "NodeIndexEndsWithScan");
+    // A RANGE pick on the same start outranks the string start.
+    let ranged = seeking(&[("P", 100)], &[], &[("P", "age", 9)], BTreeMap::new())
+        .with_strings(&[("P", "name", StringStart::Contains, StringIndex::Text, 5)]);
+    let mixed = Expr::Binary {
+        op: BinaryOp::And,
+        left: Box::new(comparison("n", "age", BinaryOp::Lt, Expr::Int(5))),
+        right: Box::new(string(BinaryOp::Contains, "x")),
+    };
+    let seek = index_seek(&patterns, Some(&mixed), &ranged).expect("both serve");
+    assert!(seek.line.starts_with("RANGE INDEX n:P(age)"));
+}

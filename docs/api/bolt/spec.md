@@ -209,7 +209,7 @@ seeks reading `RANGE INDEX <var>:<Label>(<prop>) WHERE <prop> <op> <bound>` and
 (`<`/`<=`/`>`/`>=`) or `point.withinBBox` window narrates the same
 `NodeIndexSeekByRange` with the details reading `POINT INDEX
 <var>:<Label>(<prop>) WHERE <predicate>` and the window's candidate count as
-`EstimatedRows` (ADR-0838). A plain run (no
+`EstimatedRows` (ADR-0838). A `STARTS WITH` on a range- or TEXT-indexed property narrates `NodeIndexSeekByRange` too (details `RANGE INDEX` or `TEXT INDEX <var>:<Label>(<prop>) WHERE <predicate>`; a TEXT-only pair serves the prefix from its trigrams); a `CONTAINS` or `ENDS WITH` on a TEXT-indexed property narrates `NodeIndexContainsScan` or `NodeIndexEndsWithScan` (details `TEXT INDEX <var>:<Label>(<prop>) WHERE <predicate>`), each with the index's candidate count as the estimate and the scan's strategy and batch facts kept (ADR-0902). A plain run (no
 `EXPLAIN`/`PROFILE` preamble) carries neither key. A statement whose plan
 tree nests past
 packstream's container depth limit (128) cannot pack: the summary then

@@ -11,7 +11,7 @@ use relate_ir::BinaryOp;
 
 use super::index_lookup::RecheckSpec;
 use super::index_postings::EqualityRoute;
-use super::order::{self, SpatialSeek};
+use super::order::{self, SpatialSeek, StringIndex, StringSeek};
 use super::{intersect_acc, point, text, DrainState};
 use crate::graph::range_seek::cmp_holds;
 use crate::graph::*;
@@ -363,6 +363,53 @@ impl Graph {
         }
         let st = self.indexes.point_pairs.get(&(lid, kid))?;
         Some(point::spatial_count(&st, seek) as u64)
+    }
+
+    /// Candidate count of one string start over `(label, property)`
+    /// (the plan's index-start narration): `Contains` is the TEXT
+    /// index's trigram-intersection size the funnel's
+    /// [`Graph::lookup_text_contains`] starts from (an `ENDS WITH` needle
+    /// shares it), `Prefix` is the RANGE index's posting window the
+    /// funnel's [`Graph::lookup_text_prefix`] reads, else (no RANGE index)
+    /// the TEXT index's trigram candidates the funnel falls back to,
+    /// the index kind reported beside the count — before the snapshot
+    /// and residual re-check, a statistics-grade upper bound. `None` when
+    /// the pair has no index of the serving kind, or the needle has no
+    /// grams (an empty `CONTAINS`): not zero hits.
+    pub(crate) fn pattern_string_rows(
+        &self,
+        label: &str,
+        property: &str,
+        seek: &StringSeek,
+    ) -> Option<(StringIndex, u64)> {
+        let lid = self.interner.get_id(label)?;
+        let kid = self.interner.get_id(property)?;
+        let text_rows = |needle: &str| {
+            let grams = text::query_grams(needle)?;
+            if !self.drain_pair(&self.indexes.gram_pairs, lid, kid) {
+                return None;
+            }
+            let st = self.indexes.gram_pairs.get(&(lid, kid))?;
+            Some(text::count_grams(&st, &grams) as u64)
+        };
+        match seek {
+            StringSeek::Contains(needle) | StringSeek::EndsWith(needle) => {
+                text_rows(needle).map(|rows| (StringIndex::Text, rows))
+            }
+            // The funnel's order: the RANGE index's ordered postings,
+            // else the TEXT index's trigrams.
+            StringSeek::Prefix(prefix) => {
+                let ranged = self
+                    .drain_pair(&self.indexes.range_pairs, lid, kid)
+                    .then(|| self.indexes.range_pairs.get(&(lid, kid)))
+                    .flatten()
+                    .map(|st| order::prefix_count(&st.order, prefix) as u64);
+                match ranged {
+                    Some(rows) => Some((StringIndex::Range, rows)),
+                    None => text_rows(prefix).map(|rows| (StringIndex::Text, rows)),
+                }
+            }
+        }
     }
 
     /// True when every property has a range index on at least one pattern label.

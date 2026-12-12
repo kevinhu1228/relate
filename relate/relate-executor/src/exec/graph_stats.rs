@@ -15,6 +15,7 @@ use relate_planner::{
 };
 
 use crate::graph::{key_heavy_count, key_value_admitted, Graph};
+use crate::graph::{StringIndex, StringSeek};
 use crate::overlay::ExecGraph;
 use crate::pattern_walk::{leaf_seek, Seek};
 use crate::row::Row;
@@ -66,6 +67,35 @@ pub struct GraphStats<'a> {
     graph: &'a Graph,
     params: &'a BTreeMap<String, Value>,
     row_ctx: Option<(&'a ExecGraph<'a>, &'a Row)>,
+}
+
+/// Which string predicate a priced index start answers (the plan's
+/// index-start narration): the three the funnel's string recognizer
+/// serves, `ENDS WITH` kept apart from `CONTAINS` because the plan names
+/// them as two operators though one trigram serve answers both.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StringStart {
+    /// `STARTS WITH` over a RANGE index's ordered postings.
+    Prefix,
+    /// `CONTAINS` over a TEXT index's trigrams.
+    Contains,
+    /// `ENDS WITH` over a TEXT index's trigrams (the serve answers a
+    /// superset the residual narrows).
+    EndsWith,
+}
+
+/// One priced string start: the indexed property, the predicate, and the
+/// index's candidate count.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StringRows {
+    /// The indexed property the predicate seeks.
+    pub property: String,
+    /// Which string predicate the conjunct is.
+    pub start: StringStart,
+    /// The index kind that serves it.
+    pub index: StringIndex,
+    /// The index's candidate count for the needle or prefix.
+    pub rows: u64,
 }
 
 impl<'a> GraphStats<'a> {
@@ -128,6 +158,35 @@ impl<'a> GraphStats<'a> {
         };
         let rows = self.graph.pattern_spatial_rows(label, &property, &seek)?;
         Some(SpatialRows { property, rows })
+    }
+
+    /// The string start one `WHERE` conjunct on `var` expresses over
+    /// `label`: the executor funnel's own recognizer (`leaf_seek`, so the
+    /// plan never names a start the funnel would not run) over the
+    /// statement's literals and parameters, with the indexed property and
+    /// the serving index's candidate count. `None` when the conjunct is no
+    /// string predicate, its needle does not resolve, or the pair has no
+    /// index of the serving kind (`ENDS WITH` or `CONTAINS` on a RANGE
+    /// index, `STARTS WITH` on a TEXT index).
+    pub fn string_rows(&self, label: &str, var: &SmallName, conjunct: &Expr) -> Option<StringRows> {
+        let exec = ExecGraph::read(self.graph);
+        let Some(Seek::Text(property, seek)) =
+            leaf_seek(var, conjunct, &exec, &Row::new(), self.params)
+        else {
+            return None;
+        };
+        let start = match &seek {
+            StringSeek::Prefix(_) => StringStart::Prefix,
+            StringSeek::Contains(_) => StringStart::Contains,
+            StringSeek::EndsWith(_) => StringStart::EndsWith,
+        };
+        let (index, rows) = self.graph.pattern_string_rows(label, &property, &seek)?;
+        Some(StringRows {
+            property,
+            start,
+            index,
+            rows,
+        })
     }
 
     /// One element's compound start estimate (LABS-351): the planner's

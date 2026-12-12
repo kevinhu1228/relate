@@ -131,9 +131,24 @@ pub(super) struct Seeking {
     /// The POINT-indexed `(label, property, window rows)` the spatial
     /// stub answers for any function-call conjunct (ADR-0838).
     spatial: Vec<(&'static str, &'static str, u64)>,
+    /// The string-indexed `(label, property, start, rows)` the string
+    /// stub answers: a `STARTS WITH` / `CONTAINS` / `ENDS WITH` conjunct
+    /// on the property prices at `rows` only when its predicate matches
+    /// the entry's kind (the live recognizer's index-kind gate).
+    strings: Vec<StringEntry>,
     property_indexed: bool,
     params: BTreeMap<String, crate::Value>,
 }
+
+/// One string-indexed start the stub prices: label, property, predicate,
+/// serving index kind, candidate count.
+pub(super) type StringEntry = (
+    &'static str,
+    &'static str,
+    relate_executor::StringStart,
+    relate_executor::StringIndex,
+    u64,
+);
 
 /// The one construction of the [`Seeking`] stub.
 pub(super) fn seeking(
@@ -148,6 +163,7 @@ pub(super) fn seeking(
         ranges: ranges.to_vec(),
         indexed: Vec::new(),
         spatial: Vec::new(),
+        strings: Vec::new(),
         property_indexed: false,
         params,
     }
@@ -164,6 +180,12 @@ impl Seeking {
     /// The POINT-indexed windows the spatial stub prices (ADR-0838).
     pub(super) fn with_spatial(mut self, windows: &[(&'static str, &'static str, u64)]) -> Self {
         self.spatial = windows.to_vec();
+        self
+    }
+
+    /// The string-indexed starts the string stub prices.
+    pub(super) fn with_strings(mut self, starts: &[StringEntry]) -> Self {
+        self.strings = starts.to_vec();
         self
     }
 
@@ -204,6 +226,41 @@ impl PlanStats for Seeking {
                 property: (*property).to_string(),
                 rows: *rows,
             })
+    }
+    fn string_rows(
+        &self,
+        label: &str,
+        var: &SmallName,
+        conjunct: &Expr,
+    ) -> Option<relate_executor::StringRows> {
+        use relate_executor::StringStart;
+        // The live recognizer's shape: the variable's property on the
+        // left, a string literal or parameter on the right.
+        let Expr::Binary { op, left, right } = conjunct else {
+            return None;
+        };
+        let start = match op {
+            relate_ir::BinaryOp::StartsWith => StringStart::Prefix,
+            relate_ir::BinaryOp::Contains => StringStart::Contains,
+            relate_ir::BinaryOp::EndsWith => StringStart::EndsWith,
+            _ => return None,
+        };
+        let (v, key) = relate_ir::var_prop(left)?;
+        if v != var {
+            return None;
+        }
+        right.seek_value(&self.params)?.as_string()?;
+        self.strings
+            .iter()
+            .find(|(l, p, kind, _, _)| *l == label && key.with_str(|k| k == *p) && *kind == start)
+            .map(
+                |(_, property, kind, index, rows)| relate_executor::StringRows {
+                    property: (*property).to_string(),
+                    start: *kind,
+                    index: *index,
+                    rows: *rows,
+                },
+            )
     }
     fn range_indexed_properties(&self) -> Vec<crate::stats::RangeIndexedProperty> {
         self.indexed

@@ -64,6 +64,20 @@ pub(crate) trait PlanStats: PatternStats {
         None
     }
 
+    /// The string start one `WHERE` conjunct on `var` expresses over
+    /// `label` (the plan's index-start narration): the live graph answers
+    /// through the executor funnel's own string recognizer, with the
+    /// indexed property, the predicate and the index's candidate count;
+    /// test fakes decline (`None`) unless they carry a string table.
+    fn string_rows(
+        &self,
+        _label: &str,
+        _var: &SmallName,
+        _conjunct: &Expr,
+    ) -> Option<relate_executor::StringRows> {
+        None
+    }
+
     /// The store's active pattern-engine rung (LABS-1117), stamped on
     /// every `MATCH` plan node so EXPLAIN carries the one static fact
     /// about which rung governs the clause's gates. The live graph
@@ -171,6 +185,16 @@ impl PlanStats for GraphPatternStats<'_> {
         conjunct: &Expr,
     ) -> Option<relate_executor::SpatialRows> {
         relate_executor::GraphStats::new(self.graph, self.params).spatial_rows(label, var, conjunct)
+    }
+
+    /// The string start rides the executor's one recognizer and count.
+    fn string_rows(
+        &self,
+        label: &str,
+        var: &SmallName,
+        conjunct: &Expr,
+    ) -> Option<relate_executor::StringRows> {
+        relate_executor::GraphStats::new(self.graph, self.params).string_rows(label, var, conjunct)
     }
 
     /// The store's static pattern-engine rung (LABS-1117): the

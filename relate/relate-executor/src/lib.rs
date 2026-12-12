@@ -117,7 +117,7 @@ pub use exec::bulk::{
 pub use exec::ddl_options::{
     committed_catalog_ops, resolve_committed_index_options, CommittedIndexFact,
 };
-pub use exec::graph_stats::{GraphStats, SpatialRows};
+pub use exec::graph_stats::{GraphStats, SpatialRows, StringRows, StringStart};
 pub use exec::implicit_keys::implicit_key_constraint_ops;
 pub use exec::procedures::{check_explicit_arity, check_implicit_passing_mode};
 pub use exec::{
@@ -129,6 +129,7 @@ pub use exec::{
 pub use frontier_decline::{FrontierDecline, FrontierDeclineReason, FrontierRunDecline};
 pub use function_registry::builtin_function_deprecation;
 pub use graph::constraint_keys::admission::{ConstraintAdmission, SlotPosition};
+pub use graph::StringIndex;
 pub use graph::{
     AppliedTokenChanges, CheckpointTheater, ContainsCount, DatabaseEntry, DetachedPin, Graph,
     PinHandle, Procedure, QueryStats, SchemaSnapshot, SnapshotPin,

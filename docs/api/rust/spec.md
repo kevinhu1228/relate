@@ -1897,7 +1897,7 @@ The plan representation is the `PlanNode` tree:
   `NodeIndexSeek` for an anchored-equality point read on a range-indexed
   pair, `NodeIndexSeekByRange` for a comparison window (and for a
   POINT-indexed `point.distance`/`point.withinBBox` window, the details
-  reading `POINT INDEX <var>:<Label>(<prop>) WHERE <predicate>`, ADR-0838), the details
+  reading `POINT INDEX <var>:<Label>(<prop>) WHERE <predicate>`, ADR-0838; A `STARTS WITH` on a range- or TEXT-indexed property narrates `NodeIndexSeekByRange` too (details `RANGE INDEX` or `TEXT INDEX <var>:<Label>(<prop>) WHERE <predicate>`; a TEXT-only pair serves the prefix from its trigrams); a `CONTAINS` or `ENDS WITH` on a TEXT-indexed property narrates `NodeIndexContainsScan` or `NodeIndexEndsWithScan` (details `TEXT INDEX <var>:<Label>(<prop>) WHERE <predicate>`), each with the index's candidate count as the estimate and the scan's strategy and batch facts kept ADR-0902.), the details
   reading `RANGE INDEX <var>:<Label>(<prop>) WHERE <prop> <op> <bound>`
   with a multi-element pattern's text after the line and the estimate
   the seek's own count, and `NodeByLabelSeek` for a per-row keyed lookup

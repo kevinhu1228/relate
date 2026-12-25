@@ -186,7 +186,8 @@ impl Graph {
     }
 
     /// Count one lookup served by the declared POINT index over `(lid, kid)`:
-    /// one per served nearest page, after its internal retries; a pair that
+    /// one per served nearest page, wherever the page's caller is (the
+    /// unfiltered arm or a filtered page's widening rounds); a pair that
     /// vanished is not counted, and the serve site holds ids, not the guard.
     pub(crate) fn record_point_read(&self, lid: LabelId, kid: PropKeyId) {
         if let Some(st) = self.indexes.point_pairs.get(&(lid, kid)) {

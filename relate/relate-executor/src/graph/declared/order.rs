@@ -19,7 +19,27 @@ use crate::graph::unposted::UnpostedMark;
 #[derive(Clone, Debug)]
 pub(super) enum Postings {
     One(NodeId),
-    Many(HashSet<NodeId>),
+    /// Boxed: the set header is 48 bytes and most buckets are `One`, so the
+    /// inline arm would size every bucket to the set.
+    Many(Box<PostingSet>),
+}
+
+/// The id set behind a [`Postings::Many`]; a named type so the box reads as a
+/// deliberate indirection, not a boxed collection.
+#[derive(Clone, Debug)]
+pub(super) struct PostingSet(HashSet<NodeId>);
+
+impl std::ops::Deref for PostingSet {
+    type Target = HashSet<NodeId>;
+    fn deref(&self) -> &HashSet<NodeId> {
+        &self.0
+    }
+}
+
+impl std::ops::DerefMut for PostingSet {
+    fn deref_mut(&mut self) -> &mut HashSet<NodeId> {
+        &mut self.0
+    }
 }
 
 impl Postings {
@@ -30,7 +50,7 @@ impl Postings {
                 let mut set = HashSet::with_capacity(2);
                 set.insert(*existing);
                 set.insert(id);
-                *self = Postings::Many(set);
+                *self = Postings::Many(Box::new(PostingSet(set)));
             }
             Postings::Many(set) => {
                 set.insert(id);
@@ -65,7 +85,7 @@ impl Postings {
         }
     }
 
-    fn len(&self) -> usize {
+    pub(super) fn len(&self) -> usize {
         match self {
             Postings::One(_) => 1,
             Postings::Many(set) => set.len(),
@@ -112,10 +132,25 @@ impl Postings {
         match self {
             Postings::One(id) => visit(*id),
             Postings::Many(set) => {
-                for id in set {
+                for id in set.iter() {
                     visit(*id)?;
                 }
                 ControlFlow::Continue(())
+            }
+        }
+    }
+
+    /// Heap this posting owns beyond its inline `size_of::<Postings>()`: for a
+    /// `Many`, the boxed set header plus the table at its capacity
+    /// (`hashset_i64_bytes` also counts the 16-byte hasher already inside the
+    /// header, so this errs high by that, never low).
+    #[cfg(feature = "research")]
+    pub(super) fn heap_bytes(&self) -> u64 {
+        match self {
+            Postings::One(_) => 0,
+            Postings::Many(set) => {
+                std::mem::size_of::<PostingSet>() as u64
+                    + crate::memory::hashset_i64_bytes(set.capacity())
             }
         }
     }
@@ -306,10 +341,38 @@ pub(in crate::graph) enum OrderKey {
     Time(i64),
     LocalDateTime(i64),
     DateTime(i64),
-    Duration(i64, i64, i128),
+    /// `(months, days, nanos)`, boxed: the `i128` would pin every key to 48
+    /// bytes. The derived `Ord` compares the tuple exactly as the inline
+    /// fields compared.
+    Duration(Box<(i64, i64, i128)>),
 }
 
+// Per-node footprint guards: one `OrderKey` and one `Postings` per indexed
+// node, so a widened variant multiplies by the node count.
+const _: () = assert!(std::mem::size_of::<OrderKey>() <= 24);
+const _: () = assert!(std::mem::size_of::<Postings>() <= 16);
+
 impl OrderKey {
+    /// Heap this key owns beyond its inline `size_of::<OrderKey>()`: the boxed
+    /// duration payload. Every clone owns its own box, so a key held in both
+    /// the forward and the reverse map is charged in each.
+    #[cfg(feature = "research")]
+    pub(super) fn heap_bytes(&self) -> u64 {
+        match self {
+            OrderKey::Duration(_) => std::mem::size_of::<(i64, i64, i128)>() as u64,
+            // The `Arc<str>` is shared with the value, so it owns no extra heap.
+            OrderKey::Bool(_)
+            | OrderKey::Int(_)
+            | OrderKey::Float(_)
+            | OrderKey::String(_)
+            | OrderKey::Date(_)
+            | OrderKey::LocalTime(_)
+            | OrderKey::Time(_)
+            | OrderKey::LocalDateTime(_)
+            | OrderKey::DateTime(_) => 0,
+        }
+    }
+
     /// Whether `self` and `other` belong to the same single-variant
     /// extremum-capable key family (`Int` or `String`).
     pub(super) fn same_extremum_family(&self, other: &Self) -> bool {
@@ -317,6 +380,18 @@ impl OrderKey {
             (self, other),
             (OrderKey::Int(_), OrderKey::Int(_)) | (OrderKey::String(_), OrderKey::String(_))
         )
+    }
+}
+
+#[cfg(feature = "research")]
+impl RevKeys<OrderKey> {
+    /// Heap the reverse entry's keys own beyond the inline arm and the
+    /// `Many` vector (charged by the caller): their boxed payloads.
+    pub(super) fn key_heap_bytes(&self) -> u64 {
+        match self {
+            RevKeys::One(key) => key.heap_bytes(),
+            RevKeys::Many(keys) => keys.iter().map(OrderKey::heap_bytes).sum(),
+        }
     }
 }
 
@@ -413,7 +488,7 @@ pub(in crate::graph) fn order_key(v: &Value) -> Option<OrderKey> {
                 months,
                 days,
                 nanos,
-            } => Some(OrderKey::Duration(*months, *days, *nanos)),
+            } => Some(OrderKey::Duration(Box::new((*months, *days, *nanos)))),
             // The civil out-of-range forms carry no order key (the wide
             // day arithmetic is out of the key window); named so a new
             // `Temporal` variant is a compile error here.
@@ -466,7 +541,7 @@ fn date_time_lower() -> OrderKey {
 }
 
 fn duration_lower() -> OrderKey {
-    OrderKey::Duration(i64::MIN, i64::MIN, i128::MIN)
+    OrderKey::Duration(Box::new((i64::MIN, i64::MIN, i128::MIN)))
 }
 
 /// `k`'s variant lower bound: the payload-free sentinel of its own variant.
@@ -481,7 +556,7 @@ pub(super) fn variant_lower(k: &OrderKey) -> OrderKey {
         OrderKey::Time(_) => time_lower(),
         OrderKey::LocalDateTime(_) => local_date_time_lower(),
         OrderKey::DateTime(_) => date_time_lower(),
-        OrderKey::Duration(_, _, _) => duration_lower(),
+        OrderKey::Duration(_) => duration_lower(),
     }
 }
 
@@ -503,7 +578,7 @@ fn successor(k: &OrderKey) -> Option<OrderKey> {
         OrderKey::Time(_) => local_date_time_lower(),
         OrderKey::LocalDateTime(_) => date_time_lower(),
         OrderKey::DateTime(_) => duration_lower(),
-        OrderKey::Duration(_, _, _) => return None,
+        OrderKey::Duration(_) => return None,
     })
 }
 

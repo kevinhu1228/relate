@@ -359,3 +359,132 @@ fn an_infinite_float_bound_scans_the_integer_side() {
         "the int rows are swept too: {greater:?}"
     );
 }
+
+/// Measurement, not a gate: `cargo test -p relate-executor
+/// range_index_per_node_footprint -- --ignored --nocapture`. Posts one unique
+/// integer per node, so every bucket is `Postings::One`.
+#[test]
+#[ignore = "measurement"]
+fn range_index_per_node_footprint() {
+    const N: i64 = 1_000_000;
+    println!(
+        "size_of OrderKey={} Postings={}",
+        std::mem::size_of::<OrderKey>(),
+        std::mem::size_of::<Postings>()
+    );
+    let before =
+        relate_test_support::sampling::process_rss_bytes().expect("the platform reports RSS");
+    let mut st = RangeIndex::default();
+    for id in 0..N {
+        insert_order(&mut st, &Value::Int(id), id);
+    }
+    let after =
+        relate_test_support::sampling::process_rss_bytes().expect("the platform reports RSS");
+    assert_eq!(st.order.len(), N as usize);
+    println!(
+        "RSS delta {} MiB, {} bytes per indexed node",
+        (after - before) >> 20,
+        (after - before) / N as u64
+    );
+}
+
+fn duration_key(months: i64, days: i64, nanos: i128) -> OrderKey {
+    order_key(&Value::temporal(Temporal::Duration {
+        months,
+        days,
+        nanos,
+    }))
+    .expect("a duration has an order key")
+}
+
+#[test]
+fn boxed_duration_keys_order_and_compare_field_by_field() {
+    let d = duration_key;
+    // Equality: same fields equal, any differing field unequal.
+    assert_eq!(d(1, 2, 3), d(1, 2, 3));
+    assert_ne!(d(1, 2, 3), d(1, 2, 4));
+    assert_ne!(d(1, 2, 3), d(1, 3, 3));
+    assert_ne!(d(1, 2, 3), d(2, 2, 3));
+    // Lexicographic over (months, days, nanos), as the inline fields were.
+    assert!(d(1, 9, 9) < d(2, 0, 0));
+    assert!(d(1, 2, 9) < d(1, 3, 0));
+    assert!(d(1, 2, 3) < d(1, 2, 4));
+    assert!(d(-1, 0, 0) < d(0, 0, 0));
+    assert!(d(0, 0, i128::MIN) < d(0, 0, i128::MAX));
+    // The variant ladder: Bool < Int < Float < String < temporals < Duration.
+    let int = OrderKey::Int(i64::MAX);
+    let string = OrderKey::String("z".into());
+    assert!(int < string);
+    assert!(string < d(i64::MIN, i64::MIN, i128::MIN));
+    assert!(OrderKey::DateTime(i64::MAX) < d(i64::MIN, i64::MIN, i128::MIN));
+    assert_eq!(duration_lower(), d(i64::MIN, i64::MIN, i128::MIN));
+    assert!(duration_lower() <= d(i64::MIN, i64::MIN, i128::MIN));
+    let mut keys = vec![
+        d(0, 1, 0),
+        string.clone(),
+        d(0, 0, 5),
+        int.clone(),
+        d(0, 0, 5),
+        d(-3, 0, 0),
+    ];
+    keys.sort();
+    assert_eq!(
+        keys,
+        vec![int, string, d(-3, 0, 0), d(0, 0, 5), d(0, 0, 5), d(0, 1, 0)]
+    );
+}
+
+#[test]
+fn a_many_posting_promotes_and_demotes_with_its_membership() {
+    let mut st = RangeIndex::default();
+    let key = OrderKey::Int(7);
+    insert_order(&mut st, &Value::Int(7), 1);
+    assert!(matches!(st.order.get(&key), Some(Postings::One(1))));
+    insert_order(&mut st, &Value::Int(7), 2);
+    insert_order(&mut st, &Value::Int(7), 3);
+    assert!(matches!(st.order.get(&key), Some(Postings::Many(s)) if s.len() == 3));
+    assert_eq!(st.order[&key].copy_ids(), vec![1, 2, 3]);
+    assert_eq!(st.order[&key].lowest(), Some(1));
+    order_remove_node(&mut st, 2);
+    assert!(matches!(st.order.get(&key), Some(Postings::Many(s)) if s.len() == 2));
+    order_remove_node(&mut st, 1);
+    // Down to one member: demoted back to the inline arm.
+    assert!(matches!(st.order.get(&key), Some(Postings::One(3))));
+    order_remove_node(&mut st, 3);
+    assert!(st.order.is_empty());
+}
+
+#[cfg(feature = "research")]
+#[test]
+fn the_accounting_charges_the_boxed_set() {
+    let mut st = RangeIndex::default();
+    insert_order(&mut st, &Value::Int(1), 1);
+    assert_eq!(st.order[&OrderKey::Int(1)].heap_bytes(), 0);
+    insert_order(&mut st, &Value::Int(1), 2);
+    let many = &st.order[&OrderKey::Int(1)];
+    let Postings::Many(set) = many else {
+        panic!("two ids promote the bucket");
+    };
+    // Set header (the Box target) plus the table at its capacity.
+    let header = std::mem::size_of::<HashSet<NodeId>>() as u64;
+    assert!(many.heap_bytes() >= header + (set.capacity() as u64) * 8);
+}
+
+#[cfg(feature = "research")]
+#[test]
+fn the_accounting_charges_the_boxed_duration_payload() {
+    let payload = std::mem::size_of::<(i64, i64, i128)>() as u64;
+    assert_eq!(OrderKey::Int(1).heap_bytes(), 0);
+    assert_eq!(duration_key(1, 2, 3).heap_bytes(), payload);
+    assert_eq!(RevKeys::One(OrderKey::Int(1)).key_heap_bytes(), 0);
+    assert_eq!(
+        RevKeys::One(duration_key(1, 2, 3)).key_heap_bytes(),
+        payload
+    );
+    let many = RevKeys::Many(vec![
+        duration_key(1, 2, 3),
+        OrderKey::Int(1),
+        duration_key(4, 5, 6),
+    ]);
+    assert_eq!(many.key_heap_bytes(), 2 * payload);
+}

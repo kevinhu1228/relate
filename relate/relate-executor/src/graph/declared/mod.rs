@@ -458,22 +458,19 @@ impl Graph {
         for pair in self.indexes.range_pairs.iter() {
             c.range_pairs += 1;
             let st = pair.value();
-            for postings in st.order.values() {
+            for (key, postings) in st.order.iter() {
                 c.range_order_keys += 1;
                 c.range_bytes += size_of::<order::OrderKey>() as u64
+                    + key.heap_bytes()
                     + size_of::<order::Postings>() as u64
                     + OVERHEAD_MAP_ENTRY;
-                match postings {
-                    order::Postings::One(_) => c.range_posted_ids += 1,
-                    order::Postings::Many(set) => {
-                        c.range_posted_ids += set.len() as u64;
-                        c.range_bytes += hashset_i64_bytes(set.capacity());
-                    }
-                }
+                c.range_bytes += postings.heap_bytes();
+                c.range_posted_ids += postings.len() as u64;
             }
             for keys in st.by_node.values() {
                 c.range_bytes +=
                     OVERHEAD_MAP_ENTRY + size_of::<order::RevKeys<order::OrderKey>>() as u64;
+                c.range_bytes += keys.key_heap_bytes();
                 if let order::RevKeys::Many(keys) = keys {
                     c.range_bytes += vec_heap(keys.len(), size_of::<order::OrderKey>() as u64);
                 }

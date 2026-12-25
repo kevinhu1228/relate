@@ -42,17 +42,10 @@ relate/relate-front/src/validate/safe_mode.rs :: replace || with && in clause_re
 relate/relate-front/src/validate/safe_mode.rs :: replace || with && in clause_reads_graph_expr
 relate/relate-front/src/validate/safe_mode.rs :: replace || with && in clause_reads_graph_expr
 relate/relate-front/src/validate/safe_mode.rs :: replace || with && in is_unique_key_lookup
-relate/relate-storage/src/wal/encoded.rs :: replace * with +
-relate/relate-storage/src/wal/encoded.rs :: replace PayloadTally::ops_count -> usize with 0
-relate/relate-storage/src/wal/encoded.rs :: replace PayloadTally::ops_count -> usize with 1
-relate/relate-storage/src/wal/encoded.rs :: replace StampedOps::encode_ns -> u64 with 0
-relate/relate-storage/src/wal/encoded.rs :: replace StampedOps::encode_ns -> u64 with 1
-relate/relate-storage/src/wal/follow.rs :: replace && with || in follow_cursor_shrank
-relate/relate-storage/src/wal/follow.rs :: replace && with || in follow_cursor_shrank
+# Equivalent, not a test gap (wal/follow.rs, `short_active = ... && len < MAGIC.len()`): the flag is read only
+# when the cursor offset equals the magic length, and then `len < offset` already decides the verdict for
+# len == MAGIC.len(), so `<=` changes no result for any input; the other `<` site of the same key is killed.
 relate/relate-storage/src/wal/follow.rs :: replace < with <= in follow_cursor_shrank
-relate/relate-storage/src/wal/follow.rs :: replace < with > in follow_walk
-relate/relate-storage/src/wal/follow.rs :: replace == with != in walk_follow_segments
-relate/relate-storage/src/wal/follow.rs :: replace follow_cursor_shrank -> Result<bool> with Ok(false)
 relate/relate-storage/src/wal/rotation.rs :: delete ! in RotationSync::syncs_new_magic
 relate/relate-storage/src/wal/rotation.rs :: replace > with >= in Wal::close_active_segment
 relate/relate-storage/src/wal/rotation.rs :: replace > with >= in Wal::rotate_away_from_trimmed_active

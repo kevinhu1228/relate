@@ -7,10 +7,14 @@ use std::sync::Arc;
 mod accounting;
 #[path = "tests/encoded.rs"]
 mod encoded;
+#[path = "tests/encoded_contracts.rs"]
+mod encoded_contracts;
 #[path = "tests/faults.rs"]
 mod faults;
 #[path = "tests/follow.rs"]
 mod follow;
+#[path = "tests/follow_contracts.rs"]
+mod follow_contracts;
 #[path = "tests/lifecycle.rs"]
 mod lifecycle;
 #[path = "tests/model_check_crash.rs"]

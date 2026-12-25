@@ -221,12 +221,10 @@ class TheList(unittest.TestCase):
             path = key.split(" :: ", 1)[0]
             self.assertTrue((ROOT / path).is_file(), f"{path}: the list names a file that does not exist")
 
-    def test_each_lane_target_has_listed_entries_and_the_executor_ones_are_carried(self):
+    def test_every_entry_belongs_to_a_lane_target_or_is_a_carried_executor_one(self):
+        # A target's part of the list may shrink to nothing: that is the goal.
         counts = lane.read_list(ROOT / lane.LIST)
-        per = {n: sum(c for k, c in counts.items() if lane.in_target(k, t)) for n, t in lane.TARGETS.items()}
-        self.assertTrue(all(n > 0 for n in per.values()), per)
         carried = {k for k in counts if not any(lane.in_target(k, t) for t in lane.TARGETS.values())}
-        self.assertTrue(carried, "the executor's carried entries are gone: drop this check with the target's join")
         self.assertTrue(all(k.startswith("relate/relate-executor/") for k in carried), carried)
 
 

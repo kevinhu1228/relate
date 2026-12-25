@@ -12,9 +12,7 @@ use relate_parser::{
     CallSubqueryClause, Clause, Expr, ExprKind, PatternElement, PatternPath, ReturnItem,
 };
 
-use crate::agg::{
-    contains_non_collect_aggregation, contains_pattern_comprehension, contains_unbounded_aggregate,
-};
+use crate::agg::{contains_non_collect_aggregation, contains_unbounded_aggregate};
 use crate::ast::collect::{clause_node_names, projected_node_scope};
 use crate::ast::naming::effective_expr;
 use crate::validate::UniqueNodeKey;
@@ -248,12 +246,12 @@ fn validate_bounded_reads(
         return Ok(());
     };
     // The rule needs a graph read to bound: a `MATCH`, or a pattern
-    // comprehension in any projection — `RETURN [(:P)-[:R]->(m) | m]`
+    // comprehension in any expression of the body — `RETURN [(:P)-[:R]->(m) | m]`
     // matches against the whole graph without a `MATCH` clause and fans out
-    // per row, so it is an unbounded read too. Scanning every `RETURN`/`WITH`
-    // (not only the final one) catches the `WITH [ … ] AS ms RETURN ms`
-    // shape, and a trailing subquery contributes its own reads.
-    if !reads_graph(clauses) {
+    // per row, so it is an unbounded read too. The scan covers every clause
+    // (not only the final projection), so the `WITH [ … ] AS ms RETURN ms`
+    // shape is caught, and a trailing subquery contributes its own reads.
+    if !reads_graph(clauses)? {
         return Ok(());
     }
     // A trailing `CALL { ... }` runs once per outer row, so its own
@@ -272,7 +270,7 @@ fn validate_bounded_reads(
     // A pattern comprehension reads the whole graph wherever it sits (a
     // projection item, a `WHERE`/`ORDER BY`); only a `LIMIT` bounds it, so no
     // aggregate or unique-key exemption applies.
-    if has_pattern_comprehension_read(clauses) {
+    if has_pattern_comprehension_read(clauses)? {
         return Err(safe_mode_violation(
             UNBOUNDED_READ_SHAPE,
             "add `LIMIT <n>` — a pattern comprehension reads the whole graph, so an \
@@ -400,71 +398,40 @@ fn trailing_call_body(clauses: &[Clause]) -> Option<&[Clause]> {
 }
 
 /// Whether any clause of the body — its own clauses or a trailing
-/// `CALL { ... }` subquery's (ADR-0210) — satisfies `pred`. The one
-/// body-surface fold behind [`reads_graph`] and
-/// [`has_pattern_comprehension_read`].
-fn body_any(clauses: &[Clause], pred: impl Fn(&Clause) -> bool) -> bool {
-    clauses.iter().any(&pred)
-        || trailing_call_body(clauses).is_some_and(|body| body.iter().any(&pred))
+/// `CALL { ... }` subquery's (ADR-0210) — is a `MATCH`.
+fn body_has_match(clauses: &[Clause]) -> bool {
+    let is_match = |clause: &Clause| matches!(clause, Clause::Match(_));
+    clauses.iter().any(is_match)
+        || trailing_call_body(clauses).is_some_and(|body| body.iter().any(is_match))
 }
 
-/// Whether the body performs a graph read: a `MATCH` anywhere, or a pattern
+/// Whether the body performs a graph read: a `MATCH`, or a pattern
 /// comprehension in any expression.
-fn reads_graph(clauses: &[Clause]) -> bool {
-    body_any(clauses, clause_reads_graph)
-}
-
-fn clause_reads_graph(clause: &Clause) -> bool {
-    matches!(clause, Clause::Match(_)) || clause_reads_graph_expr(clause)
+fn reads_graph(clauses: &[Clause]) -> Result<bool, EngineError> {
+    Ok(body_has_match(clauses) || has_pattern_comprehension_read(clauses)?)
 }
 
 /// Whether a pattern comprehension anywhere in the body performs a graph
-/// read (the read the reducing-projection exemption must not mask).
-fn has_pattern_comprehension_read(clauses: &[Clause]) -> bool {
-    body_any(clauses, clause_reads_graph_expr)
-}
-
-fn clause_reads_graph_expr(clause: &Clause) -> bool {
-    match clause {
-        Clause::Return(ret) => {
-            exprs_read_graph(ret.items.iter().map(|item| &item.expr))
-                || ret.order_by.iter().any(|o| reads_graph_expr(&o.expr))
-                || opt_reads_graph(&ret.skip)
-                || opt_reads_graph(&ret.limit)
-        }
-        Clause::With(with) => {
-            exprs_read_graph(with.items.iter().map(|item| &item.expr))
-                || opt_reads_graph(&with.where_expr)
-                || with.order_by.iter().any(|o| reads_graph_expr(&o.expr))
-                || opt_reads_graph(&with.skip)
-                || opt_reads_graph(&with.limit)
-        }
-        Clause::Unwind(uw) => reads_graph_expr(&uw.expr),
-        Clause::Foreach(foreach) => reads_graph_expr(&foreach.list_expr),
-        Clause::Set(_) | Clause::Merge(_) => {
-            exprs_read_graph(clause.set_items().filter_map(relate_parser::SetItem::value))
-        }
-        Clause::Delete(del) => exprs_read_graph(del.expressions.iter()),
-        Clause::CallProcedure(cp) => {
-            exprs_read_graph(cp.args.iter()) || opt_reads_graph(&cp.where_expr)
-        }
-        _ => false,
-    }
-}
-
-/// A pattern comprehension reads the graph wherever it sits in an
-/// expression — a projection item, a `WHERE`/`ORDER BY`/`SKIP`/`LIMIT`, an
-/// `UNWIND` source, a `SET`/`MERGE` value, or a `CALL` argument.
-fn reads_graph_expr(expr: &Expr) -> bool {
-    contains_pattern_comprehension(expr)
-}
-
-fn exprs_read_graph<'a>(exprs: impl IntoIterator<Item = &'a Expr>) -> bool {
-    exprs.into_iter().any(reads_graph_expr)
-}
-
-fn opt_reads_graph(expr: &Option<Expr>) -> bool {
-    expr.as_ref().is_some_and(reads_graph_expr)
+/// read (the read the reducing-projection exemption must not mask). A
+/// pattern comprehension reads the graph wherever it sits: the scan rides
+/// the whole-tree walk, which visits every expression a clause carries
+/// (projection items, `GROUP BY`, `WHERE`, `ORDER BY`, `SKIP`, `LIMIT`,
+/// `MATCH` patterns and predicates, `SET`/`MERGE`/`CREATE` values, `CALL`
+/// arguments, `UNWIND`/`FOREACH` sources) and enters every nested statement
+/// (`CALL { }`, `FOREACH` bodies, `EXISTS`/`COUNT`/`COLLECT` subqueries). A
+/// clause part added to the AST is covered the day the walk covers it, with
+/// no second list here to forget it.
+fn has_pattern_comprehension_read(clauses: &[Clause]) -> Result<bool, EngineError> {
+    let mut found = false;
+    crate::ast::tree::walk_clause_list_tree(
+        clauses,
+        crate::ast::tree::SubqueryDescent::Enter,
+        &mut |expr| {
+            found |= matches!(&expr.kind, ExprKind::PatternComprehension(_));
+            Ok(())
+        },
+    )?;
+    Ok(found)
 }
 
 /// The last `RETURN`/`WITH` in the body: its position, its `LIMIT`, and its

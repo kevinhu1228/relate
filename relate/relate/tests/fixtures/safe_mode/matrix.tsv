@@ -281,3 +281,10 @@ uniq	refuse	unique-key	MATCH (n:K {a:1,b:2}) RETURN n ;; DROP CONSTRAINT c2 ;; M
 uniq	refuse	unique-key	MATCH (n:P {name:'a'}) RETURN n ;; DROP CONSTRAINT c1 ;; CREATE (:P {name:'a'}) ;; MATCH (n:P {name:'a'}) RETURN n
 uniq	allow	unique-key	MATCH (n:K {a:1,b:2}) RETURN n ;; DROP CONSTRAINT c1 ;; CREATE CONSTRAINT c1b FOR (n:P) REQUIRE n.name IS NOT NULL ;; MATCH (n:K {a:1,b:2}) RETURN n
 uniq	allow	unique-key	MATCH (n:K {a:1,b:2}) RETURN n ;; DROP CONSTRAINT c1 ;; CREATE (:P {name:'a'}) ;; MATCH (n:K {a:1,b:2}) RETURN n
+base	refuse	unbounded	MATCH (n:P) RETURN count(*) AS c GROUP BY size([(n)-[:R]->(m) | m])
+base	refuse	unbounded	MATCH (n:P) WITH count(*) AS c GROUP BY size([(n)-[:R]->(m) | m]) RETURN c
+base	refuse	unbounded	MATCH (n:P) WHERE size([(n)-[:R]->(m) | m]) > 0 RETURN count(*) AS c
+base	refuse	unbounded	MATCH (n:P {name: head([(:Q)-[:R]->(m) | 'a'])}) RETURN count(*) AS c
+base	refuse	unbounded	MATCH (n:P) FOREACH (x IN [1] | SET n.a = size([(n)-[:R]->(m) | m])) RETURN count(*) AS c
+base	refuse	unbounded	MATCH (n:P) RETURN count(EXISTS { MATCH (k) WHERE size([(k)-[:R]->(m) | m]) > 0 }) AS c
+base	allow	unbounded	MATCH (n:P) WHERE n.name = 'a' RETURN count(*) AS c

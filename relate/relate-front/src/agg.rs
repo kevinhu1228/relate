@@ -125,17 +125,6 @@ pub(crate) fn contains_unbounded_aggregate(expr: &Expr) -> bool {
     })
 }
 
-/// Whether an expression contains a pattern comprehension: a whole-graph
-/// read that carries no `MATCH` clause, so safe mode's bounded-read guardrail
-/// must count it as a graph read (the full reach finds one nested in a larger
-/// expression). A pattern *predicate* is a boolean per row and is not a read
-/// of its own, so it does not count.
-pub(crate) fn contains_pattern_comprehension(expr: &Expr) -> bool {
-    contains_where(expr, Reach::Full, |node| {
-        matches!(&node.kind, ExprKind::PatternComprehension(_))
-    })
-}
-
 /// Whether a projection establishes the aggregating context by its own
 /// shape: an aggregate item, or an explicit `GROUP BY` (which aggregates
 /// even with no aggregate item). The planner's `agg::projection_aggregates`

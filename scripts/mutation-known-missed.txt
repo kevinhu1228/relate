@@ -18,30 +18,9 @@ relate/relate-executor/src/graph/constraint_keys/mod.rs :: replace ConstraintKey
 relate/relate-executor/src/graph/constraint_keys/mod.rs :: replace ConstraintKeyScope::touches_node_labels -> bool with true
 relate/relate-executor/src/graph/constraint_keys/mod.rs :: replace ConstraintKeyScope::touches_rel -> bool with false
 relate/relate-executor/src/graph/constraint_keys/mod.rs :: replace || with && in ConstraintKeyScope::touches_rel
-relate/relate-front/src/validate/safe_mode.rs :: delete ! in is_unique_key_lookup
-relate/relate-front/src/validate/safe_mode.rs :: delete match arm Clause::CallProcedure(cp) in clause_reads_graph_expr
-relate/relate-front/src/validate/safe_mode.rs :: delete match arm Clause::Delete(del) in clause_reads_graph_expr
-relate/relate-front/src/validate/safe_mode.rs :: delete match arm Clause::Foreach(foreach) in clause_reads_graph_expr
-relate/relate-front/src/validate/safe_mode.rs :: delete match arm Clause::Set(_) | Clause::Merge(_) in clause_reads_graph_expr
-relate/relate-front/src/validate/safe_mode.rs :: delete match arm Clause::Unwind(_) | Clause::LoadCSV(_) | Clause::CallProcedure(_) | Clause::CallSubquery(_) in is_unique_key_lookup
-relate/relate-front/src/validate/safe_mode.rs :: delete match arm Clause::With(with) in last_projection
-relate/relate-front/src/validate/safe_mode.rs :: replace != with == in is_unique_key_lookup
-relate/relate-front/src/validate/safe_mode.rs :: replace != with == in is_unique_key_lookup
-relate/relate-front/src/validate/safe_mode.rs :: replace && with || in is_unique_key_lookup
-relate/relate-front/src/validate/safe_mode.rs :: replace && with || in is_unique_key_lookup
+# Equivalent, kept listed on purpose: `clauses[position * 1..]` only gains the projection at `position` itself,
+# which is never an updating clause, so no statement can tell it from `clauses[position + 1..]`. Not a test gap.
 relate/relate-front/src/validate/safe_mode.rs :: replace + with * in validate_bounded_reads
-relate/relate-front/src/validate/safe_mode.rs :: replace == with != in is_unique_key_lookup
-relate/relate-front/src/validate/safe_mode.rs :: replace == with != in is_unique_key_lookup
-relate/relate-front/src/validate/safe_mode.rs :: replace > with >= in validate_bounded_reads
-relate/relate-front/src/validate/safe_mode.rs :: replace clause_reads_graph -> bool with true
-relate/relate-front/src/validate/safe_mode.rs :: replace is_unique_key_lookup -> bool with false
-relate/relate-front/src/validate/safe_mode.rs :: replace reads_graph -> bool with true
-relate/relate-front/src/validate/safe_mode.rs :: replace || with && in clause_reads_graph_expr
-relate/relate-front/src/validate/safe_mode.rs :: replace || with && in clause_reads_graph_expr
-relate/relate-front/src/validate/safe_mode.rs :: replace || with && in clause_reads_graph_expr
-relate/relate-front/src/validate/safe_mode.rs :: replace || with && in clause_reads_graph_expr
-relate/relate-front/src/validate/safe_mode.rs :: replace || with && in clause_reads_graph_expr
-relate/relate-front/src/validate/safe_mode.rs :: replace || with && in is_unique_key_lookup
 # Equivalent, not a test gap (wal/follow.rs, `short_active = ... && len < MAGIC.len()`): the flag is read only
 # when the cursor offset equals the magic length, and then `len < offset` already decides the verdict for
 # len == MAGIC.len(), so `<=` changes no result for any input; the other `<` site of the same key is killed.

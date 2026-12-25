@@ -13,13 +13,7 @@ fn safe(policy: StatementPolicy) -> StatementPolicy {
 }
 
 fn parse_and_lower_safe(query: &str) -> Result<(), String> {
-    crate::parse_and_lower_statement_with_policy(
-        query,
-        relate_core::PreviewFeatures::none(),
-        safe(StatementPolicy::default()),
-    )
-    .map(|_| ())
-    .map_err(|error| error.to_string())
+    admit_with_keys(query, &[])
 }
 
 #[test]
@@ -260,4 +254,363 @@ fn safe_mode_off_admits_every_shape() {
         crate::parse_and_lower(query)
             .unwrap_or_else(|e| panic!("{query} must be admitted without safe mode: {e}"));
     }
+}
+
+// --- what counts as a graph read, and which lookups are exempt ---
+
+fn unique_key(label: &str, properties: &[&str]) -> crate::validate::UniqueNodeKey {
+    crate::validate::UniqueNodeKey {
+        label: label.into(),
+        properties: properties.iter().map(|p| (*p).to_string()).collect(),
+    }
+}
+
+/// Parse and lower `query` under safe mode with `keys` as the store's active
+/// node uniqueness / node-key constraints.
+fn admit_with_keys(query: &str, keys: &[crate::validate::UniqueNodeKey]) -> Result<(), String> {
+    let mut policy = safe(StatementPolicy::default());
+    policy.unique_node_keys = std::sync::Arc::from(keys.to_vec());
+    crate::parse_and_lower_statement_with_policy(
+        query,
+        relate_core::PreviewFeatures::none(),
+        policy,
+    )
+    .map(|_| ())
+    .map_err(|error| error.to_string())
+}
+
+fn assert_refused(result: Result<(), String>, query: &str, shape: &str) {
+    let error = result.expect_err(query);
+    assert!(error.contains("SafeModeViolation"), "{query}: {error}");
+    assert!(error.contains(shape), "{query}: {error}");
+}
+
+fn assert_unbounded_read(result: Result<(), String>, query: &str) {
+    assert_refused(result, query, "an unbounded read");
+}
+
+/// A statement with no `MATCH` and no pattern comprehension reads no graph,
+/// so the unbounded-read rule has nothing to bound.
+#[test]
+fn safe_mode_admits_a_statement_that_reads_no_graph() {
+    for query in [
+        "RETURN 1",
+        "UNWIND [1, 2, 3] AS x RETURN x",
+        "UNWIND range(1, 5) AS i RETURN i, i * 2 AS twice",
+        "WITH 1 AS x RETURN x",
+        "WITH [1, 2] AS xs UNWIND xs AS x RETURN x ORDER BY x",
+    ] {
+        parse_and_lower_safe(query).unwrap_or_else(|e| panic!("{query} must be admitted: {e}"));
+    }
+}
+
+/// A pattern comprehension reads the whole graph wherever it sits, and only
+/// a `LIMIT` bounds it: a reducing aggregate beside it does not. One query
+/// per clause and position that can carry one.
+#[test]
+fn safe_mode_refuses_a_pattern_comprehension_in_every_clause_that_can_carry_one() {
+    for query in [
+        "MATCH (n) SET n.c = size([(n)-->(m) | m]) RETURN count(*) AS c",
+        "MATCH (n) MERGE (m:X {k: 1}) ON CREATE SET m.c = size([(n)-->(q) | q]) RETURN count(*) AS c",
+        "MATCH (n) DELETE [(n)-->(m) | m][0] RETURN count(*) AS c",
+        "MATCH (n) FOREACH (x IN [(n)-->(m) | m] | SET x.a = 1) RETURN count(*) AS c",
+        "MATCH (n) CALL db.labels(size([(n)-->(m) | m])) YIELD label RETURN count(*) AS c",
+        "MATCH (n) CALL db.labels() YIELD label WHERE size([(n)-->(m) | m]) > 0 RETURN count(*) AS c",
+        "UNWIND [(a)-->(b) | b] AS x RETURN count(*) AS c",
+        "MATCH (n) WITH size([(n)-->(m) | m]) AS c RETURN count(*) AS d",
+        "MATCH (n) WITH count(*) AS c WHERE size([()-->() | 1]) > 0 RETURN c",
+        "MATCH (n) WITH count(*) AS c ORDER BY size([()-->() | 1]) RETURN c",
+        "MATCH (n) RETURN count(*) AS c ORDER BY size([(n)-->(m) | m])",
+    ] {
+        assert_refused(
+            parse_and_lower_safe(query),
+            query,
+            "a pattern comprehension reads the whole graph",
+        );
+    }
+}
+
+/// A body whose last projection is a `WITH` is still a projection to bound.
+#[test]
+fn safe_mode_bounds_a_body_that_ends_in_a_with() {
+    assert_unbounded_read(parse_and_lower_safe("MATCH (n) WITH n"), "MATCH (n) WITH n");
+}
+
+#[test]
+fn safe_mode_exempts_a_lookup_pinned_by_every_property_of_a_unique_key() {
+    let email = [unique_key("Person", &["email"])];
+    for query in [
+        "MATCH (n:Person {email: 'a'}) RETURN n",
+        "MATCH (n:Person {email: $e}) RETURN n",
+        "MATCH (n:Person) WHERE n.email = 'a' RETURN n",
+        "MATCH p = (n:Person {email: 'a'}) RETURN p",
+    ] {
+        admit_with_keys(query, &email).unwrap_or_else(|e| panic!("{query} must be admitted: {e}"));
+        // Without the constraint the same statement is an unbounded read.
+        assert_unbounded_read(parse_and_lower_safe(query), query);
+    }
+}
+
+#[test]
+fn safe_mode_does_not_exempt_a_lookup_the_key_does_not_pin() {
+    let email = [unique_key("Person", &["email"])];
+    for query in [
+        // Another property, another label, no label, no property at all.
+        "MATCH (n:Person {name: 'a'}) RETURN n",
+        "MATCH (n:Other {email: 'a'}) RETURN n",
+        "MATCH (n {email: 'a'}) RETURN n",
+        "MATCH (n:Person) RETURN n",
+        // A disjunction can match two keys.
+        "MATCH (n:Person) WHERE n.email = 'a' OR n.email = 'b' RETURN n",
+        // More than one node or pattern can return more than one row.
+        "MATCH (n:Person {email: 'a'})-[:K]->(m) RETURN m",
+        "MATCH (n:Person {email: 'a'}), (m:Person {email: 'b'}) RETURN n",
+        "MATCH (n:Person {email: 'a'}) MATCH (m:Person {email: 'b'}) RETURN n",
+        // A clause that multiplies rows.
+        "UNWIND [1, 2] AS x MATCH (n:Person {email: 'a'}) RETURN n",
+        "MATCH (n:Person {email: 'a'}) CALL db.labels() YIELD label RETURN n",
+        "MATCH (n:Person {email: 'a'}) CALL { MATCH (m) RETURN m LIMIT 1 } RETURN n",
+        "LOAD CSV FROM 'file:///x.csv' AS row MATCH (n:Person {email: 'a'}) RETURN n",
+    ] {
+        assert_unbounded_read(admit_with_keys(query, &email), query);
+    }
+}
+
+#[test]
+fn safe_mode_reads_a_composite_key_as_all_of_its_properties() {
+    let key = [unique_key("Person", &["first", "last"])];
+    admit_with_keys("MATCH (n:Person {first: 'a', last: 'b'}) RETURN n", &key)
+        .expect("every property pinned");
+    assert_unbounded_read(
+        admit_with_keys("MATCH (n:Person {first: 'a'}) RETURN n", &key),
+        "one of two properties pinned",
+    );
+}
+
+#[test]
+fn safe_mode_consults_every_key_not_just_the_first() {
+    let keys = [
+        unique_key("Other", &["x"]),
+        unique_key("Person", &[]),
+        unique_key("Person", &["email"]),
+    ];
+    admit_with_keys("MATCH (n:Person {email: 'a'}) RETURN n", &keys)
+        .expect("the third key pins the lookup");
+}
+
+#[test]
+fn safe_mode_ignores_a_key_with_no_properties() {
+    // A constraint with no properties pins nothing: it exempts no statement.
+    let empty = [unique_key("Person", &[])];
+    assert_unbounded_read(
+        admit_with_keys("MATCH (n:Person) RETURN n", &empty),
+        "a key with no properties",
+    );
+}
+/// Every expression slot a clause carries, with `{pc}` standing for a pattern
+/// comprehension and `{plain}` for a comprehension-free expression of the
+/// same type. The aggregate that closes each statement would exempt it from
+/// the bounded-read rule were the comprehension not counted as a graph read.
+const COMPREHENSION_SLOTS: &[(&str, &str)] = &[
+    ("RETURN item", "MATCH (n) RETURN count(*) AS c, {pc} AS x"),
+    (
+        "RETURN GROUP BY",
+        "MATCH (n) RETURN count(*) AS c GROUP BY {pc}",
+    ),
+    (
+        "RETURN ORDER BY",
+        "MATCH (n) RETURN count(*) AS c ORDER BY {pc}",
+    ),
+    (
+        "RETURN DISTINCT item",
+        "MATCH (n) RETURN DISTINCT {pc} AS x",
+    ),
+    ("WITH item", "MATCH (n) WITH {pc} AS x RETURN count(*) AS c"),
+    (
+        "WITH GROUP BY",
+        "MATCH (n) WITH count(*) AS c GROUP BY {pc} RETURN c",
+    ),
+    (
+        "WITH WHERE",
+        "MATCH (n) WITH count(*) AS c WHERE {pc} > 0 RETURN c",
+    ),
+    (
+        "MATCH WHERE",
+        "MATCH (n) WHERE {pc} > 0 RETURN count(*) AS c",
+    ),
+    (
+        "MATCH property map",
+        "MATCH (n {a: {pc}}) RETURN count(*) AS c",
+    ),
+    (
+        "second MATCH WHERE",
+        "MATCH (n) MATCH (k) WHERE {pc} > 0 RETURN count(*) AS c",
+    ),
+    (
+        "OPTIONAL MATCH WHERE",
+        "MATCH (n) OPTIONAL MATCH (k) WHERE {pc} > 0 RETURN count(*) AS c",
+    ),
+    (
+        "CREATE property",
+        "MATCH (n) CREATE (:X {a: {pc}}) RETURN count(*) AS c",
+    ),
+    (
+        "MERGE property",
+        "MATCH (n) MERGE (:X {a: {pc}}) RETURN count(*) AS c",
+    ),
+    ("SET value", "MATCH (n) SET n.a = {pc} RETURN count(*) AS c"),
+    (
+        "DELETE",
+        "MATCH (n) DELETE head([(n)-->(m) | m]) RETURN count(*) AS c",
+    ),
+    (
+        "UNWIND source",
+        "MATCH (n) UNWIND [(n)-->(m) | m] AS x RETURN count(*) AS c",
+    ),
+    (
+        "FOREACH source",
+        "MATCH (n) FOREACH (x IN [(n)-->(m) | m] | SET x.a = 1) RETURN count(*) AS c",
+    ),
+    (
+        "FOREACH body",
+        "MATCH (n) FOREACH (x IN [1] | SET n.a = {pc}) RETURN count(*) AS c",
+    ),
+    (
+        "CASE arm",
+        "MATCH (n) RETURN count(CASE WHEN true THEN {pc} ELSE 0 END) AS c",
+    ),
+    (
+        "CASE test",
+        "MATCH (n) RETURN count(CASE WHEN {pc} > 0 THEN 1 ELSE 0 END) AS c",
+    ),
+    (
+        "list comprehension body",
+        "MATCH (n) RETURN count([x IN [1] | {pc}]) AS c",
+    ),
+    (
+        "list comprehension filter",
+        "MATCH (n) RETURN count([x IN [1] WHERE {pc} > 0 | x]) AS c",
+    ),
+    (
+        "reduce body",
+        "MATCH (n) RETURN count(reduce(a = 0, x IN [1] | a + {pc})) AS c",
+    ),
+    (
+        "map projection",
+        "MATCH (n) RETURN count(n {.a, b: {pc}}) AS c",
+    ),
+    ("map literal", "MATCH (n) RETURN count({b: {pc}}) AS c"),
+    (
+        "quantifier predicate",
+        "MATCH (n) RETURN count(any(x IN [1] WHERE {pc} > 0)) AS c",
+    ),
+    (
+        "EXISTS subquery",
+        "MATCH (n) RETURN count(EXISTS { MATCH (k) WHERE {pc} > 0 }) AS c",
+    ),
+    (
+        "CALL subquery body",
+        "MATCH (n) CALL { WITH n RETURN {pc} AS x } RETURN count(*) AS c",
+    ),
+    (
+        "CALL argument",
+        "MATCH (n) CALL db.labels({pc}) YIELD label RETURN count(*) AS c",
+    ),
+    (
+        "CALL WHERE",
+        "MATCH (n) CALL db.labels() YIELD label WHERE {pc} > 0 RETURN count(*) AS c",
+    ),
+    (
+        "UNION arm",
+        "MATCH (n) RETURN count(*) AS c UNION MATCH (n) RETURN count({pc}) AS c",
+    ),
+    (
+        "SHOW WHERE",
+        "SHOW PROCEDURES YIELD name WHERE {pc} > 0 RETURN count(*) AS c",
+    ),
+];
+
+const PATTERN_COMPREHENSION: &str = "size([(n)-->(m) | m])";
+
+#[test]
+fn safe_mode_refuses_a_pattern_comprehension_in_every_expression_slot() {
+    for (slot, template) in COMPREHENSION_SLOTS {
+        let query = template.replace("{pc}", PATTERN_COMPREHENSION);
+        let error = parse_and_lower_safe(&query).expect_err(&query);
+        assert!(
+            error.contains("SafeModeViolation"),
+            "{slot}: {query}: {error}"
+        );
+        assert!(
+            error.contains("a pattern comprehension reads the whole graph"),
+            "{slot}: {query}: {error}"
+        );
+    }
+}
+
+#[test]
+fn safe_mode_admits_the_same_slots_without_the_comprehension() {
+    // The negative control: the aggregate's exemption still applies to a
+    // statement whose slots carry plain expressions.
+    for (slot, template) in COMPREHENSION_SLOTS {
+        let query = template
+            .replace("{pc}", "n.a")
+            .replace("[(n)-->(m) | m]", "[1]");
+        let result = parse_and_lower_safe(&query);
+        if let Err(error) = &result {
+            // A slot whose plain form is refused for a reason of its own
+            // (a type error, a bare `n` projection) is not a control.
+            assert!(
+                !error.contains("a pattern comprehension reads the whole graph"),
+                "{slot}: {query}: {error}"
+            );
+        }
+    }
+    for query in [
+        "MATCH (n) WHERE n.a > 0 RETURN count(*) AS c",
+        "MATCH (n {a: 1}) RETURN count(*) AS c",
+    ] {
+        parse_and_lower_safe(query).unwrap_or_else(|error| panic!("{query}: {error}"));
+    }
+}
+
+#[test]
+fn safe_mode_refuses_a_trailing_call_body_that_starts_with_its_projection() {
+    // The body's result projection is its first clause (position 0), so
+    // there is no preceding `WITH` to bound it. The call runs once per
+    // outer row, so its own `LIMIT` or aggregate bounds only its own run:
+    // the outer `MATCH` stream stays unbounded and the statement is refused.
+    for query in [
+        "MATCH (n) CALL { RETURN 1 AS m }",
+        "MATCH (n) CALL { RETURN 1 AS m LIMIT 5 }",
+        "MATCH (n) CALL { RETURN count(*) AS m }",
+    ] {
+        assert_unbounded_read(parse_and_lower_safe(query), query);
+    }
+    // Without an outer read the same body reads no graph: admitted.
+    for query in [
+        "CALL { RETURN 1 AS m }",
+        "UNWIND [1] AS x CALL { RETURN 1 AS m }",
+    ] {
+        parse_and_lower_safe(query).unwrap_or_else(|error| panic!("{query}: {error}"));
+    }
+}
+
+#[test]
+fn safe_mode_bounds_a_body_whose_final_projection_is_its_first_clause() {
+    // A constant `WITH` at position 0 followed by a bounded subquery: one row
+    // in, a bounded run out, so the statement is bounded and admitted. The
+    // projection has no clause before it, so the previous-`WITH` exemption
+    // cannot apply and the rule decides by the projection's own items.
+    for query in [
+        "WITH 1 AS x CALL { MATCH (n) RETURN n LIMIT 1 }",
+        "WITH 1 AS x CALL { MATCH (n) RETURN count(*) AS c }",
+    ] {
+        parse_and_lower_safe(query).unwrap_or_else(|error| panic!("{query}: {error}"));
+    }
+    // The same shape with an unbounded subquery is refused by that subquery.
+    assert_unbounded_read(
+        parse_and_lower_safe("WITH 1 AS x CALL { MATCH (n) RETURN n }"),
+        "WITH 1 AS x CALL { MATCH (n) RETURN n }",
+    );
 }

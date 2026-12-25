@@ -72,6 +72,12 @@ pub mod wal_model;
 #[allow(dead_code)]
 pub mod wal_sut;
 
+/// The dense replay strategy (ADR-0268): the redo alphabet over tiny id and
+/// label pools with a node-recycle splice; consumed only by the WAL property
+/// suite, so dead in the others.
+#[allow(dead_code)]
+pub mod dense;
+
 /// The follower half of the WAL state machine (ADR-0268, ADR-0137): the
 /// follower handle, its batch/continuity/cursor checks and their unit controls'
 /// helper; consumed only by the state-machine suite, so dead in the others.

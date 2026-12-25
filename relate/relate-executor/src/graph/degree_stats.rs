@@ -285,6 +285,20 @@ impl Graph {
         }
     }
 
+    /// A freshly installed node id that still carries adjacency hops (the
+    /// hops of an earlier incarnation, however many commits ago it was
+    /// deleted: the version slot a delete leaves is reclaimed, so the slot's
+    /// presence says nothing about the hops) enters its labels into those
+    /// hops' degree histograms. A fresh id has no hops and pays one length
+    /// read (`adj_len`: no allocation, no histogram lock). The labels are read
+    /// from the installed live version, the read every histogram seam takes.
+    pub(super) fn rebucket_labels_over_retained_hops(&self, node: NodeId) {
+        if self.adj_len(node, relate_ir::Direction::Both) == 0 {
+            return;
+        }
+        self.rebucket_added_labels(node, &self.live_label_ids(node));
+    }
+
     /// The node's out-degree and in-degree stats leave the histograms of
     /// every actually-removed label (saturating).
     pub(super) fn unbucket_removed_labels(

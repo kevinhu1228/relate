@@ -30,6 +30,7 @@ use proptest::prelude::*;
 use relate_executor::{Graph, RedoOp};
 use relate_storage::{read_to_vec, MemoryVfs, Vfs, VfsOpen, Wal, WalRecord};
 
+use proptest_support::dense::{dense_commit_sequence, recycles_over_retained_hops, RecreateAt};
 use proptest_support::{encode_ops, wal_segment_path, WAL_PREFIX};
 
 /// A sequence of commits: each outer element is one commit's [`RedoOp`] list.
@@ -115,6 +116,24 @@ proptest! {
     /// including across a close/reopen of the WAL.
     #[test]
     fn replay_is_deterministic(commits in commit_sequence()) {
+        let vfs: Arc<dyn Vfs> = Arc::new(MemoryVfs::new());
+        let mut wal = Wal::open(Arc::clone(&vfs), WAL_PREFIX, 0).expect("open WAL");
+        append_all(&mut wal, &apply_commits(&commits));
+        let first = wal.replay(0).expect("first replay");
+        drop(wal);
+
+        let reopened = Wal::open(Arc::clone(&vfs), WAL_PREFIX, 0).expect("reopen WAL");
+        let second = reopened.replay(0).expect("second replay");
+        prop_assert_eq!(materialize(&first), materialize(&second));
+    }
+
+    /// The same law over the dense id and label pools with the node-recycle
+    /// splice: a replayed re-create over retained hops, then a label removal,
+    /// is drawn often (see [`the_dense_strategy_reaches_the_recycle_shape`]).
+    /// The streams include a node delete with live relationships, which the
+    /// engine never writes; replay accepts such a stream too.
+    #[test]
+    fn replay_is_deterministic_over_dense_ids(commits in dense_commit_sequence()) {
         let vfs: Arc<dyn Vfs> = Arc::new(MemoryVfs::new());
         let mut wal = Wal::open(Arc::clone(&vfs), WAL_PREFIX, 0).expect("open WAL");
         append_all(&mut wal, &apply_commits(&commits));
@@ -241,4 +260,104 @@ fn recreate_over_retained_hops_then_label_removal_replays() {
         materialize(&records).expect("first materialize"),
         materialize(&records).expect("second materialize")
     );
+}
+
+/// The census behind the dense strategy: over a pinned draw, the share of
+/// cases that contain a recycle over retained hops followed by a removal of
+/// one of the re-created node's labels, with the re-create in the delete's own
+/// commit (the shape the first test pins) and in a later commit (over retained hops across commits). A strategy that
+/// stops reaching either shape would let the replay law pass without ever
+/// exercising it, so each rate is asserted, with the draw size and floor
+/// stated: the floors keep the chance that 256 cases all miss a shape under
+/// 1e-6 (0.9 ** 256 misses is ~2e-12 at the 10 per cent floor, the rates drawn
+/// today are far higher).
+///
+/// Failure: the dense strategy no longer reaches a shape that replay of a
+/// re-created node over retained hops needs. Fix: restore the splice weight,
+/// the pools or the commit split in `proptest_support/dense.rs`; escalate to
+/// the human driver if the shape detector itself looks wrong.
+#[test]
+fn the_dense_strategy_reaches_the_recycle_shape() {
+    use proptest::strategy::{Strategy, ValueTree};
+    use proptest::test_runner::{Config, RngAlgorithm, TestRng, TestRunner};
+
+    const DRAWS: usize = 2000;
+    const FLOOR_PERMILLE: usize = 100;
+    let rng = TestRng::from_seed(RngAlgorithm::ChaCha, &[7u8; 32]);
+    let mut runner = TestRunner::new_with_rng(Config::default(), rng);
+    let strategy = dense_commit_sequence();
+    let (mut same, mut later) = (0, 0);
+    for _ in 0..DRAWS {
+        let commits = apply_commits(&strategy.new_tree(&mut runner).expect("draw").current());
+        same += usize::from(recycles_over_retained_hops(
+            &commits,
+            RecreateAt::SameCommit,
+        ));
+        later += usize::from(recycles_over_retained_hops(
+            &commits,
+            RecreateAt::LaterCommit,
+        ));
+    }
+    eprintln!("dense recycle census: same commit {same}/{DRAWS}, later commit {later}/{DRAWS}");
+    for (shape, hits) in [("same-commit", same), ("later-commit", later)] {
+        assert!(
+            hits * 1000 >= DRAWS * FLOOR_PERMILLE,
+            "the dense strategy reached the {shape} recycle shape in {hits} of {DRAWS} draws, under the {FLOOR_PERMILLE} per mille floor"
+        );
+    }
+}
+
+/// Where the re-created node sits against the rel it was deleted with.
+#[derive(Clone, Copy, Debug)]
+enum Hop {
+    Outgoing,
+    Incoming,
+    SelfLoop,
+}
+
+/// The same hardening as above (apply_redo of a stream that deletes a node
+/// with live relationships, a stream the engine never writes) with the re-create in a LATER commit than the
+/// delete, at any commit distance and over an outgoing, an incoming or a
+/// self-loop hop: the id's version slot is gone by then, so the label bump
+/// that pairs the later release must not hang on the slot still existing.
+#[test]
+fn recreate_in_a_later_commit_over_retained_hops_then_label_removal_replays() {
+    let no_props = || relate_core::PropertyMap::default();
+    for hop in [Hop::Outgoing, Hop::Incoming, Hop::SelfLoop] {
+        for gap in [0usize, 1, 3] {
+            let rel = match hop {
+                Hop::Outgoing => RedoOp::create_rel(0, 3, 2, "A".into(), no_props()),
+                Hop::Incoming => RedoOp::create_rel(0, 2, 3, "A".into(), no_props()),
+                Hop::SelfLoop => RedoOp::create_rel(0, 3, 3, "A".into(), no_props()),
+            };
+            let mut commits = vec![
+                vec![
+                    RedoOp::create_node(3, Vec::new(), no_props()),
+                    RedoOp::create_node(2, Vec::new(), no_props()),
+                ],
+                vec![rel],
+                vec![RedoOp::delete_node(3)],
+            ];
+            for filler in 0..gap {
+                commits.push(vec![RedoOp::create_node(
+                    10 + filler as i64,
+                    Vec::new(),
+                    no_props(),
+                )]);
+            }
+            commits.push(vec![
+                RedoOp::create_node(3, vec!["B".to_string()], no_props()),
+                RedoOp::remove_labels(3, vec!["B".to_string()]),
+            ]);
+            let vfs: Arc<dyn Vfs> = Arc::new(MemoryVfs::new());
+            let mut wal = Wal::open(Arc::clone(&vfs), WAL_PREFIX, 0).expect("open WAL");
+            append_all(&mut wal, &apply_commits(&commits));
+            let records = wal.replay(0).expect("replay");
+            assert_eq!(
+                materialize(&records).unwrap_or_else(|e| panic!("{hop:?} gap {gap}: {e}")),
+                materialize(&records).expect("second materialize"),
+                "{hop:?} gap {gap}"
+            );
+        }
+    }
 }

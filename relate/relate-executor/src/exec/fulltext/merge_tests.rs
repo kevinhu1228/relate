@@ -469,3 +469,86 @@ fn an_unsatisfiable_restricted_scan_reports_its_positioning_reads() {
         restricted_scan(&memo, &graph, &scan, "+lone +half", &[1999], Join::Leapfrog)
     );
 }
+
+/// A mandatory group whose `Should` alternatives shrink to one live leaf
+/// admits only through that leaf, so it joins the required spine and the
+/// plain AND's seek applies: a boosted, nested or wildcard-dead alternative
+/// still reads the two entries. Answers and score bits stay the sequential
+/// merge's.
+#[test]
+fn a_mandatory_groups_only_live_alternative_drives_the_intersection() {
+    let g = skewed_store();
+    let graph = ExecGraph::read(&g);
+    for query in [
+        "common AND (lone OR missing)",
+        "common AND (missing OR (lone OR absent))",
+        "common AND (lone^2 OR absent)",
+        // `miss*` matches no term: the group still has one live leaf.
+        "common AND (lone OR miss*)",
+        "common AND (lone OR absent) AND (needle OR missing)",
+    ] {
+        let sequential = scan_with(&graph, "sk", query, Join::Sequential);
+        assert_eq!(scan_with(&graph, "sk", query, Join::Cost).2, sequential.2);
+        assert_eq!(
+            scan_with(&graph, "sk", query, Join::Leapfrog).2,
+            sequential.2
+        );
+    }
+    // The two-entry reads: the driver's entry and `common`'s at the surviving
+    // document.
+    for query in [
+        "common AND (lone OR missing)",
+        "common AND (missing OR (lone OR absent))",
+        "common AND (lone^2 OR absent)",
+        "common AND (lone OR miss*)",
+    ] {
+        assert_eq!(work(&graph, "sk", query, Join::Cost), (2, 1), "{query:?}");
+    }
+}
+
+/// The spine is unchanged where no single leaf is entailed: two live
+/// alternatives leave the group requiring no particular leaf, and a lone
+/// live alternative that cannot seek keeps the sequential merge. Both answer
+/// what the sequential merge answers.
+#[test]
+fn live_alternatives_that_do_not_single_out_a_seekable_leaf() {
+    let g = skewed_store();
+    let graph = ExecGraph::read(&g);
+    for query in [
+        "common AND (lone OR needle)",
+        "common AND (lone OR half)",
+        "common AND (needle OR pin)",
+        "common AND (lone* OR absent)",
+    ] {
+        let sequential = scan_with(&graph, "sk", query, Join::Sequential);
+        assert_eq!(
+            scan_with(&graph, "sk", query, Join::Cost),
+            sequential,
+            "{query:?}"
+        );
+        assert_eq!(
+            scan_with(&graph, "sk", query, Join::Leapfrog).2,
+            sequential.2,
+            "{query:?}"
+        );
+    }
+}
+
+/// A lone live alternative that cannot seek is left off the spine rather
+/// than making the whole query ineligible: the stated required leaves keep
+/// the leapfrog they earned, and the answer is the sequential merge's.
+#[test]
+fn a_non_seekable_lone_live_alternative_keeps_the_stated_spine() {
+    let g = skewed_store();
+    let graph = ExecGraph::read(&g);
+    // `twin*` matches a term but cannot seek; `edgein` and `common` still
+    // justify the leapfrog (182 entries against 2,000).
+    let query = "edgein AND common AND (twin* OR absent)";
+    let sequential = scan_with(&graph, "sk", query, Join::Sequential);
+    let cost = scan_with(&graph, "sk", query, Join::Cost);
+    assert!(
+        cost.0 < sequential.0,
+        "the stated spine keeps the leapfrog: {cost:?} vs {sequential:?}"
+    );
+    assert_eq!(cost.2, sequential.2, "{query:?}: ids, order and score bits");
+}

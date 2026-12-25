@@ -508,3 +508,101 @@ fn an_honest_claim_on_a_link_stubbed_label_round_trips_through_the_stub_director
         assert_eq!(again, rendered, "{case}: the re-checkpoint is byte-stable");
     }
 }
+
+/// Every spelling a key value can take that the filename sanitizer changes,
+/// found by asking the sanitizer (`relate_markdown::sanitize_name_path`, the
+/// crossing the key mirror takes) rather than copying its table: each ASCII
+/// character it replaces, a value made only of such characters, and the
+/// spellings it trims or prefixes (trailing dot or space, leading dot, a
+/// Windows device name). Each is `(value, name segment)` with the segment its
+/// sanitized file stem; the `index` keeps segments unique.
+fn sanitized_key_values() -> Vec<(String, String)> {
+    let probe = |value: &str| relate_markdown::sanitize_name_path(value).unwrap();
+    let changed: Vec<char> = (0u8..128)
+        .map(char::from)
+        .filter(|c| {
+            let sample = format!("n{c}e");
+            relate_markdown::sanitize_name_path(&sample).is_ok_and(|stem| stem != sample)
+        })
+        .collect();
+    assert!(
+        changed.iter().any(|c| c.is_ascii_control()) && changed.contains(&':'),
+        "the sanitizer no longer replaces a control character or ':': the class is empty"
+    );
+    let mut values = Vec::new();
+    for (index, ch) in changed.iter().enumerate() {
+        values.push(format!("c{index}{ch}x"));
+        values.push(ch.to_string().repeat(index + 1));
+    }
+    values.extend(["t0.", "t1 ", ".t2", "CON"].map(String::from));
+    values
+        .into_iter()
+        .map(|value| {
+            let stem = probe(&value);
+            assert_ne!(
+                stem, value,
+                "{value:?} must need sanitizing to belong to the class"
+            );
+            (value, stem)
+        })
+        .collect()
+}
+
+/// A key value the filename sanitizer changes reads back as written, through
+/// the load, a checkpoint and a reload, for the whole sanitizer class (REL8-3416:
+/// the load once replaced a passing value with its filename stem, and the next
+/// checkpoint baked the loss into the file).
+///
+/// Failure: a key value a file wrote was replaced by its sanitized name
+/// segment. Fix: keep the written value in the load's key mirror
+/// (`mirror_key_property`); the sanitizer's output is the filename's
+/// spelling, never the property's. Escalate to the human driver if a value in
+/// the class must be refused instead.
+#[test]
+fn a_key_value_the_sanitizer_changes_round_trips_as_written() {
+    let class = sanitized_key_values();
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    std::fs::create_dir_all(root.join("note")).unwrap();
+    for (value, stem) in &class {
+        std::fs::write(
+            root.join("note").join(format!("{stem}.md")),
+            format!(
+                "---\ntype: note\nname: {}\n---\n",
+                relate_markdown::yaml_scalar::double_quoted(value)
+            ),
+        )
+        .unwrap();
+    }
+    let names_of = |graph: &Graph| {
+        let mut names: Vec<String> = graph
+            .all_node_ids_at(u64::MAX)
+            .into_iter()
+            .filter_map(|id| graph.node_at(id, u64::MAX))
+            .filter_map(|node| {
+                node.properties()
+                    .get("name")
+                    .and_then(Value::as_string)
+                    .map(String::from)
+            })
+            .collect();
+        names.sort();
+        names
+    };
+    let mut expected: Vec<String> = class.iter().map(|(value, _)| value.clone()).collect();
+    expected.sort();
+
+    let (store, graph) = open_markdown(root).unwrap();
+    assert_eq!(
+        names_of(&graph),
+        expected,
+        "the load keeps every key value as written"
+    );
+    crate::checkpoint(&store, &graph, None).unwrap();
+    let (reloaded, _) = crate::open_store::<Graph>(&store).unwrap();
+    assert_eq!(
+        names_of(&reloaded),
+        expected,
+        "a checkpoint and reload keep every key value"
+    );
+}

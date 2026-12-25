@@ -35,7 +35,7 @@ exists is cited, the rest is open).
 | U9 | Open is idempotent; a crash inside open leaves a recoverable store (INV-DUR-2). | [test: relate/relate/tests/integration/recovery_fails_closed.rs] and proptests. | Crash-inside-open is in the crash model's target list, not its coverage. | open |
 | U10 | Typed errors are never silently swallowed (INV-ERR-1). | Per-site regression tests. | Enforced by review only: no lint, no xtask rule. | tests only |
 | U11 | Index seeks never miss a row the predicate accepts (INV-ORD-1). | Example tests of order keys. | No generated property pairs index key order with the evaluator's. | open |
-| U12 | Markdown vault stores round-trip without loss. | Codec tests. | The recovery properties cover the JSON and Parquet codecs only. | open |
+| U12 | Markdown vault stores round-trip without loss. | Codec tests, among them [test: relate/relate-storage/src/codec/markdown/tests/label_keys.rs] (a key value the filename sanitizer changes reads back as written, for the whole sanitizer class drawn from the sanitizer itself). | The recovery properties cover the JSON and Parquet codecs only. | open |
 
 Rows that exist but carry caveats the page repeats: [gate: Query latency] is advisory; [gate: Exact work counts] is report only; [gate: Differential corpus (engine side)] is pending, its ADR accepted and its corpus not built.
 

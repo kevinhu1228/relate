@@ -43,6 +43,7 @@ import argparse
 import collections
 import dataclasses
 import fnmatch
+import os
 import re
 import subprocess
 import sys
@@ -249,7 +250,27 @@ def mutants_command(name: str, out: Path, shard: str | None, jobs: int) -> list[
     return [*cmd, "--", "--lib", "-E", t.test_filter]
 
 
+def shared_target_refusal(jobs: int, env: "os._Environ[str] | dict[str, str]") -> str | None:
+    """Why a run must not start, or None. With `CARGO_TARGET_DIR` set, every
+    cargo-mutants job builds into the one directory, not into its own copy of
+    the tree: with more than one job a mutant's tests can run against another
+    job's binary, which mis-attributes kills (a missed mutant reads as caught)."""
+    target = env.get("CARGO_TARGET_DIR", "")
+    if jobs > 1 and target:
+        return (
+            f"mutation_lane: --jobs {jobs} with CARGO_TARGET_DIR={target} is refused: the jobs would "
+            "share one build directory and mis-attribute kills, so a missed mutant can read as caught "
+            "and its list entry be deleted wrongly. Unset CARGO_TARGET_DIR (each job then builds in its "
+            "own copy of the tree, as CI does), or run with --jobs 1."
+        )
+    return None
+
+
 def run(name: str, out: Path, shard: str | None, budget: int, jobs: int) -> int:
+    refusal = shared_target_refusal(jobs, os.environ)
+    if refusal:
+        print(refusal, file=sys.stderr)
+        return 2
     if shard and not re.fullmatch(r"\d+/\d+", shard):
         print(f"mutation_lane: --shard must be K/N, got {shard!r}", file=sys.stderr)
         return 2

@@ -5,9 +5,11 @@ list cannot go stale), timeouts and unviable mutants never gate, and the list
 itself names real files of the lane's targets."""
 
 import collections
+import os
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from script_loader import ROOT, load
 
@@ -213,6 +215,28 @@ class Command(unittest.TestCase):
 
     def test_a_malformed_shard_is_a_usage_error(self):
         self.assertEqual(lane.run("wal", Path("o"), "two", 10, 1), 2)
+
+
+class SharedTarget(unittest.TestCase):
+    def test_more_than_one_job_over_a_set_target_dir_is_refused_with_the_reason_and_both_fixes(self):
+        message = lane.shared_target_refusal(2, {"CARGO_TARGET_DIR": "/target"})
+        self.assertIsNotNone(message)
+        for part in ("share one build directory", "mis-attribute kills", "Unset CARGO_TARGET_DIR", "--jobs 1"):
+            self.assertIn(part, message)
+        self.assertIsNotNone(lane.shared_target_refusal(8, {"CARGO_TARGET_DIR": "/t"}))
+
+    def test_one_job_or_no_target_dir_is_allowed(self):
+        self.assertIsNone(lane.shared_target_refusal(1, {"CARGO_TARGET_DIR": "/target"}))
+        self.assertIsNone(lane.shared_target_refusal(2, {}))
+        self.assertIsNone(lane.shared_target_refusal(2, {"CARGO_TARGET_DIR": ""}))
+        self.assertIsNone(lane.shared_target_refusal(1, {}))
+
+    def test_run_exits_2_before_running_anything_when_refused(self):
+        with mock.patch.dict(os.environ, {"CARGO_TARGET_DIR": "/target"}), mock.patch.object(
+            lane.subprocess, "run"
+        ) as run:
+            self.assertEqual(lane.run("wal", Path("o"), None, 10, 2), 2)
+            run.assert_not_called()
 
 
 class TheList(unittest.TestCase):

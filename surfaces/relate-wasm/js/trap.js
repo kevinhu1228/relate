@@ -17,8 +17,9 @@
  * "Maximum call stack size exceeded", Firefox "too much recursion" (JS) or
  * "call stack exhausted" (wasm). An
  * overflowed instance can also throw "recursive use of an object detected…"
- * on the NEXT call (its borrow was never released) — that instance is just
- * as dead.
+ * on the NEXT call (its borrow was never released), and `free()` on it
+ * throws "attempted to take ownership of Rust value while it was borrowed" —
+ * that instance is just as dead.
  *
  * @param {unknown} err
  * @returns {boolean}
@@ -34,6 +35,9 @@ export function isWasmTrap(err) {
     // An overflowed instance's borrow guard, thrown on the next call
     // (a bundle before the liveness latch).
     /recursive use of an object/i.test(err.message) ||
+    // `free()` on that instance: the borrow the trap left behind refuses
+    // the ownership transfer.
+    /attempted to take ownership of Rust value while it was borrowed/i.test(err.message) ||
     // The liveness latch's refusal of a call into a dead module (ADR-0982).
     err.code === "ENGINE_POISONED" ||
     // A refusal structured-cloned out of a worker keeps its message and

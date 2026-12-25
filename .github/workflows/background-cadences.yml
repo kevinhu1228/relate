@@ -525,6 +525,9 @@ jobs:
       - name: WASM envelope helper pins (pure JS)
         if: ${{ !cancelled() }}
         run: node --test surfaces/relate-wasm/tests/envelope.test.mjs
+      - name: WASM trap classifier pins (pure JS)
+        if: ${{ !cancelled() }}
+        run: node --test surfaces/relate-wasm/tests/trap.test.mjs
       - name: WASM cross-thread cancel against the bundle (ADR-0870)
         if: ${{ !cancelled() && steps.bundle.outcome == 'success' }}
         run: node --test surfaces/relate-wasm/tests/cancel_signal.test.mjs

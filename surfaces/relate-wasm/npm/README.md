@@ -104,7 +104,8 @@ A Rust panic on wasm32 traps the module, which JS observes as a
 `WebAssembly.RuntimeError`. Stack exhaustion traps it too, worded per engine
 (`Maximum call stack size exceeded` in Chromium/WebKit, `too much recursion`
 in Firefox), and the overflowed instance throws `recursive use of an object
-detected…` on the next call. The instance is unusable after any of these and
+detected…` on the next call (and `free()` on it throws `attempted to take
+ownership of Rust value while it was borrowed`). The instance is unusable after any of these and
 must be replaced (a new worker, or a page reload). The shipped `trap.js`
 exports the classifier:
 

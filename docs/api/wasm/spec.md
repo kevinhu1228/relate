@@ -632,7 +632,7 @@ exhaustion arrives as each engine words it (Chromium/WebKit `Maximum
 call stack size exceeded`, Firefox `too much recursion`), and an
 dead instance answers every later call with the `engine poisoned` refusal
 (an instance from before ADR-0982 threw `recursive use of an object
-detected…`; that text still classifies) — that instance is just as dead.
+detected…`; that text still classifies, and `free()` on a trapped instance throws `attempted to take ownership of Rust value while it was borrowed`, which classifies too) — that instance is just as dead.
 A thrown error whose `code` is `"ENGINE_POISONED"` classifies as a trap; a
 refusal cloned out of a worker loses its own `code`, so `isWasmTrap` also
 accepts the `engine poisoned: ` message prefix for that case only. Only Error values are

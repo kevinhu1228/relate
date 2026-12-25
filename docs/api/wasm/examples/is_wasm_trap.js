@@ -41,6 +41,11 @@ expectUnusable(
   ),
   "dead-instance follow-on",
 );
+// `free()` on a trapped instance throws this: the same dead instance.
+expectUnusable(
+  new Error("attempted to take ownership of Rust value while it was borrowed"),
+  "free() on a dead instance",
+);
 
 // Ordinary errors leave the instance usable.
 expectUsable(new Error("UnknownFunction: unknown function"), "engine error");

@@ -212,3 +212,52 @@ fn an_execute_script_refuses_a_lone_surrogate_with_one_envelope() {
         assert_eq!(count["rows"][0]["c"], 0, "no statement ran");
     }
 }
+
+/// Runs `body` as an engine without `String.prototype.isWellFormed`
+/// would see it, by pinning the realm fact the check caches, and clears
+/// the cache after so the next statement probes the real realm again.
+/// Nothing shared with the host realm is touched.
+fn without_is_well_formed<T>(body: impl FnOnce() -> T) -> T {
+    let fact = &super::super::NATIVE_IS_WELL_FORMED;
+    fact.with(|known| known.set(Some(false)));
+    let outcome = body();
+    fact.with(|known| known.set(None));
+    outcome
+}
+
+/// The probe answers for the prototype it is given: true for one with a
+/// callable `isWellFormed`, false for one without, and true for this
+/// realm's real `String.prototype` (Node 20 and every current browser).
+/// A probe that always answered "absent" would pass every verdict test
+/// in this module, since both paths agree.
+#[wasm_bindgen_test]
+fn the_probe_finds_is_well_formed_where_it_exists() {
+    let probe = super::super::has_is_well_formed;
+    let with = js_sys::Object::new();
+    js_sys::Reflect::set(
+        &with,
+        &wasm_bindgen::JsValue::from_str(super::super::IS_WELL_FORMED),
+        &js_sys::Function::new_no_args("return true"),
+    )
+    .expect("set");
+    assert!(probe(&with));
+    assert!(!probe(&js_sys::Object::new()));
+    assert!(probe(&js_sys::Object::get_prototype_of(&JsString::from(
+        "a"
+    ))));
+}
+
+/// An engine without `String.prototype.isWellFormed` answers the same
+/// verdicts through the code-unit walk: a lone surrogate is still refused
+/// and a valid pair still crosses.
+#[wasm_bindgen_test]
+fn the_check_agrees_when_the_engine_has_no_is_well_formed() {
+    let handle = memory_handle(OpenOptions::default());
+    without_is_well_formed(|| {
+        let refused = js_text_spliced("RETURN '", &[0x61, 0xD800], "' AS s");
+        assert_refusal(&envelope_of(&handle.execute(refused, None, None)), "query");
+        let pair = js_text_spliced("RETURN '", &[0xD83D, 0xDE00], "' AS s");
+        let ok = envelope_of(&handle.execute(pair, None, None));
+        assert_eq!(ok["rows"][0]["s"], "\u{1F600}");
+    });
+}

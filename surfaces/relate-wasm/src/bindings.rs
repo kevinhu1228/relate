@@ -14,7 +14,7 @@ use relate::{
 use relate_formatter::recording;
 use wasm_bindgen::prelude::*;
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 
 use self::handle::{CloneDest, HandleState, LiveHandle, OpenBacking};
 use self::request::{open_options, prepared_opfs, requested_mode, OpenRequest};
@@ -558,7 +558,7 @@ fn wire_string(value: &JsString, what: &str) -> Result<String, String> {
             .expect("typeof always answers a string");
         return Err(format!("{what} must be a string, got '{kind}'"));
     }
-    if !value.is_valid_utf16() {
+    if !holds_no_lone_surrogate(value) {
         return Err(format!(
             "{what} must be well-formed UTF-16: it contains a lone surrogate, \
              which would be silently replaced with U+FFFD at the WebAssembly \
@@ -566,6 +566,44 @@ fn wire_string(value: &JsString, what: &str) -> Result<String, String> {
         ));
     }
     Ok(String::from(value))
+}
+
+/// The name of the engine's one-call well-formedness check.
+const IS_WELL_FORMED: &str = "isWellFormed";
+
+thread_local! {
+    /// Whether the host realm has `String.prototype.isWellFormed`: a fact
+    /// about the realm, resolved on the first statement string and kept
+    /// (a statement's strings then cost no extra probe).
+    static NATIVE_IS_WELL_FORMED: Cell<Option<bool>> = const { Cell::new(None) };
+}
+
+/// Whether `prototype` carries a callable `isWellFormed`.
+fn has_is_well_formed(prototype: &JsValue) -> bool {
+    js_sys::Reflect::get(prototype, &JsValue::from_str(IS_WELL_FORMED))
+        .is_ok_and(|method| method.is_function())
+}
+
+/// Whether `value` holds no lone surrogate. `String.prototype.isWellFormed`
+/// answers in one host call; `is_valid_utf16` reads the string back one
+/// code unit per import call (about 7 ns each, 7 ms for a million
+/// characters). A JS string is a primitive, which `Reflect.get` refuses,
+/// so the method is looked up on the prototype the string resolves to.
+/// Engines without `isWellFormed` (before Chrome 111, Safari 16.4,
+/// Node 20) take the per-unit walk, which gives the same answer.
+fn holds_no_lone_surrogate(value: &JsString) -> bool {
+    let native = NATIVE_IS_WELL_FORMED.with(|known| {
+        known.get().unwrap_or_else(|| {
+            let found = has_is_well_formed(&js_sys::Object::get_prototype_of(value));
+            known.set(Some(found));
+            found
+        })
+    });
+    if native {
+        value.is_well_formed()
+    } else {
+        value.is_valid_utf16()
+    }
 }
 
 /// The optional form of [`wire_string`]: an absent `null`/`undefined`

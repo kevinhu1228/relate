@@ -5,9 +5,14 @@ const MAX_SAFE = BigInt(Number.MAX_SAFE_INTEGER);
 const MIN_SAFE = BigInt(Number.MIN_SAFE_INTEGER);
 
 // A 16-digit integer can already leave the safe window (2^53 is
-// 9007199254740992), so any run of 16+ digits sends the text down the exact
-// path; everything else is plain JSON.parse.
-const LONG_DIGITS = /\d{16}/;
+// 9007199254740992), so a run of 16+ digits that is a whole integer token
+// sends the text down the exact path; everything else is plain JSON.parse.
+// A run that continues a float (after `.`, `e`, `E` or an exponent sign, or
+// before `.`, `e`, `E`) is not an integer token, so the timing fields and
+// FLOAT columns (`0.30000000000000004`) stay on JSON.parse. The test may
+// over-match (a long digit run inside a string) and only costs the exact
+// path; it must never miss an integer token.
+const LONG_INTEGER = /(?<![\d.eE+-])-?\d{16,}(?![\d.eE])/;
 
 // One JSON scalar token (number, true, false, null), matched in place from
 // `lastIndex`.
@@ -31,7 +36,7 @@ const INTEGER = /^-?\d+$/;
  * @returns {unknown} typed by envelope.d.ts
  */
 export function parseEnvelope(text) {
-  if (!LONG_DIGITS.test(text)) return JSON.parse(text);
+  if (!LONG_INTEGER.test(text)) return JSON.parse(text);
   const parser = new Parser(text);
   const value = parser.value();
   parser.end();

@@ -51,3 +51,31 @@ test("a __proto__ key is data", () => {
   assert.equal(Object.getPrototypeOf(v), Object.prototype);
   assert.equal(Object.getOwnPropertyDescriptor(v, "__proto__").value, 12345678901234567890n);
 });
+
+// The fast path hands the whole text to JSON.parse; the exact path reads
+// the text itself and only ever hands JSON.parse one token or string.
+function tookFastPath(text) {
+  const real = JSON.parse;
+  const seen = [];
+  JSON.parse = (arg, ...rest) => {
+    seen.push(arg);
+    return real(arg, ...rest);
+  };
+  try {
+    parseEnvelope(text);
+  } finally {
+    JSON.parse = real;
+  }
+  return seen.includes(text);
+}
+
+test("floats and exponents never take the exact path; integer tokens always do", () => {
+  for (const floaty of ["[0.0067079999999999996]", "[0.30000000000000004]", "[1234567890123456.5]", "[-1234567890123456.5]", "[1.5e1234567890123456]", "[1e-1234567890123456]", "[1E+1234567890123456]"]) {
+    assert.equal(tookFastPath(floaty), true, floaty);
+    assert.deepEqual(parseEnvelope(floaty), JSON.parse(floaty), floaty);
+  }
+  for (const integer of ["[1234567890123456]", "[-1234567890123456]", '{"a":1234567890123456,"b":0.5}', "[0.5,12345678901234567890]", '{"elapsed_ms":0.0067079999999999996,"n":9007199254740993}']) {
+    assert.equal(tookFastPath(integer), false, integer);
+  }
+  assert.deepEqual(parseEnvelope('{"elapsed_ms":0.0067079999999999996,"n":9007199254740993}'), { elapsed_ms: 0.0067079999999999996, n: 9007199254740993n });
+});

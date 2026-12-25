@@ -357,7 +357,7 @@ impl GroupKey {
             ValueRef::Null | ValueRef::Bool(_) => Some(TAG + 1),
             ValueRef::Int(_) => Some(NORM_NUM_BYTES),
             ValueRef::Float(f) => (!f.is_nan()).then_some(NORM_NUM_BYTES),
-            ValueRef::Str(s) => Some(TAG + HDR + s.len() as u64),
+            ValueRef::Str(s) => Some(TAG + HDR + s.as_bytes().len() as u64),
             ValueRef::Temporal(_) => Some(TEMPORAL_BYTES),
             // A byte array keys by its bytes (`Norm::Bytes`), priced like a
             // string of the same length.

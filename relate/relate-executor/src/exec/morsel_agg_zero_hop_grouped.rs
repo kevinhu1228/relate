@@ -665,7 +665,7 @@ fn try_eval_surviving_batch_guarded(
                     match read {
                         Substring::Part(part) => slot_for_ref(
                             graph,
-                            &ValueRef::Str(StrRef::Record(part)),
+                            &ValueRef::Str(StrRef::Record(part.as_bytes())),
                             aggs,
                             scratch,
                             &mut table.storage,
@@ -684,7 +684,7 @@ fn try_eval_surviving_batch_guarded(
                                 let part = char_range(&text, *start..end);
                                 slot_for_ref(
                                     graph,
-                                    &ValueRef::Str(StrRef::Record(part)),
+                                    &ValueRef::Str(StrRef::Record(part.as_bytes())),
                                     aggs,
                                     scratch,
                                     &mut table.storage,

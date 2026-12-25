@@ -347,3 +347,41 @@ fn string_equality_over_many_batches_matches_the_general_evaluator() {
         }
     }
 }
+
+/// A string group key over mixed record storage: the plain and the
+/// civil-packed forms of a string group by their bytes alike, and the
+/// grouped answer equals the one the general evaluator gives through `WITH`.
+#[test]
+fn a_string_group_key_agrees_across_plain_and_packed_storage() {
+    let mut c = common::fixtures::connection();
+    for (i, registration) in REGISTRATIONS.iter().enumerate() {
+        // Several rows per key, so each group is a real merge.
+        for _ in 0..3 {
+            run(
+                &mut c,
+                &format!("CREATE (:User {{registration: '{registration}', n: {i}}})"),
+            );
+        }
+    }
+    run(&mut c, "CREATE (:User {n: 99})");
+    let direct = grouped(
+        &mut c,
+        "MATCH (u:User) RETURN u.registration AS r, count(*) AS c",
+    );
+    let general = grouped(
+        &mut c,
+        "MATCH (u:User) WITH u.registration AS r RETURN r, count(*) AS c",
+    );
+    assert_eq!(direct, general);
+    // Two of the six registrations are the same string: its rows merge.
+    let merged = direct
+        .iter()
+        .find(|(key, _)| *key == string("2010-04-03 12:11:00"))
+        .map(|(_, n)| *n);
+    assert_eq!(merged, Some(6)); // two equal registrations, three rows each
+    assert!(direct.contains(&(Value::Null, 1)));
+    assert_eq!(
+        direct.iter().map(|(_, n)| n).sum::<i64>(),
+        REGISTRATIONS.len() as i64 * 3 + 1
+    );
+}

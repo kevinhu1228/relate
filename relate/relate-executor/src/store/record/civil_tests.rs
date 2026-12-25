@@ -106,3 +106,62 @@ fn a_constant_of_another_type_never_equals_a_string_slot() {
     assert!(slot.value().eq_non_null(&Value::Float(7.0)));
     assert!(!slot.value().eq_non_null(&Value::String("7".into())));
 }
+
+/// A plain string record whose stored bytes are not UTF-8 (corrupt data,
+/// which the encoder never writes): the key-1 string `ab`, patched to
+/// `0xFF 0xFE` in place.
+fn corrupt_string_record() -> Box<[u8]> {
+    let mut bytes = encode_one("ab").into_vec();
+    let n = bytes.len();
+    bytes[n - 2..].copy_from_slice(&[0xFF, 0xFE]);
+    bytes.into_boxed_slice()
+}
+
+/// Validation moved from the read to the materialisation: equality compares
+/// bytes, so a stored non-UTF-8 value is simply unequal to any `Value`
+/// string, and only a deref (the first `&str`) panics.
+#[test]
+fn a_non_utf8_record_string_compares_unequal_and_panics_only_on_deref() {
+    let bytes = corrupt_string_record();
+    let view = RecordView::new(&bytes);
+    let value = view.get(1).expect("the key is present");
+    assert!(!value.eq_non_null(&Value::String("ab".into())));
+    assert!(!value.eq_non_null(&Value::String("".into())));
+    let ValueRef::Str(s) = value else {
+        panic!("a string reads as a string")
+    };
+    assert_eq!(s.as_bytes(), &[0xFF, 0xFE]);
+    let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| s.len()));
+    let message = *panicked
+        .expect_err("a deref validates")
+        .downcast::<String>()
+        .expect("an expect message");
+    assert!(message.contains("record strings are UTF-8"), "{message}");
+}
+
+/// A plain record string and a civil-packed one over the same bytes are
+/// equal through `as_bytes`, and each equals the `Value` of that text.
+#[test]
+fn record_and_inline_strings_with_the_same_bytes_are_byte_equal() {
+    for text in [
+        "2010-03-13",
+        "2010-03-13T10:11:12.123",
+        "2010-03-13T10:11:12Z",
+    ] {
+        let packed = encode_one(text);
+        let packed_view = RecordView::new(&packed);
+        let Some(ValueRef::Str(inline)) = packed_view.get(1) else {
+            panic!("a civil string reads as a string")
+        };
+        assert!(matches!(inline, StrRef::Inline { .. }), "{text}");
+        let owned = Value::String(text.into());
+        let plain = ValueRef::from(&owned);
+        let ValueRef::Str(record) = &plain else {
+            panic!("a string value reads as a string")
+        };
+        assert!(matches!(record, StrRef::Record(_)));
+        assert_eq!(inline.as_bytes(), record.as_bytes(), "{text}");
+        assert!(ValueRef::Str(inline).eq_non_null(&owned));
+        assert!(plain.eq_non_null(&owned));
+    }
+}

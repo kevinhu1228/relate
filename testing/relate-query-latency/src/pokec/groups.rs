@@ -172,7 +172,7 @@ macro_rules! ts {
 
 /// Start ids 1.. are the fixture's hub-heavy head (i^-0.4 weights), the
 /// shape multi-hop expansion cost hangs on.
-pub(super) const GROUPS: [Group; 36] = [
+pub(super) const GROUPS: [Group; 39] = [
     Group {
         name: "count",
         query: "MATCH (n:User) RETURN count(*)",
@@ -464,5 +464,28 @@ pub(super) const GROUPS: [Group; 36] = [
                 + size(toLower(toUpper($p)) + toString(1 + 2)))",
         rounds: 10,
         binds: Binds::Text,
+    },
+    // The string-read trio (a per-row string read or equality, no Cypher
+    // function in the way): the label-scan equality count, the label-scan
+    // string group-by, and the 2-hop distinct count the index point read
+    // feeds.
+    Group {
+        name: "str_eq_count",
+        query: "MATCH (n:User {gender: 'man'}) RETURN count(n)",
+        rounds: 20,
+        binds: Binds::None,
+    },
+    Group {
+        name: "str_group_by",
+        query: "MATCH (n:User) WITH n.gender AS g, count(*) AS c RETURN sum(c)",
+        rounds: 20,
+        binds: Binds::None,
+    },
+    Group {
+        name: "two_hop_distinct",
+        query: "MATCH (a:User {id:$id})-[:Friend]->()-[:Friend]->(b:User) \
+                RETURN count(DISTINCT b)",
+        rounds: 2,
+        binds: Binds::Start(64),
     },
 ];

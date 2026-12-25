@@ -54,3 +54,75 @@ fn the_small_fixture_serves_the_benchmark_query_classes() {
         PokecShape::SMALL.rels as i64
     );
 }
+
+/// The string-read group shapes (`str_eq_count`, `str_group_by`,
+/// `two_hop_distinct` of the pokec latency catalogue): `PROFILE` proves the
+/// base query and its syntactic perturbations (inline map vs clause `WHERE`
+/// vs node-level `WHERE`, `$param` vs literal, mirrored operands, reversed
+/// direction) land on one plan shape, none declining to the walker.
+#[test]
+fn the_string_read_group_shapes_keep_one_plan_across_perturbations() {
+    use common::plan::{assert_same_shape, plan, served};
+    use common::rows::run_with_params;
+    use common::values::{int, params, string};
+
+    let db = pokec::open(PokecShape::SMALL).unwrap();
+    let mut conn = db.connect().unwrap();
+    let p = params(&[("g", string("man")), ("id", int(5000))]);
+
+    let counted =
+        |conn: &mut relate::Connection, query: &str| match run_with_params(conn, query, p.clone())
+            .rows
+            .as_slice()
+        {
+            [row] => match row.as_slice() {
+                [relate::Value::Int(n)] => *n,
+                other => panic!("{query}: expected one count, got {other:?}"),
+            },
+            other => panic!("{query}: expected one row, got {other:?}"),
+        };
+    let profiled = |conn: &mut relate::Connection, query: &str| {
+        let result = run_with_params(conn, &format!("PROFILE {query}"), p.clone());
+        assert!(
+            served(plan(&result)).is_none(),
+            "{query}: must not decline to the walker: {:?}",
+            plan(&result)
+        );
+        result
+    };
+
+    let equality = [
+        "MATCH (n:User {gender: 'man'}) RETURN count(n)",
+        "MATCH (n:User) WHERE n.gender = 'man' RETURN count(n)",
+        "MATCH (n:User WHERE n.gender = 'man') RETURN count(n)",
+        "MATCH (n:User) WHERE 'man' = n.gender RETURN count(n)",
+        "MATCH (n:User) WHERE n.gender = $g RETURN count(n)",
+    ];
+    let want = counted(&mut conn, equality[0]);
+    assert!(want > 0);
+    let results: Vec<_> = equality.iter().map(|q| profiled(&mut conn, q)).collect();
+    for (q, result) in equality.iter().zip(&results) {
+        assert_eq!(counted(&mut conn, q), want, "{q}");
+        assert_same_shape(plan(&results[0]), plan(result));
+    }
+
+    let group_by = [
+        "MATCH (n:User) WITH n.gender AS g, count(*) AS c RETURN sum(c)",
+        "MATCH (n:User) WITH n.gender AS gender, count(*) AS n RETURN sum(n)",
+    ];
+    let results: Vec<_> = group_by.iter().map(|q| profiled(&mut conn, q)).collect();
+    assert_same_shape(plan(&results[0]), plan(&results[1]));
+
+    let two_hop = [
+        "MATCH (a:User {id: 5000})-[:Friend]->()-[:Friend]->(b:User) RETURN count(DISTINCT b)",
+        "MATCH (a:User)-[:Friend]->()-[:Friend]->(b:User) WHERE a.id = 5000 RETURN count(DISTINCT b)",
+        "MATCH (a:User {id: $id})-[:Friend]->()-[:Friend]->(b:User) RETURN count(DISTINCT b)",
+        "MATCH (b:User)<-[:Friend]-()<-[:Friend]-(a:User {id: 5000}) RETURN count(DISTINCT b)",
+    ];
+    let want = counted(&mut conn, two_hop[0]);
+    let results: Vec<_> = two_hop.iter().map(|q| profiled(&mut conn, q)).collect();
+    for (q, result) in two_hop.iter().zip(&results) {
+        assert_eq!(counted(&mut conn, q), want, "{q}");
+        assert_same_shape(plan(&results[0]), plan(result));
+    }
+}

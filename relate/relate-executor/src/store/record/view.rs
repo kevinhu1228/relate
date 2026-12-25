@@ -39,29 +39,47 @@ fn get_uint(buf: &[u8], at: usize, code: u8) -> usize {
     u64::from_le_bytes(le) as usize
 }
 
-fn get_str<'a>(buf: &'a [u8], at: &mut usize) -> &'a str {
+/// The next length-prefixed string body of `buf`, read without validating
+/// UTF-8: the one length-prefix reader ([`str_body`] reads a slot payload with it).
+fn get_bytes<'a>(buf: &'a [u8], at: &mut usize) -> &'a [u8] {
     let len = get_varint(buf, at) as usize;
-    let s = &buf[*at..*at + len];
+    let body = &buf[*at..*at + len];
     *at += len;
-    std::str::from_utf8(s).expect("record strings are UTF-8")
+    body
+}
+
+/// [`get_bytes`], validated: the one reader whose caller needs a `&str`
+/// without a later [`StrRef`] deref (a map key).
+fn get_str<'a>(buf: &'a [u8], at: &mut usize) -> &'a str {
+    std::str::from_utf8(get_bytes(buf, at)).expect("record strings are UTF-8")
 }
 
 /// A string read out of a record: its bytes, or a small inline buffer (the
-/// shape a decoded fixed-width pack takes). Derefs to `&str` either way.
+/// shape a decoded fixed-width pack takes). Reading one does not validate
+/// UTF-8: [`StrRef::as_bytes`] is the unvalidated view (equality and byte
+/// accounting use it), and the `&str` deref is the one validating step.
 pub(crate) enum StrRef<'a> {
-    Record(&'a str),
+    Record(&'a [u8]),
     Inline { len: u8, buf: [u8; UNPACKED_MAX] },
+}
+
+impl StrRef<'_> {
+    /// The string's bytes, as stored, unvalidated.
+    #[inline]
+    pub(crate) fn as_bytes(&self) -> &[u8] {
+        match self {
+            StrRef::Record(bytes) => bytes,
+            StrRef::Inline { len, buf } => &buf[..usize::from(*len)],
+        }
+    }
 }
 
 impl Deref for StrRef<'_> {
     type Target = str;
+    /// Validates the bytes as UTF-8; a stored non-UTF-8 value is corrupt
+    /// data and panics here, where a `&str` is first materialised.
     fn deref(&self) -> &str {
-        match self {
-            StrRef::Record(s) => s,
-            StrRef::Inline { len, buf } => {
-                std::str::from_utf8(&buf[..usize::from(*len)]).expect("inline strings are UTF-8")
-            }
-        }
+        std::str::from_utf8(self.as_bytes()).expect("record strings are UTF-8")
     }
 }
 
@@ -95,7 +113,7 @@ impl<'a> From<&'a Value> for ValueRef<'a> {
             Value::Bool(b) => ValueRef::Bool(*b),
             Value::Int(i) => ValueRef::Int(*i),
             Value::Float(f) => ValueRef::Float(*f),
-            Value::String(s) => ValueRef::Str(StrRef::Record(s)),
+            Value::String(s) => ValueRef::Str(StrRef::Record(s.as_bytes())),
             other => ValueRef::Borrowed(other),
         }
     }
@@ -117,7 +135,7 @@ fn read<'a>(tag: u8, buf: &'a [u8]) -> (ValueRef<'a>, usize) {
             at = 8;
             ValueRef::Float(f64::from_le_bytes(buf[..8].try_into().expect("8 bytes")))
         }
-        TAG_STR => ValueRef::Str(StrRef::Record(get_str(buf, &mut at))),
+        TAG_STR => ValueRef::Str(StrRef::Record(get_bytes(buf, &mut at))),
         TAG_LIST | TAG_MAP => {
             let len = get_varint(buf, &mut at) as usize;
             let body = &buf[at..at + len];
@@ -186,10 +204,12 @@ impl<'a> ValueRef<'a> {
 
     /// [`Value::eq_non_null`] of this value against `other`, read in place:
     /// a string, integer, boolean or float pair compares without building
-    /// an owned value; any other pair decodes.
+    /// an owned value; any other pair decodes. A string pair compares bytes
+    /// (UTF-8 equality is byte equality), so stored bytes that are not valid
+    /// UTF-8 compare unequal rather than panicking; only a deref panics.
     pub(crate) fn eq_non_null(&self, other: &Value) -> bool {
         match (self, other) {
-            (ValueRef::Str(a), Value::String(b)) => **a == **b,
+            (ValueRef::Str(a), Value::String(b)) => a.as_bytes() == b.as_bytes(),
             (ValueRef::Int(a), Value::Int(b)) => a == b,
             (ValueRef::Bool(a), Value::Bool(b)) => a == b,
             (ValueRef::Float(a), Value::Float(b)) => a == b,
@@ -262,9 +282,7 @@ pub(crate) struct Slot<'a> {
 /// read without validating UTF-8.
 #[inline]
 pub(super) fn str_body(payload: &[u8]) -> &[u8] {
-    let mut at = 0;
-    let len = get_varint(payload, &mut at) as usize;
-    &payload[at..at + len]
+    get_bytes(payload, &mut 0)
 }
 
 impl<'a> Slot<'a> {

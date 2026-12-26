@@ -148,6 +148,8 @@ fn sample() -> Vec<Value> {
             days: 0,
             nanos: 0,
         }),
+        Value::point(PointValue::cartesian_2d(0.0, 0.0)),
+        Value::point(PointValue::cartesian_2d(0.0, -0.0)),
         Value::point(PointValue::cartesian_2d(1.0, 0.0)),
         Value::point(PointValue::cartesian_2d(2.0, 0.0)),
         Value::point(PointValue::wgs84_2d(1.0, 0.0)),
@@ -292,6 +294,42 @@ fn maps_and_points_order_by_their_parts() {
             .clone(),
         Value::point(PointValue::cartesian_2d(0.0, 5.0))
     );
+}
+
+/// Signed zero coordinates compare equal in `=` and must also compare
+/// `Equal` in `ORDER BY`, on every axis (2D and 3D).
+#[test]
+fn signed_zero_points_compare_equal_in_eq_and_order() {
+    for (a, b) in [
+        (
+            Value::point(PointValue::cartesian_2d(0.0, 0.0)),
+            Value::point(PointValue::cartesian_2d(0.0, -0.0)),
+        ),
+        (
+            Value::point(PointValue::cartesian_2d(-0.0, 1.0)),
+            Value::point(PointValue::cartesian_2d(0.0, 1.0)),
+        ),
+        (
+            Value::point(PointValue::cartesian_3d(1.0, 2.0, 0.0)),
+            Value::point(PointValue::cartesian_3d(1.0, 2.0, -0.0)),
+        ),
+    ] {
+        assert_eq!(
+            a.cypher_eq(&b),
+            Value::Bool(true),
+            "cypher_eq: {a:?} vs {b:?}"
+        );
+        assert_eq!(
+            a.order_by_cmp(&b),
+            Ordering::Equal,
+            "order_by_cmp: {a:?} vs {b:?}"
+        );
+        assert_eq!(
+            b.order_by_cmp(&a),
+            Ordering::Equal,
+            "order_by_cmp rev: {b:?} vs {a:?}"
+        );
+    }
 }
 
 /// Issue 46's entity variants: a node, a relationship, a path and a

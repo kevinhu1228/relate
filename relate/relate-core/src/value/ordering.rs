@@ -125,20 +125,28 @@ fn compare_maps(a: &super::ValueMap, b: &super::ValueMap, depth: u32) -> Option<
     )
 }
 
+/// Float coordinate total order consistent with `==`: `-0.0` and `0.0`
+/// compare `Equal` (matching `PointValue::eq` and `Value::Float`), while
+/// `NaN` falls back to `f64::total_cmp` so the order remains total.
+fn float_coord_order(x: f64, y: f64) -> Ordering {
+    x.partial_cmp(&y).unwrap_or_else(|| x.total_cmp(&y))
+}
+
 /// A point's total order: SRID (the CRS) first, then x, y and z, so every
-/// distinct point orders. `f64::total_cmp` keeps a NaN coordinate ordered
-/// instead of collapsing the pair; an absent z sorts before a present one
-/// (a decoder can produce a 2D point carrying a 3D SRID, `point()` cannot).
+/// distinct point orders. `float_coord_order` keeps `-0.0 == 0.0` (consistent
+/// with `=`) and orders `NaN` via `f64::total_cmp`; an absent z sorts before
+/// a present one (a decoder can produce a 2D point carrying a 3D SRID,
+/// `point()` cannot).
 fn point_order(a: &PointValue, b: &PointValue) -> Ordering {
     a.srid
         .cmp(&b.srid)
-        .then_with(|| a.x.total_cmp(&b.x))
-        .then_with(|| a.y.total_cmp(&b.y))
+        .then_with(|| float_coord_order(a.x, b.x))
+        .then_with(|| float_coord_order(a.y, b.y))
         .then_with(|| match (a.z, b.z) {
             (None, None) => Ordering::Equal,
             (None, Some(_)) => Ordering::Less,
             (Some(_), None) => Ordering::Greater,
-            (Some(x), Some(y)) => x.total_cmp(&y),
+            (Some(x), Some(y)) => float_coord_order(x, y),
         })
 }
 

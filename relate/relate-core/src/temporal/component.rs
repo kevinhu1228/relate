@@ -189,7 +189,7 @@ struct IsoWeek {
 
 impl Ymd {
     /// ISO weekday, Monday = 1 .. Sunday = 7 (1970-01-01 was a Thursday).
-    fn day_of_week(self) -> i64 {
+    pub(super) fn day_of_week(self) -> i64 {
         // The remainder is 0..=6, so the narrowing is exact.
         (self.epoch_days() + 3).rem_euclid(7) as i64 + 1
     }
@@ -238,7 +238,7 @@ impl Ymd {
 /// 53 for a year whose first or last day is a Thursday (a leap year's last
 /// day is one weekday past its first, so leapness needs no separate test);
 /// 52 otherwise.
-fn iso_weeks_in_year(year: i64) -> i64 {
+pub(super) fn iso_weeks_in_year(year: i64) -> i64 {
     const THURSDAY: i64 = 4;
     let day_of_week = |month, day| Ymd { year, month, day }.day_of_week();
     if day_of_week(1, 1) == THURSDAY || day_of_week(12, 31) == THURSDAY {

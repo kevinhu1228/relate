@@ -333,6 +333,11 @@ fn the_week_date_year_reads_the_same_admission() {
         // crosses the year line.
         ("+999-W01-1", "0998-12-31"),
         ("2015W011", "2014-12-29"),
+        // Expanded signed week-years past chrono's range parse via civil arithmetic.
+        ("+999999-W01-1", "+999999-01-04"),
+        ("+9999999-W01-1", "+9999999-01-04"),
+        ("+999999999-W01-1", "+999999999-01-04"),
+        ("-999999-W01-1", "-999999-01-01"),
     ] {
         assert_eq!(
             parse_iso("date", text).unwrap().iso_string(),
@@ -356,6 +361,11 @@ fn the_stored_decode_replays_years_the_literal_declines() {
     for (kind, text, expected) in [
         ("date", "+1000000000-01-01", "+1000000000-01-01"),
         ("date", "-1000000000-01-01", "-1000000000-01-01"),
+        (
+            "date",
+            "+9223372036854775807-W01-1",
+            "+9223372036854775806-12-29",
+        ),
         // The pre-#1252 unsigned spelling, five digits.
         ("date", "10000-01-01", "+10000-01-01"),
         // The pre-#1266 unsigned spelling, three digits.
@@ -391,6 +401,28 @@ fn the_stored_decode_replays_years_the_literal_declines() {
             "stored decode must decline '{text}'"
         );
     }
+}
+
+/// A week date whose calendar day crosses past the representable year bound
+/// declines instead of wrapping (`i64::MAX` on stored decode; `±999_999_999`
+/// on the literal seam).
+#[test]
+fn a_week_date_past_the_last_representable_day_declines() {
+    let kind = TemporalKind::from_name("date").unwrap();
+    assert_eq!(
+        parse_stored_iso(kind, "+9223372036854775807-W53-4")
+            .unwrap()
+            .iso_string(),
+        "+9223372036854775807-12-31"
+    );
+    assert!(
+        parse_stored_iso(kind, "+9223372036854775807-W53-7").is_err(),
+        "stored week date past i64::MAX-12-31 must decline"
+    );
+    assert!(
+        parse_iso("date", "+999999999-W52-7").is_err(),
+        "literal week date crossing into +1000000000 must decline"
+    );
 }
 
 /// A year outside 0000..=9999 needs its sign, and a zoned datetime must

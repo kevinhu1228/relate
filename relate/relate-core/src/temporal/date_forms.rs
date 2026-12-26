@@ -21,15 +21,16 @@ use chrono::NaiveDate;
 
 use crate::Result;
 
-use super::arith::{civil_epoch_days, civil_from_days, days_in_month, Ymd};
-use super::construct::date_from_week;
+use super::arith::{
+    civil_epoch_days, civil_from_days, civil_from_days_checked, days_in_month, Ymd,
+};
+use super::component::iso_weeks_in_year;
 use super::field::first_month_of_quarter;
 use super::field_rules::check_day_of_week_text;
 use super::parse::{
     admissible_year, chrono_year_max, chrono_year_min, parse_dashed_calendar, FieldGrammar,
     YearRule,
 };
-use super::weekday_from_i;
 
 /// Whether `(year, month, day)` names a proleptic-Gregorian calendar date
 /// for any `i64` year — the check chrono cannot make outside its own range.
@@ -251,9 +252,9 @@ const DATE_FORMS: &[DateRow] = &[
     |t, _| Ok(compact_calendar_date(t).map(DecodedDate::Chrono)),
     |t, rule| Ok(year_month_date(t, rule)),
     |t, _| Ok(compact_year_month_date(t).map(DecodedDate::Chrono)),
-    |s, _| dashed_week_date(s).map(|date| date.map(DecodedDate::Chrono)),
-    |s, _| compact_week_alone_date(s).map(|date| date.map(DecodedDate::Chrono)),
-    |s, _| compact_week_date(s).map(|date| date.map(DecodedDate::Chrono)),
+    |s, rule| dashed_week_date(s, rule),
+    |s, rule| compact_week_alone_date(s, rule),
+    |s, _| compact_week_date(s),
     |t, rule| Ok(ordinal_date(t, rule)),
     |t, _| Ok(compact_ordinal_date(t)),
     |t, rule| Ok(year_alone_date(t, rule)),
@@ -321,29 +322,42 @@ fn decoded_calendar(year: i64, month: u32, day: u32) -> Option<DecodedDate> {
     )
 }
 
-/// The strict-seam year field as chrono's `i32`: [`admissible_year`]
-/// under [`YearRule::Strict`] bounds the year to nine digits (or four
-/// unsigned), so the narrowing is an invariant of the admission, not a
-/// second decline.
-fn strict_year_i32(field: &str) -> Option<i32> {
-    admissible_year(field, YearRule::Strict)
-        .map(|year| i32::try_from(year).expect("the strict admission bounds a year to nine digits"))
+/// Epoch day of Monday of ISO week 1 of `year` (the week containing Jan 4),
+/// derived through the crate's single ISO weekday rule ([`Ymd::day_of_week`]).
+fn iso_week1_monday(year: i64) -> i128 {
+    let jan4 = Ymd {
+        year,
+        month: 1,
+        day: 4,
+    };
+    jan4.epoch_days() - i128::from(jan4.day_of_week() - 1)
 }
 
-/// The week spellings' shared field read — the tail the week rows of
-/// [`DATE_FORMS`] hand here beyond their `W`, under the reference
-/// engine's own tail grammar (live-verified 2026.10.1): a week of one
-/// or two digits, a day-of-week of exactly one digit, the day absent
-/// meaning Monday. Digit runs only — `str`'s own integer parse would
-/// admit a leading sign (`2026W+1` as week 1). The week is read before
-/// the day, as the reference engine reads it: an invalid week declines
-/// to the kind's unparseable text whatever the day, and a day digit
-/// outside 1..=7 on a valid week is the reference engine's
-/// `DayOfWeek` range rejection ([`check_day_of_week_text`], the map
-/// constructors' range check on the text family's class) — never
-/// a weekday `weekday_from_i`'s total map would wrap (`2026W010` is no
-/// Sunday) and never unparseable text.
-fn week_date_from(year: i32, week_part: &str, day_part: Option<&str>) -> Result<Option<NaiveDate>> {
+/// Convert a validated ISO week date `(year, week, dow)` across the full
+/// signed year range into [`DecodedDate`] via civil arithmetic. Caller has
+/// already validated `1 <= week <= iso_weeks_in_year(year)` and `1 <= dow <= 7`.
+/// On [`YearRule::Strict`], a week date whose calendar day crosses outside
+/// `±999_999_999` (e.g. `+999999999-W52-7` → year `+1000000000`) declines.
+fn decoded_from_week(year: i64, week: u32, dow: u32, year_rule: YearRule) -> Option<DecodedDate> {
+    let w1 = iso_week1_monday(year);
+    let offset = i128::from(week - 1) * 7 + i128::from(dow - 1);
+    let (y, m, d) = civil_from_days_checked(w1.checked_add(offset)?)?;
+    if matches!(year_rule, YearRule::Strict) && !(-999_999_999..=999_999_999).contains(&y) {
+        return None;
+    }
+    decoded_calendar(y, m, d)
+}
+
+/// Week-date tail parser shared by the dashed and compact week rows: a week of
+/// one or two digits and an optional single-digit day-of-week (defaulting to
+/// Monday). Validates the week against the year's ISO week count before
+/// checking the day-of-week range `1..=7`.
+fn week_date_from(
+    year: i64,
+    week_part: &str,
+    day_part: Option<&str>,
+    year_rule: YearRule,
+) -> Result<Option<DecodedDate>> {
     if !(1..=2).contains(&week_part.len()) || !week_part.bytes().all(|b| b.is_ascii_digit()) {
         return Ok(None);
     }
@@ -354,93 +368,65 @@ fn week_date_from(year: i32, week_part: &str, day_part: Option<&str>) -> Result<
             _ => return Ok(None),
         },
     };
-    // The gate above proves a one- or two-digit run, so the read is total.
-    let week = week_part
+    let week: u32 = week_part
         .parse()
         .expect("a one- or two-digit ASCII run parses as a week");
-    // The constructor is total over the weekday (`weekday_from_i`
-    // wraps), so it declines exactly on an invalid week — before the
-    // day's range is read.
-    let Some(date) = date_from_week(year, week, weekday_from_i(day)).ok() else {
+    let weeks_in_year = iso_weeks_in_year(year);
+    if !(1..=weeks_in_year).contains(&i64::from(week)) {
         return Ok(None);
-    };
+    }
     check_day_of_week_text(day)?;
-    Ok(Some(date))
+    let dow = u32::try_from(day).expect("validated day-of-week is in 1..=7");
+    Ok(decoded_from_week(year, week, dow, year_rule))
 }
 
 /// The dashed week row of [`DATE_FORMS`] — `±YYYY-Www[-D]`, the year
-/// segment's trailing `-` its own separator. The year part reaches the
-/// one admission ([`admissible_year`], the literal seam's strict
-/// widths) in the same sign-bearing shape [`parse_dashed_calendar`]'s
-/// leftmost segment does — the sign is ISO 8601's expanded year, kept
-/// (live-verified 2026.10.1: the reference engine parses `+2024-W01-1`,
-/// the short `+999-W01-1` — to 0998-12-31, week one of an ISO year
-/// that begins the previous December — `-0001-W01` and `+10000-W01`,
-/// and answers its unparseable-text rejection for `10000-W01`,
-/// `999-W01` and the ten-digit zero-padded `+0000002024-W01-1`), where
-/// unsigned is exactly four digits. The stored decode never reaches
-/// the week rows: a stored value spells the canonical dashed calendar
-/// form the civil walk reads.
-fn dashed_week_date(s: &str) -> Result<Option<NaiveDate>> {
+/// segment's trailing `-` its own separator, reading the full expanded year
+/// range via [`admissible_year`].
+fn dashed_week_date(s: &str, year_rule: YearRule) -> Result<Option<DecodedDate>> {
     let Some((year_segment, tail)) = s.split_once('W') else {
         return Ok(None);
     };
-    let Some(year) = year_segment.strip_suffix('-').and_then(strict_year_i32) else {
+    let Some(year) = year_segment
+        .strip_suffix('-')
+        .and_then(|y| admissible_year(y, year_rule))
+    else {
         return Ok(None);
     };
-    // The dashed tail carries its own `-` separator between the
-    // fields.
     let (week_part, day_part) = match tail.split_once('-') {
         Some((week_part, day_part)) => (week_part, Some(day_part)),
         None => (tail, None),
     };
-    week_date_from(year, week_part, day_part)
+    week_date_from(year, week_part, day_part, year_rule)
 }
 
-/// The compact week-alone row of [`DATE_FORMS`] — `YYYYWww`, no
-/// separator, no day: the tail is the week alone, one or two digits.
-/// The year keeps the signed expanded year through the one admission
-/// ([`admissible_year`]) — the reference engine's own grammar
-/// (live-verified 2026.10.1 and 2026.10.2: `+0999W01` parses there to
-/// 0998-12-31, `-0001W01` to -0001-01-04, and the in-range `+2022W01`
-/// to 2022-01-03), the same sign the dashed spelling carries.
-fn compact_week_alone_date(t: &str) -> Result<Option<NaiveDate>> {
+/// The compact week-alone row of [`DATE_FORMS`] — `±YYYYWww`, no separator,
+/// no day: the tail is the week alone, one or two digits, reading the full
+/// expanded year range via [`admissible_year`].
+fn compact_week_alone_date(t: &str, year_rule: YearRule) -> Result<Option<DecodedDate>> {
     let Some((year_part, tail)) = t.split_once('W') else {
         return Ok(None);
     };
-    let Some(year) = strict_year_i32(year_part) else {
+    let Some(year) = admissible_year(year_part, year_rule) else {
         return Ok(None);
     };
-    week_date_from(year, tail, None)
+    week_date_from(year, tail, None, year_rule)
 }
 
-/// The compact week-date row of [`DATE_FORMS`] — `YYYYWwwD`, no
-/// separator, a day digit present: the tail's width is the shape,
-/// exactly three, the week's two then the day's one. This spelling's
-/// year is unsigned and exactly four digits, proven before any read:
-/// the reference engine rejects a sign on it entirely
-/// (live-verified 2026.10.1 and 2026.10.2 — `+2026W011`, `+2015W011`,
-/// the far `+10000W011` and the negative `-0001W011` all answer its
-/// unparseable-text rejection there), the sign belonging to the
-/// week-alone and dashed spellings beside it, never this one — and
-/// four digits is the one admission's own unsigned width
-/// ([`admissible_year`]'s unsigned branch), stated here as the row's
-/// digit guard the way the completion rows state theirs.
-fn compact_week_date(t: &str) -> Result<Option<NaiveDate>> {
+/// The compact week-date row of [`DATE_FORMS`] — `YYYYWwwD`, unsigned
+/// four-digit year, two-digit week, one-digit day.
+fn compact_week_date(t: &str) -> Result<Option<DecodedDate>> {
     let Some((year_part, tail)) = t.split_once('W') else {
         return Ok(None);
     };
-    if tail.len() != 3 || year_part.len() != 4 || !year_part.bytes().all(|b| b.is_ascii_digit()) {
+    let Some(year) = fixed_digit_run(year_part, 4).map(i64::from) else {
+        return Ok(None);
+    };
+    if fixed_digit_run(tail, 3).is_none() {
         return Ok(None);
     }
-    // The guard above proves four ASCII digits.
-    let year = year_part
-        .parse()
-        .expect("four ASCII digits parse as a year");
-    let (Some(week_part), Some(day_part)) = (tail.get(..2), tail.get(2..)) else {
-        return Ok(None);
-    };
-    week_date_from(year, week_part, Some(day_part))
+    let (week_part, day_part) = tail.split_at(2);
+    week_date_from(year, week_part, Some(day_part), YearRule::Strict)
 }
 
 /// The dashed ordinal date row of [`DATE_FORMS`] — `±YYYY-DDD`, the

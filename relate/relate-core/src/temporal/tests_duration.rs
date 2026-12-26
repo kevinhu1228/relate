@@ -750,6 +750,7 @@ fn negative_duration_components_use_one_decomposition() {
 fn the_datetime_style_duration_bounds_its_fields() {
     for (text, expected) in [
         ("P0001-12-31T24:59:59", "P2Y31DT24H59M59S"),
+        ("P0086-01-01T00:30:60", "P86Y1M1DT31M"),
         ("P0001-12-31T23:59:60", "P2Y31DT24H"),
         ("P0001-12-31T23:60:00", "P2Y31DT24H"),
         ("P0001-12-31T24:00:00", "P2Y31DT24H"),

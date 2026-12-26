@@ -50,6 +50,16 @@ pub fn civil_from_days(days: i128) -> (i64, u32, u32) {
     (ymd.year, ymd.month, ymd.day)
 }
 
+/// Checked inverse of [`civil_epoch_days`]: returns `None` when `days` falls
+/// outside the `i64::MIN..=i64::MAX` civil-year span so [`ymd_from_days`]'s
+/// `as i64` year cast cannot wrap.
+pub(super) fn civil_from_days_checked(days: i128) -> Option<(i64, u32, u32)> {
+    if days < civil_epoch_days(i64::MIN, 1, 1) || days > civil_epoch_days(i64::MAX, 12, 31) {
+        return None;
+    }
+    Some(civil_from_days(days))
+}
+
 /// [`civil_from_days`]'s [`Ymd`]-shaped core — the inverse the internal
 /// calendar arithmetic reads, so it speaks the one date type.
 pub(super) fn ymd_from_days(days: i128) -> Ymd {

@@ -36,13 +36,11 @@
 //!
 //! Not covered (the generators draw none): named zones, the pattern grammar,
 //! the engine's lenient spellings (single-digit month, day, hour and offset
-//! fields, a signed bare year, a signed basic date), leap seconds, signed
-//! durations, signed week-years past five digits (the week reader stops at
-//! chrono's year range, a finding filed apart) and a duration's `:60` second
-//! or minute in the alternative form (the engine carries them over). An hour
-//! of 24 or 25 is drawn: both readers reject it in a time and accept `24`
-//! (not `25`) in the alternative duration form, where ISO 8601 allows the
-//! end-of-day hour.
+//! fields, a signed bare year, a signed basic date), leap seconds, and signed
+//! durations. An hour of 24 or 25 is drawn: both readers reject it in a time
+//! and accept `24` (not `25`) in the alternative duration form, where ISO 8601
+//! allows the end-of-day hour; minutes and seconds up to `60` carry over in
+//! the alternative duration form (matching live Neo4j 2026.11.0).
 
 use proptest::prelude::*;
 use proptest::test_runner::{Config, RngAlgorithm, RngSeed, TestRng, TestRunner};
@@ -348,6 +346,31 @@ fn offset_at(sc: &mut Scan<'_>) -> Option<i32> {
     (m < 60 && total <= 18 * 3600).then_some(sign * total as i32)
 }
 
+/// The alternative `PYYYY-MM-DDTHH:MM:SS` duration spelling (hours 0..=24,
+/// minutes and seconds 0..=60, matching Neo4j 2026.11.0).
+fn datetime_style_duration_text(sc: &mut Scan<'_>) -> Option<(i64, i64, i128)> {
+    let y = i64::from(sc.digits(4)?);
+    sc.eat(b'-').then_some(())?;
+    let mo = i64::from(sc.digits(2)?);
+    sc.eat(b'-').then_some(())?;
+    let d = i64::from(sc.digits(2)?);
+    if !sc.eat(b'T') {
+        return None;
+    }
+    let h = i128::from(sc.digits(2)?);
+    sc.eat(b':').then_some(())?;
+    let mi = i128::from(sc.digits(2)?);
+    sc.eat(b':').then_some(())?;
+    let se = i128::from(sc.digits(2)?);
+    let nanos = i128::from(fraction(sc)?);
+    let ok = sc.done() && mo <= 12 && d <= 31 && h <= 24 && mi <= 60 && se <= 60;
+    ok.then_some((
+        y * 12 + mo,
+        d,
+        ((h * 60 + mi) * 60 + se) * 1_000_000_000 + nanos,
+    ))
+}
+
 fn duration_text(s: &str) -> Option<(i64, i64, i128)> {
     let mut sc = Scan::new(s);
     if !sc.eat(b'P') {
@@ -355,26 +378,7 @@ fn duration_text(s: &str) -> Option<(i64, i64, i128)> {
     }
     // The alternative `PYYYY-MM-DDTHH:MM:SS` spelling.
     if sc.lookahead_digits(4) && sc.s.get(sc.at + 4) == Some(&b'-') {
-        let y = i64::from(sc.digits(4)?);
-        sc.eat(b'-').then_some(())?;
-        let mo = i64::from(sc.digits(2)?);
-        sc.eat(b'-').then_some(())?;
-        let d = i64::from(sc.digits(2)?);
-        if !sc.eat(b'T') {
-            return None;
-        }
-        let h = i128::from(sc.digits(2)?);
-        sc.eat(b':').then_some(())?;
-        let mi = i128::from(sc.digits(2)?);
-        sc.eat(b':').then_some(())?;
-        let se = i128::from(sc.digits(2)?);
-        let nanos = i128::from(fraction(&mut sc)?);
-        let ok = sc.done() && mo <= 12 && d <= 31 && h <= 24 && mi < 60 && se < 60;
-        return ok.then_some((
-            y * 12 + mo,
-            d,
-            ((h * 60 + mi) * 60 + se) * 1_000_000_000 + nanos,
-        ));
+        return datetime_style_duration_text(&mut sc);
     }
     let (mut months, mut days, mut nanos) = (0i64, 0i64, 0i128);
     let mut any = false;
@@ -530,26 +534,11 @@ fn year_text(signed_ok: bool) -> BoxedStrategy<String> {
     prop_oneof![3 => unsigned, 2 => signed].boxed()
 }
 
-/// A week-date year: the weeks reader stops at five signed digits (the
-/// engine's week-year range ends where chrono's does, a finding filed
-/// separately), so the compared population stays inside it.
-fn week_year_text() -> impl Strategy<Value = String> {
-    prop_oneof![
-        3 => (0u32..10_000).prop_map(|y| format!("{y:04}")),
-        1 => (1u32..10_000).prop_map(|y| format!("{y}")),
-        1 => (10_000u32..100_000).prop_map(|y| format!("{y}")),
-        2 => (any::<bool>(), 1usize..=5, 0u32..100_000).prop_map(|(plus, width, n)| {
-            let digits = format!("{n:05}");
-            format!("{}{}", if plus { '+' } else { '-' }, &digits[5 - width..])
-        }),
-    ]
-}
-
 fn date_text() -> impl Strategy<Value = String> {
     (
         year_text(true),
         year_text(false),
-        week_year_text(),
+        year_text(true),
         0u32..=14,
         0u32..=33,
         0u32..=54,
@@ -644,8 +633,8 @@ fn duration_text_gen() -> impl Strategy<Value = String> {
                     n[1].unwrap_or(1),
                     n[2].unwrap_or(1),
                     n[4].unwrap_or(0),
-                    n[5].map_or(0, |m| if m == 60 { 59 } else { m }),
-                    n[6].map_or(0, |s| if s == 60 { 59 } else { s })
+                    n[5].unwrap_or(0),
+                    n[6].unwrap_or(0)
                 ),
                 4 => format!("P{}D", n[3].unwrap_or(1)),
                 _ => format!("P{}Y{}M", n[0].unwrap_or(1), n[1].unwrap_or(1)),

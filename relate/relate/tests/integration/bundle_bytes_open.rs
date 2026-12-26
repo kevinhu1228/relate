@@ -38,6 +38,23 @@ fn bundle_bytes_open_ephemeral_queries_and_refuses_writes() {
     assert_read_only_refusal(db.checkpoint());
 }
 
+/// A direct writes-flagged built-in is a write attempt on a read-only handle
+/// like `CREATE`: it is refused, never run as a void no-op that answers
+/// success; the reads beside it still answer.
+#[test]
+fn a_read_only_handle_refuses_a_writes_flagged_builtin_call() {
+    let dir = tempfile::tempdir().unwrap();
+    let bytes = checkpointed_bundle_bytes(dir.path());
+    let db = Database::open_bundle_bytes(&bytes, OpenOptions::default()).unwrap();
+    let mut conn = db.connect().unwrap();
+    assert_read_only_refusal(conn.execute("CALL db.createLabel('Nope')"));
+    assert_eq!(
+        count(&db, "Seed"),
+        1,
+        "a read beside the refusal still answers"
+    );
+}
+
 #[test]
 fn bundle_bytes_open_replays_the_in_bundle_wal() {
     let dir = tempfile::tempdir().unwrap();

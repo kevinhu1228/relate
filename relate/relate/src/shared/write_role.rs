@@ -70,6 +70,12 @@ impl AtomicWriteRole {
         self.load() == WriteRole::ReadOnly
     }
 
+    /// Whether the handle admits new writes: `Writable` only, so a `Draining`
+    /// handle — which [`Self::is_writer`] still counts — is not writable.
+    pub(crate) fn is_writable(&self) -> bool {
+        self.load() == WriteRole::Writable
+    }
+
     pub(crate) fn is_draining(&self) -> bool {
         self.load() == WriteRole::Draining
     }

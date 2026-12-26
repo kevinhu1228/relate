@@ -292,14 +292,9 @@ const PROCEDURES: &[Row] = &[
     Row::new("apoc.merge.relationship", "MATCH (a:Seed), (b:Seed) CALL apoc.merge.relationship(a, 'R', {}, {}, b, {}) YIELD rel RETURN rel"),
     Row::new("db.create.setNodeVectorProperty", "MATCH (n:Seed) CALL db.create.setNodeVectorProperty(n, 'v', [1.0, 2.0])"),
     Row::new("db.create.setRelationshipVectorProperty", "MATCH ()-[r:R]->() CALL db.create.setRelationshipVectorProperty(r, 'v', [1.0, 2.0])"),
-    // REL8-4087: `db.createLabel` is flagged as writing and does
-    // nothing. The plan gate refuses it; on an open it reaches
-    // execution and changes nothing, as it does on a writable open.
-    Row::new(
-        "db.createLabel",
-        "CALL db.createLabel('Probe')",
-    )
-    .except(&[(Scope::Opens, Pinned::RAN_NO_EFFECT)]),
+    // `db.createLabel` is flagged as writing and does nothing on a writable
+    // open, but a handle that cannot write refuses it like any write.
+    Row::new("db.createLabel", "CALL db.createLabel('Probe')"),
     Row::new("db.ontology.apply", "CALL db.ontology.apply()"),
     Row::new("db.ontology.drop", "CALL db.ontology.drop()"),
     Row::new("db.ontology.set", "CALL db.ontology.set($ontology)").with_ontology(),

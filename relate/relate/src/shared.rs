@@ -271,6 +271,21 @@ pub(crate) fn ensure_writable(shared: &Shared) -> Result<()> {
     }
 }
 
+/// [`ensure_writable`] for a planned statement: a plan that mutates the
+/// store (`plan_mutates_store`, the one write-attempt fact) is refused on a
+/// handle that cannot write. The role is one atomic load and the plan walk
+/// runs only on a handle that cannot write, so a statement on a writable
+/// handle pays nothing.
+pub(crate) fn ensure_plan_writable(
+    shared: &Shared,
+    logical: &relate_planner::LogicalPlan,
+) -> Result<()> {
+    if !shared.write_role.is_writable() && crate::procedures::plan_mutates_store(logical) {
+        ensure_writable(shared)?;
+    }
+    Ok(())
+}
+
 impl Shared {
     /// The type's birth-state policy: build the `system` slot, derive the
     /// safe horizon, and the counters from the loaded pair and the

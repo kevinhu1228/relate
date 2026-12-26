@@ -27,7 +27,6 @@ use super::Connection;
 use crate::commit::commit_write;
 use crate::phase_timing::TimingStamp;
 use crate::plan_coherence::Coherent;
-use crate::procedures::plan_mutates_store;
 use crate::{CancelToken, QueryResult, Result, Value};
 
 struct StatementRun<'a> {
@@ -209,6 +208,11 @@ impl Connection {
         run: &StatementRun<'_>,
         stream: Option<&mut relate_executor::StreamSink<'_>>,
     ) -> Result<Coherent<ArmRun>> {
+        // A handle that cannot write refuses a statement whose plan mutates
+        // the store — also one the write route does not carry, a direct
+        // writes-flagged built-in such as `CALL db.createLabel(...)`, which
+        // would otherwise run as a no-op and answer success.
+        crate::shared::ensure_plan_writable(&self.inner, facts.plan.logical.as_ref())?;
         let (admin, namespace) = (facts.admin, facts.stamp.namespace);
         let (target, ontology_document, pin, schema) = match self
             .inner
@@ -262,9 +266,7 @@ impl Connection {
     ) -> Result<ArmRun> {
         let logical = facts.plan.logical.as_ref();
         let shared = &self.inner;
-        if plan_mutates_store(logical) {
-            crate::ensure_writable(shared)?;
-        }
+        crate::shared::ensure_plan_writable(shared, logical)?;
         let (target, schema) = {
             let _read = shared.read_guard()?;
             let target = self.dispatch_target(facts.admin, facts.stamp.namespace);
